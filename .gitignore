@@ -1,0 +1,39 @@
+# Audio & video binaries (never commit commercial recordings or renders)
+*.flac
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.ogg
+*.alac
+*.aiff
+*.ncm
+*.mp4
+*.mov
+*.mkv
+*.sf2
+*.sf3
+recordings/local/
+*.local.json
+
+# Node & Vite
+node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+.env.local
+web/.env.local
+
+# Python & uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+pipeline/cache/
+pipeline/workspace/
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/

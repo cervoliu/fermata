@@ -1,0 +1,273 @@
+"""Schema contract & xcheck_cards allowlist regression tests."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from invariants import SCHEMAS_DIR, validate_against_schema
+from reduce_study_score import FAMILY_SPECS
+from xcheck_cards import CANONICAL_FAMILIES, check_movement, validate_mvt_overlay
+
+
+def _build_synthetic_movement(tmp_path: Path) -> Path:
+    """Create a minimal, schema-valid 4-bar synthetic movement bundle."""
+    work_dir = tmp_path / "synthetic-work"
+    mvt_dir = work_dir / "movements" / "m1"
+    (mvt_dir / "score").mkdir(parents=True)
+    (mvt_dir / "guide").mkdir(parents=True)
+    (mvt_dir / "alignments").mkdir(parents=True)
+    (mvt_dir / "i18n").mkdir(parents=True)
+
+    # 3/8 time, pickup (m.0) + 4 full bars (m.1..m.4), 2 parts (Woodwinds, Strings High)
+    study_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Woodwinds</part-name></score-part>
+    <score-part id="P2"><part-name>Violin I</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="0" implicit="yes">
+      <attributes>
+        <divisions>2</divisions>
+        <key><fifths>-4</fifths></key>
+        <time><beats>3</beats><beat-type>8</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>E</step><alter>-1</alter><octave>5</octave></pitch><duration>1</duration><type>eighth</type></note>
+    </measure>
+    <measure number="1">
+      <note><pitch><step>A</step><alter>-1</alter><octave>5</octave></pitch><duration>3</duration><type>quarter</type><dot/></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>3</duration><type>quarter</type><dot/></note>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>B</step><alter>-1</alter><octave>4</octave></pitch><duration>3</duration><type>quarter</type><dot/></note>
+    </measure>
+    <measure number="4">
+      <note><pitch><step>A</step><alter>-1</alter><octave>4</octave></pitch><duration>3</duration><type>quarter</type><dot/></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="0" implicit="yes">
+      <attributes>
+        <divisions>2</divisions>
+        <key><fifths>-4</fifths></key>
+        <time><beats>3</beats><beat-type>8</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>E</step><alter>-1</alter><octave>4</octave></pitch><duration>1</duration><type>eighth</type></note>
+    </measure>
+    <measure number="1">
+      <note><pitch><step>A</step><alter>-1</alter><octave>4</octave></pitch><duration>3</duration><type>quarter</type><dot/></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>3</duration><type>quarter</type><dot/></note>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>B</step><alter>-1</alter><octave>4</octave></pitch><duration>3</duration><type>quarter</type><dot/></note>
+    </measure>
+    <measure number="4">
+      <note><pitch><step>A</step><alter>-1</alter><octave>4</octave></pitch><duration>3</duration><type>quarter</type><dot/></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    (mvt_dir / "score" / "study.musicxml").write_text(study_xml, encoding="utf-8")
+
+    form_doc = {
+        "sections": [
+            {
+                "id": "A1",
+                "label": "Opening Statement",
+                "shortLabel": "A1",
+                "key": "Ab major",
+                "tempo": "Andante",
+                "mStart": 0,
+                "mEnd": 2,
+                "color": "#2b7a9b",
+                "subs": [{"id": "A1-a", "label": "Theme A", "mStart": 0, "mEnd": 2}],
+            },
+            {
+                "id": "A2",
+                "label": "Closing Cadence",
+                "shortLabel": "A2",
+                "key": "Ab major",
+                "tempo": "Andante",
+                "mStart": 3,
+                "mEnd": 4,
+                "color": "#7b5e3b",
+                "subs": [{"id": "A2-a", "label": "Cadence", "mStart": 3, "mEnd": 4}],
+            },
+        ]
+    }
+    motifs_doc = {
+        "schemaVersion": 2,
+        "motifs": [
+            {
+                "id": "M1",
+                "code": "M1",
+                "name": "Opening Theme",
+                "color": "#2b7a9b",
+                "description": "Primary melodic motif introduced on the pickup.",
+                "occurrences": [
+                    {
+                        "id": "M1-1",
+                        "start": {"m": 0, "beat": 1},
+                        "end": {"m": 2, "beat": 3},
+                        "target": {"families": ["strings_high"], "instruments": ["violin_1"]},
+                        "role": "exposition",
+                        "note": "Initial theme statement in Violin I.",
+                    }
+                ],
+            }
+        ],
+    }
+    commentary_doc = {
+        "entries": [
+            {
+                "id": "c-a1-open",
+                "mStart": 0,
+                "mEnd": 2,
+                "sectionId": "A1",
+                "focus": {"families": ["strings_high"], "instruments": ["violin_1"]},
+                "motifIds": ["M1"],
+                "beginner": {
+                    "title": "Opening Phrase",
+                    "body": "Violin I introduces the primary motif over a gentle 3/8 pulse.",
+                },
+                "advanced": {
+                    "title": "Pickup & Tonic Prolongation",
+                    "body": "An anacrusis on scale-degree 5 resolves directly to tonic Ab.",
+                },
+            },
+            {
+                "id": "c-a2-close",
+                "mStart": 3,
+                "mEnd": 4,
+                "sectionId": "A2",
+                "focus": {"families": ["woodwinds"]},
+                "motifIds": [],
+                "beginner": {
+                    "title": "Closing Resolution",
+                    "body": "Woodwinds and strings settle onto the final tonic chord.",
+                },
+                "advanced": {
+                    "title": "Authentic Cadence",
+                    "body": "Supertonic motion in m.3 resolves to tonic in m.4.",
+                },
+            },
+        ]
+    }
+    beatmap_doc = {
+        "families": [
+            {"id": "woodwinds", "label": "Woodwinds", "color": "#5f8c73"},
+            {"id": "strings_high", "label": "Strings (High)", "color": "#2b7a9b"},
+        ],
+        "events": [
+            {"mStart": 0, "mEnd": 4, "familyId": "strings_high", "intensity": 0.7, "articulation": "legato", "motifId": "M1"},
+            {"mStart": 0, "mEnd": 4, "familyId": "woodwinds", "intensity": 0.5, "articulation": "legato"},
+        ],
+    }
+    alignment_doc = {
+        "schemaVersion": 2,
+        "recordingId": "synthetic-demo",
+        "label": "Synthetic Demo",
+        "durationSec": 12.0,
+        "points": [
+            {"tick": 0, "m": 0, "beat": 1, "timeSec": 0.0, "isPin": True},
+            {"tick": 240, "m": 1, "beat": 1, "timeSec": 1.0, "isPin": True},
+            {"tick": 960, "m": 2, "beat": 1, "timeSec": 4.0},
+            {"tick": 1680, "m": 3, "beat": 1, "timeSec": 7.0},
+            {"tick": 2400, "m": 4, "beat": 1, "timeSec": 10.0},
+            {"tick": 3120, "m": 4, "beat": 3, "timeSec": 12.0, "isPin": True},
+        ],
+    }
+    zh_overlay = {
+        "form": {
+            "sections": {"A1": {"label": "引子与陈述", "shortLabel": "A1"}},
+            "subs": {"A1-a": {"label": "主题 A"}},
+        },
+        "motifs": {
+            "M1": {"name": "开篇主题", "description": "弱起引入的主旋律动机。"},
+        },
+        "commentary": {
+            "c-a1-open": {
+                "beginner": {"title": "开篇乐句", "body": "第一小提琴在 3/8 拍中引出主旋律。"},
+            }
+        },
+    }
+
+    (mvt_dir / "guide" / "form.json").write_text(json.dumps(form_doc), encoding="utf-8")
+    (mvt_dir / "guide" / "motifs.json").write_text(json.dumps(motifs_doc), encoding="utf-8")
+    (mvt_dir / "guide" / "commentary.json").write_text(json.dumps(commentary_doc), encoding="utf-8")
+    (mvt_dir / "guide" / "beatmap.json").write_text(json.dumps(beatmap_doc), encoding="utf-8")
+    (mvt_dir / "alignments" / "demo.alignment.json").write_text(json.dumps(alignment_doc), encoding="utf-8")
+    (mvt_dir / "i18n" / "zh-CN.json").write_text(json.dumps(zh_overlay), encoding="utf-8")
+    return mvt_dir
+
+
+def test_family_vocabulary_matches_json_schema() -> None:
+    common = json.loads((SCHEMAS_DIR / "common.schema.json").read_text(encoding="utf-8"))
+    schema_families = set(common["$defs"]["OrchestralFamilyId"]["enum"])
+    assert set(FAMILY_SPECS.keys()).issubset(schema_families)
+    assert CANONICAL_FAMILIES == schema_families
+
+
+def test_synthetic_movement_json_files_match_schemas(tmp_path: Path) -> None:
+    mvt_dir = _build_synthetic_movement(tmp_path)
+    checks = [
+        (mvt_dir / "guide/form.json", "guide.schema.json", "FormFile"),
+        (mvt_dir / "guide/motifs.json", "guide.schema.json", "MotifsFile"),
+        (mvt_dir / "guide/commentary.json", "guide.schema.json", "CommentaryFile"),
+        (mvt_dir / "guide/beatmap.json", "guide.schema.json", "BeatMapFile"),
+        (mvt_dir / "alignments/demo.alignment.json", "alignment.schema.json", None),
+    ]
+    for path, sfile, sdef in checks:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        errs = validate_against_schema(doc, sfile, def_name=sdef)
+        assert errs == [], f"{path.name} schema violations: {errs}"
+
+
+def test_xcheck_passes_on_synthetic_movement(tmp_path: Path) -> None:
+    mvt_dir = _build_synthetic_movement(tmp_path)
+    assert check_movement(mvt_dir) == 0
+
+
+def test_overlay_allowlist_rejects_structural_keys_orphans_and_bad_types(tmp_path: Path) -> None:
+    bad_overlay = tmp_path / "bad.json"
+    bad_overlay.write_text(
+        json.dumps(
+            {
+                "form": {
+                    "sections": ["not-a-dict"],
+                    "subs": {"A1-a": {"label": "ok", "mStart": 0}},
+                },
+                "motifs": {
+                    "M1": {"name": "ok", "color": "#000000"},
+                },
+                "lyrics": {
+                    "ghost": {"mStart": 1, "translation": "bad"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    issues: list[str] = []
+    validate_mvt_overlay(
+        ov_path=bad_overlay,
+        part_ids={"P1", "P2", "P3", "P4"},
+        family_ids={"woodwinds", "brass", "strings_high", "strings_low"},
+        form_ids={"A1"},
+        sub_ids={"A1-a"},
+        motif_spans_by_motif={"M1": {"M1-s1"}},
+        commentary_ids={"c-a1-open"},
+        lyric_ids=set(),
+        issues=issues,
+    )
+    joined = "\n".join(issues)
+    assert "expected object" in joined
+    assert "forbidden/unexpected key 'mStart'" in joined
+    assert "forbidden key 'color'" in joined
+    assert "orphan lyricId 'ghost'" in joined

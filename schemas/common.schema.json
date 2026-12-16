@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fermata.local/schemas/common.schema.json",
+  "title": "Fermata Shared Domain Vocabulary",
+  "$defs": {
+    "OrchestralFamilyId": {
+      "type": "string",
+      "enum": [
+        "vocal",
+        "woodwinds",
+        "brass",
+        "strings_high",
+        "strings_low",
+        "harp_keys",
+        "percussion",
+        "ensemble"
+      ]
+    },
+    "InstrumentId": {
+      "type": "string",
+      "enum": [
+        "piccolo",
+        "flute",
+        "oboe",
+        "english_horn",
+        "clarinet",
+        "bass_clarinet",
+        "bassoon",
+        "contrabassoon",
+        "horn",
+        "trumpet",
+        "trombone",
+        "tuba",
+        "timpani",
+        "percussion",
+        "harp",
+        "piano",
+        "celesta",
+        "organ",
+        "violin_1",
+        "violin_2",
+        "viola",
+        "cello",
+        "contrabass",
+        "soprano",
+        "alto",
+        "tenor",
+        "bass_voice",
+        "choir"
+      ]
+    },
+    "ScoreAnchor": {
+      "type": "object",
+      "required": ["m"],
+      "additionalProperties": false,
+      "properties": {
+        "m": { "type": "integer", "minimum": 0 },
+        "beat": { "type": "number", "minimum": 1 }
+      }
+    },
+    "SemanticTarget": {
+      "type": "object",
+      "required": ["families"],
+      "additionalProperties": false,
+      "properties": {
+        "families": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/OrchestralFamilyId" }
+        },
+        "instruments": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/InstrumentId" }
+        }
+      }
+    },
+    "MotifRole": {
+      "type": "string",
+      "enum": [
+        "exposition",
+        "response",
+        "variation",
+        "counterpoint",
+        "fragmentation",
+        "climax",
+        "reminiscence",
+        "coda"
+      ]
+    },
+    "MeterSpec": {
+      "type": "object",
+      "required": ["numerator", "denominator", "pickupBeats", "totalMeasures"],
+      "additionalProperties": false,
+      "properties": {
+        "numerator": { "type": "integer", "minimum": 1 },
+        "denominator": { "type": "integer", "enum": [1, 2, 4, 8, 16, 32] },
+        "pickupBeats": { "type": "integer", "minimum": 0 },
+        "totalMeasures": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "Articulation": {
+      "type": "string",
+      "enum": ["legato", "pizz", "spiccato", "triplet", "accent"]
+    }
+  }
+}

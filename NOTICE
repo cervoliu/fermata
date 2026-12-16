@@ -1,0 +1,11 @@
+fermata
+Copyright 2026 Cervol Liu
+
+This product includes software licensed under the Apache License, Version 2.0.
+
+Third-party assets and runtime components:
+- Orchestral instrument silhouettes in `assets/instruments/` include icons from
+  game-icons.net (CC BY 3.0) and Qlementine Icons (MIT); see `assets/README.md`
+  for per-file attributions.
+- Score engraving uses Verovio (LGPL-3.0-or-later) as an independent upstream
+  WebAssembly library.

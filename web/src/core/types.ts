@@ -1,0 +1,385 @@
+export const TICKS_PER_QUARTER = 480
+
+export type AppMode = 'workbench' | 'broadcast'
+export type CommentaryLevel = 'beginner' | 'advanced'
+export type ScoreScrollMode = 'scroll' | 'paged'
+export type ScoreEdition = 'study' | 'full'
+export type BeatMapColorBy = 'family' | 'motif'
+
+export interface ScoreShellBridge {
+  currentPage: number
+  pageCount: number
+  paginationReady: boolean
+  onPageTurn: (delta: -1 | 1) => void
+  hasFullScore: boolean
+  fullLoadPending: boolean
+  fullLoadFailed: boolean
+  displayedEdition: ScoreEdition
+  onRetryFullScore: () => void
+}
+
+export interface ScoreEditionByMode {
+  scroll: ScoreEdition
+  paged: ScoreEdition
+}
+
+export interface ReductionMapMeta {
+  schemaVersion?: number
+  trimmedLeadInBars: number
+  hasPickup: boolean
+  pickupTrimQl: number
+  pickupPadLeftQl: number
+  totalMeasures?: number
+}
+
+export type OrchestralFamilyId =
+  | 'vocal'
+  | 'woodwinds'
+  | 'brass'
+  | 'strings_high'
+  | 'strings_low'
+  | 'harp_keys'
+  | 'percussion'
+  | 'ensemble'
+
+export type InstrumentId =
+  | 'piccolo'
+  | 'flute'
+  | 'oboe'
+  | 'english_horn'
+  | 'clarinet'
+  | 'bass_clarinet'
+  | 'bassoon'
+  | 'contrabassoon'
+  | 'horn'
+  | 'trumpet'
+  | 'trombone'
+  | 'tuba'
+  | 'timpani'
+  | 'percussion'
+  | 'harp'
+  | 'piano'
+  | 'celesta'
+  | 'organ'
+  | 'violin_1'
+  | 'violin_2'
+  | 'viola'
+  | 'cello'
+  | 'contrabass'
+  | 'soprano'
+  | 'alto'
+  | 'tenor'
+  | 'bass_voice'
+  | 'choir'
+
+export interface ScoreAnchor {
+  m: number
+  beat?: number
+}
+
+export interface SemanticTarget {
+  families: OrchestralFamilyId[]
+  instruments?: InstrumentId[]
+}
+
+export type MotifRole =
+  | 'exposition'
+  | 'response'
+  | 'variation'
+  | 'counterpoint'
+  | 'fragmentation'
+  | 'climax'
+  | 'reminiscence'
+  | 'coda'
+
+export type PluginSlot =
+  | 'stage-main'
+  | 'stage-aux'
+  | 'side-right'
+  | 'bottom-timeline'
+
+export interface MeterSpec {
+  numerator: number
+  denominator: number
+  /** Uncounted opening pickup (m = 0) in denominator beat units, e.g. 1 eighth in 3/8 */
+  pickupBeats: number
+  totalMeasures: number
+}
+
+export interface AlignmentPoint {
+  tick: number
+  m: number
+  beat: number
+  timeSec: number
+  isPin?: boolean
+  note?: string
+  confidence?: number
+}
+
+export interface AlignmentInputBinding {
+  scoreSha256?: string
+  featureScoreSha256?: string
+  audioSha256?: string
+  sourceScore?: string
+  sourceFeatureScore?: string
+  sourceAudio?: string
+  tuningOffsetCents?: number
+  thresholdRec?: number
+  alignWindowSec?: [number, number]
+  leadTrimMethod?: string
+  status?: 'estimated' | 'reviewed' | 'manual'
+  pipelineVersion?: string
+}
+
+export interface AlignmentFile {
+  schemaVersion?: number
+  recordingId: string
+  label: string
+  conductor?: string
+  durationSec: number
+  globalDelayMs?: number
+  inputBinding?: AlignmentInputBinding
+  qa?: Record<string, unknown>
+  points: AlignmentPoint[]
+}
+
+export interface FormSubSection {
+  id: string
+  label: string
+  rehearsalMark?: string
+  mStart: number
+  mEnd: number
+  tickStart: number
+  tickEnd: number
+  basis?: string
+}
+
+export interface FormSection {
+  id: string
+  label: string
+  shortLabel: string
+  key: string
+  tempo?: string
+  mStart: number
+  mEnd: number
+  tickStart: number
+  tickEnd: number
+  color: string
+  subs: FormSubSection[]
+}
+
+export interface MotifOccurrence {
+  id: string
+  start: ScoreAnchor
+  end: ScoreAnchor
+  target: SemanticTarget
+  role?: MotifRole
+  note?: string
+  allowSparse?: boolean
+  tickStart: number
+  tickEnd: number
+}
+
+export interface MotifDef {
+  id: string
+  code: string
+  name: string
+  color: string
+  description: string
+  occurrences: MotifOccurrence[]
+}
+
+export interface CommentaryEntry {
+  id: string
+  mStart: number
+  mEnd: number
+  tickStart: number
+  tickEnd: number
+  sectionId: string
+  focus: SemanticTarget
+  motifIds: string[]
+  beginner: {
+    title: string
+    body: string
+  }
+  advanced: {
+    title: string
+    body: string
+    refs?: string[]
+  }
+}
+
+export interface LyricLine {
+  id: string
+  mStart: number
+  mEnd: number
+  tickStart: number
+  tickEnd: number
+  voice: string
+  original: string
+  translation: string
+}
+
+export interface BeatMapFamily {
+  id: string
+  label: string
+  color: string
+}
+
+export interface BeatMapEvent {
+  mStart: number
+  mEnd: number
+  tickStart: number
+  tickEnd: number
+  familyId: string
+  intensity: number // 0.1 - 1.0
+  articulation: 'legato' | 'pizz' | 'spiccato' | 'triplet' | 'accent'
+  motifId?: string
+}
+
+export interface WorkCatalogEntry {
+  workId: string
+  title: string
+  composer: string
+  baseUrl: string
+  source: 'external' | 'bundled'
+  movements: Array<{
+    id: string
+    index: number
+    title: string
+  }>
+}
+
+export interface WorkManifest {
+  workId: string
+  title: string
+  subtitle?: string
+  composer: string
+  edition?: string
+  locales?: string[]
+  movements: Array<{
+    id: string
+    index: number
+    title: string
+    tempoMarking: string
+    keySignature: string
+    timeSignature: string
+    meter: MeterSpec
+    historicalNote?: string
+    enabledPlugins: string[]
+    paths: {
+      score: string
+      featureScore?: string
+      fullDisplayScore?: string
+      reductionMap?: string
+      form: string
+      motifs: string
+      commentary: string
+      alignment: string
+      beatmap?: string
+      lyrics?: string
+    }
+  }>
+}
+
+export type AlignmentSyncState =
+  | 'bundled'
+  | 'estimated'
+  | 'aligning'
+  | 'synced'
+  | 'reviewed'
+  | 'failed'
+
+export interface RecordingSlot {
+  id: string
+  label: string
+  fileName?: string
+  objectUrl?: string
+  sourceFile?: File
+  durationSec: number
+  alignment: AlignmentPoint[]
+  globalDelayMs: number
+  isDemoClock: boolean
+  inputBinding?: AlignmentInputBinding
+  scoreSha256?: string
+  audioSha256?: string
+  cacheKey?: string
+  syncState?: AlignmentSyncState
+  syncStage?: string
+  syncError?: string
+}
+
+export interface MovementBundle {
+  work: WorkManifest
+  movementId: string
+  title: string
+  tempoMarking: string
+  keySignature: string
+  keyFifths?: number
+  keyMode?: 'major' | 'minor'
+  timeSignature: string
+  historicalNote?: string
+  meter: MeterSpec
+  enabledPlugins: string[]
+  musicXml: string
+  /** Optional URL to the full orchestral display score (featureScore / fullDisplayScore). */
+  fullScoreUrl?: string
+  /** True when fullScoreUrl points to an already-normalized display edition (no client trim needed). */
+  fullScorePreNormalized?: boolean
+  /** Optional validated timing-trim metadata from study.reduction-map.json (never authoritative for staff IDs). */
+  reductionMap?: ReductionMapMeta
+  scoreMeasureOffset: number
+  partLabels: Record<string, string>
+  isExternalImport?: boolean
+  form: FormSection[]
+  motifs: MotifDef[]
+  commentary: CommentaryEntry[]
+  beatmapFamilies: BeatMapFamily[]
+  beatmapEvents: BeatMapEvent[]
+  lyrics: LyricLine[]
+  defaultAlignment: AlignmentFile
+}
+
+export interface RenderFrame {
+  timeSec: number
+  durationSec: number
+  tick: number
+  m: number
+  beat: number
+  beatProgress: number
+  isPlaying: boolean
+  recordingId: string
+}
+
+export interface AppUIState {
+  mode: AppMode
+  scrollMode: ScoreScrollMode
+  scoreEditionByMode: ScoreEditionByMode
+  adaptiveCondense: boolean
+  commentaryLevel: CommentaryLevel
+  activeMotifId: string | null
+  showMotifOverlay: boolean
+  sidebarOpen: boolean
+  sidebarWidth: number
+  beatmapOpen: boolean
+  beatmapHeight: number
+  beatmapColorBy: BeatMapColorBy
+  commentaryFontScale: number
+  calibratorOpen: boolean
+  lyricsOpen: boolean
+  activeRecordingId: string
+  recordings: RecordingSlot[]
+  globalDelayMs: number
+}
+
+export interface PluginProps {
+  bundle: MovementBundle
+  ui: AppUIState
+}
+
+export interface FermataPlugin {
+  id: string
+  name: string
+  slot: PluginSlot
+  Component: React.ComponentType<PluginProps>
+}

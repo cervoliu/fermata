@@ -1,0 +1,229 @@
+@import "tailwindcss";
+
+:root {
+  --fm-paper: #f7f5f0;
+  --fm-paper-subtle: #f1eee7;
+  --fm-paper-elevated: #fbfaf7;
+  --fm-ink: #1e2024;
+  --fm-ink-secondary: #545861;
+  --fm-ink-muted: #848890;
+  --fm-hairline: #e2dfd5;
+  --fm-hairline-strong: #cfcbb9;
+  --fm-accent: #2b7a9b;
+  --fm-accent-soft: rgba(43, 122, 155, 0.11);
+
+  --fm-motif-1: #2b7a9b;
+  --fm-motif-2: #b6543d;
+  --fm-motif-3: #5d7b61;
+  --fm-motif-4: #a87b2d;
+  --fm-motif-5: #7c5278;
+
+  --fm-font-serif: "Cormorant Garamond", "Noto Serif SC", "Songti SC", Georgia, serif;
+  --fm-font-sans: "Noto Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --fm-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--fm-paper);
+  color: var(--fm-ink);
+  font-family: var(--fm-font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-serif-editorial {
+  font-family: var(--fm-font-serif);
+}
+
+.font-mono-tabular {
+  font-family: var(--fm-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Verovio SVG refinement: paged mode responsive fit vs continuous mode sliding-window strip */
+.fermata-verovio-host--paged svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.fermata-verovio-host--paged svg .measure {
+  cursor: pointer;
+}
+
+.fermata-verovio-host--passive svg .measure {
+  cursor: default;
+}
+
+.fm-score-stage {
+  position: relative;
+  overflow: hidden;
+  contain: layout style paint;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-y;
+  cursor: grab;
+}
+
+.fm-score-stage--dragging {
+  cursor: grabbing;
+}
+
+.fm-score-stage--passive {
+  cursor: default;
+}
+
+.fm-score-clip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.fm-score-strip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  pointer-events: none;
+  will-change: transform;
+  text-rendering: geometricPrecision;
+  shape-rendering: geometricPrecision;
+}
+
+.fm-playhead-line {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 2px;
+  background: var(--fm-accent);
+  opacity: 0.88;
+  pointer-events: none;
+  will-change: transform;
+  z-index: 0;
+}
+
+.fm-playhead-badge {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 20px;
+  min-width: 32px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--fm-accent);
+  color: var(--fm-paper-elevated);
+  outline: 3px solid var(--fm-paper);
+  font-family: var(--fm-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 20px;
+  text-align: center;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  will-change: transform;
+  contain: layout style;
+  z-index: 4;
+}
+
+.fm-gutter-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.fm-gutter-fade {
+  position: absolute;
+  top: 0;
+  width: 16px;
+  background: linear-gradient(to right, var(--fm-paper), transparent);
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* Fill-only active note highlight: never add stroke to natively unstroked <g>/<use>, preventing SVG bbox Layout reflow */
+.fermata-verovio-host svg .note.fm-note-active,
+.fermata-verovio-host svg .note.fm-note-active use,
+.fermata-verovio-host svg .note.fm-note-active ellipse,
+.fermata-verovio-host svg .note.fm-note-active path:not([fill="none"]),
+.fermata-verovio-host svg .note.fm-note-active rect {
+  fill: var(--fm-note-color, var(--fm-accent)) !important;
+}
+
+/* Native-stroke primitives (already stroke: currentColor in Verovio stylesheet, so paint-only color swap) */
+.fermata-verovio-host svg .note.fm-note-active path,
+.fermata-verovio-host svg .note.fm-note-active rect,
+.fermata-verovio-host svg .note.fm-note-active ellipse,
+.fermata-verovio-host svg .note.fm-note-active polygon,
+.fermata-verovio-host svg .note.fm-note-active polyline {
+  stroke: var(--fm-note-color, var(--fm-accent)) !important;
+}
+
+/* Shared chord stem/flag/dots/artic fill-only highlight */
+.fermata-verovio-host svg .chord.fm-chord-active > .stem use,
+.fermata-verovio-host svg .chord.fm-chord-active > .flag use,
+.fermata-verovio-host svg .chord.fm-chord-active > .dots ellipse,
+.fermata-verovio-host svg .chord.fm-chord-active > .dots use,
+.fermata-verovio-host svg .chord.fm-chord-active > .artic use {
+  fill: var(--fm-chord-color, var(--fm-accent)) !important;
+}
+
+/* Shared chord native-stroke primitives */
+.fermata-verovio-host svg .chord.fm-chord-active > .stem path,
+.fermata-verovio-host svg .chord.fm-chord-active > .stem rect,
+.fermata-verovio-host svg .chord.fm-chord-active > .stem ellipse,
+.fermata-verovio-host svg .chord.fm-chord-active > .stem polygon,
+.fermata-verovio-host svg .chord.fm-chord-active > .stem polyline,
+.fermata-verovio-host svg .chord.fm-chord-active > .flag path,
+.fermata-verovio-host svg .chord.fm-chord-active > .flag rect,
+.fermata-verovio-host svg .chord.fm-chord-active > .flag ellipse,
+.fermata-verovio-host svg .chord.fm-chord-active > .flag polygon,
+.fermata-verovio-host svg .chord.fm-chord-active > .flag polyline,
+.fermata-verovio-host svg .chord.fm-chord-active > .dots path,
+.fermata-verovio-host svg .chord.fm-chord-active > .dots rect,
+.fermata-verovio-host svg .chord.fm-chord-active > .dots ellipse,
+.fermata-verovio-host svg .chord.fm-chord-active > .dots polygon,
+.fermata-verovio-host svg .chord.fm-chord-active > .dots polyline,
+.fermata-verovio-host svg .chord.fm-chord-active > .artic path,
+.fermata-verovio-host svg .chord.fm-chord-active > .artic rect,
+.fermata-verovio-host svg .chord.fm-chord-active > .artic ellipse,
+.fermata-verovio-host svg .chord.fm-chord-active > .artic polygon,
+.fermata-verovio-host svg .chord.fm-chord-active > .artic polyline {
+  stroke: var(--fm-chord-color, var(--fm-accent)) !important;
+}
+
+/* Quiet custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d5d1c6;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #bdb8aa;
+}

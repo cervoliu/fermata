@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fermata.local/schemas/guide.schema.json",
+  "title": "Fermata Movement Guide Schemas",
+  "$defs": {
+    "FormFile": {
+      "type": "object",
+      "required": ["sections"],
+      "additionalProperties": false,
+      "properties": {
+        "sections": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "label", "shortLabel", "key", "mStart", "mEnd", "color", "subs"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "label": { "type": "string", "minLength": 1 },
+              "shortLabel": { "type": "string", "minLength": 1 },
+              "key": { "type": "string", "minLength": 1 },
+              "tempo": { "type": "string" },
+              "mStart": { "type": "integer", "minimum": 0 },
+              "mEnd": { "type": "integer", "minimum": 0 },
+              "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+              "subs": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["id", "label", "mStart", "mEnd"],
+                  "properties": {
+                    "id": { "type": "string", "minLength": 1 },
+                    "label": { "type": "string", "minLength": 1 },
+                    "rehearsalMark": { "type": "string" },
+                    "mStart": { "type": "integer", "minimum": 0 },
+                    "mEnd": { "type": "integer", "minimum": 0 },
+                    "basis": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "MotifsFile": {
+      "type": "object",
+      "required": ["schemaVersion", "motifs"],
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "const": 2 },
+        "motifs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "code", "name", "color", "description", "occurrences"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "code": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+              "description": { "type": "string", "minLength": 1 },
+              "occurrences": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["id", "start", "end", "target"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": { "type": "string", "minLength": 1 },
+                    "start": { "$ref": "common.schema.json#/$defs/ScoreAnchor" },
+                    "end": { "$ref": "common.schema.json#/$defs/ScoreAnchor" },
+                    "target": { "$ref": "common.schema.json#/$defs/SemanticTarget" },
+                    "role": { "$ref": "common.schema.json#/$defs/MotifRole" },
+                    "note": { "type": "string" },
+                    "allowSparse": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "CommentaryFile": {
+      "type": "object",
+      "required": ["entries"],
+      "additionalProperties": false,
+      "properties": {
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "mStart", "mEnd", "sectionId", "focus", "motifIds", "beginner", "advanced"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "mStart": { "type": "integer", "minimum": 0 },
+              "mEnd": { "type": "integer", "minimum": 0 },
+              "sectionId": { "type": "string", "minLength": 1 },
+              "focus": { "$ref": "common.schema.json#/$defs/SemanticTarget" },
+              "motifIds": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+              "beginner": {
+                "type": "object",
+                "required": ["title", "body"],
+                "properties": {
+                  "title": { "type": "string", "minLength": 1 },
+                  "body": { "type": "string", "minLength": 1 }
+                }
+              },
+              "advanced": {
+                "type": "object",
+                "required": ["title", "body"],
+                "properties": {
+                  "title": { "type": "string", "minLength": 1 },
+                  "body": { "type": "string", "minLength": 1 },
+                  "refs": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "BeatMapFile": {
+      "type": "object",
+      "required": ["families", "events"],
+      "additionalProperties": false,
+      "properties": {
+        "families": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "label", "color"],
+            "properties": {
+              "id": { "$ref": "common.schema.json#/$defs/OrchestralFamilyId" },
+              "label": { "type": "string", "minLength": 1 },
+              "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" }
+            }
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["mStart", "mEnd", "familyId", "intensity", "articulation"],
+            "properties": {
+              "mStart": { "type": "integer", "minimum": 0 },
+              "mEnd": { "type": "integer", "minimum": 0 },
+              "familyId": { "$ref": "common.schema.json#/$defs/OrchestralFamilyId" },
+              "intensity": { "type": "number", "minimum": 0, "maximum": 1 },
+              "articulation": { "$ref": "common.schema.json#/$defs/Articulation" },
+              "motifId": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

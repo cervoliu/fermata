@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fermata.local/schemas/alignment.schema.json",
+  "title": "Fermata Alignment File (v2)",
+  "type": "object",
+  "required": ["recordingId", "label", "durationSec", "points"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "minimum": 1 },
+    "workId": { "type": "string" },
+    "movementId": { "type": "string" },
+    "recordingId": { "type": "string", "minLength": 1 },
+    "label": { "type": "string", "minLength": 1 },
+    "conductor": { "type": "string" },
+    "durationSec": { "type": "number", "exclusiveMinimum": 0 },
+    "globalDelayMs": { "type": "number" },
+    "inputBinding": {
+      "type": "object",
+      "properties": {
+        "scoreSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "featureScoreSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "audioSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "sourceScore": { "type": "string" },
+        "sourceFeatureScore": { "type": "string" },
+        "sourceAudio": { "type": "string" },
+        "tuningOffsetCents": { "type": "number" },
+        "thresholdRec": { "type": "integer", "minimum": 1 },
+        "alignWindowSec": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "leadTrimMethod": { "type": "string" },
+        "leadTrimEvidence": { "type": "object" },
+        "status": { "type": "string", "enum": ["estimated", "reviewed", "manual"] },
+        "pipelineVersion": { "type": "string" }
+      }
+    },
+    "qa": { "type": "object" },
+    "points": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "required": ["tick", "m", "beat", "timeSec"],
+        "properties": {
+          "tick": { "type": "integer", "minimum": 0 },
+          "m": { "type": "integer", "minimum": 0 },
+          "beat": { "type": "number", "minimum": 1 },
+          "timeSec": { "type": "number", "minimum": 0 },
+          "isPin": { "type": "boolean" },
+          "note": { "type": "string" },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    }
+  }
+}
