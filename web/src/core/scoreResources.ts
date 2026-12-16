@@ -2,8 +2,18 @@ import { loadFullScoreMusicXml } from './workLoader'
 import type { MovementBundle, ScoreEdition } from './types'
 
 const MAX_FULL_SCORE_CACHE = 4
+const DEFAULT_FULL_SCORE_LOAD_TIMEOUT_MS = 45_000
+
+interface InflightFullLoad {
+  promise: Promise<string>
+  controller: AbortController
+  subscribers: number
+  timer: ReturnType<typeof setTimeout>
+  timedOut: boolean
+}
+
 const fullScoreCache = new Map<string, string>()
-const inflightFullLoads = new Map<string, Promise<string>>()
+const inflightFullLoads = new Map<string, InflightFullLoad>()
 
 export function buildFullScoreCacheKey(bundle: MovementBundle): string | null {
   if (!bundle.fullScoreUrl) return null
@@ -36,11 +46,15 @@ export function getCachedFullScoreXml(cacheKey: string | null): string | null {
  */
 export function acquireFullScoreXml(
   bundle: MovementBundle,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_FULL_SCORE_LOAD_TIMEOUT_MS
 ): Promise<string> {
   const key = buildFullScoreCacheKey(bundle)
   if (!key || !bundle.fullScoreUrl) {
     return Promise.reject(new Error('Movement has no full orchestral score URL'))
+  }
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'))
   }
 
   const cached = fullScoreCache.get(key)
@@ -48,14 +62,30 @@ export function acquireFullScoreXml(
     return Promise.resolve(cached)
   }
 
-  let sharedPromise = inflightFullLoads.get(key)
-  if (!sharedPromise) {
+  let entry = inflightFullLoads.get(key)
+  if (!entry) {
     const url = bundle.fullScoreUrl
-    sharedPromise = loadFullScoreMusicXml(
+    const controller = new AbortController()
+    const created: InflightFullLoad = {
+      promise: Promise.resolve(''),
+      controller,
+      subscribers: 0,
+      timedOut: false,
+      timer: setTimeout(() => {
+        created.timedOut = true
+        if (inflightFullLoads.get(key) === created) {
+          inflightFullLoads.delete(key)
+        }
+        controller.abort()
+      }, timeoutMs),
+    }
+
+    created.promise = loadFullScoreMusicXml(
       url,
       bundle.meter,
       bundle.reductionMap,
-      Boolean(bundle.fullScorePreNormalized)
+      Boolean(bundle.fullScorePreNormalized),
+      controller.signal
     )
       .then((xml) => {
         fullScoreCache.delete(key)
@@ -66,36 +96,57 @@ export function acquireFullScoreXml(
         }
         return xml
       })
+      .catch((err) => {
+        if (created.timedOut) {
+          throw new Error(`Full score load timed out after ${timeoutMs}ms`)
+        }
+        throw err
+      })
       .finally(() => {
-        if (inflightFullLoads.get(key) === sharedPromise) {
+        clearTimeout(created.timer)
+        if (inflightFullLoads.get(key) === created) {
           inflightFullLoads.delete(key)
         }
       })
-    inflightFullLoads.set(key, sharedPromise)
+
+    // Prevent unhandled rejection if the last subscriber cancels before the underlying promise settles
+    created.promise.catch(() => {})
+
+    inflightFullLoads.set(key, created)
+    entry = created
   }
 
-  if (!signal) {
-    return sharedPromise
-  }
+  entry.subscribers += 1
 
   return new Promise<string>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'))
-      return
+    let settled = false
+
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      entry!.subscribers = Math.max(0, entry!.subscribers - 1)
+      fn()
     }
+
     const onAbort = () => {
-      reject(new DOMException('Aborted', 'AbortError'))
+      finish(() => {
+        if (entry!.subscribers === 0) {
+          clearTimeout(entry!.timer)
+          if (inflightFullLoads.get(key) === entry) {
+            inflightFullLoads.delete(key)
+          }
+          entry!.controller.abort()
+        }
+        reject(new DOMException('Aborted', 'AbortError'))
+      })
     }
-    signal.addEventListener('abort', onAbort, { once: true })
-    sharedPromise!.then(
-      (xml) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(xml)
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(err)
-      }
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    entry!.promise.then(
+      (xml) => finish(() => resolve(xml)),
+      (err) => finish(() => reject(err))
     )
   })
 }

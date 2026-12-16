@@ -17,7 +17,7 @@ import {
   type DiscoveredBrowser,
 } from './capabilities'
 import { runExportWorker } from './exportWorker'
-import { JobStore } from './jobStore'
+import { acquireExportStoreLock, JobStore, type ExportStoreLock } from './jobStore'
 import {
   buildExportFilename,
   ensureExportDirs,
@@ -44,6 +44,8 @@ export class ExportJobManager {
   private readonly paths: ExportPaths
   public readonly sessions: SessionStore
   private readonly jobStore: JobStore
+  private readonly storeLock: ExportStoreLock
+  private readonly onProcessExit: () => void
 
   private readonly entries = new Map<string, InternalJobEntry>()
   private readonly idempotencyIndex = new Map<string, string>()
@@ -63,6 +65,16 @@ export class ExportJobManager {
     this.paths = resolveExportPaths(this.webRoot)
     ensureExportDirs(this.paths)
 
+    const lockResult = acquireExportStoreLock(this.paths.stateDir)
+    if (!lockResult.ok) {
+      throw new Error(lockResult.message)
+    }
+    this.storeLock = lockResult.lock
+    this.onProcessExit = () => {
+      this.storeLock.release()
+    }
+    process.once('exit', this.onProcessExit)
+
     this.sessions = new SessionStore(this.paths.sessionsDir)
     this.jobStore = new JobStore(this.paths.jobsDir, this.paths.exportsDir)
 
@@ -71,6 +83,10 @@ export class ExportJobManager {
       this.entries.set(job.id, { job })
     }
     this.sessions.pruneAbandoned()
+  }
+
+  public getPaths(): ExportPaths {
+    return this.paths
   }
 
   private trySaveJob(job: ExportJob): boolean {
@@ -118,15 +134,30 @@ export class ExportJobManager {
     return { filePath: safe, filename: entry.job.artifact.filename }
   }
 
-  public enqueue(
+  public async enqueue(
     req: ExportRequestV1
-  ):
+  ): Promise<
     | { ok: true; job: ExportJob; deduplicated: boolean }
-    | { ok: false; status: number; message: string } {
+    | { ok: false; status: number; message: string }
+  > {
     if (this.shuttingDown) {
       return { ok: false, status: 503, message: 'Server is shutting down' }
     }
 
+    const existingBeforeProbe = this.idempotencyIndex.get(req.idempotencyKey)
+    if (existingBeforeProbe) {
+      const existing = this.getJob(existingBeforeProbe)
+      if (existing) {
+        return { ok: true, job: existing, deduplicated: true }
+      }
+    }
+
+    const { health, browser } = await probeExportHealth(this.webRoot)
+
+    // Re-check mutable state synchronously after the async health probe to prevent admission races
+    if (this.shuttingDown) {
+      return { ok: false, status: 503, message: 'Server is shutting down' }
+    }
     const existingId = this.idempotencyIndex.get(req.idempotencyKey)
     if (existingId) {
       const existing = this.getJob(existingId)
@@ -134,8 +165,6 @@ export class ExportJobManager {
         return { ok: true, job: existing, deduplicated: true }
       }
     }
-
-    const { health, browser } = probeExportHealth(this.webRoot)
     if (!health.available) {
       const reason = health.problems[0]?.message ?? 'Export dependencies are unavailable.'
       return { ok: false, status: 503, message: reason }
@@ -300,6 +329,8 @@ export class ExportJobManager {
       }
     }
     this.sessions.purgeAllUnsealed()
+    process.off('exit', this.onProcessExit)
+    this.storeLock.release()
   }
 
   private refreshQueuePositions(): void {
@@ -331,48 +362,62 @@ export class ExportJobManager {
     entry.job.startedAt = new Date().toISOString()
     this.trySaveJob(entry.job)
 
-    const browser = preDiscoveredBrowser ?? discoverBrowser()
     const session = entry.session
     const plan = entry.plan
     const filename = entry.filename
     const encoder: ExportEncoder = entry.job.encoder
 
-    void runExportWorker({
-      jobId: nextId,
-      session,
-      plan,
-      encoder,
-      filename,
-      exportsDir: this.paths.exportsDir,
-      serverOrigin: this.getServerOrigin(),
-      browser,
-      security: this.security,
-      signal: ac.signal,
-      onStage: (status, progress) => {
-        if (entry.job.status === 'cancelling') return
-        entry.job.status = status
-        entry.job.progress = progress
-        this.trySaveJob(entry.job)
-        this.lastProgressPersistMs = Date.now()
-      },
-      onProgress: (progress: ExportProgress) => {
-        if (entry.job.status === 'cancelling') return
-        entry.job.progress = progress
-        const now = Date.now()
-        if (now - this.lastProgressPersistMs >= PROGRESS_PERSIST_INTERVAL_MS) {
-          this.lastProgressPersistMs = now
+    void (async () => {
+      const browser = preDiscoveredBrowser ?? (await discoverBrowser())
+      return runExportWorker({
+        jobId: nextId,
+        session,
+        plan,
+        encoder,
+        filename,
+        exportsDir: this.paths.exportsDir,
+        serverOrigin: this.getServerOrigin(),
+        browser,
+        security: this.security,
+        signal: ac.signal,
+        onStage: (status, progress) => {
+          if (entry.job.status === 'cancelling') return
+          entry.job.status = status
+          entry.job.progress = progress
           this.trySaveJob(entry.job)
-        }
-      },
-    })
+          this.lastProgressPersistMs = Date.now()
+        },
+        onProgress: (progress: ExportProgress) => {
+          if (entry.job.status === 'cancelling') return
+          entry.job.progress = progress
+          const now = Date.now()
+          if (now - this.lastProgressPersistMs >= PROGRESS_PERSIST_INTERVAL_MS) {
+            this.lastProgressPersistMs = now
+            this.trySaveJob(entry.job)
+          }
+        },
+        onBeforePublish: (artifact) => {
+          // Durably record pending artifact metadata before atomic MP4 publish; throws if disk
+          // cannot store the metadata so we never publish an un-reconcilable file.
+          entry.job.artifact = artifact
+          this.jobStore.saveAtomic(entry.job)
+        },
+      })
+    })()
       .then((res) => {
         entry.job.finishedAt = new Date().toISOString()
         if (res.ok) {
           entry.job.status = 'completed'
           entry.job.progress = res.progress
           entry.job.artifact = res.artifact
+          if (!this.trySaveJob(entry.job) && !this.trySaveJob(entry.job)) {
+            console.warn(
+              `[fermata-export] Terminal completed metadata save failed for ${nextId}; artifact metadata was pre-persisted for restart reconciliation.`
+            )
+          }
         } else if (res.cancelled) {
           entry.job.status = this.shuttingDown ? 'interrupted' : 'cancelled'
+          entry.job.artifact = undefined
           entry.job.progress.stageLabel = this.shuttingDown ? 'Interrupted' : 'Cancelled'
           if (this.shuttingDown) {
             entry.job.error = {
@@ -381,16 +426,19 @@ export class ExportJobManager {
               retryable: true,
             }
           }
+          this.trySaveJob(entry.job)
         } else {
           entry.job.status = 'failed'
+          entry.job.artifact = undefined
           entry.job.error = res.failure
           entry.job.progress.stageLabel = 'Failed'
+          this.trySaveJob(entry.job)
         }
-        this.trySaveJob(entry.job)
       })
       .catch((err: unknown) => {
         entry.job.finishedAt = new Date().toISOString()
         entry.job.status = 'failed'
+        entry.job.artifact = undefined
         entry.job.error = {
           code: 'INTERNAL_ERROR',
           message: err instanceof Error ? err.message : String(err),

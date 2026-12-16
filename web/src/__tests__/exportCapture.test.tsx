@@ -2,6 +2,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
 import { PlaybackController } from '../core/playbackController'
+import { acquireFullScoreXml, buildFullScoreCacheKey, evictFullScoreCacheKey } from '../core/scoreResources'
 import type { AppUIState, MovementBundle, RecordingSlot } from '../core/types'
 import type { ExportHealth, ExportJob } from '../export/contracts'
 import * as exportClient from '../export/exportClient'
@@ -461,6 +462,64 @@ describe('export/snapshot & CaptureCoordinator', () => {
       fetchHealthSpy.mockRestore()
       listJobsSpy.mockRestore()
       vi.useRealTimers()
+    }
+  })
+
+  it('acquireFullScoreXml aborts stalled fetches when last subscriber leaves and expires timed-out entries', async () => {
+    const bundle = makeBundle({
+      movementId: 'm_abort_test',
+      fullScoreUrl: '/works/test-work/movements/m1/score/full.xml',
+      fullScorePreNormalized: true,
+    })
+    const cacheKey = buildFullScoreCacheKey(bundle)!
+    evictFullScoreCacheKey(cacheKey)
+
+    const signals: AbortSignal[] = []
+    let fetchCount = 0
+    const origFetch = globalThis.fetch
+    globalThis.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      fetchCount += 1
+      const sig = init?.signal as AbortSignal
+      signals.push(sig)
+      if (fetchCount === 1) {
+        // Stalled first request that rejects when its AbortSignal fires
+        return new Promise<Response>((_resolve, reject) => {
+          sig.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+            once: true,
+          })
+        })
+      }
+      if (fetchCount === 2) {
+        // Second request stays stalled to test timeout expiration
+        return new Promise<Response>((_resolve, reject) => {
+          sig.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+            once: true,
+          })
+        })
+      }
+      return Promise.resolve(new Response(SAMPLE_XML, { status: 200 }))
+    }) as unknown as typeof fetch
+
+    try {
+      // 1. Last subscriber aborts -> underlying fetch is aborted and removed from inflight cache
+      const ac1 = new AbortController()
+      const p1 = acquireFullScoreXml(bundle, ac1.signal)
+      ac1.abort()
+      await expect(p1).rejects.toThrow(/Aborted/)
+      expect(signals[0].aborted).toBe(true)
+
+      // 2. Timeout aborts and evicts stalled entry so subsequent retry fetches cleanly
+      const p2 = acquireFullScoreXml(bundle, undefined, 25)
+      await expect(p2).rejects.toThrow(/timed out/i)
+      expect(signals[1].aborted).toBe(true)
+
+      // 3. Retry succeeds with a fresh fetch
+      const xml = await acquireFullScoreXml(bundle)
+      expect(xml).toContain('<score-partwise')
+      expect(fetchCount).toBe(3)
+    } finally {
+      evictFullScoreCacheKey(cacheKey)
+      globalThis.fetch = origFetch
     }
   })
 })

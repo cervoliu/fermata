@@ -36,6 +36,7 @@ export interface RunExportWorkerParams {
   signal: AbortSignal
   onStage: (status: 'preparing' | 'rendering' | 'finalizing', progress: ExportProgress) => void
   onProgress: (progress: ExportProgress) => void
+  onBeforePublish?: (artifact: ExportArtifact) => void
 }
 
 export type ExportWorkerResult =
@@ -115,7 +116,7 @@ export async function runExportWorker(
     onStage('preparing', { ...progress })
     checkCancelled()
 
-    const freeBytes = getFreeDiskBytes(exportsDir)
+    const freeBytes = await getFreeDiskBytes(exportsDir)
     if (freeBytes !== undefined && freeBytes < MIN_FREE_DISK_BYTES) {
       return {
         ok: false,
@@ -348,8 +349,17 @@ export async function runExportWorker(
 
     // Final cancellation guard right before atomic publication
     checkCancelled()
+    const partStat = fs.statSync(partPath)
+    const artifact: ExportArtifact = {
+      filename,
+      bytes: partStat.size,
+      durationSec: Number(validation.durationSec.toFixed(3)),
+      downloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/download`,
+    }
+    // Persist pending artifact metadata BEFORE atomic publish so a crash or failed terminal save
+    // after publication can still reconcile and serve the verified MP4 on restart.
+    params.onBeforePublish?.(artifact)
     publishMp4Atomically(partPath, finalPath)
-    const stat = fs.statSync(finalPath)
 
     progress.percentage = 100
     progress.etaSec = 0
@@ -358,12 +368,7 @@ export async function runExportWorker(
     return {
       ok: true,
       progress: { ...progress },
-      artifact: {
-        filename,
-        bytes: stat.size,
-        durationSec: Number(validation.durationSec.toFixed(3)),
-        downloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/download`,
-      },
+      artifact,
     }
   } catch (err) {
     if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {

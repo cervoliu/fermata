@@ -1,9 +1,11 @@
 import fs from 'node:fs'
+import type { ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import type { Plugin } from 'vite'
+import path from 'node:path'
+import type { Plugin, ViteDevServer } from 'vite'
 import { EXPORT_LIMITS, probeExportHealth } from './export/capabilities'
 import { ExportJobManager } from './export/jobManager'
-import { buildContentDisposition } from './export/outputStore'
+import { buildContentDisposition, type ExportPaths } from './export/outputStore'
 import { isValidSessionId } from './export/sessionStore'
 import { validateExportRequest, validateRenderSessionSnapshot } from './export/validation'
 import {
@@ -16,6 +18,149 @@ import {
   verifyCsrfRequest,
   verifyWorkerCapability,
 } from './localRequest'
+
+function pipeFileResponse(
+  res: ServerResponse,
+  filePath: string,
+  headers: Record<string, string>,
+  notFoundMessage: string
+): void {
+  const stream = fs.createReadStream(filePath)
+  let opened = false
+
+  stream.once('open', () => {
+    opened = true
+    if (res.writableEnded || res.destroyed) {
+      stream.destroy()
+      return
+    }
+    res.statusCode = 200
+    for (const [k, v] of Object.entries(headers)) {
+      res.setHeader(k, v)
+    }
+    stream.pipe(res)
+  })
+
+  stream.on('error', (err: NodeJS.ErrnoException) => {
+    stream.destroy()
+    if (!opened && !res.headersSent) {
+      const status = err.code === 'ENOENT' ? 404 : 500
+      sendJson(res, status, {
+        error: status === 404 ? notFoundMessage : err.message || 'Failed to read file',
+      })
+      return
+    }
+    if (!res.destroyed) {
+      res.destroy()
+    }
+  })
+
+  res.once('close', () => {
+    if (!stream.destroyed) {
+      stream.destroy()
+    }
+  })
+}
+
+function normalizePosix(p: string): string {
+  return p.split(path.sep).join('/')
+}
+
+function isPathInsideAnyRoot(candidatePath: string, protectedRoots: readonly string[]): boolean {
+  const resolved = path.resolve(candidatePath)
+  const candidates = [resolved]
+  try {
+    const real = fs.realpathSync(resolved)
+    if (real !== resolved) candidates.push(real)
+  } catch {
+    // Also check realpath of parent directory when the target file does not exist yet
+    try {
+      const realParent = fs.realpathSync(path.dirname(resolved))
+      const viaParent = path.join(realParent, path.basename(resolved))
+      if (!candidates.includes(viaParent)) candidates.push(viaParent)
+    } catch {
+      // ignore
+    }
+  }
+  const normalizedRoots: string[] = []
+  for (const r of protectedRoots) {
+    const rr = path.resolve(r)
+    normalizedRoots.push(rr)
+    try {
+      const realRoot = fs.realpathSync(rr)
+      if (realRoot !== rr) normalizedRoots.push(realRoot)
+    } catch {
+      // ignore
+    }
+  }
+  for (const c of candidates) {
+    for (const root of normalizedRoots) {
+      if (c === root || c.startsWith(root + path.sep)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export function isRequestTargetingProtectedExportDir(
+  rawUrl: string,
+  webRoot: string,
+  protectedRoots: readonly string[]
+): boolean {
+  if (protectedRoots.length === 0) return false
+  const rawPath = rawUrl.split(/[?#]/, 1)[0] ?? ''
+  let decodedRaw: string
+  let normalizedPath: string
+  try {
+    decodedRaw = decodeURIComponent(rawPath)
+    normalizedPath = decodeURIComponent(new URL(rawUrl, 'http://localhost').pathname)
+  } catch {
+    return false
+  }
+  if (normalizedPath.startsWith('/api/export')) return false
+
+  for (const p of new Set([decodedRaw, normalizedPath])) {
+    if (p.startsWith('/@fs/')) {
+      const fsPath = p.slice('/@fs'.length)
+      if (isPathInsideAnyRoot(fsPath, protectedRoots)) return true
+      continue
+    }
+    const rel = p.replace(/^\/+/, '')
+    if (!rel) continue
+    if (
+      isPathInsideAnyRoot(path.resolve(webRoot, rel), protectedRoots) ||
+      isPathInsideAnyRoot(path.resolve(webRoot, '..', rel), protectedRoots)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function registerProtectedExportDirs(
+  server: ViteDevServer,
+  paths: ExportPaths,
+  protectedRoots: Set<string>
+): void {
+  const rawDirs = [paths.exportsDir, paths.stateDir]
+  const deny = server.config.server.fs.deny
+  for (const raw of rawDirs) {
+    const resolved = path.resolve(raw)
+    protectedRoots.add(resolved)
+    try {
+      protectedRoots.add(fs.realpathSync(resolved))
+    } catch {
+      // ignore
+    }
+    const posix = normalizePosix(resolved)
+    for (const pattern of [posix, `${posix}/**`]) {
+      if (!deny.includes(pattern)) {
+        deny.push(pattern)
+      }
+    }
+  }
+}
 
 export function resolveLoopbackOriginFromAddress(
   addr: string | AddressInfo | null | undefined,
@@ -59,15 +204,18 @@ export function fermataExportPlugin(): Plugin {
 
       let manager: ExportJobManager | null = null
       let managerInitError: string | null = null
+      const protectedRoots = new Set<string>()
 
       const ensureManager = (): ExportJobManager | null => {
         if (manager) return manager
         try {
-          manager = new ExportJobManager({
+          const next = new ExportJobManager({
             webRoot,
             security,
             getServerOrigin,
           })
+          registerProtectedExportDirs(server, next.getPaths(), protectedRoots)
+          manager = next
           managerInitError = null
           return manager
         } catch (err) {
@@ -76,8 +224,11 @@ export function fermataExportPlugin(): Plugin {
         }
       }
 
-      // Attempt eager init safely so invalid FERMATA_EXPORTS_DIR never prevents Vite from starting
-      ensureManager()
+      // Initialize only AFTER Vite actually binds its HTTP port so a second failed startup
+      // (EADDRINUSE on strictPort) never runs startup recovery against a live instance.
+      server.httpServer?.once('listening', () => {
+        ensureManager()
+      })
 
       server.httpServer?.once('close', () => {
         manager?.shutdown()
@@ -85,6 +236,13 @@ export function fermataExportPlugin(): Plugin {
 
       server.middlewares.use((req, res, next) => {
         const rawUrl = req.url ?? ''
+        if (
+          protectedRoots.size > 0 &&
+          isRequestTargetingProtectedExportDir(rawUrl, webRoot, Array.from(protectedRoots))
+        ) {
+          sendJson(res, 403, { error: 'Access to export storage directory is restricted' })
+          return
+        }
         if (!rawUrl.startsWith('/api/export')) {
           next()
           return
@@ -104,7 +262,7 @@ export function fermataExportPlugin(): Plugin {
           // GET /api/export/health -> also mints/refreshes local HttpOnly CSRF cookie and retries manager init
           if (method === 'GET' && pathname === '/api/export/health') {
             const mgr = ensureManager()
-            const { health } = probeExportHealth(webRoot)
+            const { health } = await probeExportHealth(webRoot)
             if (!mgr && managerInitError) {
               health.available = false
               health.output.writable = false
@@ -148,14 +306,15 @@ export function fermataExportPlugin(): Plugin {
               return
             }
             if (isScore) {
-              if (!fs.existsSync(rec.scorePath)) {
-                sendJson(res, 404, { error: 'Render score missing' })
-                return
-              }
-              res.statusCode = 200
-              res.setHeader('Content-Type', 'application/xml; charset=utf-8')
-              res.setHeader('Cache-Control', 'no-store')
-              fs.createReadStream(rec.scorePath).pipe(res)
+              pipeFileResponse(
+                res,
+                rec.scorePath,
+                {
+                  'Content-Type': 'application/xml; charset=utf-8',
+                  'Cache-Control': 'no-store',
+                },
+                'Render score missing'
+              )
               return
             }
             sendJson(res, 200, rec.snapshot)
@@ -176,13 +335,24 @@ export function fermataExportPlugin(): Plugin {
               sendJson(res, 404, { error: 'Export artifact not available' })
               return
             }
-            const stat = fs.statSync(resolved.filePath)
-            res.statusCode = 200
-            res.setHeader('Content-Type', 'video/mp4')
-            res.setHeader('Content-Length', String(stat.size))
-            res.setHeader('Content-Disposition', buildContentDisposition(resolved.filename))
-            res.setHeader('Cache-Control', 'no-store')
-            fs.createReadStream(resolved.filePath).pipe(res)
+            let stat: fs.Stats
+            try {
+              stat = fs.statSync(resolved.filePath)
+            } catch {
+              sendJson(res, 404, { error: 'Export artifact not available' })
+              return
+            }
+            pipeFileResponse(
+              res,
+              resolved.filePath,
+              {
+                'Content-Type': 'video/mp4',
+                'Content-Length': String(stat.size),
+                'Content-Disposition': buildContentDisposition(resolved.filename),
+                'Cache-Control': 'no-store',
+              },
+              'Export artifact not available'
+            )
             return
           }
 
@@ -294,7 +464,7 @@ export function fermataExportPlugin(): Plugin {
               sendJson(res, 422, { error: valid.message })
               return
             }
-            const resEnqueue = activeManager.enqueue(valid.request)
+            const resEnqueue = await activeManager.enqueue(valid.request)
             if (!resEnqueue.ok) {
               sendJson(res, resEnqueue.status, { error: resEnqueue.message })
               return

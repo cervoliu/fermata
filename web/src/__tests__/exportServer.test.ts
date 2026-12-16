@@ -5,8 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { validateHeaderValue } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
+import { probeExportHealth } from '../../server/export/capabilities'
 import { buildFfmpegArgs } from '../../server/export/ffmpeg'
-import { JobStore } from '../../server/export/jobStore'
+import { acquireExportStoreLock, JobStore } from '../../server/export/jobStore'
 import {
   buildContentDisposition,
   buildExportFilename,
@@ -18,7 +19,10 @@ import {
 } from '../../server/export/outputStore'
 import { SessionStore } from '../../server/export/sessionStore'
 import { validateExportRequest, validateRenderSessionSnapshot } from '../../server/export/validation'
-import { resolveLoopbackOriginFromAddress } from '../../server/exportPlugin'
+import {
+  isRequestTargetingProtectedExportDir,
+  resolveLoopbackOriginFromAddress,
+} from '../../server/exportPlugin'
 import {
   createLocalSecurityContext,
   isAuthorizedLocalRequest,
@@ -407,6 +411,100 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
         scope: { kind: 'full' },
         idempotencyKey: 'key-1234',
       }).ok
+    ).toBe(false)
+  })
+
+  it('reports unavailable with diagnostic when optional playwright-core is missing', async () => {
+    const tmp = makeTempDir('fermata-exp-test-')
+    const webRoot = path.join(tmp, 'web')
+    fs.mkdirSync(webRoot, { recursive: true })
+    const { health } = await probeExportHealth(webRoot, { checkPlaywright: () => false })
+    expect(health.available).toBe(false)
+    expect(health.browser.available).toBe(false)
+    expect(health.problems.some((p) => p.message.includes('playwright-core'))).toBe(true)
+  })
+
+  it('enforces exclusive export store ownership and reclaims stale locks', () => {
+    const tmp = makeTempDir('fermata-exp-test-')
+    const first = acquireExportStoreLock(tmp)
+    expect(first.ok).toBe(true)
+
+    // Second live process cannot steal ownership
+    const second = acquireExportStoreLock(tmp)
+    expect(second.ok).toBe(false)
+    if (!second.ok) {
+      expect(second.ownerPid).toBe(process.pid)
+    }
+
+    if (first.ok) first.lock.release()
+
+    // Stale lock from a dead PID is cleanly reclaimed
+    fs.writeFileSync(
+      path.join(tmp, 'export.lock'),
+      JSON.stringify({ pid: 999_999_999, token: 'dead', startedAt: new Date().toISOString() })
+    )
+    const reclaimed = acquireExportStoreLock(tmp)
+    expect(reclaimed.ok).toBe(true)
+    if (reclaimed.ok) reclaimed.lock.release()
+  })
+
+  it('reconciles a pre-persisted published MP4 into completed on restart recovery', () => {
+    const tmp = makeTempDir('fermata-exp-test-')
+    const jobsDir = path.join(tmp, 'jobs')
+    const exportsDir = path.join(tmp, 'exports')
+    fs.mkdirSync(exportsDir, { recursive: true })
+
+    const publishedFile = 'symphony_full_1080p30_abc123.mp4'
+    fs.writeFileSync(path.join(exportsDir, publishedFile), Buffer.from('mp4-bytes-12345'))
+
+    const store = new JobStore(jobsDir, exportsDir)
+    store.saveAtomic({
+      id: 'exp_reconcile_1',
+      status: 'finalizing',
+      createdAt: '2026-12-16T00:00:00.000Z',
+      workTitle: 'Symphony',
+      movementTitle: 'I',
+      resolution: '1080p',
+      fps: 30,
+      encoder: 'libx264',
+      scope: { kind: 'full' },
+      progress: { totalFrames: 60, capturedFrames: 60, submittedFrames: 60, percentage: 99 },
+      artifact: {
+        filename: publishedFile,
+        bytes: 15,
+        durationSec: 2,
+        downloadUrl: '/api/export/jobs/exp_reconcile_1/download',
+      },
+    })
+
+    const recovered = store.loadAndRecover()
+    expect(recovered).toHaveLength(1)
+    expect(recovered[0].status).toBe('completed')
+    expect(recovered[0].artifact?.filename).toBe(publishedFile)
+    expect(recovered[0].progress.percentage).toBe(100)
+  })
+
+  it('blocks runtime Vite /@fs/ and relative requests targeting active export directories', () => {
+    const tmp = makeTempDir('fermata-exp-test-')
+    const webRoot = path.join(tmp, 'web')
+    const exportsDir = path.join(tmp, 'custom-exports')
+    const stateDir = path.join(tmp, '.fermata-export-state')
+    fs.mkdirSync(webRoot, { recursive: true })
+    fs.mkdirSync(exportsDir, { recursive: true })
+    fs.mkdirSync(stateDir, { recursive: true })
+    const roots = [exportsDir, stateDir]
+
+    expect(
+      isRequestTargetingProtectedExportDir(`/@fs/${exportsDir}/video.mp4`, webRoot, roots)
+    ).toBe(true)
+    expect(
+      isRequestTargetingProtectedExportDir('/../custom-exports/video.mp4', webRoot, roots)
+    ).toBe(true)
+    expect(
+      isRequestTargetingProtectedExportDir('/api/export/jobs/exp_1/download', webRoot, roots)
+    ).toBe(false)
+    expect(
+      isRequestTargetingProtectedExportDir('/src/App.tsx', webRoot, roots)
     ).toBe(false)
   })
 })

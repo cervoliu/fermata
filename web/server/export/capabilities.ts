@@ -1,9 +1,15 @@
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import type { ExportEncoder, ExportHealth } from '../../src/export/contracts'
 import { resolveExportPaths } from './outputStore'
+
+const execFileAsync = promisify(execFile)
+const requireFromHere = createRequire(import.meta.url)
 
 export const EXPORT_LIMITS = {
   maxAudioBytes: 512 * 1024 * 1024, // 512 MiB
@@ -20,12 +26,12 @@ export interface DiscoveredBrowser {
   version?: string
 }
 
-function isExecutableFile(filePath: string): boolean {
+async function isExecutableFile(filePath: string): Promise<boolean> {
   try {
-    const stat = fs.statSync(filePath)
+    const stat = await fsp.stat(filePath)
     if (!stat.isFile()) return false
     if (process.platform !== 'win32') {
-      fs.accessSync(filePath, fs.constants.X_OK)
+      await fsp.access(filePath, fs.constants.X_OK)
     }
     return true
   } catch {
@@ -33,18 +39,18 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
-function resolveInPath(binName: string): string | null {
+async function resolveInPath(binName: string): Promise<string | null> {
   const pathEnv = process.env.PATH ?? ''
   const sep = process.platform === 'win32' ? ';' : ':'
   for (const dir of pathEnv.split(sep)) {
     if (!dir) continue
     const candidate = path.join(dir, binName)
-    if (isExecutableFile(candidate)) return candidate
+    if (await isExecutableFile(candidate)) return candidate
   }
   return null
 }
 
-function findPlaywrightCachedChromium(): string | null {
+async function findPlaywrightCachedChromium(): Promise<string | null> {
   const roots: string[] = []
   if (process.env.PLAYWRIGHT_BROWSERS_PATH) {
     roots.push(process.env.PLAYWRIGHT_BROWSERS_PATH)
@@ -60,10 +66,9 @@ function findPlaywrightCachedChromium(): string | null {
   }
 
   for (const root of roots) {
-    if (!fs.existsSync(root)) continue
     let entries: fs.Dirent[]
     try {
-      entries = fs.readdirSync(root, { withFileTypes: true })
+      entries = await fsp.readdir(root, { withFileTypes: true })
     } catch {
       continue
     }
@@ -99,30 +104,39 @@ function findPlaywrightCachedChromium(): string | null {
                 path.join(base, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
               ]
       for (const c of candidates) {
-        if (isExecutableFile(c)) return c
+        if (await isExecutableFile(c)) return c
       }
     }
   }
   return null
 }
 
-function readBrowserVersion(executablePath: string): string | undefined {
+async function readBrowserVersion(executablePath: string): Promise<string | undefined> {
   if (process.platform === 'win32') return undefined
   try {
-    const out = execFileSync(executablePath, ['--version'], {
+    const { stdout } = await execFileAsync(executablePath, ['--version'], {
       timeout: 3000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).toString('utf-8').trim()
+    })
+    const out = String(stdout).trim()
     return out || undefined
   } catch {
     return undefined
   }
 }
 
-export function discoverBrowser(): DiscoveredBrowser {
+export function isPlaywrightCoreInstalled(): boolean {
+  try {
+    requireFromHere.resolve('playwright-core')
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function discoverBrowser(): Promise<DiscoveredBrowser> {
   // 1. Explicit env override
   const envPath = process.env.FERMATA_BROWSER_PATH?.trim()
-  if (envPath && isExecutableFile(envPath)) {
+  if (envPath && (await isExecutableFile(envPath))) {
     const lower = envPath.toLowerCase()
     const name: 'chrome' | 'msedge' | 'chromium' = lower.includes('edge')
       ? 'msedge'
@@ -134,7 +148,7 @@ export function discoverBrowser(): DiscoveredBrowser {
       executablePath: envPath,
       name,
       source: 'configured',
-      version: readBrowserVersion(envPath),
+      version: await readBrowserVersion(envPath),
     }
   }
 
@@ -155,79 +169,70 @@ export function discoverBrowser(): DiscoveredBrowser {
             { path: path.join(process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'), name: 'msedge' },
           ]
         : [
-            { path: resolveInPath('google-chrome'), name: 'chrome' },
-            { path: resolveInPath('google-chrome-stable'), name: 'chrome' },
-            { path: resolveInPath('microsoft-edge'), name: 'msedge' },
-            { path: resolveInPath('chromium'), name: 'chromium' },
-            { path: resolveInPath('chromium-browser'), name: 'chromium' },
+            { path: await resolveInPath('google-chrome'), name: 'chrome' },
+            { path: await resolveInPath('google-chrome-stable'), name: 'chrome' },
+            { path: await resolveInPath('microsoft-edge'), name: 'msedge' },
+            { path: await resolveInPath('chromium'), name: 'chromium' },
+            { path: await resolveInPath('chromium-browser'), name: 'chromium' },
           ]
 
   for (const cand of installedCandidates) {
-    if (cand.path && isExecutableFile(cand.path)) {
+    if (cand.path && (await isExecutableFile(cand.path))) {
       return {
         available: true,
         executablePath: cand.path,
         name: cand.name,
         source: 'installed',
-        version: readBrowserVersion(cand.path),
+        version: await readBrowserVersion(cand.path),
       }
     }
   }
 
   // 3. Playwright local cache (never downloads)
-  const cached = findPlaywrightCachedChromium()
+  const cached = await findPlaywrightCachedChromium()
   if (cached) {
     return {
       available: true,
       executablePath: cached,
       name: 'chromium',
       source: 'cache',
-      version: readBrowserVersion(cached),
+      version: await readBrowserVersion(cached),
     }
   }
 
   return { available: false }
 }
 
-export function probeFfmpegCapabilities(): {
+export async function probeFfmpegCapabilities(): Promise<{
   available: boolean
   ffprobeAvailable: boolean
   encoders: ExportEncoder[]
-} {
+}> {
   let available = false
   let ffprobeAvailable = false
   const encoders: ExportEncoder[] = []
 
-  try {
-    const out = execFileSync('ffmpeg', ['-hide_banner', '-encoders'], {
-      timeout: 5000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).toString('utf-8')
+  const [ffmpegRes, ffprobeRes] = await Promise.all([
+    execFileAsync('ffmpeg', ['-hide_banner', '-encoders'], { timeout: 5000 }).catch(() => null),
+    execFileAsync('ffprobe', ['-version'], { timeout: 5000 }).catch(() => null),
+  ])
+
+  if (ffmpegRes) {
+    const out = String(ffmpegRes.stdout)
     available = true
     if (/\blibx264\b/.test(out)) encoders.push('libx264')
     if (process.platform === 'darwin' && /\bh264_videotoolbox\b/.test(out)) {
       encoders.push('h264_videotoolbox')
     }
-  } catch {
-    available = false
   }
-
-  try {
-    execFileSync('ffprobe', ['-version'], {
-      timeout: 5000,
-      stdio: ['ignore', 'ignore', 'ignore'],
-    })
-    ffprobeAvailable = true
-  } catch {
-    ffprobeAvailable = false
-  }
+  ffprobeAvailable = ffprobeRes !== null
 
   return { available, ffprobeAvailable, encoders }
 }
 
-export function getFreeDiskBytes(dirPath: string): number | undefined {
+export async function getFreeDiskBytes(dirPath: string): Promise<number | undefined> {
   try {
-    const statfs = fs.statfsSync(dirPath)
+    const statfs = await fsp.statfs(dirPath)
     return Number(statfs.bavail) * Number(statfs.bsize)
   } catch {
     return undefined
@@ -240,13 +245,20 @@ export function isNodeSupportedForExport(): { version: string; supported: boolea
   return { version, supported: Number.isFinite(major) && major >= 22 }
 }
 
-export function probeExportHealth(webRoot: string): {
+export interface ProbeExportHealthResult {
   health: ExportHealth
   browser: DiscoveredBrowser
-} {
+}
+
+const inflightHealthProbes = new Map<string, Promise<ProbeExportHealthResult>>()
+
+async function runExportHealthProbe(
+  webRoot: string,
+  checkPlaywright: () => boolean
+): Promise<ProbeExportHealthResult> {
   const node = isNodeSupportedForExport()
-  const browser = discoverBrowser()
-  const ffmpeg = probeFfmpegCapabilities()
+  const playwrightInstalled = checkPlaywright()
+  const [browser, ffmpeg] = await Promise.all([discoverBrowser(), probeFfmpegCapabilities()])
   const problems: Array<{ code: string; message: string }> = []
 
   if (!node.supported) {
@@ -255,7 +267,13 @@ export function probeExportHealth(webRoot: string): {
       message: `Node.js 22+ is required for background video export (current: ${node.version}).`,
     })
   }
-  if (!browser.available) {
+  if (!playwrightInstalled) {
+    problems.push({
+      code: 'BROWSER_NOT_FOUND',
+      message:
+        'Optional dependency "playwright-core" is not installed. Run `npm install` in web/ (without --omit=optional) to enable background video export.',
+    })
+  } else if (!browser.available) {
     problems.push({
       code: 'BROWSER_NOT_FOUND',
       message:
@@ -286,10 +304,10 @@ export function probeExportHealth(webRoot: string): {
   try {
     const paths = resolveExportPaths(webRoot)
     displayDirectory = paths.displayDirectory
-    fs.mkdirSync(paths.exportsDir, { recursive: true })
-    fs.accessSync(paths.exportsDir, fs.constants.W_OK)
+    await fsp.mkdir(paths.exportsDir, { recursive: true })
+    await fsp.access(paths.exportsDir, fs.constants.W_OK)
     writable = true
-    freeBytes = getFreeDiskBytes(paths.exportsDir)
+    freeBytes = await getFreeDiskBytes(paths.exportsDir)
   } catch (err) {
     writable = false
     problems.push({
@@ -298,9 +316,10 @@ export function probeExportHealth(webRoot: string): {
     })
   }
 
+  const browserReady = playwrightInstalled && browser.available
   const available =
     node.supported &&
-    browser.available &&
+    browserReady &&
     ffmpeg.available &&
     ffmpeg.ffprobeAvailable &&
     ffmpeg.encoders.length > 0 &&
@@ -310,7 +329,7 @@ export function probeExportHealth(webRoot: string): {
     available,
     node,
     browser: {
-      available: browser.available,
+      available: browserReady,
       name: browser.name,
       source: browser.source,
       version: browser.version,
@@ -326,4 +345,39 @@ export function probeExportHealth(webRoot: string): {
   }
 
   return { health, browser }
+}
+
+/**
+ * Probe host export capabilities asynchronously off the Node event loop.
+ * Concurrent calls for the same `webRoot` share a single in-flight probe.
+ */
+export function probeExportHealth(
+  webRoot: string,
+  opts?: { checkPlaywright?: () => boolean }
+): Promise<ProbeExportHealthResult> {
+  if (opts?.checkPlaywright) {
+    return runExportHealthProbe(webRoot, opts.checkPlaywright)
+  }
+  const key = path.resolve(webRoot)
+  let shared = inflightHealthProbes.get(key)
+  if (!shared) {
+    shared = runExportHealthProbe(webRoot, isPlaywrightCoreInstalled).finally(() => {
+      if (inflightHealthProbes.get(key) === shared) {
+        inflightHealthProbes.delete(key)
+      }
+    })
+    inflightHealthProbes.set(key, shared)
+  }
+  return shared.then((res) => ({
+    browser: { ...res.browser },
+    health: {
+      ...res.health,
+      node: { ...res.health.node },
+      browser: { ...res.health.browser },
+      ffmpeg: { ...res.health.ffmpeg, encoders: [...res.health.ffmpeg.encoders] },
+      output: { ...res.health.output },
+      limits: { ...res.health.limits },
+      problems: res.health.problems.map((p) => ({ ...p })),
+    },
+  }))
 }

@@ -11,7 +11,7 @@ export interface FfmpegPipeOptions {
 }
 
 export interface FfmpegPipeHandle {
-  writeFrame(pngBuffer: Buffer, signal: AbortSignal): Promise<void>
+  writeFrame(pngBuffer: Buffer, signal: AbortSignal, writeTimeoutMs?: number): Promise<void>
   finish(signal: AbortSignal, timeoutMs?: number): Promise<void>
   abort(): void
   abortAndWait(timeoutMs?: number): Promise<void>
@@ -226,7 +226,11 @@ export function startFfmpegPipe(opts: FfmpegPipeOptions): FfmpegPipeHandle {
     }
   }
 
-  const writeFrame = (pngBuffer: Buffer, signal: AbortSignal): Promise<void> => {
+  const writeFrame = (
+    pngBuffer: Buffer,
+    signal: AbortSignal,
+    writeTimeoutMs = 30_000
+  ): Promise<void> => {
     if (signal.aborted) {
       return Promise.reject(new DOMException('Aborted', 'AbortError'))
     }
@@ -247,7 +251,12 @@ export function startFfmpegPipe(opts: FfmpegPipeOptions): FfmpegPipeHandle {
 
     return new Promise<void>((resolve, reject) => {
       let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
       const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
         stdin.off('drain', onDrain)
         stdin.off('error', onErr)
         signal.removeEventListener('abort', onAbort)
@@ -283,6 +292,10 @@ export function startFfmpegPipe(opts: FfmpegPipeOptions): FfmpegPipeHandle {
       if (ok) {
         finishOk()
       } else {
+        timer = setTimeout(() => {
+          abort()
+          finishErr(new Error(`ffmpeg stdin backpressure timed out after ${writeTimeoutMs}ms`))
+        }, writeTimeoutMs)
         stdin.once('drain', onDrain)
       }
     })
