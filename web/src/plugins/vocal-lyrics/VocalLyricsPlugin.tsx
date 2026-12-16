@@ -1,16 +1,22 @@
-import React from 'react'
+import React, { useLayoutEffect } from 'react'
 import { PluginProps } from '../../core/types'
 import { usePlaybackSelector } from '../../core/context'
+import { useCaptureCoordinator } from '../../render/CaptureProvider'
 
 /**
  * Composable Vocal/Choral Lyrics Plugin (Audio + Score + Lyrics three-way sync).
  * Enabled declaratively in work.json for vocal movements (e.g. Mahler 2 Mvt. 4/5, Beethoven 9 Mvt. 4).
  */
 export const VocalLyricsPlugin: React.FC<PluginProps> = React.memo(({ bundle }) => {
+  const captureCoordinator = useCaptureCoordinator()
   const activeIdx = usePlaybackSelector((f) => {
     if (bundle.lyrics.length === 0) return -1
     return bundle.lyrics.findIndex((l) => f.m >= l.mStart && f.m <= l.mEnd)
   })
+
+  useLayoutEffect(() => {
+    captureCoordinator?.notifyLayoutInvalidated()
+  }, [captureCoordinator, activeIdx])
 
   const activeLine = activeIdx >= 0 ? bundle.lyrics[activeIdx] : null
 

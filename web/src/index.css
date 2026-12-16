@@ -227,3 +227,23 @@ body,
 ::-webkit-scrollbar-thumb:hover {
   background: #bdb8aa;
 }
+
+/* Deterministic headless capture surface: zero transitions/animations, zero scrollbars, crisp full-bleed */
+.fm-capture-surface,
+.fm-capture-surface *,
+.fm-capture-surface *::before,
+.fm-capture-surface *::after {
+  transition: none !important;
+  animation: none !important;
+  caret-color: transparent !important;
+}
+
+.fm-capture-surface ::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+.fm-capture-surface * {
+  scrollbar-width: none !important;
+}

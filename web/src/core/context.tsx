@@ -6,6 +6,7 @@ import {
   BeatMapColorBy,
   CommentaryLevel,
   MovementBundle,
+  PresentationSurface,
   RecordingSlot,
   RenderFrame,
   ScoreEdition,
@@ -59,6 +60,7 @@ export interface FermataContextValue {
   catalog: WorkCatalogEntry[]
   controller: PlaybackController
   ui: AppUIState
+  surface?: PresentationSurface
   scoreBridge: ScoreShellBridge | null
   actions: FermataActions
 }

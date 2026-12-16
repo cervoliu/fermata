@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react'
+import React, { useLayoutEffect, useMemo, useRef } from 'react'
 import { PluginProps } from '../../core/types'
 import { usePlaybackSelector } from '../../core/context'
 import { useLocale } from '../../i18n/context'
@@ -6,6 +6,7 @@ import type { UIKey } from '../../i18n/en'
 
 export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const { t } = useLocale()
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const { entryIdx, showHistorical } = usePlaybackSelector(
     (f) => {
       if (bundle.commentary.length === 0) return { entryIdx: -1, showHistorical: false }
@@ -16,6 +17,12 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
   )
 
   const activeEntry = entryIdx >= 0 ? bundle.commentary[entryIdx] : undefined
+
+  useLayoutEffect(() => {
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0
+    }
+  }, [entryIdx])
 
   const activeMotifs = useMemo(() => {
     if (!activeEntry) return []
@@ -52,7 +59,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
 
   return (
     <aside className="flex h-full min-h-0 flex-col justify-between border-l border-[var(--fm-hairline)] bg-[var(--fm-paper)] px-6 py-5">
-      <div className="min-h-0 overflow-y-auto pr-1">
+      <div ref={scrollContainerRef} className="min-h-0 overflow-y-auto pr-1">
         {/* Quiet passage eyebrow */}
         <div className="mb-3.5">
           <span className="font-mono-tabular text-[11px] tracking-wider text-[var(--fm-accent)]">

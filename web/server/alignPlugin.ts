@@ -21,7 +21,6 @@ import {
   sha256Buffer,
   writeOverride,
   writeScoreBlob,
-  type AlignmentOverride,
   type AlignmentPayload,
 } from './alignCache'
 import { resolveWorkDir } from './worksPlugin'

@@ -1,6 +1,9 @@
+import type { ComponentType } from 'react'
+
 export const TICKS_PER_QUARTER = 480
 
 export type AppMode = 'workbench' | 'broadcast'
+export type PresentationSurface = 'interactive' | 'capture'
 export type CommentaryLevel = 'beginner' | 'advanced'
 export type ScoreScrollMode = 'scroll' | 'paged'
 export type ScoreEdition = 'study' | 'full'
@@ -381,5 +384,5 @@ export interface FermataPlugin {
   id: string
   name: string
   slot: PluginSlot
-  Component: React.ComponentType<PluginProps>
+  Component: ComponentType<PluginProps>
 }

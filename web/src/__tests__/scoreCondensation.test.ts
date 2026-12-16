@@ -35,6 +35,8 @@ import {
 } from '../plugins/score-verovio/staffActivity'
 import {
   computeCompactedVerticalLayout,
+  computeContinuousScoreScale,
+  computeMaxActiveCondensedWorldH,
   deriveDeterministicActiveMask,
   StaffCondensationController,
 } from '../plugins/score-verovio/staffCondensation'
@@ -1072,5 +1074,362 @@ describe('Full-score instrument label distinctions (M13)', () => {
     ])
     // Even without fallback labels, Y-sorting recovers visual top-to-bottom order
     expect(resolveStaffLabels(sys, 3, [])).toEqual(['Flute 1', 'Bassoon 1', 'Violin I'])
+  })
+})
+
+describe('Continuous score capture scaling under adaptive condensation', () => {
+  function makeOrchestraFixture(staffCount: number, measureCount: number, measureWidth = 5000) {
+    const staffH = 720
+    const staffStep = 1800
+    const staffGeoms: StaffGeom[] = Array.from({ length: staffCount }, (_, i) => {
+      const topY = 1000 + i * staffStep
+      return {
+        staffIdx: i,
+        label: `Staff ${i + 1}`,
+        topY,
+        bottomY: topY + staffH,
+        centerY: topY + staffH * 0.5,
+        height: staffH,
+        lineCount: 5,
+      }
+    })
+    const origWorldTopY = staffGeoms[0].topY - 520
+    const origWorldBottomY = staffGeoms[staffCount - 1].bottomY + 520
+    const measureGeoms = Array.from({ length: measureCount }, (_, i) => ({
+      mNum: i + 1,
+      printedLabel: String(i + 1),
+      svgId: `m${i + 1}`,
+      left: i * measureWidth,
+      contentLeft: i * measureWidth + 200,
+      right: (i + 1) * measureWidth,
+      inkLeft: i * measureWidth - 200,
+      inkRight: (i + 1) * measureWidth + 200,
+    }))
+    const avgStaffStep = (staffGeoms[staffCount - 1].bottomY - staffGeoms[0].topY) / staffCount
+    const typicalRefWorldH = Math.max(
+      staffH * 8,
+      Math.min(origWorldBottomY - origWorldTopY, avgStaffStep * 7.2 + 1200)
+    )
+    return {
+      staffGeoms,
+      measureGeoms,
+      origWorldTopY,
+      origWorldBottomY,
+      medianStaffHeight: staffH,
+      typicalRefWorldH,
+    }
+  }
+
+  it('matches interactive preview scale and keeps viewport-wide grand pauses uncropped', () => {
+    const fixture = makeOrchestraFixture(24, 40, 5000)
+    // Staves 0..5 play in m.0..9 and m.25..39; m.10..24 is a 15-bar grand pause (75,000 world units),
+    // more than 2x wider than the ~36,000-unit viewport so a viewport lands purely inside the pause.
+    const perMeasure = Array.from({ length: 40 }, (_, m) =>
+      Array.from({ length: 24 }, (_, s) => (m >= 10 && m <= 24 ? false : s < 6))
+    )
+    const activityIndex = buildStaffActivityIndex(24, 40, undefined, perMeasure)
+    const condensationInput = {
+      staffGeoms: fixture.staffGeoms,
+      measureGeoms: fixture.measureGeoms,
+      activityIndex,
+      origWorldTopY: fixture.origWorldTopY,
+      origWorldBottomY: fixture.origWorldBottomY,
+    }
+
+    const hostH = 700
+    const verticalPadPx = 54
+    const availH = hostH - verticalPadPx
+    const scoreAreaW = 1680
+    const baseParams = {
+      hostH,
+      scoreAreaW,
+      verticalPadPx,
+      medianStaffHeight: fixture.medianStaffHeight,
+      typicalRefWorldH: fixture.typicalRefWorldH,
+      adaptiveCondense: true,
+      condensationInput,
+    }
+    const interactiveScale = computeContinuousScoreScale({ ...baseParams, isCaptureSurface: false })
+    const captureScale = computeContinuousScoreScale({ ...baseParams, isCaptureSurface: true })
+    const uncondensedCaptureScale = computeContinuousScoreScale({
+      ...baseParams,
+      adaptiveCondense: false,
+      isCaptureSurface: true,
+    })
+
+    // Confirm the 15-bar pause is genuinely wider than the visible viewport at captureScale
+    const visWorldW = scoreAreaW / captureScale
+    expect(15 * 5000).toBeGreaterThan(visWorldW)
+
+    // Viewport strictly inside the grand pause retains preceding active staves (0..5), NOT all 24
+    const pauseMask = deriveDeterministicActiveMask(activityIndex, 13, 20)
+    expect(Array.from(pauseMask).slice(0, 6)).toEqual([1, 1, 1, 1, 1, 1])
+    expect(Array.from(pauseMask).slice(6)).toEqual(new Array(18).fill(0))
+
+    // Rendered layout inside the viewport-wide grand pause fits cleanly without vertical cropping
+    const pauseLayout = computeCompactedVerticalLayout(
+      fixture.staffGeoms,
+      fixture.origWorldTopY,
+      fixture.origWorldBottomY,
+      Float32Array.from(pauseMask),
+      undefined,
+      activityIndex.staffToGroupIdx
+    )
+    const pauseContentH = (pauseLayout.worldBottomY - pauseLayout.worldTopY) * captureScale
+    expect(Math.ceil(pauseContentH + verticalPadPx)).toBeLessThanOrEqual(hostH)
+    expect(pauseContentH).toBeLessThanOrEqual(availH + 1e-6)
+
+    // Grand pause must NOT collapse scale down to 24-staff uncondensed scale
+    expect(captureScale).toBe(interactiveScale)
+    expect(captureScale).toBeGreaterThan(uncondensedCaptureScale * 2.5)
+
+    // Leading silent intro wider than viewport falls forward deterministically to first active bar
+    const introPerMeasure = Array.from({ length: 30 }, (_, m) =>
+      Array.from({ length: 24 }, (_, s) => (m < 15 ? false : s >= 2 && s < 6))
+    )
+    const introIndex = buildStaffActivityIndex(24, 30, undefined, introPerMeasure)
+    const introMask = deriveDeterministicActiveMask(introIndex, 2, 8)
+    expect(Array.from(introMask).slice(0, 6)).toEqual([0, 0, 1, 1, 1, 1])
+    expect(Array.from(introMask).slice(6)).toEqual(new Array(18).fill(0))
+  })
+
+  it('scales by true peak active condensed height (larger than full ensemble, zero clipping)', () => {
+    const fixture = makeOrchestraFixture(24, 40)
+    // Bars 0..19: staves 0..5 (6 staves); bars 20..39: staves 6..17 (12 staves).
+    // Staves 18..23 are tacet for the entire movement, and peak overlap across the boundary is 18 staves
+    // only if a window spans m.19..m.20; let's put a 10-bar buffer of 6 staves or test 12-staff peak cleanly:
+    // Bars 0..14: staves 0..5; bars 15..29: staves 0..11 (12 active max); bars 30..39: staves 0..5.
+    const perMeasure = Array.from({ length: 40 }, (_, m) =>
+      Array.from({ length: 24 }, (_, s) => (m >= 15 && m <= 29 ? s < 12 : s < 6))
+    )
+    const activityIndex = buildStaffActivityIndex(24, 40, undefined, perMeasure)
+    const condensationInput = {
+      staffGeoms: fixture.staffGeoms,
+      measureGeoms: fixture.measureGeoms,
+      activityIndex,
+      origWorldTopY: fixture.origWorldTopY,
+      origWorldBottomY: fixture.origWorldBottomY,
+    }
+    const hostH = 700
+    const verticalPadPx = 54
+    const availH = hostH - verticalPadPx
+    const scoreAreaW = 1680
+
+    const captureCondensed = computeContinuousScoreScale({
+      hostH,
+      scoreAreaW,
+      verticalPadPx,
+      medianStaffHeight: fixture.medianStaffHeight,
+      typicalRefWorldH: fixture.typicalRefWorldH,
+      adaptiveCondense: true,
+      isCaptureSurface: true,
+      condensationInput,
+    })
+    const captureUncondensed = computeContinuousScoreScale({
+      hostH,
+      scoreAreaW,
+      verticalPadPx,
+      medianStaffHeight: fixture.medianStaffHeight,
+      typicalRefWorldH: fixture.typicalRefWorldH,
+      adaptiveCondense: false,
+      isCaptureSurface: true,
+      condensationInput,
+    })
+
+    // Much larger than scaling for all 24 uncompressed staves
+    expect(captureCondensed).toBeGreaterThan(captureUncondensed * 1.7)
+    // Peak condensed height at the chosen scale fits strictly within availH (zero vertical clipping)
+    const peakAtChosen = computeMaxActiveCondensedWorldH(
+      condensationInput,
+      scoreAreaW / captureCondensed
+    )
+    expect(peakAtChosen * captureCondensed).toBeLessThanOrEqual(availH + 0.5)
+  })
+
+  it('converges across window-widening cascades when shrinking scale exposes adjacent active staves', () => {
+    const fixture = makeOrchestraFixture(24, 30, 6000)
+    // Bars 0..10: staves 0..9 (10 staves, slightly taller than typicalRefWorldH so scale shrinks);
+    // Bars 11..15: staves 10..15 (6 different staves). Once scale shrinks for 10 staves, the wider
+    // visible world span covers both bar 10 and bar 11 simultaneously (16 staves combined!).
+    const perMeasure = Array.from({ length: 30 }, (_, m) =>
+      Array.from({ length: 24 }, (_, s) => {
+        if (m <= 10) return s < 10
+        if (m <= 15) return s >= 10 && s < 16
+        return s < 4
+      })
+    )
+    const activityIndex = buildStaffActivityIndex(24, 30, undefined, perMeasure)
+    const condensationInput = {
+      staffGeoms: fixture.staffGeoms,
+      measureGeoms: fixture.measureGeoms,
+      activityIndex,
+      origWorldTopY: fixture.origWorldTopY,
+      origWorldBottomY: fixture.origWorldBottomY,
+    }
+    const hostH = 700
+    const verticalPadPx = 54
+    const availH = hostH - verticalPadPx
+    const scoreAreaW = 1680
+
+    const captureScale = computeContinuousScoreScale({
+      hostH,
+      scoreAreaW,
+      verticalPadPx,
+      medianStaffHeight: fixture.medianStaffHeight,
+      typicalRefWorldH: fixture.typicalRefWorldH,
+      adaptiveCondense: true,
+      isCaptureSurface: true,
+      condensationInput,
+    })
+
+    // Fixed-point invariant: at the final chosen scale, EVERY active window fits without clipping
+    const peakAtFinal = computeMaxActiveCondensedWorldH(
+      condensationInput,
+      scoreAreaW / captureScale
+    )
+    expect(peakAtFinal * captureScale).toBeLessThanOrEqual(availH + 0.5)
+    // Still larger than fitting all 24 uncompressed staves
+    const fullFit = availH / (fixture.origWorldBottomY - fixture.origWorldTopY)
+    expect(captureScale).toBeGreaterThan(fullFit * 1.35)
+  })
+
+  it('converges strictly past 8 iterations on a 24-bar distinct-staff cascade without clipping', () => {
+    const fixture = makeOrchestraFixture(24, 24, 4900)
+    // Exact Codex counterexample: different single staff active in each measure (cascade > 8 steps)
+    const perMeasure = Array.from({ length: 24 }, (_, m) =>
+      Array.from({ length: 24 }, (_, s) => s === m)
+    )
+    const activityIndex = buildStaffActivityIndex(24, 24, undefined, perMeasure)
+    const condensationInput = {
+      staffGeoms: fixture.staffGeoms,
+      measureGeoms: fixture.measureGeoms,
+      activityIndex,
+      origWorldTopY: fixture.origWorldTopY,
+      origWorldBottomY: fixture.origWorldBottomY,
+    }
+    const hostH = 700
+    const verticalPadPx = 54
+    const availH = hostH - verticalPadPx
+    const scoreAreaW = 1680
+
+    const captureScale = computeContinuousScoreScale({
+      hostH,
+      scoreAreaW,
+      verticalPadPx,
+      medianStaffHeight: fixture.medianStaffHeight,
+      typicalRefWorldH: fixture.typicalRefWorldH,
+      adaptiveCondense: true,
+      isCaptureSurface: true,
+      condensationInput,
+    })
+
+    const peakAtFinal = computeMaxActiveCondensedWorldH(
+      condensationInput,
+      scoreAreaW / captureScale
+    )
+    expect(peakAtFinal * captureScale).toBeLessThanOrEqual(availH + 1e-6)
+    expect(Math.ceil(peakAtFinal * captureScale + verticalPadPx)).toBeLessThanOrEqual(hostH)
+  })
+
+  it('accounts for non-maximal sub-windows when non-uniform gaps make a subset taller than full ensemble', () => {
+    // Exact Codex P1 counterexample: 5 staves of height 720, gaps 400, 400, 3000, 3000
+    const gaps = [400, 400, 3000, 3000]
+    const staffH = 720
+    const staffGeoms: StaffGeom[] = []
+    let y = 1000
+    for (let i = 0; i < 5; i++) {
+      staffGeoms.push({
+        staffIdx: i,
+        label: `Staff ${i + 1}`,
+        topY: y,
+        bottomY: y + staffH,
+        centerY: y + staffH * 0.5,
+        height: staffH,
+        lineCount: 5,
+      })
+      if (i < gaps.length) y += staffH + gaps[i]
+    }
+    const origWorldTopY = staffGeoms[0].topY - 520
+    const origWorldBottomY = staffGeoms[4].bottomY + 520
+    const measureGeoms = [
+      { mNum: 1, printedLabel: '1', svgId: 'm1', left: 0, contentLeft: 200, right: 40000, inkLeft: 0, inkRight: 40000 },
+      { mNum: 2, printedLabel: '2', svgId: 'm2', left: 40000, contentLeft: 40200, right: 80000, inkLeft: 40000, inkRight: 80000 },
+    ]
+    const activityIndex = buildStaffActivityIndex(5, 2, undefined, [
+      [true, false, true, true, true], // 10111 -> taller due to gap[0] widening to medianGap (3000)
+      [true, true, true, true, true],  // 11111 -> shorter identity layout
+    ])
+    const condensationInput = {
+      staffGeoms,
+      measureGeoms,
+      activityIndex,
+      origWorldTopY,
+      origWorldBottomY,
+    }
+    const hostH = 354
+    const verticalPadPx = 54
+    const availH = 300
+    const scoreAreaW = 1680
+
+    const subLayout = computeCompactedVerticalLayout(
+      staffGeoms,
+      origWorldTopY,
+      origWorldBottomY,
+      new Float32Array([1, 0, 1, 1, 1]),
+      undefined,
+      activityIndex.staffToGroupIdx
+    )
+    const subHeight = subLayout.worldBottomY - subLayout.worldTopY
+    const fullHeight = origWorldBottomY - origWorldTopY
+    expect(subHeight).toBeGreaterThan(fullHeight)
+
+    const captureScale = computeContinuousScoreScale({
+      hostH,
+      scoreAreaW,
+      verticalPadPx,
+      medianStaffHeight: staffH,
+      typicalRefWorldH: fullHeight,
+      adaptiveCondense: true,
+      isCaptureSurface: true,
+      condensationInput,
+    })
+
+    // First measure alone [0, 0] with mask 10111 must fit strictly inside 300px without bottom clipping
+    expect(subHeight * captureScale).toBeLessThanOrEqual(availH + 1e-6)
+    expect(Math.ceil(subHeight * captureScale + verticalPadPx)).toBeLessThanOrEqual(hostH)
+  })
+
+  it('handles large all-silent and long-silent movements in linear time without quadratic scans', () => {
+    const fixture = makeOrchestraFixture(12, 1000, 4000)
+    const allSilent = Array.from({ length: 1000 }, () => new Array<boolean>(12).fill(false))
+    const silentIdx = buildStaffActivityIndex(12, 1000, undefined, allSilent)
+    const silentPeak = computeMaxActiveCondensedWorldH(
+      {
+        staffGeoms: fixture.staffGeoms,
+        measureGeoms: fixture.measureGeoms,
+        activityIndex: silentIdx,
+        origWorldTopY: fixture.origWorldTopY,
+        origWorldBottomY: fixture.origWorldBottomY,
+      },
+      25000
+    )
+    expect(silentPeak).toBe(fixture.origWorldBottomY - fixture.origWorldTopY)
+
+    // 998 silent bars flanked by 2 active bars (only staves 0..3 active)
+    const sparseSilent = Array.from({ length: 1000 }, (_, m) =>
+      Array.from({ length: 12 }, (_, s) => (m === 0 || m === 999 ? s < 4 : false))
+    )
+    const sparseIdx = buildStaffActivityIndex(12, 1000, undefined, sparseSilent)
+    const sparsePeak = computeMaxActiveCondensedWorldH(
+      {
+        staffGeoms: fixture.staffGeoms,
+        measureGeoms: fixture.measureGeoms,
+        activityIndex: sparseIdx,
+        origWorldTopY: fixture.origWorldTopY,
+        origWorldBottomY: fixture.origWorldBottomY,
+      },
+      25000
+    )
+    expect(sparsePeak).toBeLessThan((fixture.origWorldBottomY - fixture.origWorldTopY) * 0.5)
   })
 })

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PluginProps, RenderFrame } from '../../core/types'
 import { useFermata } from '../../core/context'
+import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { barBeatToTick, measureEndTick } from '../../core/tickMapper'
 import {
@@ -65,10 +66,13 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   onCurrentPageChange,
   onEngraveError,
 }) => {
-  const { controller, actions } = useFermata()
+  const { controller, actions, surface } = useFermata()
+  const captureCoordinator = useCaptureCoordinator()
+  const isCaptureSurface = surface === 'capture'
   const { t } = useLocale()
   const hostRef = useRef<HTMLDivElement | null>(null)
   const playheadRef = useRef<HTMLDivElement | null>(null)
+  const geometryRevisionRef = useRef(0)
 
   const activeRef = useRef(active)
   activeRef.current = active
@@ -194,22 +198,55 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       playhead.style.transform = `translate3d(${xPx.toFixed(1)}px, ${topPx.toFixed(1)}px, 0)`
       playhead.style.height = `${heightPx.toFixed(1)}px`
 
-      // Follow active system vertically on tall pages without fighting manual scroll inside the same system
+      // Follow active system vertically on tall pages without fighting manual scroll inside the same system.
+      // In capture mode, always compute vertical scroll deterministically from current system geometry (history-independent).
       const host = hostRef.current
-      if (host && mGeom.systemId !== lastScrolledSystemRef.current) {
-        lastScrolledSystemRef.current = mGeom.systemId
-        const viewTop = host.scrollTop
-        const viewBottom = viewTop + host.clientHeight
-        const sysBottom = topPx + heightPx
-        if (topPx < viewTop + 12 || sysBottom > viewBottom - 12) {
-          host.scrollTo({
-            top: Math.max(0, Math.round(topPx - 24)),
-            behavior: controller.isDeterministic() ? 'auto' : 'smooth',
-          })
+      if (host) {
+        if (isCaptureSurface) {
+          const maxScroll = Math.max(0, host.scrollHeight - host.clientHeight)
+          const systemCenterY = topPx + heightPx * 0.5
+          const targetTop = Math.max(0, Math.min(maxScroll, Math.round(systemCenterY - host.clientHeight * 0.5)))
+          host.scrollTop = targetTop
+        } else if (mGeom.systemId !== lastScrolledSystemRef.current) {
+          lastScrolledSystemRef.current = mGeom.systemId
+          const viewTop = host.scrollTop
+          const viewBottom = viewTop + host.clientHeight
+          const sysBottom = topPx + heightPx
+          if (topPx < viewTop + 12 || sysBottom > viewBottom - 12) {
+            host.scrollTo({
+              top: Math.max(0, Math.round(topPx - 24)),
+              behavior: controller.isDeterministic() ? 'auto' : 'smooth',
+            })
+          }
         }
       }
     },
-    [bundle.meter, controller]
+    [bundle.meter, controller, isCaptureSurface]
+  )
+
+  const reportPagedAck = useCallback(
+    (frame: RenderFrame) => {
+      if (!activeRef.current || !captureCoordinator || !pageReadyRef.current) return
+      const mounted = renderedPageRef.current
+      if (
+        errorRef.current ||
+        mounted.gen !== engraveGenRef.current ||
+        mounted.musicXml !== musicXml ||
+        mounted.page !== requestedPageRef.current
+      ) {
+        return
+      }
+      captureCoordinator.reportScoreAck({
+        sequence: captureCoordinator.getCurrentSequence(),
+        generation: engraveGenRef.current,
+        mode: 'paged',
+        tick: frame.tick,
+        measure: frame.m,
+        page: mounted.page,
+        geometryRevision: geometryRevisionRef.current,
+      })
+    },
+    [captureCoordinator, musicXml]
   )
 
   const invalidateGeometry = useCallback(() => {
@@ -353,6 +390,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       pageMeasureGeomRef.current = measureGeoms
       pageAnchorsRef.current = anchors
       pageReadyRef.current = true
+      geometryRevisionRef.current += 1
       validGeomIdentityRef.current = { gen, musicXml: srcXml, page: mountedPage }
       return true
     },
@@ -730,7 +768,8 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
 
     // Rebuild geometry and apply current frame synchronously so highlights never lag a tick
     const geomBuilt = rebuildPageGeometryCache(renderedPage.page, renderedPage.gen, renderedPage.musicXml)
-    applyFrameToDom(controller.getFrame(), true)
+    const curFrame = controller.getFrame()
+    applyFrameToDom(curFrame, true)
     if (
       activeRef.current &&
       geomBuilt &&
@@ -740,6 +779,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       renderedPage.page === requestedPageRef.current
     ) {
       window.__fermataScoreReady = true
+      reportPagedAck(curFrame)
     }
   }, [
     active,
@@ -756,6 +796,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
     controller,
     rebuildPageGeometryCache,
     applyFrameToDom,
+    reportPagedAck,
   ])
 
   useEffect(() => {
@@ -769,7 +810,9 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         renderedPage.gen,
         renderedPage.musicXml
       )
-      applyFrameToDom(controller.getFrame(), true)
+      captureCoordinator?.notifyLayoutInvalidated()
+      const curFrame = controller.getFrame()
+      applyFrameToDom(curFrame, true)
       if (
         activeRef.current &&
         geomBuilt &&
@@ -778,11 +821,30 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         pageReadyRef.current
       ) {
         window.__fermataScoreReady = true
+        reportPagedAck(curFrame)
       }
     })
     ro.observe(host)
     return () => ro.disconnect()
-  }, [active, musicXml, renderedPage, controller, rebuildPageGeometryCache, applyFrameToDom])
+  }, [active, captureCoordinator, musicXml, renderedPage, controller, rebuildPageGeometryCache, applyFrameToDom, reportPagedAck])
+
+  useEffect(() => {
+    if (!active || !captureCoordinator) return
+    return captureCoordinator.registerReapply(() => {
+      const mounted = renderedPageRef.current
+      if (mounted.gen !== engraveGenRef.current || mounted.musicXml !== musicXml) return
+      rebuildPageGeometryCache(mounted.page, mounted.gen, mounted.musicXml)
+      const curFrame = controller.getFrame()
+      applyFrameToDom(curFrame, true)
+      reportPagedAck(curFrame)
+    })
+  }, [active, captureCoordinator, controller, musicXml, rebuildPageGeometryCache, applyFrameToDom, reportPagedAck])
+
+  useEffect(() => {
+    if (active && error && captureCoordinator) {
+      captureCoordinator.reportScoreError(error)
+    }
+  }, [active, error, captureCoordinator])
 
   // Subscribe to playback frames only while active.
   // Auto-turn to the playback cursor's page when playing (including resume after manual browse),
@@ -818,19 +880,26 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
           pageReadyRef.current = true
           onCurrentPageChange(targetPage)
           applyFrameToDom(frame, false)
-          if (activeRef.current) window.__fermataScoreReady = true
+          if (activeRef.current) {
+            window.__fermataScoreReady = true
+            reportPagedAck(frame)
+          }
           return
         }
         // H-01: Mark navigation pending WITHOUT destroying mounted-page geometry identity, so a
         // batched synchronous A -> B -> A seek before React commits B restores readiness cleanly!
         pageReadyRef.current = false
-        if (activeRef.current) window.__fermataScoreReady = false
+        if (activeRef.current) {
+          window.__fermataScoreReady = false
+          captureCoordinator?.reportScorePending(targetPage)
+        }
         onCurrentPageChange(targetPage)
         return
       }
       applyFrameToDom(frame, false)
+      reportPagedAck(frame)
     })
-  }, [active, musicXml, controller, measurePageMap, onCurrentPageChange, applyFrameToDom, invalidateGeometry])
+  }, [active, captureCoordinator, musicXml, controller, measurePageMap, onCurrentPageChange, applyFrameToDom, invalidateGeometry, reportPagedAck])
 
   // Track hidden -> visible transitions so page re-sync runs only on re-activation, never on manual page turns
   useEffect(() => {

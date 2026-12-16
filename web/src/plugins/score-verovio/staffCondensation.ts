@@ -1,5 +1,26 @@
+import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
 import { queryActiveStavesInRange, StaffActivityIndex } from './staffActivity'
+
+export interface MaxCondensedHeightInput {
+  readonly staffGeoms: readonly StaffGeom[]
+  readonly measureGeoms: readonly MeasureGeom[]
+  readonly activityIndex: StaffActivityIndex
+  readonly origWorldTopY: number
+  readonly origWorldBottomY: number
+  readonly inkEnvelopes?: readonly StaffInkEnvelope[]
+}
+
+export interface ContinuousScoreScaleParams {
+  readonly hostH: number
+  readonly scoreAreaW: number
+  readonly verticalPadPx: number
+  readonly medianStaffHeight: number
+  readonly typicalRefWorldH: number
+  readonly adaptiveCondense: boolean
+  readonly isCaptureSurface: boolean
+  readonly condensationInput: MaxCondensedHeightInput
+}
 
 export interface StaffInkEnvelope {
   /** Conservative ink headroom above staffGeoms[i].topY in Verovio world units */
@@ -63,6 +84,12 @@ function masksEqual(a: Uint8Array, b: Uint8Array): boolean {
 /**
  * Stateless, history-independent active staff selection for deterministic rendering (`__renderAt`)
  * and post-seek snap baselines. Guarantees identical output regardless of how the tick was reached.
+ *
+ * When a visible window is completely silent (e.g. a grand pause wider than the viewport), falls
+ * back deterministically to the nearest preceding active measure (or nearest following active
+ * measure during a silent intro), and only shows all staves when the entire movement is silent.
+ * This keeps grand pauses consistent with interactive retention and prevents full-ensemble bloat
+ * or vertical cropping under capture scaling.
  */
 export function deriveDeterministicActiveMask(
   index: StaffActivityIndex,
@@ -72,16 +99,26 @@ export function deriveDeterministicActiveMask(
   if (index.staffCount <= 1 || index.measureCount === 0) {
     return fillAllOne(index.staffCount)
   }
-  const mask = queryActiveStavesInRange(
-    index,
-    visFirst - ENTER_LOOKBEHIND_BARS,
-    visLast + ENTER_LOOKAHEAD_BARS
-  )
-  // Fixed silent-passage policy: show all staves so grand pauses remain legible and deterministic
-  if (!hasAnyActive(mask)) {
-    return fillAllOne(index.staffCount)
+  const lo = Math.max(0, Math.min(index.measureCount - 1, visFirst - ENTER_LOOKBEHIND_BARS))
+  const hi = Math.max(lo, Math.min(index.measureCount - 1, visLast + ENTER_LOOKAHEAD_BARS))
+  const mask = queryActiveStavesInRange(index, lo, hi)
+  if (hasAnyActive(mask)) {
+    return mask
   }
-  return mask
+  for (let m = lo - 1; m >= 0; m--) {
+    const row = index.measureActivity[m]
+    if (hasAnyActive(row)) {
+      return new Uint8Array(row)
+    }
+  }
+  for (let m = hi + 1; m < index.measureCount; m++) {
+    const row = index.measureActivity[m]
+    if (hasAnyActive(row)) {
+      return new Uint8Array(row)
+    }
+  }
+  // Entire movement is silent: show all staves so empty scores remain legible and deterministic
+  return fillAllOne(index.staffCount)
 }
 
 /**
@@ -475,4 +512,241 @@ export class StaffCondensationController {
     }
     return false
   }
+}
+
+function quantizeScaleFloor(scale: number): number {
+  const clamped = Math.max(0.001, scale)
+  return Number((Math.floor(clamped * 1e6) / 1e6).toFixed(6))
+}
+
+/**
+ * Compute the peak compacted vertical world height across EVERY reachable contiguous measure
+ * sub-window `[first, last]` that can intersect a score viewport of width `visibleWorldWidth`.
+ *
+ * Enumerates non-maximal sub-windows as well as maximal ones (because non-uniform inter-staff gaps
+ * can make a condensed subset slightly taller than its superset when a collapsed staff widens a
+ * neighbor gap to `medianGap`), and resolves silent windows in O(1) via precomputed nearest active
+ * measure indices so long silent passages or all-silent movements run in linear time.
+ */
+export function computeMaxActiveCondensedWorldH(
+  input: MaxCondensedHeightInput,
+  visibleWorldWidth: number
+): number {
+  const {
+    staffGeoms,
+    measureGeoms,
+    activityIndex,
+    origWorldTopY,
+    origWorldBottomY,
+    inkEnvelopes,
+  } = input
+  const fullWorldH = Math.max(1, origWorldBottomY - origWorldTopY)
+  const staffCount = staffGeoms.length
+  const measureCount = Math.min(measureGeoms.length, activityIndex.measureCount)
+
+  if (
+    staffCount <= 1 ||
+    measureCount === 0 ||
+    Number.isNaN(visibleWorldWidth) ||
+    visibleWorldWidth <= 0
+  ) {
+    return fullWorldH
+  }
+
+  // Single O(M) backward pass: mark active measures, next active index, and suffix active staff counts
+  const measureHasActive = new Uint8Array(measureCount)
+  const nextActiveAtOrAfter = new Int32Array(measureCount)
+  const suffixActiveCount = new Int32Array(measureCount)
+  const suffixSeen = new Uint8Array(staffCount)
+  let totalSuffixActive = 0
+  let nextActive = -1
+
+  for (let m = measureCount - 1; m >= 0; m--) {
+    const row = activityIndex.measureActivity[m]
+    let active = 0
+    for (let s = 0; s < staffCount; s++) {
+      if (row[s]) {
+        active = 1
+        if (!suffixSeen[s]) {
+          suffixSeen[s] = 1
+          totalSuffixActive++
+        }
+      }
+    }
+    measureHasActive[m] = active
+    if (active) nextActive = m
+    nextActiveAtOrAfter[m] = nextActive
+    suffixActiveCount[m] = totalSuffixActive
+  }
+
+  const firstActiveIdx = nextActiveAtOrAfter[0]
+  if (firstActiveIdx === -1) {
+    // Entire movement is silent: deriveDeterministicActiveMask returns all staves
+    return fullWorldH
+  }
+
+  const weights = new Float32Array(staffCount)
+  const curMask = new Uint8Array(staffCount)
+  const seenMasks = new Set<string>()
+  let maxWorldH = 0
+
+  const recordMaskHeight = (mask: Uint8Array) => {
+    let key = ''
+    for (let s = 0; s < staffCount; s++) {
+      const active = mask[s] > 0
+      key += active ? '1' : '0'
+      weights[s] = active ? 1 : 0
+    }
+    if (seenMasks.has(key)) return
+    seenMasks.add(key)
+    const layout = computeCompactedVerticalLayout(
+      staffGeoms,
+      origWorldTopY,
+      origWorldBottomY,
+      weights,
+      inkEnvelopes,
+      activityIndex.staffToGroupIdx
+    )
+    const h = Math.max(1, layout.worldBottomY - layout.worldTopY)
+    if (h > maxWorldH) maxWorldH = h
+  }
+
+  let lastActiveBefore = -1
+  for (let first = 0; first < measureCount; first++) {
+    const maxRight =
+      visibleWorldWidth === Number.POSITIVE_INFINITY
+        ? Number.POSITIVE_INFINITY
+        : measureGeoms[first].right + visibleWorldWidth
+
+    let last: number
+    if (measureHasActive[first] === 0) {
+      // Any silent sub-window starting at `first` resolves in O(1) to preceding (or first) active bar
+      const fallbackIdx = lastActiveBefore >= 0 ? lastActiveBefore : firstActiveIdx
+      recordMaskHeight(activityIndex.measureActivity[fallbackIdx])
+      last = nextActiveAtOrAfter[first]
+    } else {
+      last = first
+    }
+
+    if (last !== -1 && (last === first || measureGeoms[last].left <= maxRight)) {
+      curMask.fill(0)
+      let activeCount = 0
+      const targetSuffixCount = suffixActiveCount[first]
+
+      while (last !== -1 && (last === first || measureGeoms[last].left <= maxRight)) {
+        const row = activityIndex.measureActivity[last]
+        let changed = false
+        for (let s = 0; s < staffCount; s++) {
+          if (row[s] && !curMask[s]) {
+            curMask[s] = 1
+            activeCount++
+            changed = true
+          }
+        }
+        if (changed) {
+          recordMaskHeight(curMask)
+          if (activeCount >= targetSuffixCount) break
+        }
+        last = last + 1 < measureCount ? nextActiveAtOrAfter[last + 1] : -1
+      }
+    }
+
+    if (measureHasActive[first] === 1) {
+      lastActiveBefore = first
+    }
+  }
+
+  return maxWorldH > 0 ? maxWorldH : fullWorldH
+}
+
+/**
+ * Compute the invariant horizontal/vertical zoom scale for ContinuousScoreView.
+ *
+ * - Interactive mode: unchanged (uses `typicalRefWorldH` for tall scores under adaptiveCondense
+ *   with a 22px minimum staff-height readability floor).
+ * - Capture mode without adaptiveCondense: fits the full ensemble height into `hostH - verticalPadPx`
+ *   so dense orchestral full scores never clip below the viewport when `scrollTop === 0`.
+ * - Capture mode with adaptiveCondense: starts from the interactive preview scale and iterates on
+ *   quantized scales until the final returned scale satisfies `peakWorldH * scale <= availH`,
+ *   falling back to the verified global active-union scale if an adversarial cascade reaches the
+ *   iteration cap.
+ */
+export function computeContinuousScoreScale(params: ContinuousScoreScaleParams): number {
+  const {
+    hostH,
+    scoreAreaW,
+    verticalPadPx,
+    medianStaffHeight,
+    typicalRefWorldH,
+    adaptiveCondense,
+    isCaptureSurface,
+    condensationInput,
+  } = params
+
+  const availH = Math.max(1, hostH - verticalPadPx)
+  const fullWorldH = Math.max(
+    1,
+    condensationInput.origWorldBottomY - condensationInput.origWorldTopY
+  )
+  const safeMedianStaffH = Math.max(1, medianStaffHeight)
+  const interactiveMinScale = 22 / safeMedianStaffH
+  const maxScale = 56 / safeMedianStaffH
+
+  const interactiveRefWorldH =
+    adaptiveCondense && condensationInput.staffGeoms.length > 8
+      ? Math.min(fullWorldH, Math.max(1, typicalRefWorldH))
+      : fullWorldH
+  const interactiveFitScale = Math.max(0.001, availH / interactiveRefWorldH)
+  const interactiveScale = Math.max(
+    interactiveMinScale,
+    Math.min(maxScale, interactiveFitScale)
+  )
+
+  if (!isCaptureSurface) {
+    return Number(interactiveScale.toFixed(6))
+  }
+
+  if (!adaptiveCondense) {
+    const fullFitScale = Math.max(0.001, availH / fullWorldH)
+    const minScale = Math.min(fullFitScale, interactiveMinScale)
+    return quantizeScaleFloor(Math.max(minScale, Math.min(maxScale, fullFitScale)))
+  }
+
+  // Capture mode + adaptiveCondense: iterate on final 6-decimal quantized scales until the
+  // returned scale itself satisfies the vertical-fit invariant across all reachable windows.
+  let candidateScale = Number(interactiveScale.toFixed(6))
+  const maxIters = Math.max(32, condensationInput.staffGeoms.length + 8)
+  let converged = false
+
+  for (let iter = 0; iter < maxIters; iter++) {
+    const visWorldW = Math.max(1, scoreAreaW / candidateScale)
+    const peakWorldH = computeMaxActiveCondensedWorldH(condensationInput, visWorldW)
+    if (peakWorldH * candidateScale <= availH + 1e-6) {
+      converged = true
+      break
+    }
+    if (candidateScale <= 0.001) {
+      converged = true
+      break
+    }
+    const neededScale = quantizeScaleFloor(availH / peakWorldH)
+    const nextScale =
+      neededScale < candidateScale
+        ? neededScale
+        : Math.max(0.001, Number((candidateScale - 1e-6).toFixed(6)))
+    candidateScale = nextScale
+  }
+
+  if (!converged) {
+    // Verified conservative fallback: global active union across the entire movement cannot grow
+    // further at any wider viewport width.
+    const globalPeakWorldH = computeMaxActiveCondensedWorldH(
+      condensationInput,
+      Number.POSITIVE_INFINITY
+    )
+    const safeFallback = quantizeScaleFloor(availH / globalPeakWorldH)
+    candidateScale = Math.min(candidateScale, safeFallback)
+  }
+
+  return Number(Math.max(0.001, Math.min(maxScale, candidateScale)).toFixed(6))
 }

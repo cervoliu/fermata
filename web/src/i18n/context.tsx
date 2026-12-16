@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { EN_MESSAGES, UIKey } from './en'
 import {
   LOCALE_LIST,
@@ -37,23 +37,38 @@ function resolveInitialLocale(): LocaleCode {
 
 const LocaleContext = createContext<LocaleContextValue | null>(null)
 
-export const LocaleProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [locale, setLocaleState] = useState<LocaleCode>(resolveInitialLocale)
+export const LocaleProvider: React.FC<{
+  children: React.ReactNode
+  fixedLocale?: LocaleCode
+  onLocaleReady?: (ready: boolean) => void
+}> = ({ children, fixedLocale, onLocaleReady }) => {
+  const [locale, setLocaleState] = useState<LocaleCode>(() => fixedLocale ?? resolveInitialLocale())
   const [loadedOverlay, setLoadedOverlay] = useState<{
     locale: LocaleCode
     messages: UIMessages
   }>({ locale: 'en', messages: {} })
+  const onLocaleReadyRef = useRef(onLocaleReady)
+  onLocaleReadyRef.current = onLocaleReady
+
+  useEffect(() => {
+    if (fixedLocale && fixedLocale !== locale) {
+      setLocaleState(fixedLocale)
+    }
+  }, [fixedLocale, locale])
 
   useEffect(() => {
     document.documentElement.lang = locale
     if (locale === 'en') {
       setLoadedOverlay({ locale: 'en', messages: {} })
+      onLocaleReadyRef.current?.(true)
       return
     }
     let cancelled = false
+    onLocaleReadyRef.current?.(false)
     const loader = SUPPORTED_LOCALES[locale]?.load
     if (!loader) {
       setLoadedOverlay({ locale, messages: {} })
+      onLocaleReadyRef.current?.(true)
       return
     }
     void (async () => {
@@ -61,10 +76,14 @@ export const LocaleProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const messages = await loader()
         if (!cancelled) {
           setLoadedOverlay({ locale, messages })
+          onLocaleReadyRef.current?.(true)
         }
       } catch {
         // Optional language plugin absent -> gracefully remain in canonical English
-        if (!cancelled) setLoadedOverlay({ locale, messages: {} })
+        if (!cancelled) {
+          setLoadedOverlay({ locale, messages: {} })
+          onLocaleReadyRef.current?.(true)
+        }
       }
     })()
     return () => {
@@ -73,13 +92,14 @@ export const LocaleProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [locale])
 
   const setLocale = useCallback((next: LocaleCode) => {
+    if (fixedLocale) return
     setLocaleState(next)
     try {
       window.localStorage.setItem(STORAGE_KEY, next)
     } catch {
       // Ignore storage failures
     }
-  }, [])
+  }, [fixedLocale])
 
   const activeMessages = loadedOverlay.locale === locale ? loadedOverlay.messages : {}
 
