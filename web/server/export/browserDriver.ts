@@ -1,0 +1,341 @@
+import type {
+  CaptureReady,
+  CaptureReceipt,
+  FermataCaptureBridge,
+  FramePlan,
+} from '../../src/export/contracts'
+import type { DiscoveredBrowser } from './capabilities'
+
+export interface CaptureBrowserSession {
+  waitReady(timeoutMs: number, signal?: AbortSignal): Promise<CaptureReady>
+  renderFrame(
+    sequence: number,
+    timeSec: number,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<CaptureReceipt>
+  capturePng(timeoutMs?: number, signal?: AbortSignal): Promise<Buffer>
+  close(): Promise<void>
+}
+
+export function parsePngDimensions(png: Buffer): { width: number; height: number } | null {
+  // PNG signature (8 bytes) + IHDR length/type (8 bytes) + width (4 BE) + height (4 BE)
+  if (png.length < 24) return null
+  if (
+    png[0] !== 0x89 ||
+    png[1] !== 0x50 ||
+    png[2] !== 0x4e ||
+    png[3] !== 0x47 ||
+    png[12] !== 0x49 ||
+    png[13] !== 0x48 ||
+    png[14] !== 0x44 ||
+    png[15] !== 0x52
+  ) {
+    return null
+  }
+  return {
+    width: png.readUInt32BE(16),
+    height: png.readUInt32BE(20),
+  }
+}
+
+export async function launchCaptureBrowser(params: {
+  browser: DiscoveredBrowser
+  plan: FramePlan
+  serverOrigin: string
+  sessionId: string
+  workerToken: string
+  launchTimeoutMs?: number
+}): Promise<CaptureBrowserSession> {
+  if (!params.browser.available || !params.browser.executablePath) {
+    throw new Error('No compatible Chromium browser available for headless capture.')
+  }
+
+  let playwright: typeof import('playwright-core')
+  try {
+    playwright = await import('playwright-core')
+  } catch (err) {
+    throw new Error(
+      `playwright-core is not installed (${err instanceof Error ? err.message : String(err)}). Run npm install in web/.`
+    )
+  }
+
+  const originUrl = new URL(params.serverOrigin)
+  const allowedOrigin = originUrl.origin
+
+  const browser = await playwright.chromium.launch({
+    headless: true,
+    executablePath: params.browser.executablePath,
+    chromiumSandbox: true,
+    timeout: params.launchTimeoutMs ?? 20_000,
+    args: [
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--font-render-hinting=none',
+    ],
+  })
+
+  try {
+    const context = await browser.newContext({
+      viewport: {
+        width: params.plan.viewportWidth,
+        height: params.plan.viewportHeight,
+      },
+      screen: {
+        width: params.plan.viewportWidth,
+        height: params.plan.viewportHeight,
+      },
+      deviceScaleFactor: params.plan.deviceScaleFactor,
+      colorScheme: 'light',
+      reducedMotion: 'reduce',
+      serviceWorkers: 'block',
+    })
+
+    const ALLOWED_FONT_ORIGINS = new Set([
+      'https://fonts.googleapis.com',
+      'https://fonts.gstatic.com',
+    ])
+
+    // Strictly isolate network: allow exact local Vite origin + read-only GET to Google Fonts (for CJK Noto webfonts);
+    // attach worker token ONLY on /api/export/render/* requests to the exact local Vite origin.
+    await context.route('**/*', async (route) => {
+      const reqUrl = route.request().url()
+      if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
+        await route.continue()
+        return
+      }
+      let parsed: URL
+      try {
+        parsed = new URL(reqUrl)
+      } catch {
+        await route.abort('blockedbyclient')
+        return
+      }
+      if (parsed.origin === allowedOrigin) {
+        if (parsed.pathname.startsWith('/api/export/render/')) {
+          await route.continue({
+            headers: {
+              ...route.request().headers(),
+              'x-fermata-worker-token': params.workerToken,
+            },
+          })
+          return
+        }
+        await route.continue()
+        return
+      }
+      if (
+        route.request().method() === 'GET' &&
+        ALLOWED_FONT_ORIGINS.has(parsed.origin)
+      ) {
+        await route.continue()
+        return
+      }
+      await route.abort('blockedbyclient')
+    })
+
+    const page = await context.newPage()
+    const pageErrors: string[] = []
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message)
+    })
+
+    const targetUrl = `${allowedOrigin}/?renderSession=${encodeURIComponent(params.sessionId)}`
+    await page.goto(targetUrl, {
+      waitUntil: 'domcontentloaded',
+      timeout: 30_000,
+    })
+
+    let cdpSession: Awaited<ReturnType<typeof context.newCDPSession>> | null = null
+    try {
+      cdpSession = await context.newCDPSession(page)
+    } catch {
+      cdpSession = null
+    }
+
+    const withTimeoutAndAbort = <T>(
+      promise: Promise<T>,
+      ms: number,
+      label: string,
+      signal?: AbortSignal
+    ): Promise<T> => {
+      if (signal?.aborted) {
+        return Promise.reject(new DOMException('Aborted', 'AbortError'))
+      }
+      let timer: NodeJS.Timeout
+      let onAbort: (() => void) | null = null
+      const cleanup = () => {
+        clearTimeout(timer)
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort)
+        }
+      }
+      return Promise.race([
+        promise.finally(cleanup),
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => {
+            cleanup()
+            const errSuffix =
+              pageErrors.length > 0 ? ` (pageerror: ${pageErrors[pageErrors.length - 1]})` : ''
+            reject(new Error(`${label} timed out after ${ms}ms${errSuffix}`))
+          }, ms)
+          if (signal) {
+            onAbort = () => {
+              cleanup()
+              reject(new DOMException('Aborted', 'AbortError'))
+            }
+            signal.addEventListener('abort', onAbort, { once: true })
+          }
+        }),
+      ])
+    }
+
+    const waitReady = async (timeoutMs: number, signal?: AbortSignal): Promise<CaptureReady> => {
+      await withTimeoutAndAbort(
+        page.waitForFunction(
+          () => Boolean((globalThis as { __fermataCapture?: FermataCaptureBridge }).__fermataCapture),
+          undefined,
+          { timeout: timeoutMs }
+        ),
+        timeoutMs,
+        'Waiting for window.__fermataCapture',
+        signal
+      )
+      return withTimeoutAndAbort(
+        page.evaluate(() => {
+          const bridge = (globalThis as { __fermataCapture?: FermataCaptureBridge }).__fermataCapture
+          if (!bridge) {
+            throw new Error('window.__fermataCapture unavailable')
+          }
+          return bridge.ready()
+        }),
+        timeoutMs,
+        'Capture session ready()',
+        signal
+      )
+    }
+
+    const renderFrame = async (
+      sequence: number,
+      timeSec: number,
+      timeoutMs: number,
+      signal?: AbortSignal
+    ): Promise<CaptureReceipt> => {
+      return withTimeoutAndAbort(
+        page.evaluate(
+          ({ seq, t }) => {
+            const bridge = (globalThis as { __fermataCapture?: FermataCaptureBridge }).__fermataCapture
+            if (!bridge) {
+              throw new Error('window.__fermataCapture unavailable')
+            }
+            return bridge.renderFrame({ sequence: seq, timeSec: t })
+          },
+          { seq: sequence, t: timeSec }
+        ),
+        timeoutMs,
+        `renderFrame(seq=${sequence}, t=${timeSec.toFixed(3)})`,
+        signal
+      )
+    }
+
+    // Calibrate CDP clip.scale on first frame so 4K works identically across Chromium/Playwright versions
+    let cdpClipScale: number | null = params.plan.deviceScaleFactor
+    let usePlaywrightScreenshot = !cdpSession
+
+    const captureViaCdp = async (scale: number): Promise<Buffer> => {
+      const res = (await cdpSession!.send('Page.captureScreenshot', {
+        format: 'png',
+        fromSurface: true,
+        captureBeyondViewport: false,
+        optimizeForSpeed: true,
+        clip: {
+          x: 0,
+          y: 0,
+          width: params.plan.viewportWidth,
+          height: params.plan.viewportHeight,
+          scale,
+        },
+      })) as { data: string }
+      return Buffer.from(res.data, 'base64')
+    }
+
+    let firstCaptureCalibrated = false
+
+    const capturePng = async (timeoutMs = 30_000, signal?: AbortSignal): Promise<Buffer> => {
+      const runCapture = async (): Promise<Buffer> => {
+        if (!usePlaywrightScreenshot && cdpSession && cdpClipScale !== null) {
+          const buf = await captureViaCdp(cdpClipScale)
+          if (!firstCaptureCalibrated) {
+            firstCaptureCalibrated = true
+            const dims = parsePngDimensions(buf)
+            if (
+              dims &&
+              dims.width === params.plan.outputWidth &&
+              dims.height === params.plan.outputHeight
+            ) {
+              return buf
+            }
+            // Retry with scale=1 in case this Chromium build multiplies clip.scale by DPR
+            if (cdpClipScale !== 1) {
+              const alt = await captureViaCdp(1)
+              const altDims = parsePngDimensions(alt)
+              if (
+                altDims &&
+                altDims.width === params.plan.outputWidth &&
+                altDims.height === params.plan.outputHeight
+              ) {
+                cdpClipScale = 1
+                return alt
+              }
+            }
+            // Fall back to Playwright's device-scaled screenshot
+            usePlaywrightScreenshot = true
+          } else {
+            return buf
+          }
+        }
+        return page.screenshot({
+          type: 'png',
+          fullPage: false,
+          scale: 'device',
+          caret: 'hide',
+        })
+      }
+
+      return withTimeoutAndAbort(runCapture(), timeoutMs, 'capturePng()', signal)
+    }
+
+    let closed = false
+    const close = async (): Promise<void> => {
+      if (closed) return
+      closed = true
+      const closeOps = async () => {
+        try {
+          await cdpSession?.detach()
+        } catch {
+          // ignore
+        }
+        try {
+          await context.close()
+        } catch {
+          // ignore
+        }
+        try {
+          await browser.close()
+        } catch {
+          // ignore
+        }
+      }
+      await Promise.race([
+        closeOps(),
+        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+      ])
+    }
+
+    return { waitReady, renderFrame, capturePng, close }
+  } catch (err) {
+    await browser.close().catch(() => {})
+    throw err
+  }
+}

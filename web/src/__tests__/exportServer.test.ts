@@ -1,0 +1,412 @@
+// @vitest-environment node
+import fs from 'node:fs'
+import type { IncomingMessage } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { validateHeaderValue } from 'node:http'
+import { afterEach, describe, expect, it } from 'vitest'
+import { buildFfmpegArgs } from '../../server/export/ffmpeg'
+import { JobStore } from '../../server/export/jobStore'
+import {
+  buildContentDisposition,
+  buildExportFilename,
+  getStagingPartPath,
+  publishMp4Atomically,
+  resolveExportPaths,
+  resolveSafeArtifactPath,
+  sanitizeSlugSegment,
+} from '../../server/export/outputStore'
+import { SessionStore } from '../../server/export/sessionStore'
+import { validateExportRequest, validateRenderSessionSnapshot } from '../../server/export/validation'
+import { resolveLoopbackOriginFromAddress } from '../../server/exportPlugin'
+import {
+  createLocalSecurityContext,
+  isAuthorizedLocalRequest,
+  mintWorkerCapability,
+  revokeWorkerCapability,
+  verifyCsrfRequest,
+  verifyWorkerCapability,
+} from '../../server/localRequest'
+import type { ExportJob, FramePlan } from '../export/contracts'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function mockReq(opts: {
+  remoteAddress?: string
+  host?: string
+  origin?: string
+  headers?: Record<string, string>
+}): IncomingMessage {
+  return {
+    socket: { remoteAddress: opts.remoteAddress ?? '127.0.0.1' },
+    headers: {
+      host: opts.host ?? 'localhost:5173',
+      ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
+      ...(opts.headers ?? {}),
+    },
+  } as unknown as IncomingMessage
+}
+
+describe('server/localRequest security boundary', () => {
+  it('enforces loopback, exact host port, same-origin, CSRF, and worker capability tokens', () => {
+    const ctx = createLocalSecurityContext(() => 5173)
+
+    expect(isAuthorizedLocalRequest(mockReq({}), ctx).ok).toBe(true)
+    expect(isAuthorizedLocalRequest(mockReq({ remoteAddress: '10.0.0.5' }), ctx).ok).toBe(false)
+    expect(isAuthorizedLocalRequest(mockReq({ host: 'evil.local:5173' }), ctx).ok).toBe(false)
+    expect(isAuthorizedLocalRequest(mockReq({ host: 'localhost:9999' }), ctx).ok).toBe(false)
+    expect(
+      isAuthorizedLocalRequest(
+        mockReq({ host: 'localhost:5173', origin: 'http://evil.com' }),
+        ctx
+      ).ok
+    ).toBe(false)
+    expect(
+      isAuthorizedLocalRequest(
+        mockReq({ host: 'localhost:5173', origin: 'http://localhost:5173' }),
+        ctx
+      ).ok
+    ).toBe(true)
+
+    // CSRF requires both matching cookie and header
+    expect(verifyCsrfRequest(mockReq({}), ctx).ok).toBe(false)
+    expect(
+      verifyCsrfRequest(
+        mockReq({
+          headers: {
+            'x-fermata-csrf': ctx.csrfSecret,
+            cookie: `fermata_export_csrf=${ctx.csrfSecret}`,
+          },
+        }),
+        ctx
+      ).ok
+    ).toBe(true)
+
+    // Worker capability token is session-bound and revocable
+    const tok = mintWorkerCapability(ctx, 'ses_abc123456789')
+    expect(
+      verifyWorkerCapability(
+        mockReq({ headers: { 'x-fermata-worker-token': tok } }),
+        ctx,
+        'ses_abc123456789'
+      ).ok
+    ).toBe(true)
+    expect(
+      verifyWorkerCapability(
+        mockReq({ headers: { 'x-fermata-worker-token': tok } }),
+        ctx,
+        'ses_other_session'
+      ).ok
+    ).toBe(false)
+    revokeWorkerCapability(ctx, tok)
+    expect(
+      verifyWorkerCapability(
+        mockReq({ headers: { 'x-fermata-worker-token': tok } }),
+        ctx,
+        'ses_abc123456789'
+      ).ok
+    ).toBe(false)
+  })
+})
+
+describe('server/export/outputStore', () => {
+  it('sanitizes filenames against traversal and Windows reserved names', () => {
+    expect(sanitizeSlugSegment('../../etc/passwd', 'fallback')).toBe('etc-passwd')
+    expect(sanitizeSlugSegment('CON', 'fallback')).toBe('fallback')
+    expect(sanitizeSlugSegment('..', 'fallback')).toBe('fallback')
+
+    const fn = buildExportFilename({
+      workTitle: 'Mahler: Symphony No. 2 / Mvt. 2',
+      scope: { kind: 'measures', firstMeasure: 1, lastMeasure: 32 },
+      resolution: '1080p',
+      fps: 60,
+      jobId: 'exp_abc123',
+    })
+    expect(fn).toMatch(/\.mp4$/)
+    expect(fn).not.toContain('/')
+    expect(fn).not.toContain('\\')
+    expect(fn).not.toContain(':')
+  })
+
+  it('publishes atomically without overwriting and rejects symlink escapes', () => {
+    const dir = makeTempDir('fermata-out-')
+    const outside = makeTempDir('fermata-outside-')
+    const part = path.join(dir, '.job1.mp4.part')
+    const final = path.join(dir, 'render.mp4')
+    fs.writeFileSync(part, 'fake-mp4')
+
+    publishMp4Atomically(part, final)
+    expect(fs.existsSync(final)).toBe(true)
+    expect(fs.existsSync(part)).toBe(false)
+
+    // Refuses overwrite
+    const part2 = path.join(dir, '.job2.mp4.part')
+    fs.writeFileSync(part2, 'new-mp4')
+    expect(() => publishMp4Atomically(part2, final)).toThrow()
+
+    // Resolves valid artifact, rejects traversal & symlink escape
+    expect(resolveSafeArtifactPath(dir, 'render.mp4')).toBe(fs.realpathSync(final))
+    expect(resolveSafeArtifactPath(dir, '../escape.mp4')).toBeNull()
+
+    const secret = path.join(outside, 'secret.mp4')
+    fs.writeFileSync(secret, 'secret')
+    const link = path.join(dir, 'link.mp4')
+    fs.symlinkSync(secret, link)
+    expect(resolveSafeArtifactPath(dir, 'link.mp4')).toBeNull()
+  })
+
+  it('rejects FERMATA_EXPORTS_DIR overlapping web/public', () => {
+    const repo = makeTempDir('fermata-repo-')
+    const webRoot = path.join(repo, 'web')
+    fs.mkdirSync(path.join(webRoot, 'public'), { recursive: true })
+    const prev = process.env.FERMATA_EXPORTS_DIR
+    try {
+      process.env.FERMATA_EXPORTS_DIR = path.join(webRoot, 'public', 'exports')
+      expect(() => resolveExportPaths(webRoot)).toThrow(/web\/public/)
+    } finally {
+      if (prev === undefined) delete process.env.FERMATA_EXPORTS_DIR
+      else process.env.FERMATA_EXPORTS_DIR = prev
+    }
+  })
+})
+
+describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
+  it('marks in-flight jobs interrupted on restart and keeps valid completed artifacts', () => {
+    const root = makeTempDir('fermata-jobs-')
+    const jobsDir = path.join(root, 'jobs')
+    const exportsDir = path.join(root, 'exports')
+    fs.mkdirSync(exportsDir, { recursive: true })
+    const mp4 = path.join(exportsDir, 'done.mp4')
+    fs.writeFileSync(mp4, 'mp4-bytes')
+
+    const store = new JobStore(jobsDir, exportsDir)
+    const baseProgress = { totalFrames: 300, capturedFrames: 100, submittedFrames: 100, percentage: 33 }
+    const runningJob: ExportJob = {
+      id: 'exp_running_1',
+      status: 'rendering',
+      resolution: '1080p',
+      fps: 30,
+      encoder: 'libx264',
+      scope: { kind: 'full' },
+      workTitle: 'Test Work',
+      recordingLabel: 'Test Audio',
+      createdAt: '2026-12-16T00:00:00.000Z',
+      progress: baseProgress,
+    }
+    const doneJob: ExportJob = {
+      ...runningJob,
+      id: 'exp_done_1',
+      status: 'completed',
+      createdAt: '2026-12-16T00:01:00.000Z',
+      artifact: {
+        filename: 'done.mp4',
+        bytes: 9,
+        durationSec: 10,
+        downloadUrl: '/api/export/jobs/exp_done_1/download',
+      },
+    }
+    store.saveAtomic(runningJob)
+    store.saveAtomic(doneJob)
+
+    const recovered = store.loadAndRecover()
+    const rRun = recovered.find((j) => j.id === 'exp_running_1')
+    const rDone = recovered.find((j) => j.id === 'exp_done_1')
+    expect(rRun?.status).toBe('interrupted')
+    expect(rRun?.error?.code).toBe('SERVER_INTERRUPTED')
+    expect(rDone?.status).toBe('completed')
+    expect(rDone?.artifact?.filename).toBe('done.mp4')
+  })
+
+  it('rejects path-traversal job IDs on recovery and preserves unrelated .mp4.part files', () => {
+    const root = makeTempDir('fermata-jobs-sec-')
+    const jobsDir = path.join(root, 'jobs')
+    const exportsDir = path.join(root, 'exports')
+    fs.mkdirSync(jobsDir, { recursive: true })
+    fs.mkdirSync(exportsDir, { recursive: true })
+
+    const userPart = path.join(exportsDir, 'interview.mp4.part')
+    fs.writeFileSync(userPart, 'user-data')
+    const fermataPart = getStagingPartPath(exportsDir, 'exp_interrupted_1')
+    fs.writeFileSync(fermataPart, 'partial')
+
+    // Malicious embedded ID inside a valid-named JSON file
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_malicious_1.json'),
+      JSON.stringify({ id: '../../escape', status: 'rendering', createdAt: '2026-12-16T00:00:00.000Z' })
+    )
+    // Legitimate interrupted job
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_interrupted_1.json'),
+      JSON.stringify({
+        id: 'exp_interrupted_1',
+        status: 'rendering',
+        resolution: '1080p',
+        fps: 30,
+        encoder: 'libx264',
+        scope: { kind: 'full' },
+        workTitle: 'T',
+        recordingLabel: 'R',
+        createdAt: '2026-12-16T00:00:00.000Z',
+        progress: { totalFrames: 10, capturedFrames: 1, submittedFrames: 1, percentage: 10 },
+      })
+    )
+
+    const store = new JobStore(jobsDir, exportsDir)
+    const recovered = store.loadAndRecover()
+    expect(recovered.map((j) => j.id)).toEqual(['exp_interrupted_1'])
+    expect(fs.existsSync(userPart)).toBe(true)
+    expect(fs.existsSync(fermataPart)).toBe(false)
+    expect(fs.existsSync(path.join(root, 'escape.json'))).toBe(false)
+  })
+
+  it('produces valid RFC 5987 Content-Disposition headers for Chinese filenames and resolves IPv6/IPv4 loopback origins', () => {
+    const header = buildContentDisposition('马勒第二交响曲_full_1080p60_abc123.mp4')
+    expect(() => validateHeaderValue('Content-Disposition', header)).not.toThrow()
+    expect(header).toContain("filename*=UTF-8''")
+
+    expect(
+      resolveLoopbackOriginFromAddress({ address: '::1', family: 'IPv6', port: 5173 }, 5173)
+    ).toBe('http://[::1]:5173')
+    expect(
+      resolveLoopbackOriginFromAddress({ address: '127.0.0.1', family: 'IPv4', port: 5199 }, 5173)
+    ).toBe('http://127.0.0.1:5199')
+    expect(
+      resolveLoopbackOriginFromAddress({ address: '::', family: 'IPv6', port: 5173 }, 5173)
+    ).toBe('http://localhost:5173')
+  })
+
+  it('refuses public DELETE on sealed sessions while allowing internal cleanup', () => {
+    const root = makeTempDir('fermata-ses-')
+    const store = new SessionStore(root)
+    const rec = store.create({
+      schemaVersion: 1,
+      locale: 'en',
+      movement: {
+        work: { workId: 'w', title: 'W', composer: 'C' },
+        movementId: 'm1',
+        title: 'M1',
+        tempoMarking: '',
+        keySignature: 'C',
+        timeSignature: '4/4',
+        meter: { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 1 },
+        enabledPlugins: [],
+        scoreMeasureOffset: 0,
+        partLabels: {},
+        form: [],
+        motifs: [],
+        commentary: [],
+        beatmapFamilies: [],
+        beatmapEvents: [],
+        lyrics: [],
+      },
+      score: {
+        edition: 'study',
+        mode: 'scroll',
+        source: 'external',
+        xmlSha256: 'a'.repeat(64),
+        xmlBytes: 10,
+        normalizedForDisplay: true,
+      },
+      recording: {
+        id: 'r',
+        label: 'R',
+        durationSec: 10,
+        alignment: [
+          { tick: 0, m: 1, beat: 1, timeSec: 0 },
+          { tick: 1920, m: 1, beat: 4, timeSec: 10 },
+        ],
+        globalDelayMs: 0,
+        audioKind: 'silence',
+      },
+      settings: {
+        scrollMode: 'scroll',
+        scoreEditionByMode: { scroll: 'study', paged: 'study' },
+        adaptiveCondense: true,
+        commentaryLevel: 'beginner',
+        activeMotifId: null,
+        showMotifOverlay: true,
+        sidebarOpen: false,
+        sidebarWidth: 360,
+        beatmapOpen: false,
+        beatmapHeight: 68,
+        beatmapColorBy: 'family',
+        commentaryFontScale: 1,
+        lyricsOpen: false,
+      },
+      createdAt: new Date().toISOString(),
+    })
+    fs.writeFileSync(rec.scorePath, '<score-partwise/>')
+    rec.hasScore = true
+    expect(store.seal(rec.sessionId).ok).toBe(true)
+    const delRes = store.deleteUnsealed(rec.sessionId)
+    expect(delRes.ok).toBe(false)
+    if (!delRes.ok) expect(delRes.status).toBe(409)
+    expect(store.deleteInternal(rec.sessionId)).toBe(true)
+  })
+
+  it('builds authoritative ffmpeg argv for real audio and silence fallback without -shortest', () => {
+    const plan: FramePlan = {
+      startSec: 5,
+      endSec: 15,
+      fps: 60,
+      frameCount: 600,
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+      deviceScaleFactor: 1,
+      outputWidth: 1920,
+      outputHeight: 1080,
+      sourceAudioSamples: 480_000,
+      outputAudioSamples: 480_000,
+      outputDurationSec: 10,
+    }
+    const realArgs = buildFfmpegArgs({
+      plan,
+      encoder: 'libx264',
+      audioPath: '/tmp/audio.flac',
+      outputPartPath: '/tmp/out.mp4.part',
+    })
+    expect(realArgs).toContain('image2pipe')
+    expect(realArgs).toContain('-protocol_whitelist')
+    expect(realArgs).toContain('libx264')
+    expect(realArgs).toContain('+faststart')
+    expect(realArgs).not.toContain('-shortest')
+
+    const silentArgs = buildFfmpegArgs({
+      plan,
+      encoder: 'h264_videotoolbox',
+      audioPath: null,
+      outputPartPath: '/tmp/out.mp4.part',
+    })
+    expect(silentArgs).toContain('anullsrc=r=48000:cl=stereo')
+    expect(silentArgs).toContain('h264_videotoolbox')
+    expect(silentArgs).not.toContain('-shortest')
+  })
+
+  it('rejects malformed snapshot and export requests', () => {
+    expect(validateRenderSessionSnapshot({ schemaVersion: 2 }).ok).toBe(false)
+    expect(
+      validateExportRequest({
+        schemaVersion: 1,
+        sessionId: '../bad',
+        resolution: '1080p',
+        fps: 60,
+        encoder: 'libx264',
+        scope: { kind: 'full' },
+        idempotencyKey: 'key-1234',
+      }).ok
+    ).toBe(false)
+  })
+})
