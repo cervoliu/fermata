@@ -13,8 +13,11 @@ import { useLocale } from '../i18n/context'
 import { resolvePluginsForSlot } from '../plugins/registry'
 import { formatTime } from '../core/tickMapper'
 import { CalibratorDrawer } from './CalibratorDrawer'
+import { ExportIndicator } from './ExportIndicator'
+import { ExportPanel } from './ExportPanel'
 import { FermataMark } from './FermataMark'
 import { SettingsPanel } from './SettingsPanel'
+import { useExportJobs } from '../export/useExportJobs'
 
 /**
  * Quiet editorial measure/key readout in the masthead.
@@ -139,15 +142,20 @@ const TransportTimeReadout: React.FC = React.memo(() => {
 })
 
 export const FermataShell: React.FC = () => {
-  const { bundle, controller, ui, scoreBridge, actions } = useFermata()
+  const { bundle, controller, ui, surface = 'interactive', scoreBridge, actions } = useFermata()
   const { t } = useLocale()
+  const isCapture = surface === 'capture'
 
   const audioInputRef = useRef<HTMLInputElement | null>(null)
   const scoreInputRef = useRef<HTMLInputElement | null>(null)
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null)
+  const exportBtnRef = useRef<HTMLButtonElement | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [exportOpen, setExportOpen] = useState(false)
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), [])
+  const handleCloseExport = useCallback(() => setExportOpen(false), [])
+  const exportState = useExportJobs(!isCapture)
 
   const mainPlugins = useMemo(
     () => resolvePluginsForSlot(bundle.enabledPlugins, 'stage-main'),
@@ -169,11 +177,13 @@ export const FermataShell: React.FC = () => {
   const isBroadcast = ui.mode === 'broadcast'
   const activeRecording = actions.getActiveRecording()
   const showSidebar = rightPlugins.length > 0 && ui.sidebarOpen && bundle.commentary.length > 0
+  const anyPopoverOpen = settingsOpen || exportOpen
 
   // Close transient overlays & clear drag state on Broadcast entry or work/movement change
   useEffect(() => {
     if (isBroadcast) {
       setSettingsOpen(false)
+      setExportOpen(false)
       setDragOver(false)
     }
   }, [isBroadcast])
@@ -182,8 +192,9 @@ export const FermataShell: React.FC = () => {
     setSettingsOpen(false)
   }, [bundle.work.workId, bundle.movementId])
 
-  // Global keyboard shortcuts (strictly ignoring modifier chords, form controls, buttons & open dialogs)
+  // Global keyboard shortcuts (strictly disabled on capture surface; ignores modifier chords, inputs & open dialogs)
   useEffect(() => {
+    if (isCapture) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
       const target = e.target as HTMLElement | null
@@ -199,7 +210,7 @@ export const FermataShell: React.FC = () => {
 
       if (e.code === 'Space') {
         if (
-          settingsOpen ||
+          anyPopoverOpen ||
           (target &&
             (target.tagName === 'BUTTON' ||
               target.tagName === 'A' ||
@@ -212,7 +223,7 @@ export const FermataShell: React.FC = () => {
         actions.togglePlay()
       } else if (e.key === 'Escape' && isBroadcast) {
         actions.setMode('workbench')
-      } else if (settingsOpen) {
+      } else if (anyPopoverOpen) {
         return
       } else if (e.key === 'b' || e.key === 'B') {
         actions.setMode(isBroadcast ? 'workbench' : 'broadcast')
@@ -230,7 +241,7 @@ export const FermataShell: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [actions, controller, isBroadcast, settingsOpen, bundle.form])
+  }, [actions, anyPopoverOpen, controller, isBroadcast, isCapture, bundle.form])
 
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     if (isBroadcast) return
@@ -263,19 +274,21 @@ export const FermataShell: React.FC = () => {
   return (
     <div
       className={`flex h-full w-full flex-col ${
-        isBroadcast ? 'bg-[#18191b]' : 'bg-[var(--fm-paper)]'
+        isBroadcast && !isCapture ? 'bg-[#18191b]' : 'bg-[var(--fm-paper)]'
       }`}
     >
-      {/* Presentation Surround: frames the pure appreciation stage */}
+      {/* Presentation Surround: frames the pure appreciation stage (full-bleed 100vw x 100vh on capture surface) */}
       <div
         className={`relative flex min-h-0 flex-1 ${
-          isBroadcast
-            ? 'group items-center justify-center px-5 pt-9 pb-5'
-            : 'flex-col'
+          isCapture
+            ? 'h-full w-full flex-col overflow-hidden'
+            : isBroadcast
+              ? 'group items-center justify-center px-5 pt-9 pb-5'
+              : 'flex-col'
         }`}
       >
         {/* Exterior Broadcast exit control: lives strictly OUTSIDE [data-fermata-stage] in the dark surround */}
-        {isBroadcast && (
+        {isBroadcast && !isCapture && (
           <button
             type="button"
             onClick={() => actions.setMode('workbench')}
@@ -290,9 +303,11 @@ export const FermataShell: React.FC = () => {
         <div
           data-fermata-stage
           className={`relative flex flex-col bg-[var(--fm-paper)] text-[var(--fm-ink)] ${
-            isBroadcast
-              ? 'aspect-video max-h-full max-w-full w-[min(100%,calc((100vh-3.5rem)*16/9))] border border-[var(--fm-hairline)]'
-              : 'min-h-0 flex-1 w-full'
+            isCapture
+              ? 'h-full w-full overflow-hidden border-0'
+              : isBroadcast
+                ? 'aspect-video max-h-full max-w-full w-[min(100%,calc((100vh-3.5rem)*16/9))] border border-[var(--fm-hairline)]'
+                : 'min-h-0 flex-1 w-full'
           }`}
           onDragOver={
             isBroadcast
@@ -379,12 +394,12 @@ export const FermataShell: React.FC = () => {
       </div>
 
       {/* Workbench-only Calibrator Drawer */}
-      {!isBroadcast && ui.calibratorOpen && (
-        <CalibratorDrawer shortcutsSuspended={settingsOpen} />
+      {!isBroadcast && !isCapture && ui.calibratorOpen && (
+        <CalibratorDrawer shortcutsSuspended={anyPopoverOpen} />
       )}
 
-      {/* Workbench-only Studio Bar (transport, production actions, Settings & Broadcast) */}
-      {!isBroadcast && (
+      {/* Workbench-only Studio Bar (transport, production actions, Settings, Export & Broadcast) */}
+      {!isBroadcast && !isCapture && (
         <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--fm-hairline)] bg-[var(--fm-paper-subtle)] px-6 py-2 text-[12px] [contain:layout_style]">
           <div className="flex items-center gap-3">
             <TransportPlayButton />
@@ -537,7 +552,10 @@ export const FermataShell: React.FC = () => {
               aria-expanded={settingsOpen}
               aria-controls="fermata-settings-panel"
               title={t('transport.settingsTitle')}
-              onClick={() => setSettingsOpen((o) => !o)}
+              onClick={() => {
+                setExportOpen(false)
+                setSettingsOpen((o) => !o)
+              }}
               className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-[11px] transition-colors ${
                 settingsOpen
                   ? 'border-[var(--fm-accent)] bg-[var(--fm-accent-soft)] text-[var(--fm-accent)]'
@@ -546,6 +564,17 @@ export const FermataShell: React.FC = () => {
             >
               <Settings2 className="h-3 w-3" /> {t('transport.settings')}
             </button>
+
+            <ExportIndicator
+              open={exportOpen}
+              onToggle={() => {
+                setSettingsOpen(false)
+                setExportOpen((o) => !o)
+              }}
+              activeJob={exportState.activeJob}
+              recentCompleted={exportState.recentCompleted}
+              triggerRef={exportBtnRef}
+            />
 
             <button
               type="button"
@@ -559,16 +588,24 @@ export const FermataShell: React.FC = () => {
         </footer>
       )}
 
-      {/* Unified Urtext Settings Popover (mounted strictly outside footer containment & stage capture root) */}
-      {!isBroadcast && (
-        <SettingsPanel
-          open={settingsOpen}
-          onClose={handleCloseSettings}
-          triggerRef={settingsBtnRef}
-          hasCommentaryPlugin={rightPlugins.length > 0}
-          hasBeatmapPlugin={auxPlugins.some((p) => p.id === 'orchestra-beatmap')}
-          hasLyricsPlugin={auxPlugins.some((p) => p.id === 'vocal-lyrics')}
-        />
+      {/* Unified Urtext Settings & Export Popovers (mounted strictly outside footer containment & stage capture root) */}
+      {!isBroadcast && !isCapture && (
+        <>
+          <SettingsPanel
+            open={settingsOpen}
+            onClose={handleCloseSettings}
+            triggerRef={settingsBtnRef}
+            hasCommentaryPlugin={rightPlugins.length > 0}
+            hasBeatmapPlugin={auxPlugins.some((p) => p.id === 'orchestra-beatmap')}
+            hasLyricsPlugin={auxPlugins.some((p) => p.id === 'vocal-lyrics')}
+          />
+          <ExportPanel
+            open={exportOpen}
+            onClose={handleCloseExport}
+            triggerRef={exportBtnRef}
+            exportState={exportState}
+          />
+        </>
       )}
     </div>
   )

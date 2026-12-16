@@ -1,0 +1,218 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { AppUIState, MovementBundle, RecordingSlot } from '../core/types'
+import type { LocaleCode } from '../i18n/types'
+import {
+  isExportJobActive,
+  isExportJobRunning,
+  type ExportEncoder,
+  type ExportFps,
+  type ExportHealth,
+  type ExportJob,
+  type ExportJobStatus,
+  type ExportResolution,
+  type ExportScope,
+} from './contracts'
+import {
+  cancelExportJob,
+  fetchExportHealth,
+  listExportJobs,
+  submitExportJob,
+  type SubmitUploadStage,
+} from './exportClient'
+import { buildRenderSessionSnapshot } from './snapshot'
+
+export type ExportSubmitStage = 'preparing' | SubmitUploadStage | null
+
+export interface StartExportArgs {
+  bundle: MovementBundle
+  ui: AppUIState
+  locale: LocaleCode
+  activeRecording: RecordingSlot
+  resolution: ExportResolution
+  fps: ExportFps
+  encoder: ExportEncoder
+  scope: ExportScope
+  filenameLabel?: string
+}
+
+export function useExportJobs(enabled = true) {
+  const [health, setHealth] = useState<ExportHealth | null>(null)
+  const [healthLoading, setHealthLoading] = useState(enabled)
+  const [jobs, setJobs] = useState<ExportJob[]>([])
+  const [submitting, setSubmitting] = useState(false)
+  const [uploadStage, setUploadStage] = useState<ExportSubmitStage>(null)
+  const [submitError, setSubmitError] = useState<string | null>(null)
+  const [recentCompletedId, setRecentCompletedId] = useState<string | null>(null)
+
+  const prevStatusesRef = useRef<Map<string, ExportJobStatus>>(new Map())
+  const mutationEpochRef = useRef(0)
+  const nextFetchSeqRef = useRef(0)
+  const appliedFetchSeqRef = useRef(0)
+
+  const applyJobList = useCallback((nextJobs: ExportJob[]) => {
+    const prev = prevStatusesRef.current
+    for (const job of nextJobs) {
+      const oldStatus = prev.get(job.id)
+      if (oldStatus && isExportJobActive(oldStatus) && job.status === 'completed') {
+        setRecentCompletedId(job.id)
+      }
+      prev.set(job.id, job.status)
+    }
+    setJobs(nextJobs)
+  }, [])
+
+  const fetchAndApplyJobs = useCallback(
+    async (isCancelled?: () => boolean) => {
+      const mutationEpoch = mutationEpochRef.current
+      const fetchSeq = ++nextFetchSeqRef.current
+      const next = await listExportJobs()
+      if (
+        next !== null &&
+        mutationEpochRef.current === mutationEpoch &&
+        fetchSeq > appliedFetchSeqRef.current &&
+        !isCancelled?.()
+      ) {
+        appliedFetchSeqRef.current = fetchSeq
+        applyJobList(next)
+      }
+    },
+    [applyJobList]
+  )
+
+  const refreshJobs = useCallback(async () => {
+    if (!enabled) return
+    await fetchAndApplyJobs()
+  }, [enabled, fetchAndApplyJobs])
+
+  const refreshHealth = useCallback(async () => {
+    if (!enabled) return
+    setHealthLoading(true)
+    try {
+      const h = await fetchExportHealth()
+      setHealth(h)
+      if (h) {
+        await fetchAndApplyJobs()
+      }
+    } finally {
+      setHealthLoading(false)
+    }
+  }, [enabled, fetchAndApplyJobs])
+
+  useEffect(() => {
+    if (!enabled) return
+    void refreshHealth()
+  }, [enabled, refreshHealth])
+
+  // Prefer the actively rendering/preparing job over queued jobs for the Studio Bar indicator
+  const activeJob = useMemo(
+    () =>
+      jobs.find((j) => isExportJobRunning(j.status)) ??
+      jobs.find((j) => isExportJobActive(j.status)) ??
+      null,
+    [jobs]
+  )
+  const hasActive = activeJob !== null
+  const hasRunning = activeJob !== null && isExportJobRunning(activeJob.status)
+
+  useEffect(() => {
+    if (!enabled || !hasActive) return
+    let cancelled = false
+    let timer: number | null = null
+    const intervalMs = hasRunning ? 800 : 2500
+
+    const scheduleNext = () => {
+      if (cancelled) return
+      timer = window.setTimeout(() => {
+        timer = null
+        void fetchAndApplyJobs(() => cancelled).finally(() => {
+          scheduleNext()
+        })
+      }, intervalMs)
+    }
+
+    scheduleNext()
+
+    return () => {
+      cancelled = true
+      if (timer !== null) {
+        window.clearTimeout(timer)
+      }
+    }
+  }, [enabled, hasActive, hasRunning, fetchAndApplyJobs])
+
+  const startExport = useCallback(
+    async (args: StartExportArgs): Promise<ExportJob | null> => {
+      setSubmitting(true)
+      setSubmitError(null)
+      setUploadStage('preparing')
+      try {
+        const built = await buildRenderSessionSnapshot({
+          bundle: args.bundle,
+          ui: args.ui,
+          locale: args.locale,
+          activeRecording: args.activeRecording,
+        })
+        const created = await submitExportJob({
+          snapshot: built.snapshot,
+          displayXml: built.displayXml,
+          audioFile: built.audioFile,
+          resolution: args.resolution,
+          fps: args.fps,
+          encoder: args.encoder,
+          scope: args.scope,
+          filenameLabel: args.filenameLabel,
+          onUploadStage: (stage) => setUploadStage(stage),
+        })
+        mutationEpochRef.current += 1
+        prevStatusesRef.current.set(created.id, created.status)
+        setJobs((prev) => [created, ...prev.filter((j) => j.id !== created.id)])
+        return created
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : String(err))
+        return null
+      } finally {
+        setSubmitting(false)
+        setUploadStage(null)
+      }
+    },
+    []
+  )
+
+  const cancelJob = useCallback(async (jobId: string) => {
+    try {
+      const updated = await cancelExportJob(jobId)
+      mutationEpochRef.current += 1
+      prevStatusesRef.current.set(updated.id, updated.status)
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err))
+    }
+  }, [])
+
+  const clearRecentCompleted = useCallback(() => {
+    setRecentCompletedId(null)
+  }, [])
+
+  const clearSubmitError = useCallback(() => {
+    setSubmitError(null)
+  }, [])
+
+  return {
+    health,
+    healthLoading,
+    jobs,
+    activeJob,
+    recentCompleted: recentCompletedId !== null,
+    submitting,
+    uploadStage,
+    submitError,
+    refreshHealth,
+    refreshJobs,
+    startExport,
+    cancelJob,
+    clearRecentCompleted,
+    clearSubmitError,
+  }
+}
+
+export type UseExportJobsState = ReturnType<typeof useExportJobs>
