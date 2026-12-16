@@ -23,19 +23,39 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function readLockMetadata(lockPath: string): { pid?: number; token?: string } | null {
+type LockInspection =
+  | { state: 'missing' }
+  | { state: 'corrupt' }
+  | { state: 'valid'; pid?: number; token?: string }
+
+function inspectLockFile(lockPath: string): LockInspection {
+  let raw: string
   try {
-    const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as {
+    raw = fs.readFileSync(lockPath, 'utf-8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { state: 'missing' }
+    }
+    return { state: 'corrupt' }
+  }
+  try {
+    const parsed = JSON.parse(raw) as {
       pid?: unknown
       token?: unknown
     }
     return {
+      state: 'valid',
       pid: typeof parsed.pid === 'number' ? parsed.pid : undefined,
       token: typeof parsed.token === 'string' ? parsed.token : undefined,
     }
   } catch {
-    return null
+    return { state: 'corrupt' }
   }
+}
+
+function readLockMetadata(lockPath: string): { pid?: number; token?: string } | null {
+  const res = inspectLockFile(lockPath)
+  return res.state === 'valid' ? { pid: res.pid, token: res.token } : null
 }
 
 /**
@@ -50,7 +70,7 @@ function readLockMetadata(lockPath: string): { pid?: number; token?: string } | 
  */
 export function acquireExportStoreLock(
   stateDir: string,
-  opts?: { onReclaimChecked?: () => void }
+  opts?: { onReclaimAcquired?: () => void; onReclaimChecked?: () => void }
 ): { ok: true; lock: ExportStoreLock } | { ok: false; ownerPid?: number; message: string } {
   const resolvedStateDir = path.resolve(stateDir)
   fs.mkdirSync(resolvedStateDir, { recursive: true })
@@ -139,16 +159,22 @@ export function acquireExportStoreLock(
     }
 
     try {
+      opts?.onReclaimAcquired?.()
       // Re-verify under the exclusive reclaim mutex before unlinking
-      const rechecked = readLockMetadata(lockPath)
-      if (rechecked?.pid !== undefined && isPidAlive(rechecked.pid)) {
+      const rechecked = inspectLockFile(lockPath)
+      if (rechecked.state === 'valid' && rechecked.pid !== undefined && isPidAlive(rechecked.pid)) {
         return busyResult(rechecked.pid)
       }
       opts?.onReclaimChecked?.()
-      try {
-        fs.unlinkSync(lockPath)
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+      // Only unlink if a stale/corrupt lock was actually observed; when export.lock is already
+      // missing (previous owner released it), skip unlink so we cannot delete a new fast-path
+      // owner's lock published while we paused.
+      if (rechecked.state !== 'missing') {
+        try {
+          fs.unlinkSync(lockPath)
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+        }
       }
       try {
         fs.linkSync(tmpPath, lockPath)

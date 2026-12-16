@@ -577,6 +577,71 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(fs.readFileSync(path.join(staleReclaimDir, 'export.lock.reclaim'), 'utf-8')).toBe(
       deadReclaimJson
     )
+
+    // 5. Missing-lock window: previous owner releases export.lock before reclaimer A rechecks;
+    //    A pauses before publish while B wins fast-path export.lock -> A must NOT unlink B's lock
+    const missingWinDir = path.join(tmp, 'missing-window')
+    fs.mkdirSync(missingWinDir, { recursive: true })
+    fs.writeFileSync(path.join(missingWinDir, 'export.lock'), deadLockJson)
+    const missingReadyFlag = path.join(missingWinDir, 'missing-paused.flag')
+    const bWonFlag = path.join(missingWinDir, 'b-won.flag')
+    const missingScriptA = `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { acquireExportStoreLock } from ${JSON.stringify(`file://${bundledJobStore}`)};
+      const res = acquireExportStoreLock(${JSON.stringify(missingWinDir)}, {
+        onReclaimAcquired: () => {
+          // Simulate prior live owner releasing export.lock right before A rechecks
+          try { fs.unlinkSync(path.join(${JSON.stringify(missingWinDir)}, 'export.lock')); } catch {}
+        },
+        onReclaimChecked: () => {
+          fs.writeFileSync(${JSON.stringify(missingReadyFlag)}, '1');
+          const deadline = Date.now() + 2000;
+          while (!fs.existsSync(${JSON.stringify(bWonFlag)}) && Date.now() < deadline) {
+            // Wait until Process B has acquired export.lock via fast path
+          }
+        },
+      });
+      process.stdout.write(res.ok ? 'WON\\n' : 'LOST\\n');
+      if (res.ok) res.lock.release();
+    `
+    const missingProcA = execFileAsync(process.execPath, ['--input-type=module', '-e', missingScriptA], {
+      timeout: 10_000,
+    })
+    const waitMissStart = Date.now()
+    while (!fs.existsSync(missingReadyFlag) && Date.now() - waitMissStart < 5000) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(fs.existsSync(missingReadyFlag)).toBe(true)
+
+    const missingScriptB = `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { acquireExportStoreLock } from ${JSON.stringify(`file://${bundledJobStore}`)};
+      const res = acquireExportStoreLock(${JSON.stringify(missingWinDir)});
+      if (res.ok) {
+        fs.writeFileSync(${JSON.stringify(bWonFlag)}, '1');
+        // Stay alive until after A resumes and finishes, then verify our lock is still intact
+        setTimeout(() => {
+          const lockRaw = fs.readFileSync(path.join(${JSON.stringify(missingWinDir)}, 'export.lock'), 'utf-8');
+          const lockObj = JSON.parse(lockRaw);
+          process.stdout.write(lockObj.token === res.lock.token ? 'WON_INTACT\\n' : 'CORRUPTED\\n');
+          res.lock.release();
+          process.exit(0);
+        }, 250);
+      } else {
+        process.stdout.write('LOST\\n');
+        process.exit(0);
+      }
+    `
+    const [missA, missB] = await Promise.all([
+      missingProcA,
+      execFileAsync(process.execPath, ['--input-type=module', '-e', missingScriptB], {
+        timeout: 10_000,
+      }),
+    ])
+    expect(missA.stdout.trim()).toBe('LOST')
+    expect(missB.stdout.trim()).toBe('WON_INTACT')
   })
 
   it('reconciles a pre-persisted published MP4 into completed even when recovery save fails', () => {
