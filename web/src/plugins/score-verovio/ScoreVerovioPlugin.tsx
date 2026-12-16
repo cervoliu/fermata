@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PluginProps, ScoreEdition } from '../../core/types'
 import { useFermata } from '../../core/context'
-import { loadFullScoreMusicXml } from '../../core/workLoader'
+import {
+  acquireFullScoreXml,
+  buildFullScoreCacheKey,
+  evictFullScoreCacheKey,
+  getCachedFullScoreXml,
+} from '../../core/scoreResources'
 import { useLocale } from '../../i18n/context'
 import { ContinuousScoreView } from './ContinuousScoreView'
 import { PagedScoreView } from './PagedScoreView'
@@ -12,8 +17,6 @@ interface FullScoreResource {
   xml: string | null
   error: string | null
 }
-
-const MAX_FULL_SCORE_CACHE = 4
 
 export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const { controller, actions } = useFermata()
@@ -39,100 +42,16 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
 
   const movementSlotKey = `${bundle.work.workId}|${bundle.movementId}|${bundle.isExternalImport ? 'ext' : 'std'}`
 
-  const fullScoreCacheKey = useMemo(() => {
-    if (!bundle.fullScoreUrl) return null
-    const rm = bundle.reductionMap
-    // M-02: Include every normalization-relevant meter & reductionMap input in cache identity
-    return [
-      bundle.work.workId,
-      bundle.movementId,
-      bundle.fullScoreUrl,
-      bundle.meter.numerator,
-      bundle.meter.denominator,
-      bundle.meter.pickupBeats,
-      bundle.meter.totalMeasures,
-      bundle.fullScorePreNormalized ? 'pre' : 'norm',
-      rm?.trimmedLeadInBars ?? 0,
-      rm?.hasPickup ? 1 : 0,
-      rm?.pickupTrimQl ?? 0,
-      rm?.pickupPadLeftQl ?? 0,
-    ].join('|')
-  }, [
-    bundle.work.workId,
-    bundle.movementId,
-    bundle.fullScoreUrl,
-    bundle.meter.numerator,
-    bundle.meter.denominator,
-    bundle.meter.pickupBeats,
-    bundle.meter.totalMeasures,
-    bundle.fullScorePreNormalized,
-    bundle.reductionMap,
-  ])
+  const fullScoreCacheKey = useMemo(() => buildFullScoreCacheKey(bundle), [bundle])
+  const bundleRef = useRef(bundle)
+  bundleRef.current = bundle
 
-  const fullScoreCacheRef = useRef<Map<string, string>>(new Map())
-  // M-05: Single shared in-flight load registry per cacheKey so background prefetch promotes
-  // seamlessly to foreground without aborting/repeating fetches, and cleanup is identity-guarded.
-  const inflightFullLoadsRef = useRef<Map<string, { promise: Promise<string>; ac: AbortController }>>(
-    new Map()
-  )
   const [fullResource, setFullResource] = useState<FullScoreResource>({
     status: 'idle',
     cacheKey: null,
     xml: null,
     error: null,
   })
-
-  // Abort any in-flight full-score loads on unmount only
-  useEffect(() => {
-    const loads = inflightFullLoadsRef.current
-    return () => {
-      for (const entry of loads.values()) {
-        entry.ac.abort()
-      }
-      loads.clear()
-    }
-  }, [])
-
-  const acquireFullScore = useCallback(
-    (cacheKey: string, url: string): Promise<string> => {
-      const cached = fullScoreCacheRef.current.get(cacheKey)
-      if (cached) return Promise.resolve(cached)
-
-      const existing = inflightFullLoadsRef.current.get(cacheKey)
-      if (existing) return existing.promise
-
-      const ac = new AbortController()
-      const entry = {
-        ac,
-        promise: loadFullScoreMusicXml(
-          url,
-          bundle.meter,
-          bundle.reductionMap,
-          Boolean(bundle.fullScorePreNormalized),
-          ac.signal
-        )
-          .then((xml) => {
-            const cache = fullScoreCacheRef.current
-            cache.delete(cacheKey)
-            cache.set(cacheKey, xml)
-            while (cache.size > MAX_FULL_SCORE_CACHE) {
-              const oldest = cache.keys().next().value
-              if (oldest) cache.delete(oldest)
-              else break
-            }
-            return xml
-          })
-          .finally(() => {
-            if (inflightFullLoadsRef.current.get(cacheKey) === entry) {
-              inflightFullLoadsRef.current.delete(cacheKey)
-            }
-          }),
-      }
-      inflightFullLoadsRef.current.set(cacheKey, entry)
-      return entry.promise
-    },
-    [bundle.meter, bundle.reductionMap, bundle.fullScorePreNormalized]
-  )
 
   // Track which (mode, edition) slots have been visited for the current movement (zero-ms repeat toggle!)
   const [mountedSlots, setMountedSlots] = useState<{
@@ -179,20 +98,13 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     setCurrentPageByEdition((prev) => (prev.study === 1 ? prev : { ...prev, study: 1 }))
   }, [bundle.musicXml])
 
-  // Reset full-score resource state when movement / URL changes (or hit cache immediately)
+  // Reset full-score resource state when movement / URL changes (or hit shared cache immediately)
   useEffect(() => {
-    // Abort stale in-flight fetches belonging to previous movements
-    for (const [k, entry] of Array.from(inflightFullLoadsRef.current.entries())) {
-      if (k !== fullScoreCacheKey) {
-        entry.ac.abort()
-        inflightFullLoadsRef.current.delete(k)
-      }
-    }
     if (!fullScoreCacheKey) {
       setFullResource({ status: 'idle', cacheKey: null, xml: null, error: null })
       return
     }
-    const cached = fullScoreCacheRef.current.get(fullScoreCacheKey)
+    const cached = getCachedFullScoreXml(fullScoreCacheKey)
     if (cached) {
       setFullResource({ status: 'ready', cacheKey: fullScoreCacheKey, xml: cached, error: null })
     } else {
@@ -200,11 +112,11 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     }
   }, [fullScoreCacheKey])
 
-  // Fetch + normalize full orchestral score when actively requested (promotes in-flight prefetch seamlessly — M-05)
+  // Fetch + normalize full orchestral score via shared single-flight resource cache
   useEffect(() => {
-    if (activeRequestedEdition !== 'full' || !bundle.fullScoreUrl || !fullScoreCacheKey) return
+    if (activeRequestedEdition !== 'full' || !fullScoreCacheKey) return
 
-    const cached = fullScoreCacheRef.current.get(fullScoreCacheKey)
+    const cached = getCachedFullScoreXml(fullScoreCacheKey)
     if (cached) {
       setFullResource((prev) =>
         prev.status === 'ready' && prev.cacheKey === fullScoreCacheKey
@@ -214,10 +126,11 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       return
     }
 
+    const ac = new AbortController()
     let cancelled = false
     setFullResource({ status: 'loading', cacheKey: fullScoreCacheKey, xml: null, error: null })
 
-    void acquireFullScore(fullScoreCacheKey, bundle.fullScoreUrl)
+    void acquireFullScoreXml(bundleRef.current, ac.signal)
       .then((xml) => {
         if (cancelled) return
         setFullResource({ status: 'ready', cacheKey: fullScoreCacheKey, xml, error: null })
@@ -234,26 +147,24 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
 
     return () => {
       cancelled = true
+      ac.abort()
     }
-  }, [activeRequestedEdition, bundle.fullScoreUrl, fullScoreCacheKey, retryNonce, acquireFullScore])
+  }, [activeRequestedEdition, fullScoreCacheKey, retryNonce])
 
-  // Quiet idle background prefetch of full.mxl while user starts on Study Score (promotes cleanly on switch — M-05)
+  // Quiet idle background prefetch of full.mxl while user starts on Study Score
   useEffect(() => {
     if (
       activeRequestedEdition === 'full' ||
-      !bundle.fullScoreUrl ||
       !fullScoreCacheKey ||
-      fullScoreCacheRef.current.has(fullScoreCacheKey) ||
-      inflightFullLoadsRef.current.has(fullScoreCacheKey)
+      getCachedFullScoreXml(fullScoreCacheKey) !== null
     ) {
       return
     }
 
     let cancelled = false
-    const url = bundle.fullScoreUrl
     const runPrefetch = () => {
-      if (cancelled || fullScoreCacheRef.current.has(fullScoreCacheKey)) return
-      void acquireFullScore(fullScoreCacheKey, url)
+      if (cancelled || getCachedFullScoreXml(fullScoreCacheKey) !== null) return
+      void acquireFullScoreXml(bundleRef.current)
         .then((xml) => {
           if (cancelled) return
           setFullResource((prev) =>
@@ -286,7 +197,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [activeRequestedEdition, bundle.fullScoreUrl, fullScoreCacheKey, acquireFullScore])
+  }, [activeRequestedEdition, fullScoreCacheKey])
 
   const readyFullXml =
     fullResource.status === 'ready' && fullResource.cacheKey === fullScoreCacheKey
@@ -357,7 +268,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       if (!isScrollMode || !fullScoreCacheKey || !readyFullXml || failedMusicXml !== readyFullXml) {
         return
       }
-      fullScoreCacheRef.current.delete(fullScoreCacheKey)
+      evictFullScoreCacheKey(fullScoreCacheKey)
       setFullResource({
         status: 'error',
         cacheKey: fullScoreCacheKey,
@@ -373,7 +284,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       if (isScrollMode || !fullScoreCacheKey || !readyFullXml || failedMusicXml !== readyFullXml) {
         return
       }
-      fullScoreCacheRef.current.delete(fullScoreCacheKey)
+      evictFullScoreCacheKey(fullScoreCacheKey)
       setFullResource({
         status: 'error',
         cacheKey: fullScoreCacheKey,

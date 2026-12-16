@@ -14,6 +14,8 @@
 *.sf2
 *.sf3
 recordings/local/
+recordings/exports/
+.fermata-export-state/
 *.local.json
 
 # Node & Vite
