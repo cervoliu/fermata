@@ -642,6 +642,38 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     ])
     expect(missA.stdout.trim()).toBe('LOST')
     expect(missB.stdout.trim()).toBe('WON_INTACT')
+
+    // 6. Unreadable export.lock (non-ENOENT read error such as EACCES): must fail closed without unlinking
+    const unreadableDir = path.join(tmp, 'unreadable-lock')
+    fs.mkdirSync(unreadableDir, { recursive: true })
+    const unreadableLockPath = path.join(unreadableDir, 'export.lock')
+    const livePayload = JSON.stringify({
+      pid: process.pid,
+      token: 'other_user_live',
+      startedAt: new Date().toISOString(),
+    })
+    fs.writeFileSync(unreadableLockPath, livePayload)
+    const origReadFileSync = fs.readFileSync.bind(fs)
+    const readSpy = vi.spyOn(fs, 'readFileSync').mockImplementation(((
+      p: fs.PathOrFileDescriptor,
+      opts?: Parameters<typeof fs.readFileSync>[1]
+    ) => {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(unreadableLockPath)) {
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+      }
+      return origReadFileSync(p, opts as never)
+    }) as typeof fs.readFileSync)
+    try {
+      const res = acquireExportStoreLock(unreadableDir)
+      expect(res.ok).toBe(false)
+      if (!res.ok) {
+        expect(res.message).toMatch(/Cannot read existing export store lock|EACCES/i)
+      }
+    } finally {
+      readSpy.mockRestore()
+    }
+    // Original lockfile remains completely intact and was never unlinked
+    expect(fs.readFileSync(unreadableLockPath, 'utf-8')).toBe(livePayload)
   })
 
   it('reconciles a pre-persisted published MP4 into completed even when recovery save fails', () => {

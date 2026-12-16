@@ -25,6 +25,7 @@ function isPidAlive(pid: number): boolean {
 
 type LockInspection =
   | { state: 'missing' }
+  | { state: 'unreadable'; code?: string; message: string }
   | { state: 'corrupt' }
   | { state: 'valid'; pid?: number; token?: string }
 
@@ -33,10 +34,15 @@ function inspectLockFile(lockPath: string): LockInspection {
   try {
     raw = fs.readFileSync(lockPath, 'utf-8')
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') {
       return { state: 'missing' }
     }
-    return { state: 'corrupt' }
+    return {
+      state: 'unreadable',
+      code,
+      message: err instanceof Error ? err.message : String(err),
+    }
   }
   try {
     const parsed = JSON.parse(raw) as {
@@ -133,8 +139,14 @@ export function acquireExportStoreLock(
       }
     }
 
-    const existing = readLockMetadata(lockPath)
-    if (existing?.pid !== undefined && isPidAlive(existing.pid)) {
+    const existing = inspectLockFile(lockPath)
+    if (existing.state === 'unreadable') {
+      return {
+        ok: false,
+        message: `Cannot read existing export store lock (${lockPath}): ${existing.message}. Refusing to overwrite or unlink it.`,
+      }
+    }
+    if (existing.state === 'valid' && existing.pid !== undefined && isPidAlive(existing.pid)) {
       return busyResult(existing.pid)
     }
 
@@ -162,6 +174,12 @@ export function acquireExportStoreLock(
       opts?.onReclaimAcquired?.()
       // Re-verify under the exclusive reclaim mutex before unlinking
       const rechecked = inspectLockFile(lockPath)
+      if (rechecked.state === 'unreadable') {
+        return {
+          ok: false,
+          message: `Cannot read existing export store lock (${lockPath}): ${rechecked.message}. Refusing to overwrite or unlink it.`,
+        }
+      }
       if (rechecked.state === 'valid' && rechecked.pid !== undefined && isPidAlive(rechecked.pid)) {
         return busyResult(rechecked.pid)
       }
