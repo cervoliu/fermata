@@ -104,6 +104,11 @@ function isPathInsideAnyRoot(candidatePath: string, protectedRoots: readonly str
   return false
 }
 
+export function isExportApiUrl(rawUrl: string): boolean {
+  const rawPath = rawUrl.split(/[?#]/, 1)[0] ?? ''
+  return rawPath === '/api/export' || rawPath.startsWith('/api/export/')
+}
+
 export function isRequestTargetingProtectedExportDir(
   rawUrl: string,
   webRoot: string,
@@ -119,7 +124,6 @@ export function isRequestTargetingProtectedExportDir(
   } catch {
     return false
   }
-  if (normalizedPath.startsWith('/api/export')) return false
 
   for (const p of new Set([decodedRaw, normalizedPath])) {
     if (p.startsWith('/@fs/')) {
@@ -237,14 +241,14 @@ export function fermataExportPlugin(): Plugin {
 
       server.middlewares.use((req, res, next) => {
         const rawUrl = req.url ?? ''
-        if (
-          protectedRoots.size > 0 &&
-          isRequestTargetingProtectedExportDir(rawUrl, webRoot, Array.from(protectedRoots))
-        ) {
-          sendJson(res, 403, { error: 'Access to export storage directory is restricted' })
-          return
-        }
-        if (!rawUrl.startsWith('/api/export')) {
+        if (!isExportApiUrl(rawUrl)) {
+          if (
+            protectedRoots.size > 0 &&
+            isRequestTargetingProtectedExportDir(rawUrl, webRoot, Array.from(protectedRoots))
+          ) {
+            sendJson(res, 403, { error: 'Access to export storage directory is restricted' })
+            return
+          }
           next()
           return
         }

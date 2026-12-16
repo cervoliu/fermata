@@ -23,6 +23,7 @@ import {
 import { SessionStore } from '../../server/export/sessionStore'
 import { validateExportRequest, validateRenderSessionSnapshot } from '../../server/export/validation'
 import {
+  isExportApiUrl,
   isRequestTargetingProtectedExportDir,
   resolveLoopbackOriginFromAddress,
 } from '../../server/exportPlugin'
@@ -504,6 +505,55 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     const staleRes = await runContentionWave(staleDir, 6)
     expect(staleRes.wins).toBe(1)
     expect(staleRes.losses).toBe(5)
+
+    // 3. Paused live reclaimer: Process A pauses inside onReclaimChecked with an aged reclaim lock
+    //    (backdated 60s), while Process B contends concurrently -> B must NOT evict A's live lock
+    const pausedDir = path.join(tmp, 'paused')
+    fs.mkdirSync(pausedDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(pausedDir, 'export.lock'),
+      JSON.stringify({ pid: 999_999_999, token: 'dead_owner', startedAt: new Date().toISOString() })
+    )
+    const readyFlag = path.join(pausedDir, 'reclaimer-paused.flag')
+    const scriptA = `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { acquireExportStoreLock } from ${JSON.stringify(`file://${bundledJobStore}`)};
+      const res = acquireExportStoreLock(${JSON.stringify(pausedDir)}, {
+        onReclaimChecked: () => {
+          const reclaimPath = path.join(${JSON.stringify(pausedDir)}, 'export.lock.reclaim');
+          const past = new Date(Date.now() - 60_000);
+          fs.utimesSync(reclaimPath, past, past);
+          fs.writeFileSync(${JSON.stringify(readyFlag)}, '1');
+          const until = Date.now() + 300;
+          while (Date.now() < until) { /* synchronous pause while holding reclaim lock */ }
+        },
+      });
+      process.stdout.write(res.ok ? 'WON\\n' : 'LOST\\n');
+      if (res.ok) setTimeout(() => { res.lock.release(); process.exit(0); }, 150);
+    `
+    const procA = execFileAsync(process.execPath, ['--input-type=module', '-e', scriptA], {
+      timeout: 10_000,
+    })
+    // Wait until Process A is paused inside onReclaimChecked with backdated reclaim lock
+    const waitStart = Date.now()
+    while (!fs.existsSync(readyFlag) && Date.now() - waitStart < 5000) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(fs.existsSync(readyFlag)).toBe(true)
+
+    const scriptB = `
+      import { acquireExportStoreLock } from ${JSON.stringify(`file://${bundledJobStore}`)};
+      const res = acquireExportStoreLock(${JSON.stringify(pausedDir)});
+      process.stdout.write(res.ok ? 'WON\\n' : 'LOST\\n');
+      if (res.ok) res.lock.release();
+    `
+    const [resA, resB] = await Promise.all([
+      procA,
+      execFileAsync(process.execPath, ['--input-type=module', '-e', scriptB], { timeout: 10_000 }),
+    ])
+    expect(resA.stdout.trim()).toBe('WON')
+    expect(resB.stdout.trim()).toBe('LOST')
   })
 
   it('reconciles a pre-persisted published MP4 into completed even when recovery save fails', () => {
@@ -568,11 +618,24 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(
       isRequestTargetingProtectedExportDir('/../custom-exports/video.mp4', webRoot, roots)
     ).toBe(true)
-    expect(
-      isRequestTargetingProtectedExportDir('/api/export/jobs/exp_1/download', webRoot, roots)
-    ).toBe(false)
+    expect(isExportApiUrl('/api/export/jobs/exp_1/download')).toBe(true)
+    expect(isExportApiUrl('/api/%65xport-files/video.mp4')).toBe(false)
     expect(
       isRequestTargetingProtectedExportDir('/src/App.tsx', webRoot, roots)
     ).toBe(false)
+
+    // Encoded URL targeting a symlink-recovered directory under web/api/export-files must be blocked
+    const apiExportFiles = path.join(webRoot, 'api', 'export-files')
+    const symRecovered = path.join(tmp, 'recovered-link')
+    fs.mkdirSync(apiExportFiles, { recursive: true })
+    fs.symlinkSync(apiExportFiles, symRecovered)
+    const recoveredRoots = [symRecovered, fs.realpathSync(symRecovered)]
+    expect(isExportApiUrl('/api/%65xport-files/video.mp4')).toBe(false)
+    expect(
+      isRequestTargetingProtectedExportDir('/api/%65xport-files/video.mp4', webRoot, recoveredRoots)
+    ).toBe(true)
+    expect(
+      isRequestTargetingProtectedExportDir('/api/export-files/video.mp4', webRoot, recoveredRoots)
+    ).toBe(true)
   })
 })
