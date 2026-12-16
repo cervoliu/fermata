@@ -1,0 +1,254 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { FermataActions, FermataContext } from '../core/context'
+import { PlaybackController } from '../core/playbackController'
+import type {
+  AppUIState,
+  MovementBundle,
+  RecordingSlot,
+  ScoreShellBridge,
+} from '../core/types'
+import type { RenderSessionSnapshotV1 } from '../export/contracts'
+import { LocaleProvider } from '../i18n/context'
+import { FermataShell } from '../layout/FermataShell'
+import { CaptureCoordinator } from './CaptureCoordinator'
+import { CaptureProvider } from './CaptureProvider'
+
+interface HydratedSession {
+  snapshot: RenderSessionSnapshotV1
+  bundle: MovementBundle
+  ui: AppUIState
+  controller: PlaybackController
+}
+
+const NOOP = () => {}
+const NOOP_ASYNC = async () => {}
+
+function reconstructBundle(
+  snapshot: RenderSessionSnapshotV1,
+  musicXml: string
+): MovementBundle {
+  const { movement, recording } = snapshot
+  return {
+    ...movement,
+    work: {
+      workId: movement.work.workId,
+      title: movement.work.title,
+      composer: movement.work.composer,
+      locales: [snapshot.locale],
+      movements: [],
+    },
+    musicXml,
+    // Display XML is already resolved and normalized; never re-fetch or double-normalize.
+    fullScoreUrl: undefined,
+    fullScorePreNormalized: undefined,
+    reductionMap: undefined,
+    defaultAlignment: {
+      recordingId: recording.id,
+      label: recording.label,
+      durationSec: recording.durationSec,
+      globalDelayMs: recording.globalDelayMs,
+      points: recording.alignment,
+    },
+  }
+}
+
+function buildCaptureUiState(
+  snapshot: RenderSessionSnapshotV1,
+  virtualSlot: RecordingSlot
+): AppUIState {
+  return {
+    mode: 'broadcast',
+    scrollMode: snapshot.settings.scrollMode,
+    scoreEditionByMode: { ...snapshot.settings.scoreEditionByMode },
+    adaptiveCondense: snapshot.settings.adaptiveCondense,
+    commentaryLevel: snapshot.settings.commentaryLevel,
+    activeMotifId: snapshot.settings.activeMotifId,
+    showMotifOverlay: snapshot.settings.showMotifOverlay,
+    sidebarOpen: snapshot.settings.sidebarOpen,
+    sidebarWidth: snapshot.settings.sidebarWidth,
+    beatmapOpen: snapshot.settings.beatmapOpen,
+    beatmapHeight: snapshot.settings.beatmapHeight,
+    beatmapColorBy: snapshot.settings.beatmapColorBy,
+    commentaryFontScale: snapshot.settings.commentaryFontScale,
+    calibratorOpen: false,
+    lyricsOpen: snapshot.settings.lyricsOpen,
+    activeRecordingId: virtualSlot.id,
+    recordings: [virtualSlot],
+    globalDelayMs: virtualSlot.globalDelayMs,
+  }
+}
+
+export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId }) => {
+  const coordinatorRef = useRef<CaptureCoordinator | null>(null)
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = new CaptureCoordinator()
+  }
+  const coordinator = coordinatorRef.current
+
+  const [session, setSession] = useState<HydratedSession | null>(null)
+  const [scoreBridge, setScoreBridge] = useState<ScoreShellBridge | null>(null)
+  const [fatalError, setFatalError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    let ownedController: PlaybackController | null = null
+
+    void (async () => {
+      try {
+        const [snapRes, xmlRes] = await Promise.all([
+          fetch(`/api/export/render/${encodeURIComponent(sessionId)}`, { cache: 'no-store' }),
+          fetch(`/api/export/render/${encodeURIComponent(sessionId)}/score`, { cache: 'no-store' }),
+        ])
+        if (!snapRes.ok) {
+          throw new Error(`Failed to fetch render session snapshot (${snapRes.status})`)
+        }
+        if (!xmlRes.ok) {
+          throw new Error(`Failed to fetch render session score (${xmlRes.status})`)
+        }
+        const snapshot = (await snapRes.json()) as RenderSessionSnapshotV1
+        const musicXml = await xmlRes.text()
+        if (cancelled) return
+
+        const bundle = reconstructBundle(snapshot, musicXml)
+        // Always use virtual demo clock inside Chromium: FFmpeg owns real audio muxing.
+        const virtualSlot: RecordingSlot = {
+          id: snapshot.recording.id,
+          label: snapshot.recording.label,
+          durationSec: snapshot.recording.durationSec,
+          alignment: snapshot.recording.alignment,
+          globalDelayMs: snapshot.recording.globalDelayMs,
+          isDemoClock: true,
+          syncState: snapshot.recording.syncState ?? 'synced',
+        }
+
+        const controller = new PlaybackController(bundle.meter, virtualSlot)
+        ownedController = controller
+        const ui = buildCaptureUiState(snapshot, virtualSlot)
+
+        const requiredViews: string[] = []
+        if (
+          bundle.enabledPlugins.includes('orchestra-beatmap') &&
+          ui.beatmapOpen
+        ) {
+          requiredViews.push('beatmap')
+        }
+        if (
+          bundle.enabledPlugins.includes('form-timeline') &&
+          bundle.form.length > 0
+        ) {
+          requiredViews.push('form-timeline')
+        }
+
+        coordinator.configure({
+          edition: snapshot.score.edition,
+          mode: snapshot.score.mode,
+          requiredViews,
+        })
+
+        const bridge = coordinator.buildBridge(controller)
+        window.__fermataCapture = bridge
+
+        setSession({ snapshot, bundle, ui, controller })
+        coordinator.setSessionHydrated(true)
+      } catch (err) {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : String(err)
+          setFatalError(msg)
+          coordinator.reportScoreError(msg)
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      if (window.__fermataCapture) {
+        delete window.__fermataCapture
+      }
+      coordinator.dispose()
+      ownedController?.dispose()
+    }
+  }, [sessionId, coordinator])
+
+  const actions = useMemo<FermataActions>(() => {
+    const rec = session?.ui.recordings[0]
+    return {
+      setMode: NOOP,
+      setScrollMode: NOOP,
+      toggleScrollMode: NOOP,
+      setScoreEdition: NOOP,
+      toggleScoreEdition: NOOP,
+      toggleAdaptiveCondense: NOOP,
+      toggleCommentaryLevel: NOOP,
+      setCommentaryLevel: NOOP,
+      setActiveMotifId: NOOP,
+      toggleMotifOverlay: NOOP,
+      toggleSidebar: NOOP,
+      setSidebarWidth: NOOP,
+      toggleBeatmap: NOOP,
+      setBeatmapHeight: NOOP,
+      setBeatmapColorBy: NOOP,
+      setCommentaryFontScale: NOOP,
+      toggleCalibrator: NOOP,
+      toggleLyrics: NOOP,
+      reportScoreShellBridge: (bridge) => setScoreBridge(bridge),
+      seekTick: NOOP,
+      seekMeasure: NOOP,
+      seekTime: NOOP,
+      togglePlay: NOOP,
+      selectRecording: NOOP,
+      addLocalRecording: NOOP_ASYNC,
+      importMusicXml: NOOP_ASYNC,
+      tapSyncCurrentMeasure: NOOP,
+      nudgeMeasurePin: NOOP,
+      setGlobalDelayMs: NOOP,
+      importPinsJson: NOOP_ASYNC,
+      exportPinsJson: NOOP,
+      retryAlignment: NOOP,
+      resetAlignmentToAuto: NOOP_ASYNC,
+      selectWorkMovement: NOOP,
+      getActiveAlignment: () => rec?.alignment ?? [],
+      getActiveRecording: () => rec,
+    }
+  }, [session])
+
+  if (fatalError) {
+    return (
+      <div className="fm-capture-surface flex h-screen w-screen items-center justify-center bg-[var(--fm-paper)] text-sm text-[#9e432e]">
+        {fatalError}
+      </div>
+    )
+  }
+
+  if (!session) {
+    return (
+      <div className="fm-capture-surface flex h-screen w-screen items-center justify-center bg-[var(--fm-paper)] text-sm text-[var(--fm-ink-muted)]">
+        Preparing render session…
+      </div>
+    )
+  }
+
+  return (
+    <LocaleProvider
+      fixedLocale={session.snapshot.locale}
+      onLocaleReady={(ready) => coordinator.setLocaleReady(ready)}
+    >
+      <CaptureProvider coordinator={coordinator}>
+        <FermataContext.Provider
+          value={{
+            bundle: session.bundle,
+            catalog: [],
+            controller: session.controller,
+            ui: session.ui,
+            surface: 'capture',
+            scoreBridge,
+            actions,
+          }}
+        >
+          <div className="fm-capture-surface h-screen w-screen overflow-hidden">
+            <FermataShell />
+          </div>
+        </FermataContext.Provider>
+      </CaptureProvider>
+    </LocaleProvider>
+  )
+}

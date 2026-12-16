@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef } from 'react'
 import { PluginProps } from '../../core/types'
 import { useFermata, usePlaybackSelector } from '../../core/context'
+import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { totalMovementTicks } from '../../core/tickMapper'
 
 /**
@@ -10,6 +11,7 @@ import { totalMovementTicks } from '../../core/tickMapper'
  */
 export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const { controller, actions } = useFermata()
+  const captureCoordinator = useCaptureCoordinator()
   const isBroadcast = ui.mode === 'broadcast'
 
   const macroTrackRef = useRef<HTMLDivElement | null>(null)
@@ -79,7 +81,11 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     const ro = new ResizeObserver(() => {
       if (macroTrackRef.current) macroWidthRef.current = macroTrackRef.current.clientWidth
       if (subTrackRef.current) subWidthRef.current = subTrackRef.current.clientWidth
+      captureCoordinator?.notifyLayoutInvalidated()
       sync(controller.getFrame())
+      if (macroWidthRef.current > 0) {
+        captureCoordinator?.reportViewReady('form-timeline')
+      }
     })
     if (macroTrackRef.current) {
       macroWidthRef.current = macroTrackRef.current.clientWidth
@@ -91,12 +97,15 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     }
 
     sync(controller.getFrame())
+    if (macroWidthRef.current > 0) {
+      captureCoordinator?.reportViewReady('form-timeline')
+    }
     const unsub = controller.subscribe(sync)
     return () => {
       unsub()
       ro.disconnect()
     }
-  }, [controller, safeTotalTicks, bundle.form, sectionId])
+  }, [captureCoordinator, controller, safeTotalTicks, bundle.form, sectionId])
 
   if (!activeSection) return null
 

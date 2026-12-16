@@ -1523,7 +1523,15 @@ export const App: React.FC = () => {
 
   return (
     <FermataContext.Provider
-      value={{ bundle, catalog, controller: controllerRef.current, ui, scoreBridge, actions }}
+      value={{
+        bundle,
+        catalog,
+        controller: controllerRef.current,
+        ui,
+        surface: 'interactive',
+        scoreBridge,
+        actions,
+      }}
     >
       <FermataShell />
       {ui.mode !== 'broadcast' && notice && (

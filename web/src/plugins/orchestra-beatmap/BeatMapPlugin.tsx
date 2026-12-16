@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef } from 'react'
 import { PluginProps } from '../../core/types'
 import { useFermata } from '../../core/context'
+import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { totalMovementTicks } from '../../core/tickMapper'
 
 export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const { controller, actions } = useFermata()
+  const captureCoordinator = useCaptureCoordinator()
   const { t } = useLocale()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const playheadRef = useRef<HTMLDivElement | null>(null)
@@ -129,10 +131,14 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
 
       ctx.restore()
       updatePlayhead(controller.getFrame().tick)
+      captureCoordinator?.reportViewReady('beatmap')
     }
 
     drawStaticLayer()
-    const ro = new ResizeObserver(() => drawStaticLayer())
+    const ro = new ResizeObserver(() => {
+      captureCoordinator?.notifyLayoutInvalidated()
+      drawStaticLayer()
+    })
     ro.observe(canvas)
     const unsub = controller.subscribe((frame) => updatePlayhead(frame.tick))
 
@@ -142,6 +148,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
     }
   }, [
     bundle,
+    captureCoordinator,
     controller,
     effectiveColorBy,
     ui.activeMotifId,

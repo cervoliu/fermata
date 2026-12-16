@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { PluginProps, RenderFrame } from '../../core/types'
 import { useFermata } from '../../core/context'
+import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { localizeStaffLabel } from '../../core/instrumentAssets'
 import { tickToBarBeat, ticksPerMeasure } from '../../core/tickMapper'
@@ -47,6 +48,7 @@ import {
 import {
   CompactedVerticalLayout,
   computeCompactedVerticalLayout,
+  computeContinuousScoreScale,
   StaffCondensationController,
   StaffInkEnvelope,
 } from './staffCondensation'
@@ -340,8 +342,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   active,
   onEngraveError,
 }) => {
-  const { controller, actions } = useFermata()
+  const { controller, actions, surface } = useFermata()
+  const captureCoordinator = useCaptureCoordinator()
+  const isCaptureSurface = surface === 'capture'
   const { t } = useLocale()
+  const geometryRevisionRef = useRef(0)
   const tRef = useRef(t)
   tRef.current = t
   const onEngraveErrorRef = useRef(onEngraveError)
@@ -584,7 +589,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       forceHighlightRefresh: boolean,
       deterministic: boolean,
       forceCull = false,
-      snapCondense = false,
       explicitMeasure?: number
     ) => {
       const scene = sceneRef.current
@@ -624,7 +628,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           enabled: adaptiveCondenseRef.current,
           deterministic,
           reducedMotion: prefersReducedMotion(),
-          snapImmediate: snapCondense || largeJump,
+          snapImmediate: largeJump,
         })
         if (scene.condenser.isAnimating() && !deterministic) {
           scene.condenser.sample(nowMs)
@@ -683,8 +687,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     (
       frame: RenderFrame,
       forceHighlightRefresh = false,
-      forceCull = false,
-      snapCondense = false
+      forceCull = false
     ) => {
       const scene = sceneRef.current
       if (!scene) return
@@ -695,11 +698,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         forceHighlightRefresh,
         controller.isDeterministic(),
         forceCull,
-        snapCondense,
         frame.m
       )
+      if (activeRef.current && captureCoordinator && geometryRevisionRef.current > 0) {
+        captureCoordinator.reportScoreAck({
+          sequence: captureCoordinator.getCurrentSequence(),
+          generation: engraveGenRef.current,
+          mode: 'scroll',
+          tick: frame.tick,
+          measure: frame.m,
+          geometryRevision: geometryRevisionRef.current,
+        })
+      }
     },
-    [controller, renderVisualState]
+    [captureCoordinator, controller, renderVisualState]
   )
 
   // Stage 4 helper: Recompute viewport layout (invariant horizontal scale, clip, stripW, playhead, gutter)
@@ -712,21 +724,32 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const hostH = Math.max(1, Math.floor(host.clientHeight))
     if (hostW <= 1 || hostH <= 1) return
 
-    const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
-    // Stable reference height (H3): depends ONLY on score edition + adaptiveCondense toggle,
-    // never on dynamically changing active staves, so horizontal zoom stays 100% feedback-loop-free.
-    const refWorldH =
-      adaptiveCondenseRef.current && scene.staffGeoms.length > 8
-        ? Math.min(fullWorldH, Math.max(1, scene.typicalRefWorldH))
-        : fullWorldH
-    const fitScale = Math.max(
-      0.001,
-      (hostH - PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BOTTOM_PAD_PX) / refWorldH
-    )
-    const minScale = 22 / Math.max(1, scene.medianStaffHeight)
-    const maxScale = 56 / Math.max(1, scene.medianStaffHeight)
-    // Quantize once so viewBox, translation, culling, and inverse mapping use identical precision
-    const scale = Number(Math.max(minScale, Math.min(maxScale, fitScale)).toFixed(6))
+    const baseGutterW = hostW < 520 ? 84 : hostW < 760 ? 152 : 192
+    const gutterWidth =
+      hostW < 520 ? baseGutterW : baseGutterW + scene.gutter.extraSignatureWidth
+    const scoreAreaW = Math.max(80, hostW - gutterWidth)
+
+    // Stable reference height (H3): depends ONLY on movement geometry + adaptiveCondense toggle,
+    // never on dynamically changing current-frame active staves, so horizontal zoom stays 100%
+    // feedback-loop-free. In capture mode with adaptiveCondense enabled, converge to the largest
+    // scale (up to interactive preview scale) that fits the movement's peak active condensed window.
+    const scale = computeContinuousScoreScale({
+      hostH,
+      scoreAreaW,
+      verticalPadPx: PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX,
+      medianStaffHeight: scene.medianStaffHeight,
+      typicalRefWorldH: scene.typicalRefWorldH,
+      adaptiveCondense: adaptiveCondenseRef.current,
+      isCaptureSurface,
+      condensationInput: {
+        staffGeoms: scene.staffGeoms,
+        measureGeoms: scene.measureGeoms,
+        activityIndex: scene.activityIndex,
+        origWorldTopY: scene.origWorldTopY,
+        origWorldBottomY: scene.origWorldBottomY,
+        inkEnvelopes: scene.inkEnvelopes,
+      },
+    })
 
     const activeWorldH = Math.max(
       1,
@@ -740,10 +763,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const spareH = Math.max(0, svgH - contentH - PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BOTTOM_PAD_PX)
     const offsetY = PLAYHEAD_TOP_PAD_PX + spareH * 0.5 - scene.condenseLayout.worldTopY * scale
 
-    const baseGutterW = hostW < 520 ? 84 : hostW < 760 ? 152 : 192
-    const gutterWidth =
-      hostW < 520 ? baseGutterW : baseGutterW + scene.gutter.extraSignatureWidth
-    const scoreAreaW = Math.max(80, hostW - gutterWidth)
     const defaultPlayheadX = gutterWidth + scoreAreaW * 0.3
     // Keep opening clef/key/meter visible between gutter and fixed playhead even on narrow viewports
     const openingHeaderPx = scene.openingHeaderUnits * scale
@@ -789,17 +808,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       scene.condenseLayout.weights
     )
 
+    geometryRevisionRef.current += 1
+    captureCoordinator?.notifyLayoutInvalidated()
+
     const gx = gestureControlRef.current.getVisualWorldX()
     if (gx !== null && interactionStateRef.current !== 'idle') {
       const tick = scene.worldCamera.tickAtX(gx)
-      renderVisualState(gx, tick, true, false, true, false)
+      renderVisualState(gx, tick, true, false, true)
     } else {
-      applyFrameToDom(controller.getFrame(), true, true, false)
+      applyFrameToDom(controller.getFrame(), true, true)
     }
     if (activeRef.current) {
       window.__fermataScoreReady = true
     }
-  }, [applyFrameToDom, controller, renderVisualState])
+  }, [applyFrameToDom, captureCoordinator, controller, isCaptureSurface, renderVisualState])
 
   // Stage 1: Engrave MusicXML into single continuous Verovio system off the main thread (Web Worker)
   useEffect(() => {
@@ -1562,6 +1584,21 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       applyFrameToDom(frame, false)
     })
   }, [active, controller, applyFrameToDom])
+
+  // Reapply deterministic frame after layout settles in capture mode (updateViewportLayout itself
+  // invokes applyFrameToDom synchronously under deterministic snap when no gesture is active).
+  useEffect(() => {
+    if (!active || !captureCoordinator) return
+    return captureCoordinator.registerReapply(() => {
+      updateViewportLayout()
+    })
+  }, [active, captureCoordinator, updateViewportLayout])
+
+  useEffect(() => {
+    if (active && error && captureCoordinator) {
+      captureCoordinator.reportScoreError(error)
+    }
+  }, [active, error, captureCoordinator])
 
   const isBroadcast = ui.mode === 'broadcast'
 
