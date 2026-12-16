@@ -1,0 +1,45 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+
+reviews:
+  profile: quiet
+  high_level_summary: true
+  collapse_walkthrough: true
+  changed_files_summary: false
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  poem: false
+  in_progress_fortune: false
+  suggested_labels: false
+  suggested_reviewers: false
+  related_issues: false
+  related_prs: false
+  path_filters:
+    - "!**/package-lock.json"
+    - "!**/uv.lock"
+    - "!assets/**"
+    - "!docs/preview.webp"
+  path_instructions:
+    - path: "web/server/**"
+      instructions: >-
+        Focus on correctness, loopback/Host/Origin/CSRF security boundaries,
+        path traversal, process/file resource cleanup, and concurrency races.
+        Skip minor style or formatting nits.
+    - path: "web/src/**"
+      instructions: >-
+        Focus on correctness, deterministic rendering invariants, React effect
+        or polling races, and broken contracts. Skip minor naming or style nits.
+    - path: "pipeline/**"
+      instructions: >-
+        Focus on score/audio alignment invariants, MusicXML parsing edge cases,
+        and schema/xcheck correctness. Skip minor style nits.
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    base_branches:
+      - main
+
+chat:
+  art: false
+  auto_reply: true
