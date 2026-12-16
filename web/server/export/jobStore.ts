@@ -43,10 +43,10 @@ function readLockMetadata(lockPath: string): { pid?: number; token?: string } | 
  * recovery, so a second Vite process in the same checkout cannot mark a live server's active
  * export jobs interrupted or delete their staging `.part` files.
  *
- * Uses atomic hard-link publication from pre-written temp files for BOTH `export.lock` and
- * `export.lock.reclaim` (never exposing an empty lockfile and never using an age-based eviction
- * timeout that could evict a paused live reclaimer). A reclaim lock is only cleared when its
- * recorded owner PID is genuinely dead (`!isPidAlive`).
+ * Uses atomic hard-link publication from pre-written temp files for both `export.lock` and
+ * `export.lock.reclaim`. Challengers never unlink an existing `export.lock.reclaim` (failing
+ * closed if an interrupted reclamation left one behind), making concurrent acquisition and
+ * stale-lock reclamation strictly mutually exclusive under every process interleaving.
  */
 export function acquireExportStoreLock(
   stateDir: string,
@@ -104,78 +104,65 @@ export function acquireExportStoreLock(
   fs.writeFileSync(tmpPath, payload, { encoding: 'utf-8', flag: 'wx' })
   fs.writeFileSync(reclaimTmpPath, reclaimPayload, { encoding: 'utf-8', flag: 'wx' })
   try {
-    for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.linkSync(tmpPath, lockPath)
+      return { ok: true, lock: makeHandle() }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw err
+      }
+    }
+
+    const existing = readLockMetadata(lockPath)
+    if (existing?.pid !== undefined && isPidAlive(existing.pid)) {
+      return busyResult(existing.pid)
+    }
+
+    // Serialize stale-lock reclamation via a single-shot atomic hard-link mutex.
+    // Never unlink an existing reclaim lock: if another process holds it (or crashed mid-reclaim),
+    // fail closed so no interleaving can delete a live reclaimer's lock.
+    try {
+      fs.linkSync(reclaimTmpPath, reclaimLockPath)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw err
+      }
+      const reclaimOwner = readLockMetadata(reclaimLockPath)
+      if (reclaimOwner?.pid !== undefined && isPidAlive(reclaimOwner.pid)) {
+        return busyResult(reclaimOwner.pid)
+      }
+      return {
+        ok: false,
+        ownerPid: reclaimOwner?.pid,
+        message: `Export store reclaim lock (${reclaimLockPath}) exists from an interrupted recovery. Verify no Fermata server is running and remove it before retrying.`,
+      }
+    }
+
+    try {
+      // Re-verify under the exclusive reclaim mutex before unlinking
+      const rechecked = readLockMetadata(lockPath)
+      if (rechecked?.pid !== undefined && isPidAlive(rechecked.pid)) {
+        return busyResult(rechecked.pid)
+      }
+      opts?.onReclaimChecked?.()
+      try {
+        fs.unlinkSync(lockPath)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+      }
       try {
         fs.linkSync(tmpPath, lockPath)
         return { ok: true, lock: makeHandle() }
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-          throw err
-        }
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
       }
-
-      const existing = readLockMetadata(lockPath)
-      if (existing?.pid !== undefined && isPidAlive(existing.pid)) {
-        return busyResult(existing.pid)
-      }
-
-      // Serialize stale-lock reclamation via a PID-stamped atomic hard-link mutex (never age-evicted)
-      let acquiredReclaim = false
+    } finally {
       try {
-        fs.linkSync(reclaimTmpPath, reclaimLockPath)
-        acquiredReclaim = true
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-          throw err
-        }
-        const reclaimOwner = readLockMetadata(reclaimLockPath)
-        if (reclaimOwner?.pid !== undefined && isPidAlive(reclaimOwner.pid)) {
-          // Another live process is actively reclaiming (even if paused); never evict it
-          return busyResult(reclaimOwner.pid)
-        }
-        // Only remove reclaim lock when its owner PID is genuinely dead
-        try {
+        if (readLockMetadata(reclaimLockPath)?.token === reclaimToken) {
           fs.unlinkSync(reclaimLockPath)
-        } catch (unlinkErr) {
-          if ((unlinkErr as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkErr
         }
-        continue
-      }
-
-      try {
-        // Re-verify under the PID-owned reclaim mutex before unlinking
-        const rechecked = readLockMetadata(lockPath)
-        if (rechecked?.pid !== undefined && isPidAlive(rechecked.pid)) {
-          return busyResult(rechecked.pid)
-        }
-        opts?.onReclaimChecked?.()
-        // Verify we still hold the reclaim lock before touching lockPath
-        if (readLockMetadata(reclaimLockPath)?.token !== reclaimToken) {
-          continue
-        }
-        try {
-          fs.unlinkSync(lockPath)
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
-        }
-        try {
-          fs.linkSync(tmpPath, lockPath)
-          if (readLockMetadata(lockPath)?.token === token) {
-            return { ok: true, lock: makeHandle() }
-          }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
-        }
-      } finally {
-        if (acquiredReclaim) {
-          try {
-            if (readLockMetadata(reclaimLockPath)?.token === reclaimToken) {
-              fs.unlinkSync(reclaimLockPath)
-            }
-          } catch {
-            // ignore
-          }
-        }
+      } catch {
+        // ignore
       }
     }
   } finally {

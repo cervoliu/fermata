@@ -554,6 +554,29 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     ])
     expect(resA.stdout.trim()).toBe('WON')
     expect(resB.stdout.trim()).toBe('LOST')
+
+    // 4. Stale reclaim lock present: all concurrent challengers fail closed without unlinking either lock
+    const staleReclaimDir = path.join(tmp, 'stale-reclaim')
+    fs.mkdirSync(staleReclaimDir, { recursive: true })
+    const deadLockJson = JSON.stringify({
+      pid: 999_999_999,
+      token: 'dead_owner',
+      startedAt: new Date().toISOString(),
+    })
+    const deadReclaimJson = JSON.stringify({
+      pid: 999_999_998,
+      token: 'dead_reclaimer',
+      startedAt: new Date().toISOString(),
+    })
+    fs.writeFileSync(path.join(staleReclaimDir, 'export.lock'), deadLockJson)
+    fs.writeFileSync(path.join(staleReclaimDir, 'export.lock.reclaim'), deadReclaimJson)
+    const failClosedRes = await runContentionWave(staleReclaimDir, 6)
+    expect(failClosedRes.wins).toBe(0)
+    expect(failClosedRes.losses).toBe(6)
+    expect(fs.readFileSync(path.join(staleReclaimDir, 'export.lock'), 'utf-8')).toBe(deadLockJson)
+    expect(fs.readFileSync(path.join(staleReclaimDir, 'export.lock.reclaim'), 'utf-8')).toBe(
+      deadReclaimJson
+    )
   })
 
   it('reconciles a pre-persisted published MP4 into completed even when recovery save fails', () => {
