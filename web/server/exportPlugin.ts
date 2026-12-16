@@ -26,10 +26,8 @@ function pipeFileResponse(
   notFoundMessage: string
 ): void {
   const stream = fs.createReadStream(filePath)
-  let opened = false
 
   stream.once('open', () => {
-    opened = true
     if (res.writableEnded || res.destroyed) {
       stream.destroy()
       return
@@ -43,7 +41,10 @@ function pipeFileResponse(
 
   stream.on('error', (err: NodeJS.ErrnoException) => {
     stream.destroy()
-    if (!opened && !res.headersSent) {
+    if (!res.headersSent) {
+      res.removeHeader('Content-Length')
+      res.removeHeader('Content-Disposition')
+      res.removeHeader('Content-Type')
       const status = err.code === 'ENOENT' ? 404 : 500
       sendJson(res, status, {
         error: status === 404 ? notFoundMessage : err.message || 'Failed to read file',

@@ -1,10 +1,12 @@
 // @vitest-environment node
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { validateHeaderValue } from 'node:http'
-import { afterEach, describe, expect, it } from 'vitest'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { probeExportHealth } from '../../server/export/capabilities'
 import { buildFfmpegArgs } from '../../server/export/ffmpeg'
 import { acquireExportStoreLock, JobStore } from '../../server/export/jobStore'
@@ -14,6 +16,7 @@ import {
   getStagingPartPath,
   publishMp4Atomically,
   resolveExportPaths,
+  resolveExportPathsAsync,
   resolveSafeArtifactPath,
   sanitizeSlugSegment,
 } from '../../server/export/outputStore'
@@ -414,41 +417,96 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     ).toBe(false)
   })
 
-  it('reports unavailable with diagnostic when optional playwright-core is missing', async () => {
+  it('reports unavailable with load diagnostic when optional playwright-core fails to import', async () => {
     const tmp = makeTempDir('fermata-exp-test-')
     const webRoot = path.join(tmp, 'web')
     fs.mkdirSync(webRoot, { recursive: true })
-    const { health } = await probeExportHealth(webRoot, { checkPlaywright: () => false })
+    const { health } = await probeExportHealth(webRoot, {
+      checkPlaywright: async () => ({ ok: false, reason: 'Cannot find package playwright-core' }),
+    })
     expect(health.available).toBe(false)
     expect(health.browser.available).toBe(false)
-    expect(health.problems.some((p) => p.message.includes('playwright-core'))).toBe(true)
+    expect(
+      health.problems.some(
+        (p) => p.message.includes('playwright-core') && p.message.includes('Cannot find package')
+      )
+    ).toBe(true)
   })
 
-  it('enforces exclusive export store ownership and reclaims stale locks', () => {
+  it('resolveExportPathsAsync rejects symlink overlaps asynchronously', async () => {
     const tmp = makeTempDir('fermata-exp-test-')
-    const first = acquireExportStoreLock(tmp)
-    expect(first.ok).toBe(true)
+    const webRoot = path.join(tmp, 'web')
+    const srcDir = path.join(webRoot, 'src')
+    const symDir = path.join(tmp, 'sym-to-src')
+    fs.mkdirSync(srcDir, { recursive: true })
+    fs.symlinkSync(srcDir, symDir)
+    const prev = process.env.FERMATA_EXPORTS_DIR
+    process.env.FERMATA_EXPORTS_DIR = symDir
+    try {
+      await expect(resolveExportPathsAsync(webRoot)).rejects.toThrow(/must not overlap web\/src/i)
+    } finally {
+      if (prev === undefined) delete process.env.FERMATA_EXPORTS_DIR
+      else process.env.FERMATA_EXPORTS_DIR = prev
+    }
+  })
 
-    // Second live process cannot steal ownership
-    const second = acquireExportStoreLock(tmp)
-    expect(second.ok).toBe(false)
-    if (!second.ok) {
-      expect(second.ownerPid).toBe(process.pid)
+  it('enforces exclusive export store ownership under multi-process fresh and stale-lock contention', async () => {
+    const execFileAsync = promisify(execFile)
+    const esbuild = await import('esbuild')
+    const tmp = makeTempDir('fermata-exp-test-')
+    const jobStoreEntry = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../server/export/jobStore.ts')
+    const bundledJobStore = path.join(tmp, 'jobStore.bundle.mjs')
+    await esbuild.build({
+      entryPoints: [jobStoreEntry],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      outfile: bundledJobStore,
+    })
+
+    const runContentionWave = async (stateDir: string, workers: number) => {
+      // Each OS process races to acquire the lock, holds it briefly while alive so losers see a live PID, then exits
+      const script = `
+        import { acquireExportStoreLock } from ${JSON.stringify(`file://${bundledJobStore}`)};
+        const res = acquireExportStoreLock(${JSON.stringify(stateDir)});
+        if (res.ok) {
+          process.stdout.write('WON\\n');
+          setTimeout(() => { res.lock.release(); process.exit(0); }, 250);
+        } else {
+          process.stdout.write('LOST\\n');
+          process.exit(0);
+        }
+      `
+      const runs = Array.from({ length: workers }, () =>
+        execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+          timeout: 10_000,
+        })
+      )
+      const results = await Promise.all(runs)
+      const wins = results.filter((r) => r.stdout.trim() === 'WON').length
+      const losses = results.filter((r) => r.stdout.trim() === 'LOST').length
+      return { wins, losses }
     }
 
-    if (first.ok) first.lock.release()
+    // 1. Fresh-directory concurrent contention: strictly 1 winner
+    const freshDir = path.join(tmp, 'fresh')
+    const freshRes = await runContentionWave(freshDir, 6)
+    expect(freshRes.wins).toBe(1)
+    expect(freshRes.losses).toBe(5)
 
-    // Stale lock from a dead PID is cleanly reclaimed
+    // 2. Stale-lock concurrent reclamation: strictly 1 winner, no double-unlink of new winner
+    const staleDir = path.join(tmp, 'stale')
+    fs.mkdirSync(staleDir, { recursive: true })
     fs.writeFileSync(
-      path.join(tmp, 'export.lock'),
-      JSON.stringify({ pid: 999_999_999, token: 'dead', startedAt: new Date().toISOString() })
+      path.join(staleDir, 'export.lock'),
+      JSON.stringify({ pid: 999_999_999, token: 'dead_owner', startedAt: new Date().toISOString() })
     )
-    const reclaimed = acquireExportStoreLock(tmp)
-    expect(reclaimed.ok).toBe(true)
-    if (reclaimed.ok) reclaimed.lock.release()
+    const staleRes = await runContentionWave(staleDir, 6)
+    expect(staleRes.wins).toBe(1)
+    expect(staleRes.losses).toBe(5)
   })
 
-  it('reconciles a pre-persisted published MP4 into completed on restart recovery', () => {
+  it('reconciles a pre-persisted published MP4 into completed even when recovery save fails', () => {
     const tmp = makeTempDir('fermata-exp-test-')
     const jobsDir = path.join(tmp, 'jobs')
     const exportsDir = path.join(tmp, 'exports')
@@ -477,11 +535,21 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
       },
     })
 
-    const recovered = store.loadAndRecover()
-    expect(recovered).toHaveLength(1)
-    expect(recovered[0].status).toBe('completed')
-    expect(recovered[0].artifact?.filename).toBe(publishedFile)
-    expect(recovered[0].progress.percentage).toBe(100)
+    // Simulate persistent write failure during restart recovery (e.g. full/read-only jobsDir)
+    const saveSpy = vi.spyOn(store, 'saveAtomic').mockImplementation(() => {
+      throw new Error('ENOSPC: no space left on device')
+    })
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const recovered = store.loadAndRecover()
+      expect(recovered).toHaveLength(1)
+      expect(recovered[0].status).toBe('completed')
+      expect(recovered[0].artifact?.filename).toBe(publishedFile)
+      expect(recovered[0].progress.percentage).toBe(100)
+    } finally {
+      saveSpy.mockRestore()
+      warnSpy.mockRestore()
+    }
   })
 
   it('blocks runtime Vite /@fs/ and relative requests targeting active export directories', () => {

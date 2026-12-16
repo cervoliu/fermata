@@ -161,10 +161,11 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       return
     }
 
+    const ac = new AbortController()
     let cancelled = false
     const runPrefetch = () => {
       if (cancelled || getCachedFullScoreXml(fullScoreCacheKey) !== null) return
-      void acquireFullScoreXml(bundleRef.current)
+      void acquireFullScoreXml(bundleRef.current, ac.signal)
         .then((xml) => {
           if (cancelled) return
           setFullResource((prev) =>
@@ -188,6 +189,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       const idleId = ric(runPrefetch, { timeout: 2000 })
       return () => {
         cancelled = true
+        ac.abort()
         cic?.(idleId)
       }
     }
@@ -195,6 +197,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     const timer = window.setTimeout(runPrefetch, 1200)
     return () => {
       cancelled = true
+      ac.abort()
       window.clearTimeout(timer)
     }
   }, [activeRequestedEdition, fullScoreCacheKey])

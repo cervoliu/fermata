@@ -23,10 +23,29 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function readLockMetadata(lockPath: string): { pid?: number; token?: string } | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as {
+      pid?: unknown
+      token?: unknown
+    }
+    return {
+      pid: typeof parsed.pid === 'number' ? parsed.pid : undefined,
+      token: typeof parsed.token === 'string' ? parsed.token : undefined,
+    }
+  } catch {
+    return null
+  }
+}
+
 /**
  * Acquire exclusive ownership of `.fermata-export-state` before running destructive startup
  * recovery, so a second Vite process in the same checkout cannot mark a live server's active
  * export jobs interrupted or delete their staging `.part` files.
+ *
+ * Uses atomic hard-link publication from a pre-written temp file (so `export.lock` is never
+ * observable in an empty/half-written state) and an atomic `mkdir` reclaim mutex (so two
+ * concurrent processes reclaiming a stale lock can never unlink each other's newly acquired lock).
  */
 export function acquireExportStoreLock(
   stateDir: string
@@ -34,68 +53,124 @@ export function acquireExportStoreLock(
   const resolvedStateDir = path.resolve(stateDir)
   fs.mkdirSync(resolvedStateDir, { recursive: true })
   const lockPath = path.join(resolvedStateDir, 'export.lock')
+  const reclaimDir = path.join(resolvedStateDir, '.export.lock.reclaim')
   const token = `${process.pid}_${crypto.randomBytes(6).toString('hex')}`
+  const tmpPath = path.join(resolvedStateDir, `.export.lock.${token}.tmp`)
   const payload = JSON.stringify({
     pid: process.pid,
     token,
     startedAt: new Date().toISOString(),
   })
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx')
-      try {
-        fs.writeFileSync(fd, payload, 'utf-8')
-      } finally {
-        fs.closeSync(fd)
-      }
-      let released = false
-      const release = () => {
+  const makeHandle = (): ExportStoreLock => {
+    let released = false
+    return {
+      lockPath,
+      token,
+      release: () => {
         if (released) return
         released = true
         try {
-          const current = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as { token?: string }
-          if (current.token === token) {
+          const current = readLockMetadata(lockPath)
+          if (current?.token === token) {
             fs.unlinkSync(lockPath)
           }
         } catch {
           // ignore if already removed
         }
-      }
-      return { ok: true, lock: { lockPath, token, release } }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw err
-      }
-      // Inspect existing lock owner
-      let existingPid: number | undefined
-      try {
-        const raw = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as { pid?: number }
-        if (typeof raw.pid === 'number') existingPid = raw.pid
-      } catch {
-        // Corrupt/empty lock file from crashed process -> treat as stale
-      }
-
-      if (existingPid !== undefined && isPidAlive(existingPid)) {
-        return {
-          ok: false,
-          ownerPid: existingPid,
-          message: `Export store is already owned by another running Fermata process (pid ${existingPid}). Stop that process or set a separate FERMATA_EXPORTS_DIR.`,
-        }
-      }
-
-      // Stale lock from dead process: remove and retry once
-      try {
-        fs.unlinkSync(lockPath)
-      } catch {
-        // ignore race
-      }
+      },
     }
   }
 
+  fs.writeFileSync(tmpPath, payload, { encoding: 'utf-8', flag: 'wx' })
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.linkSync(tmpPath, lockPath)
+        return { ok: true, lock: makeHandle() }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw err
+        }
+      }
+
+      const existing = readLockMetadata(lockPath)
+      if (existing?.pid !== undefined && isPidAlive(existing.pid)) {
+        return {
+          ok: false,
+          ownerPid: existing.pid,
+          message: `Export store is already owned by another running Fermata process (pid ${existing.pid}). Stop that process or set a separate FERMATA_EXPORTS_DIR.`,
+        }
+      }
+
+      // Serialize stale-lock reclamation via an atomic directory lock
+      let acquiredReclaim = false
+      try {
+        fs.mkdirSync(reclaimDir)
+        acquiredReclaim = true
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw err
+        }
+        // Clean up abandoned reclaim dir only if clearly stale (> 10s old)
+        try {
+          const stat = fs.statSync(reclaimDir)
+          if (Date.now() - stat.mtimeMs > 10_000) {
+            fs.rmdirSync(reclaimDir)
+          }
+        } catch {
+          // another process finished reclaiming
+        }
+        continue
+      }
+
+      try {
+        // Re-verify under the reclaim mutex before unlinking
+        const rechecked = readLockMetadata(lockPath)
+        if (rechecked?.pid !== undefined && isPidAlive(rechecked.pid)) {
+          return {
+            ok: false,
+            ownerPid: rechecked.pid,
+            message: `Export store is already owned by another running Fermata process (pid ${rechecked.pid}). Stop that process or set a separate FERMATA_EXPORTS_DIR.`,
+          }
+        }
+        try {
+          fs.unlinkSync(lockPath)
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+        }
+        try {
+          fs.linkSync(tmpPath, lockPath)
+          return { ok: true, lock: makeHandle() }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+        }
+      } finally {
+        if (acquiredReclaim) {
+          try {
+            fs.rmdirSync(reclaimDir)
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+    } catch {
+      // ignore
+    }
+  }
+
+  const finalOwner = readLockMetadata(lockPath)
   return {
     ok: false,
-    message: 'Could not acquire exclusive lock on export state directory.',
+    ownerPid: finalOwner?.pid,
+    message:
+      finalOwner?.pid !== undefined
+        ? `Export store is already owned by another running Fermata process (pid ${finalOwner.pid}). Stop that process or set a separate FERMATA_EXPORTS_DIR.`
+        : 'Could not acquire exclusive lock on export state directory.',
   }
 }
 
@@ -183,7 +258,14 @@ export class JobStore {
               }
             }
             removeStagingPartForJob(this.exportsDir, job.id)
-            this.saveAtomic(job)
+            try {
+              this.saveAtomic(job)
+            } catch (saveErr) {
+              console.warn(
+                `[fermata-export] Failed to persist reconciled completed job ${job.id}:`,
+                saveErr instanceof Error ? saveErr.message : String(saveErr)
+              )
+            }
           } else {
             job.status = 'interrupted'
             job.artifact = undefined
@@ -196,7 +278,14 @@ export class JobStore {
             }
             // Only remove staging part belonging strictly to THIS interrupted Fermata job
             removeStagingPartForJob(this.exportsDir, job.id)
-            this.saveAtomic(job)
+            try {
+              this.saveAtomic(job)
+            } catch (saveErr) {
+              console.warn(
+                `[fermata-export] Failed to persist recovered interrupted job ${job.id}:`,
+                saveErr instanceof Error ? saveErr.message : String(saveErr)
+              )
+            }
           }
         } else if (job.status === 'completed' && job.artifact) {
           const exists = resolveSafeArtifactPath(this.exportsDir, job.artifact.filename)

@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { ExportFps, ExportResolution, ExportScope } from '../../src/export/contracts'
@@ -24,24 +25,37 @@ function expandHome(raw: string): string {
   return trimmed
 }
 
+function parseEnvLocalValue(content: string, key: string): string | null {
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    if (trimmed.slice(0, eq).trim() === key) {
+      return trimmed.slice(eq + 1).trim()
+    }
+  }
+  return null
+}
+
 function readEnvLocalValue(webRoot: string, key: string): string | null {
   const envPath = path.join(webRoot, '.env.local')
   if (!fs.existsSync(envPath)) return null
   try {
-    const lines = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/)
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed || trimmed.startsWith('#')) continue
-      const eq = trimmed.indexOf('=')
-      if (eq <= 0) continue
-      if (trimmed.slice(0, eq).trim() === key) {
-        return trimmed.slice(eq + 1).trim()
-      }
-    }
+    return parseEnvLocalValue(fs.readFileSync(envPath, 'utf-8'), key)
   } catch {
-    // ignore
+    return null
   }
-  return null
+}
+
+async function readEnvLocalValueAsync(webRoot: string, key: string): Promise<string | null> {
+  const envPath = path.join(webRoot, '.env.local')
+  try {
+    const content = await fsp.readFile(envPath, 'utf-8')
+    return parseEnvLocalValue(content, key)
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -65,38 +79,60 @@ export function canonicalizePath(targetPath: string): string {
   }
 }
 
+async function canonicalizePathAsync(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath)
+  const suffixParts: string[] = []
+  let cur = resolved
+  while (true) {
+    try {
+      const realBase = await fsp.realpath(cur)
+      return suffixParts.length > 0 ? path.join(realBase, ...suffixParts) : realBase
+    } catch {
+      const parent = path.dirname(cur)
+      if (parent === cur) return resolved
+      suffixParts.unshift(path.basename(cur))
+      cur = parent
+    }
+  }
+}
+
 function isSameOrInside(child: string, parent: string): boolean {
   const rel = path.relative(parent, child)
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
-export function resolveExportPaths(webRoot: string): ExportPaths {
-  const repoRoot = path.resolve(webRoot, '..')
-  const rawOverride = process.env.FERMATA_EXPORTS_DIR ?? readEnvLocalValue(webRoot, 'FERMATA_EXPORTS_DIR')
-  const exportsDir = canonicalizePath(
-    rawOverride ? expandHome(rawOverride) : path.resolve(repoRoot, 'recordings', 'exports')
-  )
+function validateAndBuildExportPaths(params: {
+  rawOverride: string | null
+  exportsDir: string
+  publicDir: string
+  webSrcDir: string
+  realExternalWorks: string | null
+  stateDir: string
+  realRepoRoot: string
+}): ExportPaths {
+  const {
+    rawOverride,
+    exportsDir,
+    publicDir,
+    webSrcDir,
+    realExternalWorks,
+    stateDir,
+    realRepoRoot,
+  } = params
 
-  const publicDir = canonicalizePath(path.resolve(webRoot, 'public'))
   if (isSameOrInside(exportsDir, publicDir) || isSameOrInside(publicDir, exportsDir)) {
     throw new Error('FERMATA_EXPORTS_DIR must not overlap web/public.')
   }
-
-  const webSrcDir = canonicalizePath(path.resolve(webRoot, 'src'))
   if (isSameOrInside(exportsDir, webSrcDir) || isSameOrInside(webSrcDir, exportsDir)) {
     throw new Error('FERMATA_EXPORTS_DIR must not overlap web/src.')
   }
-
-  const externalWorks = resolveExternalWorksDir(webRoot)
-  if (externalWorks) {
-    const realExternal = canonicalizePath(externalWorks)
-    if (isSameOrInside(exportsDir, realExternal) || isSameOrInside(realExternal, exportsDir)) {
-      throw new Error('FERMATA_EXPORTS_DIR must not overlap FERMATA_WORKS_DIR.')
-    }
+  if (
+    realExternalWorks &&
+    (isSameOrInside(exportsDir, realExternalWorks) || isSameOrInside(realExternalWorks, exportsDir))
+  ) {
+    throw new Error('FERMATA_EXPORTS_DIR must not overlap FERMATA_WORKS_DIR.')
   }
 
-  const stateDir = canonicalizePath(path.resolve(repoRoot, '.fermata-export-state'))
-  const realRepoRoot = canonicalizePath(repoRoot)
   const displayDirectory = rawOverride
     ? exportsDir
     : path.relative(realRepoRoot, exportsDir) || 'recordings/exports'
@@ -108,6 +144,71 @@ export function resolveExportPaths(webRoot: string): ExportPaths {
     jobsDir: path.join(stateDir, 'jobs'),
     sessionsDir: path.join(stateDir, 'sessions'),
   }
+}
+
+export function resolveExportPaths(webRoot: string): ExportPaths {
+  const repoRoot = path.resolve(webRoot, '..')
+  const rawOverride = process.env.FERMATA_EXPORTS_DIR ?? readEnvLocalValue(webRoot, 'FERMATA_EXPORTS_DIR')
+  const exportsDir = canonicalizePath(
+    rawOverride ? expandHome(rawOverride) : path.resolve(repoRoot, 'recordings', 'exports')
+  )
+  const externalWorks = resolveExternalWorksDir(webRoot)
+
+  return validateAndBuildExportPaths({
+    rawOverride,
+    exportsDir,
+    publicDir: canonicalizePath(path.resolve(webRoot, 'public')),
+    webSrcDir: canonicalizePath(path.resolve(webRoot, 'src')),
+    realExternalWorks: externalWorks ? canonicalizePath(externalWorks) : null,
+    stateDir: canonicalizePath(path.resolve(repoRoot, '.fermata-export-state')),
+    realRepoRoot: canonicalizePath(repoRoot),
+  })
+}
+
+async function resolveExternalWorksDirAsync(webRoot: string): Promise<string | null> {
+  const raw =
+    process.env.FERMATA_WORKS_DIR ?? (await readEnvLocalValueAsync(webRoot, 'FERMATA_WORKS_DIR'))
+  if (!raw) return null
+  const resolved = path.resolve(expandHome(raw))
+  try {
+    const stat = await fsp.stat(resolved)
+    return stat.isDirectory() ? resolved : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Asynchronous counterpart to `resolveExportPaths` for request-time health/admission probes,
+ * keeping all `.env.local` reads, `stat`, and `realpath` calls off Vite's event loop.
+ */
+export async function resolveExportPathsAsync(webRoot: string): Promise<ExportPaths> {
+  const repoRoot = path.resolve(webRoot, '..')
+  const rawOverride =
+    process.env.FERMATA_EXPORTS_DIR ?? (await readEnvLocalValueAsync(webRoot, 'FERMATA_EXPORTS_DIR'))
+  const externalWorks = await resolveExternalWorksDirAsync(webRoot)
+
+  const [exportsDir, publicDir, webSrcDir, realExternalWorks, stateDir, realRepoRoot] =
+    await Promise.all([
+      canonicalizePathAsync(
+        rawOverride ? expandHome(rawOverride) : path.resolve(repoRoot, 'recordings', 'exports')
+      ),
+      canonicalizePathAsync(path.resolve(webRoot, 'public')),
+      canonicalizePathAsync(path.resolve(webRoot, 'src')),
+      externalWorks ? canonicalizePathAsync(externalWorks) : Promise.resolve(null),
+      canonicalizePathAsync(path.resolve(repoRoot, '.fermata-export-state')),
+      canonicalizePathAsync(repoRoot),
+    ])
+
+  return validateAndBuildExportPaths({
+    rawOverride,
+    exportsDir,
+    publicDir,
+    webSrcDir,
+    realExternalWorks,
+    stateDir,
+    realRepoRoot,
+  })
 }
 
 export function ensureExportDirs(paths: ExportPaths): void {

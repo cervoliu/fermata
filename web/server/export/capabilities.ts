@@ -1,15 +1,13 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import type { ExportEncoder, ExportHealth } from '../../src/export/contracts'
-import { resolveExportPaths } from './outputStore'
+import { resolveExportPathsAsync } from './outputStore'
 
 const execFileAsync = promisify(execFile)
-const requireFromHere = createRequire(import.meta.url)
 
 export const EXPORT_LIMITS = {
   maxAudioBytes: 512 * 1024 * 1024, // 512 MiB
@@ -124,12 +122,22 @@ async function readBrowserVersion(executablePath: string): Promise<string | unde
   }
 }
 
-export function isPlaywrightCoreInstalled(): boolean {
+let playwrightLoadVerified = false
+
+export async function checkPlaywrightCoreLoadable(): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (playwrightLoadVerified) return { ok: true }
   try {
-    requireFromHere.resolve('playwright-core')
-    return true
-  } catch {
-    return false
+    const pw = await import('playwright-core')
+    if (typeof pw?.chromium?.launch !== 'function') {
+      return { ok: false, reason: 'playwright-core loaded without chromium.launch export' }
+    }
+    playwrightLoadVerified = true
+    return { ok: true }
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : String(err),
+    }
   }
 }
 
@@ -254,11 +262,14 @@ const inflightHealthProbes = new Map<string, Promise<ProbeExportHealthResult>>()
 
 async function runExportHealthProbe(
   webRoot: string,
-  checkPlaywright: () => boolean
+  checkPlaywright: () => Promise<{ ok: true } | { ok: false; reason: string }>
 ): Promise<ProbeExportHealthResult> {
   const node = isNodeSupportedForExport()
-  const playwrightInstalled = checkPlaywright()
-  const [browser, ffmpeg] = await Promise.all([discoverBrowser(), probeFfmpegCapabilities()])
+  const [playwrightCheck, browser, ffmpeg] = await Promise.all([
+    checkPlaywright(),
+    discoverBrowser(),
+    probeFfmpegCapabilities(),
+  ])
   const problems: Array<{ code: string; message: string }> = []
 
   if (!node.supported) {
@@ -267,11 +278,10 @@ async function runExportHealthProbe(
       message: `Node.js 22+ is required for background video export (current: ${node.version}).`,
     })
   }
-  if (!playwrightInstalled) {
+  if (!playwrightCheck.ok) {
     problems.push({
       code: 'BROWSER_NOT_FOUND',
-      message:
-        'Optional dependency "playwright-core" is not installed. Run `npm install` in web/ (without --omit=optional) to enable background video export.',
+      message: `Optional dependency "playwright-core" failed to load (${playwrightCheck.reason}). Run \`npm install\` in web/ (without --omit=optional) to enable background video export.`,
     })
   } else if (!browser.available) {
     problems.push({
@@ -302,7 +312,7 @@ async function runExportHealthProbe(
   let freeBytes: number | undefined
 
   try {
-    const paths = resolveExportPaths(webRoot)
+    const paths = await resolveExportPathsAsync(webRoot)
     displayDirectory = paths.displayDirectory
     await fsp.mkdir(paths.exportsDir, { recursive: true })
     await fsp.access(paths.exportsDir, fs.constants.W_OK)
@@ -316,7 +326,7 @@ async function runExportHealthProbe(
     })
   }
 
-  const browserReady = playwrightInstalled && browser.available
+  const browserReady = playwrightCheck.ok && browser.available
   const available =
     node.supported &&
     browserReady &&
@@ -353,7 +363,7 @@ async function runExportHealthProbe(
  */
 export function probeExportHealth(
   webRoot: string,
-  opts?: { checkPlaywright?: () => boolean }
+  opts?: { checkPlaywright?: () => Promise<{ ok: true } | { ok: false; reason: string }> }
 ): Promise<ProbeExportHealthResult> {
   if (opts?.checkPlaywright) {
     return runExportHealthProbe(webRoot, opts.checkPlaywright)
@@ -361,7 +371,7 @@ export function probeExportHealth(
   const key = path.resolve(webRoot)
   let shared = inflightHealthProbes.get(key)
   if (!shared) {
-    shared = runExportHealthProbe(webRoot, isPlaywrightCoreInstalled).finally(() => {
+    shared = runExportHealthProbe(webRoot, checkPlaywrightCoreLoadable).finally(() => {
       if (inflightHealthProbes.get(key) === shared) {
         inflightHealthProbes.delete(key)
       }
