@@ -7,14 +7,19 @@ import type {
   RecordingSlot,
   ScoreShellBridge,
 } from '../core/types'
-import type { RenderSessionSnapshotV1 } from '../export/contracts'
+import {
+  resolveCaptureSettingsFromSnapshot,
+  type CaptureSettings,
+  type RenderSessionSnapshot,
+} from '../export/contracts'
 import { LocaleProvider } from '../i18n/context'
 import { FermataShell } from '../layout/FermataShell'
 import { CaptureCoordinator } from './CaptureCoordinator'
 import { CaptureProvider } from './CaptureProvider'
 
 interface HydratedSession {
-  snapshot: RenderSessionSnapshotV1
+  snapshot: RenderSessionSnapshot
+  captureSettings: CaptureSettings
   bundle: MovementBundle
   ui: AppUIState
   controller: PlaybackController
@@ -24,7 +29,7 @@ const NOOP = () => {}
 const NOOP_ASYNC = async () => {}
 
 function reconstructBundle(
-  snapshot: RenderSessionSnapshotV1,
+  snapshot: RenderSessionSnapshot,
   musicXml: string
 ): MovementBundle {
   const { movement, recording } = snapshot
@@ -53,7 +58,7 @@ function reconstructBundle(
 }
 
 function buildCaptureUiState(
-  snapshot: RenderSessionSnapshotV1,
+  snapshot: RenderSessionSnapshot,
   virtualSlot: RecordingSlot
 ): AppUIState {
   return {
@@ -96,8 +101,14 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
     void (async () => {
       try {
         const [snapRes, xmlRes] = await Promise.all([
-          fetch(`/api/export/render/${encodeURIComponent(sessionId)}`, { cache: 'no-store' }),
-          fetch(`/api/export/render/${encodeURIComponent(sessionId)}/score`, { cache: 'no-store' }),
+          fetch(`/api/export/render/${encodeURIComponent(sessionId)}`, {
+            cache: 'no-store',
+            redirect: 'error',
+          }),
+          fetch(`/api/export/render/${encodeURIComponent(sessionId)}/score`, {
+            cache: 'no-store',
+            redirect: 'error',
+          }),
         ])
         if (!snapRes.ok) {
           throw new Error(`Failed to fetch render session snapshot (${snapRes.status})`)
@@ -105,10 +116,11 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
         if (!xmlRes.ok) {
           throw new Error(`Failed to fetch render session score (${xmlRes.status})`)
         }
-        const snapshot = (await snapRes.json()) as RenderSessionSnapshotV1
+        const snapshot = (await snapRes.json()) as RenderSessionSnapshot
         const musicXml = await xmlRes.text()
         if (cancelled) return
 
+        const captureSettings = resolveCaptureSettingsFromSnapshot(snapshot)
         const bundle = reconstructBundle(snapshot, musicXml)
         // Always use virtual demo clock inside Chromium: FFmpeg owns real audio muxing.
         const virtualSlot: RecordingSlot = {
@@ -148,7 +160,7 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
         const bridge = coordinator.buildBridge(controller)
         window.__fermataCapture = bridge
 
-        setSession({ snapshot, bundle, ui, controller })
+        setSession({ snapshot, captureSettings, bundle, ui, controller })
         coordinator.setSessionHydrated(true)
       } catch (err) {
         if (!cancelled) {
@@ -232,7 +244,7 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
       fixedLocale={session.snapshot.locale}
       onLocaleReady={(ready) => coordinator.setLocaleReady(ready)}
     >
-      <CaptureProvider coordinator={coordinator}>
+      <CaptureProvider coordinator={coordinator} settings={session.captureSettings}>
         <FermataContext.Provider
           value={{
             bundle: session.bundle,

@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import os from 'node:os'
 import path from 'node:path'
 import type { Plugin } from 'vite'
+import { expandHome, readEnvLocalValue } from './envLocal'
 
 const SAFE_ID_RE = /^[a-z0-9_-]{1,64}$/i
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
@@ -30,40 +30,38 @@ export interface WorkCatalogEntry {
   }>
 }
 
-function expandHome(raw: string): string {
-  const trimmed = raw.trim().replace(/^["']|["']$/g, '')
-  if (trimmed === '~') return os.homedir()
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(os.homedir(), trimmed.slice(2))
-  }
-  return trimmed
-}
-
-function readEnvLocalValue(webRoot: string, key: string): string | null {
-  const envPath = path.join(webRoot, '.env.local')
-  if (!fs.existsSync(envPath)) return null
-  try {
-    const lines = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/)
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed || trimmed.startsWith('#')) continue
-      const eq = trimmed.indexOf('=')
-      if (eq <= 0) continue
-      if (trimmed.slice(0, eq).trim() === key) {
-        return trimmed.slice(eq + 1).trim()
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return null
-}
-
 export function resolveExternalWorksDir(webRoot: string): string | null {
   const raw = process.env.FERMATA_WORKS_DIR ?? readEnvLocalValue(webRoot, 'FERMATA_WORKS_DIR')
   if (!raw) return null
   const resolved = path.resolve(expandHome(raw))
   return fs.existsSync(resolved) && fs.statSync(resolved).isDirectory() ? resolved : null
+}
+
+export function resolveSafeExternalWorkFile(
+  externalDir: string,
+  relPath: string
+): string | null {
+  const firstSeg = relPath.split('/')[0]
+  if (!firstSeg || !SAFE_ID_RE.test(firstSeg)) {
+    return null
+  }
+  const workRoot = path.resolve(externalDir, firstSeg)
+  if (!workRoot.startsWith(externalDir + path.sep) || !fs.existsSync(workRoot)) {
+    return null
+  }
+  const target = path.resolve(externalDir, relPath)
+  try {
+    const workRootStat = fs.lstatSync(workRoot)
+    if (workRootStat.isSymbolicLink() || !workRootStat.isDirectory()) return null
+    const realWorkRoot = fs.realpathSync(workRoot)
+    const lstat = fs.lstatSync(target)
+    if (lstat.isSymbolicLink() || !lstat.isFile()) return null
+    const realTarget = fs.realpathSync(target)
+    if (!realTarget.startsWith(realWorkRoot + path.sep)) return null
+    return realTarget
+  } catch {
+    return null
+  }
 }
 
 export function resolveWorkDir(webRoot: string, workId: string): string | null {
@@ -207,17 +205,13 @@ export function fermataWorksPlugin(): Plugin {
             next()
             return
           }
-          const target = path.resolve(externalDir, relPath)
-          if (
-            !target.startsWith(workRoot + path.sep) ||
-            !fs.existsSync(target) ||
-            !fs.statSync(target).isFile()
-          ) {
+          const safeTarget = resolveSafeExternalWorkFile(externalDir, relPath)
+          if (!safeTarget) {
             res.statusCode = 404
             res.end('Not found')
             return
           }
-          const ext = path.extname(target).toLowerCase()
+          const ext = path.extname(safeTarget).toLowerCase()
           res.statusCode = 200
           res.setHeader('Content-Type', MIME_TYPES[ext] ?? 'application/octet-stream')
           res.setHeader('Cache-Control', 'no-store')
@@ -225,7 +219,7 @@ export function fermataWorksPlugin(): Plugin {
             res.end()
             return
           }
-          fs.createReadStream(target).pipe(res)
+          fs.createReadStream(safeTarget).pipe(res)
           return
         }
 

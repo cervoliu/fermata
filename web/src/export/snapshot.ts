@@ -6,11 +6,13 @@ import type {
 } from '../core/types'
 import type { LocaleCode } from '../i18n/types'
 import type {
-  ExportVisualSettings,
+  CondensationTransitionMode,
+  ExportVisualSettingsV2,
   FrozenMovement,
   FrozenRecording,
   FrozenScore,
-  RenderSessionSnapshotV1,
+  RenderSessionSnapshotV2,
+  ScrollFramingMode,
 } from './contracts'
 
 function toHex(buf: ArrayBuffer): string {
@@ -87,7 +89,13 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
   }
 }
 
-function freezeVisualSettings(ui: AppUIState): ExportVisualSettings {
+function freezeVisualSettings(
+  ui: AppUIState,
+  opts?: {
+    condensationTransition?: CondensationTransitionMode
+    scrollFraming?: ScrollFramingMode
+  }
+): ExportVisualSettingsV2 {
   return {
     scrollMode: ui.scrollMode,
     scoreEditionByMode: {
@@ -105,6 +113,8 @@ function freezeVisualSettings(ui: AppUIState): ExportVisualSettings {
     beatmapColorBy: ui.beatmapColorBy,
     commentaryFontScale: ui.commentaryFontScale,
     lyricsOpen: ui.lyricsOpen,
+    condensationTransition: opts?.condensationTransition ?? 'smooth',
+    scrollFraming: opts?.scrollFraming ?? 'fit-peak',
   }
 }
 
@@ -113,23 +123,25 @@ export interface BuildSnapshotParams {
   ui: AppUIState
   locale: LocaleCode
   activeRecording: RecordingSlot
+  condensationTransition?: CondensationTransitionMode
+  scrollFraming?: ScrollFramingMode
   signal?: AbortSignal
 }
 
 export interface BuiltRenderSession {
-  snapshot: RenderSessionSnapshotV1
+  snapshot: RenderSessionSnapshotV2
   displayXml: string
   audioFile?: File
 }
 
 /**
  * Freeze the exact visible workbench presentation (localized bundle, resolved display XML,
- * active alignment + globalDelayMs, and allowlisted visual settings) into a RenderSessionSnapshotV1.
+ * active alignment + globalDelayMs, and allowlisted visual settings) into a RenderSessionSnapshotV2.
  */
 export async function buildRenderSessionSnapshot(
   params: BuildSnapshotParams
 ): Promise<BuiltRenderSession> {
-  const { bundle, ui, locale, activeRecording, signal } = params
+  const { bundle, ui, locale, activeRecording, condensationTransition, scrollFraming, signal } = params
   const requestedEdition = ui.scoreEditionByMode[ui.scrollMode]
 
   // Never silently downgrade from failed full edition to study edition during export
@@ -182,13 +194,13 @@ export async function buildRenderSessionSnapshot(
     ...(audioSha256 ? { audioSha256 } : {}),
   }
 
-  const snapshot: RenderSessionSnapshotV1 = {
-    schemaVersion: 1,
+  const snapshot: RenderSessionSnapshotV2 = {
+    schemaVersion: 2,
     locale,
     movement: freezeMovement(bundle),
     score: frozenScore,
     recording: frozenRecording,
-    settings: freezeVisualSettings(ui),
+    settings: freezeVisualSettings(ui, { condensationTransition, scrollFraming }),
     createdAt: new Date().toISOString(),
   }
 

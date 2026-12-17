@@ -9,6 +9,17 @@ import type {
   FermataCaptureBridge,
 } from '../export/contracts'
 
+export const REQUIRED_CAPTURE_FONT_SPECS = [
+  '400 16px "Cormorant Garamond"',
+  '500 16px "Cormorant Garamond"',
+  '600 16px "Cormorant Garamond"',
+  'italic 400 16px "Cormorant Garamond"',
+  '400 14px "JetBrains Mono"',
+  '500 14px "JetBrains Mono"',
+] as const
+
+const CAPTURE_FONT_TIMEOUT_MS = 10_000
+
 export interface ScoreAckPayload {
   sequence: number
   generation: number
@@ -164,17 +175,54 @@ export class CaptureCoordinator {
     if (this.fontsSettled) return Promise.resolve()
     if (!this.fontWaitPromise) {
       this.fontWaitPromise = (async () => {
-        try {
-          if (typeof document !== 'undefined' && document.fonts && document.fonts.ready) {
-            await Promise.race([
-              document.fonts.ready.then(() => undefined),
-              new Promise<void>((resolve) => window.setTimeout(resolve, 5000)),
-            ])
-          }
-        } catch {
-          // Fall back gracefully to local fonts
+        if (typeof document === 'undefined' || !document.fonts) {
+          this.fontsSettled = true
+          return
         }
-        this.fontsSettled = true
+        let timeoutId: number | null = null
+        try {
+          const loadRequiredFaces = async () => {
+            if (typeof document.fonts.load === 'function') {
+              const results = await Promise.all(
+                REQUIRED_CAPTURE_FONT_SPECS.map(async (spec) => {
+                  const faces = await document.fonts.load(spec)
+                  return { spec, faces }
+                })
+              )
+              const missing = results
+                .filter((r) => !Array.isArray(r.faces) || !r.faces.some((f) => f.status === 'loaded'))
+                .map((r) => r.spec)
+              if (missing.length > 0) {
+                throw new Error(`Required local capture fonts unavailable: ${missing.join(', ')}`)
+              }
+            }
+            if (document.fonts.ready) {
+              await document.fonts.ready
+            }
+          }
+
+          await Promise.race([
+            loadRequiredFaces(),
+            new Promise<never>((_, reject) => {
+              timeoutId = window.setTimeout(() => {
+                reject(
+                  new Error(
+                    `Required local capture fonts failed to settle within ${CAPTURE_FONT_TIMEOUT_MS}ms`
+                  )
+                )
+              }, CAPTURE_FONT_TIMEOUT_MS)
+            }),
+          ])
+          this.fontsSettled = true
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          this.reportScoreError(msg)
+          throw err
+        } finally {
+          if (timeoutId !== null) {
+            window.clearTimeout(timeoutId)
+          }
+        }
       })()
     }
     return this.fontWaitPromise
@@ -238,28 +286,32 @@ export class CaptureCoordinator {
     }
     if (!this.isDomMountedAndScored()) return
 
-    void this.ensureFontsAfterMount().then(() => {
-      if (this.disposed || this.readyWaiters.length === 0) return
-      if (!this.isStageReady()) return
-      return this.waitTwoStableRafs().then(() => {
+    void this.ensureFontsAfterMount()
+      .then(() => {
         if (this.disposed || this.readyWaiters.length === 0) return
         if (!this.isStageReady()) return
-        const dpr: 1 | 2 = (typeof window !== 'undefined' && window.devicePixelRatio >= 1.5) ? 2 : 1
-        const payload: CaptureReady = {
-          schemaVersion: 1,
-          stageWidth: 1920,
-          stageHeight: 1080,
-          deviceScaleFactor: dpr,
-          edition: this.expectedEdition,
-          mode: this.expectedMode,
-          fontsReady: true,
-          subscriptionsReady: true,
-        }
-        for (const w of this.readyWaiters.splice(0)) {
-          w.resolve(payload)
-        }
+        return this.waitTwoStableRafs().then(() => {
+          if (this.disposed || this.readyWaiters.length === 0) return
+          if (!this.isStageReady()) return
+          const dpr: 1 | 2 = (typeof window !== 'undefined' && window.devicePixelRatio >= 1.5) ? 2 : 1
+          const payload: CaptureReady = {
+            schemaVersion: 1,
+            stageWidth: 1920,
+            stageHeight: 1080,
+            deviceScaleFactor: dpr,
+            edition: this.expectedEdition,
+            mode: this.expectedMode,
+            fontsReady: true,
+            subscriptionsReady: true,
+          }
+          for (const w of this.readyWaiters.splice(0)) {
+            w.resolve(payload)
+          }
+        })
       })
-    })
+      .catch(() => {
+        // Error already forwarded to readyWaiters via reportScoreError
+      })
   }
 
   private settleAndReapply(waiter: PendingFrameWaiter): void {

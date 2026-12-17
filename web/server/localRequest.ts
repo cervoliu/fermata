@@ -34,7 +34,15 @@ export function parseCookies(header: string | undefined): Record<string, string>
     if (idx <= 0) continue
     const key = part.slice(0, idx).trim()
     const val = part.slice(idx + 1).trim()
-    if (key) out[key] = decodeURIComponent(val)
+    if (!key) continue
+    try {
+      out[key] = decodeURIComponent(val)
+    } catch {
+      // Skip malformed unrelated cookies; if this key was the CSRF cookie, fail closed by clearing any prior value.
+      if (key === CSRF_COOKIE_NAME) {
+        delete out[key]
+      }
+    }
   }
   return out
 }
@@ -53,8 +61,11 @@ export function isAuthorizedLocalRequest(
     return { ok: false, reason: 'Invalid Host header' }
   }
   const expectedPort = ctx.expectedPort()
-  if (expectedPort !== null && match[2] !== undefined && Number(match[2]) !== expectedPort) {
-    return { ok: false, reason: 'Host port mismatch' }
+  if (expectedPort !== null) {
+    const parsedPort = match[2] !== undefined ? Number(match[2]) : 80
+    if (parsedPort !== expectedPort) {
+      return { ok: false, reason: 'Host port mismatch' }
+    }
   }
   const origin = req.headers.origin
   if (origin !== undefined) {

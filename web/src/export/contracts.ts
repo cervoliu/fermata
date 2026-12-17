@@ -14,6 +14,9 @@ export const EXPORT_AUDIO_SAMPLE_RATE = 48_000
 export const EXPORT_MAX_DURATION_SEC = 4 * 3600
 export const EXPORT_MIN_DURATION_SEC = 0.25
 
+export type CondensationTransitionMode = 'smooth' | 'snap'
+export type ScrollFramingMode = 'fit-peak' | 'adaptive-zoom' | 'vertical-follow'
+
 export type ExportVisualSettings = Pick<
   AppUIState,
   | 'scrollMode'
@@ -30,6 +33,11 @@ export type ExportVisualSettings = Pick<
   | 'commentaryFontScale'
   | 'lyricsOpen'
 >
+
+export interface ExportVisualSettingsV2 extends ExportVisualSettings {
+  condensationTransition?: CondensationTransitionMode
+  scrollFraming?: ScrollFramingMode
+}
 
 export type FrozenMovement = Omit<
   MovementBundle,
@@ -73,6 +81,44 @@ export interface RenderSessionSnapshotV1 {
   createdAt: string
 }
 
+export interface RenderSessionSnapshotV2 {
+  schemaVersion: 2
+  locale: LocaleCode
+  movement: FrozenMovement
+  score: FrozenScore
+  recording: FrozenRecording
+  settings: ExportVisualSettingsV2
+  createdAt: string
+}
+
+export type RenderSessionSnapshot = RenderSessionSnapshotV1 | RenderSessionSnapshotV2
+
+export interface CaptureSettings {
+  edition: ScoreEdition
+  mode: ScoreScrollMode
+  condensationTransition: CondensationTransitionMode
+  scrollFraming: ScrollFramingMode
+}
+
+export function resolveCaptureSettingsFromSnapshot(
+  snapshot: RenderSessionSnapshot
+): CaptureSettings {
+  if (snapshot.schemaVersion === 1) {
+    return {
+      edition: snapshot.score.edition,
+      mode: snapshot.score.mode,
+      condensationTransition: 'snap',
+      scrollFraming: 'fit-peak',
+    }
+  }
+  return {
+    edition: snapshot.score.edition,
+    mode: snapshot.score.mode,
+    condensationTransition: snapshot.settings.condensationTransition ?? 'smooth',
+    scrollFraming: snapshot.settings.scrollFraming ?? 'fit-peak',
+  }
+}
+
 export type ExportResolution = '1080p' | '4k'
 export type ExportFps = 30 | 60
 export type ExportEncoder = 'libx264' | 'h264_videotoolbox'
@@ -92,6 +138,20 @@ export interface ExportRequestV1 {
   filenameLabel?: string
   idempotencyKey: string
 }
+
+export interface ExportRequestV2 {
+  schemaVersion: 2
+  sessionId: string
+  resolution: ExportResolution
+  fps: ExportFps
+  encoder: ExportEncoder
+  scope: ExportScope
+  filenameLabel?: string
+  idempotencyKey: string
+  workers?: number
+}
+
+export type ExportRequest = ExportRequestV1 | ExportRequestV2
 
 export interface FramePlan {
   startSec: number
@@ -143,6 +203,11 @@ export interface ExportProgress {
   etaSec?: number
   percentage: number
   stageLabel?: string
+  chunks?: {
+    total: number
+    completed: number
+    activeWorkers: number
+  }
 }
 
 export type ExportFailureCode =
@@ -151,6 +216,7 @@ export type ExportFailureCode =
   | 'BROWSER_LAUNCH_FAILED'
   | 'FFMPEG_NOT_FOUND'
   | 'ENCODER_UNAVAILABLE'
+  | 'STATE_LOCKED'
   | 'INVALID_SESSION'
   | 'INVALID_ALIGNMENT'
   | 'INVALID_RANGE'
@@ -194,6 +260,8 @@ export interface ExportJob {
   startedAt?: string
   finishedAt?: string
   queuePosition?: number
+  resumable?: boolean
+  checkpointBytes?: number
   progress: ExportProgress
   artifact?: ExportArtifact
   error?: ExportFailure
@@ -221,6 +289,10 @@ export interface ExportHealth {
     writable: boolean
     displayDirectory: string
     freeBytes?: number
+  }
+  workers?: {
+    defaultWorkers: number
+    maxWorkers: number
   }
   limits: {
     maxAudioBytes: number
