@@ -4,6 +4,7 @@ import { useFermata } from '../core/context'
 import { formatTime } from '../core/tickMapper'
 import {
   isExportJobActive,
+  type ExportEditorialSettings,
   type ExportEncoder,
   type ExportFps,
   type ExportJob,
@@ -12,6 +13,12 @@ import {
   type ScrollFramingMode,
 } from '../export/contracts'
 import { computeFramePlan } from '../export/framePlan'
+import {
+  DEFAULT_OUTRO_CARD_DURATION_SEC,
+  DEFAULT_OUTRO_CARD_FADEIN_SEC,
+  DEFAULT_TITLE_CARD_DURATION_SEC,
+  DEFAULT_TITLE_CARD_FADEOUT_SEC,
+} from '../export/presets'
 import type { UseExportJobsState } from '../export/useExportJobs'
 import { useLocale } from '../i18n/context'
 import { SegmentedRadio } from './SegmentedRadio'
@@ -61,6 +68,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   const [encoder, setEncoder] = useState<ExportEncoder>('libx264')
   const [workersChoice, setWorkersChoice] = useState<WorkersChoice>('auto')
   const [scrollFraming, setScrollFraming] = useState<ScrollFramingMode>('fit-peak')
+  const [cardsChoice, setCardsChoice] = useState<'none' | 'title-outro'>('none')
   const [scopeKind, setScopeKind] = useState<ExportScope['kind']>('full')
   const [firstMeasure, setFirstMeasure] = useState<number>(minMeasure)
   const [lastMeasure, setLastMeasure] = useState<number>(Math.min(maxMeasure, minMeasure + 15))
@@ -167,6 +175,21 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     return { kind: 'full' }
   }, [scopeKind, firstMeasure, lastMeasure, previewStartSec])
 
+  const editorial: ExportEditorialSettings | undefined = useMemo(() => {
+    if (cardsChoice === 'none') return undefined
+    return {
+      presetId: 'workbench-current',
+      titleCard: {
+        durationSec: DEFAULT_TITLE_CARD_DURATION_SEC,
+        fadeOutSec: DEFAULT_TITLE_CARD_FADEOUT_SEC,
+      },
+      outroCard: {
+        durationSec: DEFAULT_OUTRO_CARD_DURATION_SEC,
+        fadeInSec: DEFAULT_OUTRO_CARD_FADEIN_SEC,
+      },
+    }
+  }, [cardsChoice])
+
   const planEstimate = useMemo(() => {
     if (!activeRecording) return null
     return computeFramePlan({
@@ -177,8 +200,9 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       resolution,
       fps,
       scope,
+      editorial,
     })
-  }, [activeRecording, bundle.meter, resolution, fps, scope])
+  }, [activeRecording, bundle.meter, resolution, fps, scope, editorial])
 
   if (!open) return null
 
@@ -191,7 +215,27 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     !activeRecording?.isDemoClock &&
     (activeRecording?.syncState === 'estimated' || activeRecording?.syncState === 'failed')
   const isSilent = Boolean(!activeRecording || activeRecording.isDemoClock || !activeRecording.sourceFile)
-  const hasVideoToolbox = Boolean(health?.ffmpeg.encoders.includes('h264_videotoolbox'))
+  const availableEncoders = health?.ffmpeg.encoders ?? []
+  const encoderLabel = (enc: ExportEncoder): string => {
+    switch (enc) {
+      case 'libx264':
+        return t('export.encoderSoftware')
+      case 'h264_videotoolbox':
+        return t('export.encoderVideoToolbox')
+      case 'h264_nvenc':
+        return 'NVIDIA NVENC (H.264)'
+      case 'h264_qsv':
+        return 'Intel QuickSync (H.264)'
+      case 'h264_vaapi':
+        return 'VAAPI (H.264)'
+      case 'libx265':
+        return 'HEVC (libx265)'
+      case 'hevc_videotoolbox':
+        return 'HEVC (VideoToolbox)'
+      case 'hevc_nvenc':
+        return 'HEVC (NVENC)'
+    }
+  }
 
   const canSubmit =
     Boolean(health?.available) &&
@@ -216,6 +260,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       scope,
       workers,
       scrollFraming: ui.scrollMode === 'scroll' ? scrollFraming : 'fit-peak',
+      editorial,
     })
   }
 
@@ -414,19 +459,35 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             />
           </div>
 
-          {hasVideoToolbox && (
+          {availableEncoders.length > 1 && (
             <div className="flex min-h-[30px] items-center justify-between gap-2">
               <span className="text-[var(--fm-ink-secondary)]">{t('export.encoder')}</span>
-              <SegmentedRadio
-                name={t('export.encoder')}
-                value={encoder}
-                options={[
-                  { value: 'libx264', label: t('export.encoderSoftware') },
-                  { value: 'h264_videotoolbox', label: t('export.encoderVideoToolbox') },
-                ]}
-                onChange={setEncoder}
-                disabled={submitting}
-              />
+              {availableEncoders.length === 2 ? (
+                <SegmentedRadio
+                  name={t('export.encoder')}
+                  value={encoder}
+                  options={availableEncoders.map((enc) => ({
+                    value: enc,
+                    label: encoderLabel(enc),
+                  }))}
+                  onChange={setEncoder}
+                  disabled={submitting}
+                />
+              ) : (
+                <select
+                  aria-label={t('export.encoder')}
+                  value={encoder}
+                  onChange={(e) => setEncoder(e.target.value as ExportEncoder)}
+                  disabled={submitting}
+                  className="cursor-pointer rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2 py-1 text-[11px] text-[var(--fm-ink)]"
+                >
+                  {availableEncoders.map((enc) => (
+                    <option key={enc} value={enc}>
+                      {encoderLabel(enc)}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
           )}
 
@@ -461,6 +522,20 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
               />
             </div>
           )}
+
+          <div className="flex min-h-[30px] items-center justify-between gap-2">
+            <span className="shrink-0 text-[var(--fm-ink-secondary)]">{t('export.cards')}</span>
+            <SegmentedRadio
+              name={t('export.cards')}
+              value={cardsChoice}
+              options={[
+                { value: 'none', label: t('export.cardsNone') },
+                { value: 'title-outro', label: t('export.cardsTitleOutro') },
+              ]}
+              onChange={setCardsChoice}
+              disabled={submitting}
+            />
+          </div>
 
           <div className="flex min-h-[30px] items-center justify-between gap-2">
             <span className="text-[var(--fm-ink-secondary)]">{t('export.scope')}</span>

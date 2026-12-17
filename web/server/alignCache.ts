@@ -1,8 +1,10 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { resolveWorkDir } from './worksPlugin'
 
 export const PIPELINE_VERSION = '2.1.0'
+const SAFE_WORK_OR_MVT_ID_RE = /^[a-z0-9_-]{1,64}$/i
 
 const SHA256_RE = /^[0-9a-f]{64}$/i
 const CACHE_KEY_RE = /^[0-9a-f]{24}$/i
@@ -244,4 +246,98 @@ export function deleteOverride(paths: CachePaths, cacheKey: string): void {
   if (fs.existsSync(target)) {
     fs.unlinkSync(target)
   }
+}
+
+export interface ResolvedFeatureScore {
+  filePath: string
+  reductionMapPath?: string
+  sha256: string
+}
+
+/**
+ * Resolve optional movement feature score + reduction map from work.json to compute the exact
+ * combined featureScoreSha256 used by the alignment pipeline cache key.
+ */
+export function resolveFeatureScore(
+  webRoot: string,
+  workId: string | null,
+  movementId: string | null
+): ResolvedFeatureScore | null {
+  if (
+    !workId ||
+    !movementId ||
+    !SAFE_WORK_OR_MVT_ID_RE.test(workId) ||
+    !SAFE_WORK_OR_MVT_ID_RE.test(movementId)
+  ) {
+    return null
+  }
+  const workDir = resolveWorkDir(webRoot, workId)
+  if (!workDir) return null
+  const manifestPath = path.join(workDir, 'work.json')
+  if (!fs.existsSync(manifestPath)) return null
+
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as {
+      movements?: Array<{
+        id?: string
+        paths?: { featureScore?: string; reductionMap?: string }
+      }>
+    }
+    const mvt = manifest.movements?.find((m) => m.id === movementId)
+    const rel = mvt?.paths?.featureScore
+    if (!rel) return null
+    const mvtDir = path.resolve(workDir, 'movements', movementId)
+    const candidate = path.resolve(mvtDir, rel)
+    if (!candidate.startsWith(mvtDir + path.sep) || !fs.existsSync(candidate)) {
+      return null
+    }
+    let reductionMapPath: string | undefined
+    let rmapSha = ''
+    const rmapRel = mvt?.paths?.reductionMap
+    if (rmapRel) {
+      const rmapCandidate = path.resolve(mvtDir, rmapRel)
+      if (rmapCandidate.startsWith(mvtDir + path.sep) && fs.existsSync(rmapCandidate)) {
+        reductionMapPath = rmapCandidate
+        rmapSha = sha256Buffer(fs.readFileSync(rmapCandidate))
+      }
+    }
+    const featSha = sha256Buffer(fs.readFileSync(candidate))
+    const combinedSha = rmapSha ? sha256Buffer(`${featSha}:${rmapSha}`) : featSha
+    return { filePath: candidate, reductionMapPath, sha256: combinedSha }
+  } catch {
+    return null
+  }
+}
+
+export function resolveAlignCachePaths(webRoot: string, overrideCacheRoot?: string): CachePaths {
+  const root = overrideCacheRoot
+    ? path.resolve(overrideCacheRoot)
+    : path.resolve(webRoot, '..', 'pipeline', 'cache')
+  return getCachePaths(root)
+}
+
+/**
+ * Look up a cached alignment (including any reviewed `.override.json` and `globalDelayMs`)
+ * using the canonical study `scoreSha256`, optional movement `featureScoreSha256`, and `audioSha256`.
+ */
+export function lookupCachedMovementAlignment(params: {
+  webRoot: string
+  workId: string
+  movementId: string
+  scoreSha256: string
+  audioSha256: string
+  expandRepeats?: boolean
+  cacheRootOverride?: string
+}):
+  | { hit: true; cacheKey: string; alignment: AlignmentPayload; hasOverride: boolean }
+  | { hit: false; cacheKey: string } {
+  const paths = resolveAlignCachePaths(params.webRoot, params.cacheRootOverride)
+  const feature = resolveFeatureScore(params.webRoot, params.workId, params.movementId)
+  const cacheKey = computeCacheKey({
+    scoreSha256: params.scoreSha256,
+    audioSha256: params.audioSha256,
+    featureScoreSha256: feature?.sha256,
+    expandRepeats: params.expandRepeats ?? false,
+  })
+  return readCachedAlignment(paths, cacheKey)
 }

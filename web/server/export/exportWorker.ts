@@ -11,8 +11,8 @@ import type {
   RenderSessionSnapshot,
 } from '../../src/export/contracts'
 import {
-  frameTimestampSec,
   partitionFramePlan,
+  resolveOutputFrame,
   type FrameChunk,
   type PartitionFramePlanOptions,
 } from '../../src/export/framePlan'
@@ -29,9 +29,11 @@ import {
 import {
   computeWorkerBudget,
   getFreeDiskBytes,
+  probeEncoderRuntime,
   type DiscoveredBrowser,
 } from './capabilities'
 import { sha256FileAsync, type CheckpointStore } from './checkpointStore'
+import { getEncoderSpec } from './encoders'
 import {
   buildFfmpegVideoOnlyChunkArgs,
   getFfmpegVersion,
@@ -49,7 +51,7 @@ import { ffprobeAudioFile, ffprobeOutputMp4, ffprobeVideoChunk } from './validat
 
 const MIN_FREE_DISK_BYTES = 50 * 1024 * 1024 // 50 MiB
 const WORKER_STAGGER_MS = 300
-export const RENDERER_PIPELINE_VERSION = 'phase2-v2'
+export const RENDERER_PIPELINE_VERSION = 'phase3-v3'
 
 export interface ComputeRenderFingerprintParams {
   snapshot: RenderSessionSnapshot
@@ -76,9 +78,12 @@ export interface RunExportWorkerParams {
   checkpointStore: CheckpointStore
   requestedWorkers?: number
   partitionOptions?: PartitionFramePlanOptions
+  rendererBuildId?: string
+  /** Rebuild missing chunks into checkpointStore without muxing or publishing the movement MP4. */
+  skipFinalPublish?: boolean
   onStage: (status: 'preparing' | 'rendering' | 'finalizing', progress: ExportProgress) => void
   onProgress: (progress: ExportProgress) => void
-  onBeforePublish?: (artifact: ExportArtifact) => void
+  onBeforePublish?: (artifact: ExportArtifact, stagedSha256: string) => void
   onFingerprint?: (fingerprint: string) => void
   onCheckpointUpdated?: (checkpointBytes: number) => void
   onFrameCaptured?: (
@@ -89,7 +94,7 @@ export interface RunExportWorkerParams {
 }
 
 export type ExportWorkerResult =
-  | { ok: true; artifact: ExportArtifact; progress: ExportProgress }
+  | { ok: true; artifact: ExportArtifact; progress: ExportProgress; sha256?: string }
   | { ok: false; cancelled: true }
   | { ok: false; cancelled: false; failure: ExportFailure }
 
@@ -129,7 +134,7 @@ function isDiskFullError(err: unknown): boolean {
 
 export function computeRenderFingerprint(params: ComputeRenderFingerprintParams): string {
   const payload = {
-    fingerprintVersion: 2,
+    fingerprintVersion: 3,
     rendererPipelineVersion: params.rendererPipelineVersion ?? RENDERER_PIPELINE_VERSION,
     snapshot: {
       schemaVersion: params.snapshot.schemaVersion,
@@ -138,6 +143,7 @@ export function computeRenderFingerprint(params: ComputeRenderFingerprintParams)
       score: params.snapshot.score,
       recording: params.snapshot.recording,
       settings: params.snapshot.settings,
+      ...(params.snapshot.editorial ? { editorial: params.snapshot.editorial } : {}),
     },
     plan: params.plan,
     chunks: params.chunks.map((chunk) => ({
@@ -233,7 +239,7 @@ export async function runExportWorker(
   const partPath = getStagingPartPath(exportsDir, jobId)
   const finalPath = path.join(exportsDir, filename)
   const audioPath =
-    session.snapshot.recording.audioKind === 'uploaded' ? session.audioPath : null
+    session.snapshot.recording.audio.kind === 'uploaded' ? session.audioPath : null
 
   const progress: ExportProgress = {
     totalFrames: plan.frameCount,
@@ -279,6 +285,9 @@ export async function runExportWorker(
       browserVersion: browser.version,
       ffmpegVersion,
       chunkArgsTemplate,
+      rendererPipelineVersion: params.rendererBuildId
+        ? `${RENDERER_PIPELINE_VERSION}:${params.rendererBuildId}`
+        : RENDERER_PIPELINE_VERSION,
     })
     params.onFingerprint?.(renderFingerprint)
 
@@ -375,14 +384,38 @@ export async function runExportWorker(
         ? Math.min(98, Math.round((completedFramesBase / plan.frameCount) * 98))
         : 0
 
+    const encoderSpec = getEncoderSpec(encoder)
+    const resolutionTag = plan.outputWidth >= 3840 ? '4k' : '1080p'
+
     // 4 & 5. Render remaining chunks via persistent multi-worker Chromium pool.
     // All-chunks-completed fast path skips browser launch entirely and jumps to finalizing/muxing.
     if (remainingChunks.length > 0) {
-      const budget = computeWorkerBudget(plan.outputWidth >= 3840 ? '4k' : '1080p')
+      // Qualify encoder at target resolution & fps before spawning Chromium workers (catches 4K HW limits)
+      const encProbe = await probeEncoderRuntime(encoder, {
+        resolution: resolutionTag,
+        fps: plan.fps,
+      })
+      if (!encProbe.ok) {
+        return {
+          ok: false,
+          cancelled: false,
+          failure: makeFailure(
+            'ENCODER_UNAVAILABLE',
+            `Encoder "${encoder}" failed runtime check for ${resolutionTag}@${plan.fps}: ${encProbe.reason ?? 'unknown error'}`,
+            false
+          ),
+        }
+      }
+
+      const budget = computeWorkerBudget(resolutionTag)
+      const defaultWorkers =
+        encoderSpec.defaultWorkerCap !== undefined
+          ? Math.min(budget.defaultWorkers, encoderSpec.defaultWorkerCap)
+          : budget.defaultWorkers
       const requested =
         params.requestedWorkers !== undefined && Number.isFinite(params.requestedWorkers)
           ? Math.floor(params.requestedWorkers)
-          : budget.defaultWorkers
+          : defaultWorkers
       const workerCount = Math.max(
         1,
         Math.min(remainingChunks.length, budget.maxWorkers, requested)
@@ -514,6 +547,7 @@ export async function runExportWorker(
               sessionId: session.sessionId,
               workerToken,
               launchTimeoutMs: 25_000,
+              signal: combinedSignal,
             })
           } catch (err) {
             if (combinedSignal.aborted) return
@@ -651,6 +685,9 @@ export async function runExportWorker(
             }
 
             try {
+              let cachedTitleHold: { png: Buffer; measure: number; page?: number } | null = null
+              let cachedOutroHold: { png: Buffer; measure: number; page?: number } | null = null
+
               for (let frameIdx = chunk.startFrame; frameIdx < chunk.endFrame; frameIdx++) {
                 if (combinedSignal.aborted) return
 
@@ -661,66 +698,101 @@ export async function runExportWorker(
                   return
                 }
 
-                const timeSec = frameTimestampSec(plan, frameIdx)
+                const resolvedFrame = resolveOutputFrame(plan, frameIdx)
+                const timeSec = resolvedFrame.mediaTimeSec
 
-                let receipt
-                try {
-                  receipt = await browserSession.renderFrame(
-                    ++localSeq,
-                    timeSec,
-                    frameTimeoutMs,
-                    combinedSignal
-                  )
-                } catch (err) {
-                  if (combinedSignal.aborted) return
-                  failPool(
-                    makeFailure(
-                      'FRAME_TIMEOUT',
-                      err instanceof Error ? err.message : String(err),
-                      true,
-                      { frameIndex: frameIdx }
-                    )
-                  )
-                  return
-                }
-
-                if (combinedSignal.aborted) return
-
-                // Fail fast before capturePng if FFmpeg errored while Chromium rendered.
-                if (pendingWrite?.error !== undefined) {
-                  await awaitPendingWrite()
-                  return
-                }
+                const staticCache =
+                  resolvedFrame.isStaticOpaqueHold
+                    ? resolvedFrame.phase === 'title'
+                      ? cachedTitleHold
+                      : resolvedFrame.phase === 'outro'
+                        ? cachedOutroHold
+                        : null
+                    : null
 
                 let png: Buffer
-                try {
-                  png = await browserSession.capturePng(30_000, combinedSignal)
-                } catch (err) {
-                  if (combinedSignal.aborted) return
-                  failPool(
-                    makeFailure(
-                      'FRAME_TIMEOUT',
-                      err instanceof Error ? err.message : String(err),
-                      true,
-                      { frameIndex: frameIdx, measure: receipt.measure, page: receipt.page }
-                    )
-                  )
-                  return
-                }
+                let receiptMeasure: number
+                let receiptPage: number | undefined
 
-                if (!checkedPngDimensions) {
-                  checkedPngDimensions = true
-                  const dims = parsePngDimensions(png)
-                  if (!dims || dims.width !== plan.outputWidth || dims.height !== plan.outputHeight) {
+                if (staticCache) {
+                  png = staticCache.png
+                  receiptMeasure = staticCache.measure
+                  receiptPage = staticCache.page
+                } else {
+                  let receipt
+                  try {
+                    receipt = await browserSession.renderFrame(
+                      {
+                        sequence: ++localSeq,
+                        outputFrame: frameIdx,
+                        timeSec,
+                        phase: resolvedFrame.phase,
+                        overlayOpacity: resolvedFrame.overlayOpacity,
+                      },
+                      frameTimeoutMs,
+                      combinedSignal
+                    )
+                  } catch (err) {
+                    if (combinedSignal.aborted) return
                     failPool(
                       makeFailure(
-                        'FRAME_MISMATCH',
-                        `Captured PNG dimensions ${dims ? `${dims.width}x${dims.height}` : 'invalid'} did not match expected ${plan.outputWidth}x${plan.outputHeight}.`,
-                        false,
+                        'FRAME_TIMEOUT',
+                        err instanceof Error ? err.message : String(err),
+                        true,
                         { frameIndex: frameIdx }
                       )
                     )
                     return
+                  }
+
+                  if (combinedSignal.aborted) return
+
+                  // Fail fast before capturePng if FFmpeg errored while Chromium rendered.
+                  if (pendingWrite?.error !== undefined) {
+                    await awaitPendingWrite()
+                    return
+                  }
+
+                  try {
+                    png = await browserSession.capturePng(30_000, combinedSignal)
+                  } catch (err) {
+                    if (combinedSignal.aborted) return
+                    failPool(
+                      makeFailure(
+                        'FRAME_TIMEOUT',
+                        err instanceof Error ? err.message : String(err),
+                        true,
+                        { frameIndex: frameIdx, measure: receipt.measure, page: receipt.page }
+                      )
+                    )
+                    return
+                  }
+
+                  if (!checkedPngDimensions) {
+                    checkedPngDimensions = true
+                    const dims = parsePngDimensions(png)
+                    if (!dims || dims.width !== plan.outputWidth || dims.height !== plan.outputHeight) {
+                      failPool(
+                        makeFailure(
+                          'FRAME_MISMATCH',
+                          `Captured PNG dimensions ${dims ? `${dims.width}x${dims.height}` : 'invalid'} did not match expected ${plan.outputWidth}x${plan.outputHeight}.`,
+                          false,
+                          { frameIndex: frameIdx }
+                        )
+                      )
+                      return
+                    }
+                  }
+
+                  receiptMeasure = receipt.measure
+                  receiptPage = receipt.page
+
+                  if (resolvedFrame.isStaticOpaqueHold) {
+                    if (resolvedFrame.phase === 'title') {
+                      cachedTitleHold = { png, measure: receiptMeasure, page: receiptPage }
+                    } else if (resolvedFrame.phase === 'outro') {
+                      cachedOutroHold = { png, measure: receiptMeasure, page: receiptPage }
+                    }
                   }
                 }
 
@@ -736,7 +808,7 @@ export async function runExportWorker(
                 if (combinedSignal.aborted) return
 
                 workerInflight[workerIndex].captured += 1
-                progress.currentMeasure = receipt.measure
+                progress.currentMeasure = receiptMeasure
                 progress.currentMediaTimeSec = Number(timeSec.toFixed(3))
 
                 // Bounded 1-in-flight pipe write: strictly settle frame i-1 before writing frame i.
@@ -750,8 +822,8 @@ export async function runExportWorker(
                   error?: unknown
                 } = {
                   frameIndex: frameIdx,
-                  measure: receipt.measure,
-                  page: receipt.page,
+                  measure: receiptMeasure,
+                  page: receiptPage,
                   promise: Promise.resolve(),
                 }
                 const p = chunkPipe.writeFrame(png, combinedSignal)
@@ -808,7 +880,9 @@ export async function runExportWorker(
               plan.outputWidth,
               plan.outputHeight,
               chunk.frameCount,
-              plan.fps
+              plan.fps,
+              encoderSpec.codec,
+              encoderSpec.mp4Tag
             )
             if (!chunkProbe.ok) {
               safeUnlink(tmpPath)
@@ -918,7 +992,7 @@ export async function runExportWorker(
       }
     }
 
-    // 6. Finalizing & single-pass concat + canonical audio mux
+    // 6. Finalizing & single-pass concat + canonical audio mux (skipped when rebuilding chunks only)
     checkCancelled()
     progress.capturedFrames = plan.frameCount
     progress.submittedFrames = plan.frameCount
@@ -927,6 +1001,21 @@ export async function runExportWorker(
       total: chunks.length,
       completed: chunks.length,
       activeWorkers: 0,
+    }
+    if (params.skipFinalPublish) {
+      progress.percentage = 100
+      progress.etaSec = 0
+      progress.stageLabel = 'Checkpoints rebuilt'
+      return {
+        ok: true,
+        progress: cloneProgress(progress),
+        artifact: {
+          filename,
+          bytes: 0,
+          durationSec: Number(plan.outputDurationSec.toFixed(3)),
+          downloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/download`,
+        },
+      }
     }
     progress.stageLabel = 'Finalizing MP4 & muxing audio…'
     progress.percentage = 99
@@ -941,6 +1030,7 @@ export async function runExportWorker(
         concatListPath,
         audioPath,
         outputPartPath: partPath,
+        encoder,
         signal,
       })
     } catch (err) {
@@ -970,6 +1060,8 @@ export async function runExportWorker(
         expectedFrameCount: plan.frameCount,
         expectedFps: plan.fps,
         verifyTimestamps: true,
+        expectedCodec: encoderSpec.codec,
+        expectedTag: encoderSpec.mp4Tag,
       }
     )
     if (!validation.ok) {
@@ -984,15 +1076,17 @@ export async function runExportWorker(
     // Final cancellation guard right before atomic publication
     checkCancelled()
     const partStat = fs.statSync(partPath)
+    const stagedSha256 = await sha256FileAsync(partPath, signal)
+    checkCancelled()
     const artifact: ExportArtifact = {
       filename,
       bytes: partStat.size,
       durationSec: Number(validation.durationSec.toFixed(3)),
       downloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/download`,
     }
-    // Persist pending artifact metadata BEFORE atomic publish so a crash or failed terminal save
-    // after publication can still reconcile and serve the verified MP4 on restart.
-    params.onBeforePublish?.(artifact)
+    // Persist pending artifact metadata & staged SHA-256 BEFORE atomic publish so a crash
+    // after publication can verify ownership and reconcile the exact staged MP4 on restart.
+    params.onBeforePublish?.(artifact, stagedSha256)
     publishMp4Atomically(partPath, finalPath)
 
     progress.percentage = 100
@@ -1003,6 +1097,7 @@ export async function runExportWorker(
       ok: true,
       progress: cloneProgress(progress),
       artifact,
+      sha256: stagedSha256,
     }
   } catch (err) {
     if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {

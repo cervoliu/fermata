@@ -20,6 +20,7 @@ import { CheckpointStore } from './checkpointStore'
 import { runExportWorker } from './exportWorker'
 import {
   acquireExportStoreLock,
+  DURABLE_JOB_RECORD_VERSION,
   isValidJobId,
   JobStore,
   type DurableJobPhase,
@@ -197,7 +198,7 @@ export class ExportJobManager {
 
   private toDurableRecord(entry: InternalJobEntry): DurableJobRecord {
     return {
-      recordVersion: 1,
+      recordVersion: DURABLE_JOB_RECORD_VERSION,
       job: entry.job,
       sessionId: entry.sessionId,
       request: entry.request,
@@ -324,6 +325,7 @@ export class ExportJobManager {
       resolution: req.resolution,
       fps: req.fps,
       scope: req.scope,
+      editorial: rec.snapshot.editorial,
     })
     if (!planResult.ok) {
       return { ok: false, status: 422, message: planResult.message }
@@ -732,8 +734,7 @@ export class ExportJobManager {
     const plan = entry.plan
     const filename = entry.filename
     const encoder: ExportEncoder = entry.job.encoder
-    const requestedWorkers =
-      entry.request?.schemaVersion === 2 ? entry.request.workers : undefined
+    const requestedWorkers = entry.request?.workers
 
     let keepSessionForResume = false
 

@@ -8,10 +8,12 @@ import {
   resolveCaptureSettingsFromSnapshot,
   type ExportHealth,
   type ExportJob,
-  type RenderSessionSnapshotV1,
 } from '../export/contracts'
 import * as exportClient from '../export/exportClient'
-import { buildRenderSessionSnapshot } from '../export/snapshot'
+import {
+  buildRenderSessionSnapshot,
+  buildRenderSessionSnapshotFromPrepared,
+} from '../export/snapshot'
 import { useExportJobs, type UseExportJobsState } from '../export/useExportJobs'
 import { SegmentedRadio } from '../layout/SegmentedRadio'
 import { CaptureCoordinator } from '../render/CaptureCoordinator'
@@ -108,7 +110,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       activeRecording: demoSlot,
     })
 
-    expect(built.snapshot.schemaVersion).toBe(2)
+    expect(built.snapshot.schemaVersion).toBe(3)
     expect(built.snapshot.settings.condensationTransition).toBe('smooth')
     expect(built.snapshot.settings.scrollFraming).toBe('fit-peak')
     expect(resolveCaptureSettingsFromSnapshot(built.snapshot)).toEqual({
@@ -117,26 +119,41 @@ describe('export/snapshot & CaptureCoordinator', () => {
       condensationTransition: 'smooth',
       scrollFraming: 'fit-peak',
     })
-    const legacyV1: RenderSessionSnapshotV1 = {
-      ...built.snapshot,
-      schemaVersion: 1,
-    }
-    expect(resolveCaptureSettingsFromSnapshot(legacyV1)).toEqual({
-      edition: 'study',
-      mode: 'scroll',
-      condensationTransition: 'snap',
-      scrollFraming: 'fit-peak',
-    })
     expect(built.snapshot.locale).toBe('zh-CN')
     expect(built.snapshot.score.edition).toBe('study')
+    expect(built.snapshot.score.mode).toBe('scroll')
     expect(built.snapshot.score.source).toBe('catalog')
     expect(built.snapshot.score.normalizedForDisplay).toBe(true)
     expect(built.snapshot.score.xmlSha256).toMatch(/^[0-9a-f]{64}$/)
-    expect(built.snapshot.recording.audioKind).toBe('silence')
+    expect(built.snapshot.recording.audio).toEqual({ kind: 'silence' })
     expect(built.snapshot.recording.globalDelayMs).toBe(120)
     expect(built.audioFile).toBeUndefined()
     expect(JSON.stringify(built.snapshot)).not.toContain('blob:')
     expect(JSON.stringify(built.snapshot)).not.toContain('fullScoreUrl')
+
+    // CLI prepared-recording path preserves uploaded audio metadata without a browser File handle
+    const cliAudioSha = 'a'.repeat(64)
+    const cliBuilt = await buildRenderSessionSnapshotFromPrepared({
+      bundle,
+      locale: 'en',
+      mode: 'scroll',
+      requestedEdition: 'study',
+      visualSettings: makeUi(demoSlot),
+      recording: {
+        id: 'cli-rec',
+        label: 'Karajan 1962',
+        durationSec: 16,
+        alignment: demoSlot.alignment,
+        globalDelayMs: -40,
+        audio: { kind: 'uploaded', sha256: cliAudioSha },
+      },
+    })
+    expect(cliBuilt.snapshot.schemaVersion).toBe(3)
+    expect(cliBuilt.snapshot.recording.audio).toEqual({
+      kind: 'uploaded',
+      sha256: cliAudioSha,
+    })
+    expect(cliBuilt.snapshot.recording.globalDelayMs).toBe(-40)
   })
 
   it('CaptureCoordinator enforces monotonic sequences, waits for React + Score acks, and rejects on error', async () => {
@@ -158,24 +175,31 @@ describe('export/snapshot & CaptureCoordinator', () => {
 
     const coord = new CaptureCoordinator()
     coord.configure({ edition: 'study', mode: 'paged', requiredViews: [] })
-    coord.bindReactCommitTrigger((seq) => {
+    const observedCommits: Array<{ sequence: number; phase: string; overlayOpacity: number }> = []
+    coord.bindReactCommitTrigger((payload) => {
+      observedCommits.push(payload)
       // Simulate React useLayoutEffect commit
-      queueMicrotask(() => coord.reportReactCommitted(seq))
+      queueMicrotask(() => coord.reportReactCommitted(payload.sequence))
     })
 
     const bridge = coord.buildBridge(ctrl)
 
     // Start frame 1 -> should stay pending until ScoreAck arrives (simulating async page turn)
     let resolved = false
-    const framePromise = bridge.renderFrame({ sequence: 1, timeSec: 4.0 }).then((r) => {
-      resolved = true
-      return r
-    })
+    const framePromise = bridge
+      .renderFrame({ sequence: 1, outputFrame: 0, timeSec: 4.0, phase: 'title', overlayOpacity: 0.75 })
+      .then((r) => {
+        resolved = true
+        return r
+      })
 
     // Concurrent renderFrame must reject
-    await expect(bridge.renderFrame({ sequence: 2, timeSec: 4.1 })).rejects.toThrow(/already in flight/i)
+    await expect(
+      bridge.renderFrame({ sequence: 2, outputFrame: 1, timeSec: 4.1, phase: 'score', overlayOpacity: 0 })
+    ).rejects.toThrow(/already in flight/i)
     await Promise.resolve()
     expect(resolved).toBe(false)
+    expect(observedCommits[0]).toEqual({ sequence: 1, phase: 'title', overlayOpacity: 0.75 })
 
     // Deliver ScoreAck for sequence 1
     coord.reportScoreAck({
@@ -196,10 +220,18 @@ describe('export/snapshot & CaptureCoordinator', () => {
     expect(receipt.scoreReady).toBe(true)
 
     // Non-monotonic sequence rejected
-    await expect(bridge.renderFrame({ sequence: 1, timeSec: 4.0 })).rejects.toThrow(/non-monotonic/i)
+    await expect(
+      bridge.renderFrame({ sequence: 1, outputFrame: 0, timeSec: 4.0, phase: 'score', overlayOpacity: 0 })
+    ).rejects.toThrow(/non-monotonic/i)
 
     // Fatal score error rejects active waiter
-    const p2 = bridge.renderFrame({ sequence: 2, timeSec: 8.0 })
+    const p2 = bridge.renderFrame({
+      sequence: 2,
+      outputFrame: 1,
+      timeSec: 8.0,
+      phase: 'score',
+      overlayOpacity: 0,
+    })
     coord.reportScoreError('Verovio worker crashed')
     await expect(p2).rejects.toThrow(/Verovio worker crashed/)
 
@@ -240,12 +272,18 @@ describe('export/snapshot & CaptureCoordinator', () => {
         geometryRevision: 2,
       })
     })
-    coord.bindReactCommitTrigger((seq) => {
-      queueMicrotask(() => coord.reportReactCommitted(seq))
+    coord.bindReactCommitTrigger((payload) => {
+      queueMicrotask(() => coord.reportReactCommitted(payload.sequence))
     })
 
     const bridge = coord.buildBridge(ctrl)
-    const p = bridge.renderFrame({ sequence: 1, timeSec: 4.0 })
+    const p = bridge.renderFrame({
+      sequence: 1,
+      outputFrame: 0,
+      timeSec: 4.0,
+      phase: 'score',
+      overlayOpacity: 0,
+    })
     coord.reportScoreAck({
       sequence: 1,
       generation: 1,

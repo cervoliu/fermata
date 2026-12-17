@@ -2,9 +2,84 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import path from 'node:path'
-import type { RenderSessionSnapshot } from '../../src/export/contracts'
+import {
+  isKnownExportEncoder,
+  type ExportEncoderChoice,
+  type ExportFps,
+  type ExportResolution,
+  type ExportScope,
+  type RenderSessionSnapshot,
+} from '../../src/export/contracts'
 import { EXPORT_LIMITS } from './capabilities'
 import { validateRenderSessionSnapshot } from './validation'
+
+export interface PortableRenderRecipe {
+  recipeVersion: 1
+  resolution: ExportResolution
+  fps: ExportFps
+  scope: ExportScope
+  encoder?: ExportEncoderChoice
+  filenameLabel?: string
+}
+
+function isValidRecipeScope(raw: unknown): raw is ExportScope {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const s = raw as Record<string, unknown>
+  if (s.kind === 'full') return true
+  if (s.kind === 'preview') {
+    return typeof s.startSec === 'number' && Number.isFinite(s.startSec) && s.startSec >= 0
+  }
+  if (s.kind === 'measures') {
+    return (
+      typeof s.firstMeasure === 'number' &&
+      Number.isInteger(s.firstMeasure) &&
+      typeof s.lastMeasure === 'number' &&
+      Number.isInteger(s.lastMeasure) &&
+      s.firstMeasure <= s.lastMeasure
+    )
+  }
+  return false
+}
+
+/**
+ * Read and validate optional `render.json` inside a portable session bundle directory.
+ * Returns `undefined` when absent or malformed so callers cleanly fall back to defaults/CLI flags.
+ */
+export function readBundleRenderRecipe(bundleDir: string): PortableRenderRecipe | undefined {
+  const recipePath = path.join(path.resolve(bundleDir), 'render.json')
+  if (!fs.existsSync(recipePath)) return undefined
+  try {
+    const raw = JSON.parse(fs.readFileSync(recipePath, 'utf-8')) as Record<string, unknown>
+    if (!raw || raw.recipeVersion !== 1) return undefined
+    if (raw.resolution !== '1080p' && raw.resolution !== '4k') return undefined
+    if (raw.fps !== 30 && raw.fps !== 60) return undefined
+    if (!isValidRecipeScope(raw.scope)) return undefined
+    const encoder: ExportEncoderChoice | undefined =
+      raw.encoder === 'auto' || isKnownExportEncoder(raw.encoder) ? raw.encoder : undefined
+    const filenameLabel =
+      typeof raw.filenameLabel === 'string' && raw.filenameLabel.trim()
+        ? raw.filenameLabel.trim()
+        : undefined
+    return {
+      recipeVersion: 1,
+      resolution: raw.resolution,
+      fps: raw.fps,
+      scope: raw.scope,
+      ...(encoder ? { encoder } : {}),
+      ...(filenameLabel ? { filenameLabel } : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function copyFileWithCow(src: string, dest: string): void {
+  try {
+    fs.copyFileSync(src, dest, fs.constants.COPYFILE_FICLONE)
+  } catch {
+    fs.copyFileSync(src, dest)
+  }
+}
 
 const SAFE_SESSION_ID_RE = /^ses_[a-z0-9_]{8,48}$/i
 const ABANDONED_SESSION_TTL_MS = 30 * 60 * 1000 // 30 minutes
@@ -131,7 +206,14 @@ export class SessionStore {
   }
 
   public create(snapshot: RenderSessionSnapshot): SessionRecord {
-    this.pruneAbandoned()
+    // Only prune stale in-memory unsealed sessions owned by this instance; never sweep unloaded
+    // on-disk directories without explicit protectedSessionIds from the lifecycle owner.
+    const now = Date.now()
+    for (const [id, rec] of this.sessions) {
+      if (!rec.sealed && rec.activeUploads === 0 && now - rec.createdAt > ABANDONED_SESSION_TTL_MS) {
+        this.deleteInternal(id)
+      }
+    }
     const sessionId = `ses_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`
     const dir = path.join(this.sessionsDir, sessionId)
     fs.mkdirSync(dir, { recursive: true })
@@ -196,12 +278,9 @@ export class SessionStore {
       if (sha256FileSync(scorePath) !== snapshot.score.xmlSha256.toLowerCase()) {
         return fail()
       }
-      if (snapshot.recording.audioKind === 'uploaded') {
+      if (snapshot.recording.audio.kind === 'uploaded') {
         if (!fs.statSync(audioPath).isFile()) return fail()
-        if (
-          snapshot.recording.audioSha256 &&
-          sha256FileSync(audioPath) !== snapshot.recording.audioSha256.toLowerCase()
-        ) {
+        if (sha256FileSync(audioPath) !== snapshot.recording.audio.sha256.toLowerCase()) {
           return fail()
         }
       }
@@ -218,7 +297,7 @@ export class SessionStore {
       audioPath,
       snapshot,
       hasScore: true,
-      hasAudio: snapshot.recording.audioKind === 'uploaded',
+      hasAudio: snapshot.recording.audio.kind === 'uploaded',
       activeUploads: 0,
       sealed: true,
       createdAt: Number.isFinite(createdMs) ? createdMs : Date.now(),
@@ -295,14 +374,14 @@ export class SessionStore {
     const rec = this.get(sessionId)
     if (!rec) return { ok: false, status: 404, message: 'Session not found' }
     if (rec.sealed) return { ok: false, status: 409, message: 'Session already sealed' }
-    if (rec.snapshot.recording.audioKind !== 'uploaded') {
-      return { ok: false, status: 409, message: 'Session does not accept audio upload (audioKind=silence)' }
+    if (rec.snapshot.recording.audio.kind !== 'uploaded') {
+      return { ok: false, status: 409, message: 'Session does not accept audio upload (audio.kind=silence)' }
     }
 
     return this.receiveUpload(rec, req, {
       destPath: rec.audioPath,
       maxBytes: EXPORT_LIMITS.maxAudioBytes,
-      expectedSha256: rec.snapshot.recording.audioSha256,
+      expectedSha256: rec.snapshot.recording.audio.sha256,
       emptyLabel: 'Empty audio payload',
       mismatchLabel: 'Audio SHA-256 mismatch against snapshot',
       onCommitted: () => {
@@ -321,7 +400,7 @@ export class SessionStore {
     if (!rec.hasScore || !fs.existsSync(rec.scorePath)) {
       return { ok: false, status: 422, message: 'Score XML has not been uploaded for this session' }
     }
-    if (rec.snapshot.recording.audioKind === 'uploaded' && (!rec.hasAudio || !fs.existsSync(rec.audioPath))) {
+    if (rec.snapshot.recording.audio.kind === 'uploaded' && (!rec.hasAudio || !fs.existsSync(rec.audioPath))) {
       return { ok: false, status: 422, message: 'Audio file has not been uploaded for this session' }
     }
     // Persist snapshot.json atomically so sealed sessions survive server restarts for crash-resume
@@ -385,5 +464,149 @@ export class SessionStore {
         this.deleteInternal(id)
       }
     }
+  }
+
+  /**
+   * Create and seal a session directly from Node-side inputs (used by headless CLI & batch runs).
+   * Copies source audio (CoW clone when supported) into the session directory so moving or editing
+   * the user's source recording never breaks crash-resume or full-work synthesis.
+   */
+  public sealFromLocalFiles(params: {
+    snapshot: RenderSessionSnapshot
+    displayXml: string
+    audioSourcePath?: string
+  }): SessionRecord {
+    const valid = validateRenderSessionSnapshot(params.snapshot)
+    if (!valid.ok) {
+      throw new Error(`Invalid snapshot: ${valid.message}`)
+    }
+    const rec = this.create(valid.snapshot)
+    try {
+      const xmlBuf = Buffer.from(params.displayXml, 'utf-8')
+      const xmlSha = crypto.createHash('sha256').update(xmlBuf).digest('hex')
+      if (xmlSha !== valid.snapshot.score.xmlSha256.toLowerCase()) {
+        throw new Error('Display score XML SHA-256 mismatch against snapshot.')
+      }
+      fs.writeFileSync(rec.scorePath, xmlBuf)
+      rec.hasScore = true
+
+      if (valid.snapshot.recording.audio.kind === 'uploaded') {
+        if (!params.audioSourcePath || !fs.existsSync(params.audioSourcePath)) {
+          throw new Error('Uploaded recording snapshot requires a readable local audio file.')
+        }
+        copyFileWithCow(params.audioSourcePath, rec.audioPath)
+        const copiedSha = sha256FileSync(rec.audioPath)
+        if (copiedSha !== valid.snapshot.recording.audio.sha256.toLowerCase()) {
+          throw new Error('Copied audio SHA-256 mismatch against snapshot.')
+        }
+        rec.hasAudio = true
+      }
+
+      const sealed = this.seal(rec.sessionId)
+      if (!sealed.ok) {
+        throw new Error(sealed.message)
+      }
+      return sealed.record
+    } catch (err) {
+      this.deleteInternal(rec.sessionId)
+      throw err
+    }
+  }
+
+  /**
+   * Export a sealed session as a portable directory using the exact same layout
+   * (`snapshot.json`, `display.musicxml`, optional `audio.bin`, and optional `render.json`).
+   */
+  public exportBundle(
+    sessionId: string,
+    destDir: string,
+    renderRecipe?: PortableRenderRecipe
+  ): void {
+    const rec = this.loadSealed(sessionId, { verifyDisk: true })
+    if (!rec) {
+      throw new Error(`Sealed session "${sessionId}" is missing or failed integrity verification.`)
+    }
+    const resolvedDest = path.resolve(destDir)
+    if (fs.existsSync(resolvedDest)) {
+      const stat = fs.lstatSync(resolvedDest)
+      if (!stat.isDirectory()) {
+        throw new Error(`Bundle destination "${resolvedDest}" exists and is not a directory.`)
+      }
+      if (fs.readdirSync(resolvedDest).length > 0) {
+        throw new Error(
+          `Bundle destination "${resolvedDest}" already exists and is not empty. Choose an empty directory or remove it first.`
+        )
+      }
+    }
+
+    const parentDir = path.dirname(resolvedDest)
+    fs.mkdirSync(parentDir, { recursive: true })
+    const stageDir = path.join(
+      parentDir,
+      `.fermata-bundle-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`
+    )
+    fs.mkdirSync(stageDir, { recursive: true })
+    try {
+      copyFileWithCow(rec.scorePath, path.join(stageDir, 'display.musicxml'))
+      if (rec.snapshot.recording.audio.kind === 'uploaded') {
+        copyFileWithCow(rec.audioPath, path.join(stageDir, 'audio.bin'))
+      }
+      if (renderRecipe) {
+        fs.writeFileSync(
+          path.join(stageDir, 'render.json'),
+          JSON.stringify(renderRecipe, null, 2),
+          'utf-8'
+        )
+      }
+      fs.writeFileSync(
+        path.join(stageDir, 'snapshot.json'),
+        JSON.stringify(rec.snapshot, null, 2),
+        'utf-8'
+      )
+      if (fs.existsSync(resolvedDest)) {
+        fs.rmdirSync(resolvedDest)
+      }
+      fs.renameSync(stageDir, resolvedDest)
+    } catch (err) {
+      try {
+        fs.rmSync(stageDir, { recursive: true, force: true })
+      } catch {
+        // ignore cleanup error
+      }
+      throw err
+    }
+  }
+
+  /**
+   * Import and verify a portable session directory into this store as a sealed session.
+   */
+  public importBundle(bundleDir: string): {
+    record: SessionRecord
+    renderRecipe?: PortableRenderRecipe
+  } {
+    const resolved = path.resolve(bundleDir)
+    const snapshotPath = path.join(resolved, 'snapshot.json')
+    const scorePath = path.join(resolved, 'display.musicxml')
+    const audioPath = path.join(resolved, 'audio.bin')
+
+    if (!fs.existsSync(snapshotPath) || !fs.existsSync(scorePath)) {
+      throw new Error(`Portable session bundle "${resolved}" is missing snapshot.json or display.musicxml.`)
+    }
+
+    const parsedSnap = JSON.parse(fs.readFileSync(snapshotPath, 'utf-8')) as unknown
+    const valid = validateRenderSessionSnapshot(parsedSnap)
+    if (!valid.ok) {
+      throw new Error(`Invalid bundle snapshot.json: ${valid.message}`)
+    }
+    const displayXml = fs.readFileSync(scorePath, 'utf-8')
+    const record = this.sealFromLocalFiles({
+      snapshot: valid.snapshot,
+      displayXml,
+      audioSourcePath:
+        valid.snapshot.recording.audio.kind === 'uploaded' ? audioPath : undefined,
+    })
+
+    const renderRecipe = readBundleRenderRecipe(resolved)
+    return { record, renderRecipe }
   }
 }

@@ -5,6 +5,7 @@ import {
   isExportJobActive,
   isExportJobRunning,
   type CondensationTransitionMode,
+  type ExportEditorialSettings,
   type ExportEncoder,
   type ExportFps,
   type ExportHealth,
@@ -40,6 +41,7 @@ export interface StartExportArgs {
   workers?: number
   scrollFraming?: ScrollFramingMode
   condensationTransition?: CondensationTransitionMode
+  editorial?: ExportEditorialSettings
 }
 
 export function useExportJobs(enabled = true) {
@@ -160,6 +162,7 @@ export function useExportJobs(enabled = true) {
           activeRecording: args.activeRecording,
           scrollFraming: args.scrollFraming,
           condensationTransition: args.condensationTransition,
+          editorial: args.editorial,
         })
         const created = await submitExportJob({
           snapshot: built.snapshot,

@@ -24,8 +24,8 @@ import { CheckpointStore, chunkFilename } from '../../server/export/checkpointSt
 import { computeRenderFingerprint, runExportWorker } from '../../server/export/exportWorker'
 import {
   buildCanonicalAudioFilter,
-  buildFfmpegArgs,
   buildFfmpegVideoOnlyChunkArgs,
+  buildMuxChunksArgs,
   getFfmpegVersion,
   muxChunksWithAudio,
   startFfmpegChunkPipe,
@@ -33,6 +33,7 @@ import {
 import { ExportJobManager } from '../../server/export/jobManager'
 import {
   acquireExportStoreLock,
+  DURABLE_JOB_RECORD_VERSION,
   JobStore,
   RESUMABLE_RETENTION_MS,
   type DurableJobRecord,
@@ -69,11 +70,11 @@ import {
   verifyWorkerCapability,
 } from '../../server/localRequest'
 import { resolveSafeExternalWorkFile } from '../../server/worksPlugin'
-import type { ExportJob, FrameChunk, FramePlan, RenderSessionSnapshotV2 } from '../export/contracts'
+import type { CaptureRequest, ExportJob, FramePlan, RenderSessionSnapshot } from '../export/contracts'
 import {
   computeCanonicalAudioBounds,
-  frameTimestampSec,
   partitionFramePlan,
+  type FrameChunk,
 } from '../export/framePlan'
 
 const execFileAsync = promisify(execFile)
@@ -113,36 +114,52 @@ function makePlan(opts: {
   fps?: 30 | 60
   width?: 1920 | 3840
   height?: 1080 | 2160
+  introFrames?: number
+  outroFrames?: number
+  introFadeOutFrames?: number
+  outroFadeInFrames?: number
 }): FramePlan {
   const fps = opts.fps ?? 30
   const startSec = opts.startSec ?? 0
-  const frameCount = Math.max(1, Math.ceil(opts.durationSec * fps - 1e-6))
-  const outputAudioSamples = frameCount * (48_000 / fps)
+  const introFrames = opts.introFrames ?? 0
+  const outroFrames = opts.outroFrames ?? 0
+  const scoreFrames = Math.max(1, Math.ceil(opts.durationSec * fps - 1e-6))
+  const frameCount = introFrames + scoreFrames + outroFrames
+  const samplesPerFrame = 48_000 / fps
+  const introAudioSamples = introFrames * samplesPerFrame
+  const scoreAudioCap = scoreFrames * samplesPerFrame
+  const outputAudioSamples = frameCount * samplesPerFrame
   const outputWidth = opts.width ?? 1920
   const outputHeight = opts.height ?? 1080
   return {
     startSec,
     endSec: startSec + opts.durationSec,
     fps,
+    introFrames,
+    scoreFrames,
+    outroFrames,
+    introFadeOutFrames: opts.introFadeOutFrames ?? 0,
+    outroFadeInFrames: opts.outroFadeInFrames ?? 0,
     frameCount,
     viewportWidth: 1920,
     viewportHeight: 1080,
     deviceScaleFactor: outputWidth === 3840 ? 2 : 1,
     outputWidth,
     outputHeight,
-    sourceAudioSamples: Math.min(Math.max(1, Math.round(opts.durationSec * 48_000)), outputAudioSamples),
+    introAudioSamples,
+    sourceAudioSamples: Math.min(Math.max(1, Math.round(opts.durationSec * 48_000)), scoreAudioCap),
     outputAudioSamples,
     outputDurationSec: frameCount / fps,
   }
 }
 
-function makeMinimalSnapshotV2(
+function makeMinimalSnapshot(
   xml: string,
   audioKind: 'silence' | 'uploaded' = 'silence',
   audioSha256?: string
-): RenderSessionSnapshotV2 {
+): RenderSessionSnapshot {
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     locale: 'en',
     movement: {
       work: { workId: 'w', title: 'Test Work', composer: 'Composer' },
@@ -179,12 +196,12 @@ function makeMinimalSnapshotV2(
         { tick: 7680, m: 4, beat: 4, timeSec: 5 },
       ],
       globalDelayMs: 0,
-      audioKind,
-      ...(audioSha256 ? { audioSha256 } : {}),
+      audio:
+        audioKind === 'uploaded'
+          ? { kind: 'uploaded', sha256: audioSha256 ?? '0'.repeat(64) }
+          : { kind: 'silence' },
     },
     settings: {
-      scrollMode: 'scroll',
-      scoreEditionByMode: { scroll: 'study', paged: 'study' },
       adaptiveCondense: true,
       commentaryLevel: 'beginner',
       activeMotifId: null,
@@ -210,7 +227,7 @@ function createSealedSession(
 ) {
   const store = new SessionStore(sessionsDir)
   const audioSha = audioBuf ? crypto.createHash('sha256').update(audioBuf).digest('hex') : undefined
-  const snapshot = makeMinimalSnapshotV2(xml, audioBuf ? 'uploaded' : 'silence', audioSha)
+  const snapshot = makeMinimalSnapshot(xml, audioBuf ? 'uploaded' : 'silence', audioSha)
   const session = store.create(snapshot)
   fs.writeFileSync(session.scorePath, xml)
   session.hasScore = true
@@ -576,8 +593,26 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     const fermataPart = getStagingPartPath(exportsDir, 'exp_interrupted_1')
     fs.writeFileSync(fermataPart, 'partial')
 
-    fs.writeFileSync(path.join(jobsDir, 'exp_malicious_1.json'), JSON.stringify({ id: '../../escape', status: 'rendering', createdAt: '2026-12-16T00:00:00.000Z' }))
-    fs.writeFileSync(path.join(jobsDir, 'exp_interrupted_1.json'), JSON.stringify(makeJob({ id: 'exp_interrupted_1' })))
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_malicious_1.json'),
+      JSON.stringify({
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
+        phase: 'rendering',
+        job: { id: '../../escape', status: 'rendering', createdAt: '2026-12-16T00:00:00.000Z' },
+      })
+    )
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_legacy_v1.json'),
+      JSON.stringify({ id: 'exp_legacy_v1', status: 'rendering', createdAt: '2026-12-16T00:00:00.000Z' })
+    )
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_interrupted_1.json'),
+      JSON.stringify({
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
+        phase: 'rendering',
+        job: makeJob({ id: 'exp_interrupted_1' }),
+      })
+    )
 
     const recovered = new JobStore(jobsDir, exportsDir).loadAndRecover()
     expect(recovered.map((j) => j.id)).toEqual(['exp_interrupted_1'])
@@ -595,24 +630,40 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(resolveLoopbackOriginFromAddress({ address: '::', family: 'IPv6', port: 5173 }, 5173)).toBe('http://localhost:5173')
   })
 
-  it('builds authoritative ffmpeg argv for real audio and silence fallback without -shortest', () => {
+  it('builds authoritative video-chunk and concat-mux ffmpeg argv without -shortest', () => {
     const plan = makePlan({ startSec: 5, durationSec: 10, fps: 60 })
-    const realArgs = buildFfmpegArgs({ plan, encoder: 'libx264', audioPath: '/tmp/audio.flac', outputPartPath: '/tmp/out.mp4.part' })
-    expect(realArgs).toEqual(expect.arrayContaining(['image2pipe', '-protocol_whitelist', 'libx264', '+faststart']))
-    expect(realArgs).not.toContain('-shortest')
+    const chunk: FrameChunk = { index: 0, startFrame: 0, endFrame: 600, frameCount: 600, startSec: 5, durationSec: 10 }
+    const chunkArgs = buildFfmpegVideoOnlyChunkArgs({ plan, chunk, encoder: 'libx264', outputChunkTmpPath: '/tmp/chunk-0000.mp4.tmp' })
+    expect(chunkArgs).toEqual(expect.arrayContaining(['image2pipe', '-an', 'libx264', '-bf', '0']))
+    expect(chunkArgs).not.toContain('-shortest')
 
-    const silentArgs = buildFfmpegArgs({ plan, encoder: 'h264_videotoolbox', audioPath: null, outputPartPath: '/tmp/out.mp4.part' })
-    expect(silentArgs).toEqual(expect.arrayContaining(['anullsrc=r=48000:cl=stereo', 'h264_videotoolbox']))
-    expect(silentArgs).not.toContain('-shortest')
+    const realMux = buildMuxChunksArgs({ plan, concatListPath: '/tmp/concat.txt', audioPath: '/tmp/audio.flac', outputPartPath: '/tmp/out.mp4.part' })
+    expect(realMux).toEqual(expect.arrayContaining(['-f', 'concat', '-protocol_whitelist', 'file', '+faststart']))
+    expect(realMux).not.toContain('-shortest')
+
+    const silentMux = buildMuxChunksArgs({ plan, concatListPath: '/tmp/concat.txt', audioPath: null, outputPartPath: '/tmp/out.mp4.part' })
+    expect(silentMux).toEqual(expect.arrayContaining(['anullsrc=r=48000:cl=stereo', '-c:v', 'copy']))
+    expect(silentMux).not.toContain('-shortest')
   })
 
-  it('rejects malformed snapshot and export requests and validates schemaVersion 1 and 2', () => {
-    expect(validateRenderSessionSnapshot({ schemaVersion: 3 }).ok).toBe(false)
-    expect(validateRenderSessionSnapshot({ schemaVersion: 2 }).ok).toBe(false)
+  it('accepts only schemaVersion 3 snapshots/requests and rejects legacy V1/V2 payloads', () => {
+    const validSnap = makeMinimalSnapshot('<score-partwise version="3.1"/>')
+    expect(validateRenderSessionSnapshot(validSnap).ok).toBe(true)
+    expect(validateRenderSessionSnapshot({ ...validSnap, schemaVersion: 2 }).ok).toBe(false)
+    expect(validateRenderSessionSnapshot({ ...validSnap, schemaVersion: 1 }).ok).toBe(false)
+    expect(
+      validateRenderSessionSnapshot({
+        ...validSnap,
+        recording: { ...validSnap.recording, audio: { kind: 'uploaded', sha256: 'not-a-sha' } },
+      }).ok
+    ).toBe(false)
+
     const baseReq = { resolution: '4k', fps: 60, encoder: 'libx264', scope: { kind: 'full' }, idempotencyKey: 'key-1234' }
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 1, sessionId: '../bad' }).ok).toBe(false)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 2, sessionId: 'ses_abc123456789', workers: 3 }).ok).toBe(true)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 2, sessionId: 'ses_abc123456789', workers: 99 }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 1, sessionId: 'ses_abc123456789' }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 2, sessionId: 'ses_abc123456789' }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: '../bad' }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: 'ses_abc123456789', workers: 3 }).ok).toBe(true)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: 'ses_abc123456789', workers: 99 }).ok).toBe(false)
   })
 
   it('persists sealed sessions, refuses public DELETE, protects from GC, and catches SHA-256 disk tampering', () => {
@@ -630,7 +681,7 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
 
     const store2 = new SessionStore(root)
     const hydrated = store2.loadSealed(rec.sessionId)
-    expect(hydrated?.snapshot.schemaVersion).toBe(2)
+    expect(hydrated?.snapshot.schemaVersion).toBe(3)
     store2.pruneAbandoned(new Set([rec.sessionId]))
     expect(fs.existsSync(rec.dir)).toBe(true)
 
@@ -653,7 +704,7 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     const dummyPlan = makePlan({ durationSec: 10, fps: 30 })
 
     const publishingRec: DurableJobRecord = {
-      recordVersion: 1,
+      recordVersion: DURABLE_JOB_RECORD_VERSION,
       phase: 'publishing',
       sessionId: 'ses_published_001',
       filename: 'reconciled.mp4',
@@ -676,7 +727,7 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
       ['exp_keep_resumable', 'ses_keep_resumable', resumableDate],
     ] as const) {
       store.saveRecordAtomic({
-        recordVersion: 1,
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
         phase: 'terminal',
         sessionId,
         filename: `${id}.mp4`,
@@ -844,7 +895,7 @@ describe('M2.2 partitionFramePlan & computeCanonicalAudioBounds', () => {
           startFrame: 0,
           endFrame: plan.frameCount,
           frameCount: plan.frameCount,
-          startSec: plan.startSec,
+          startSec: 0,
           durationSec: plan.frameCount / plan.fps,
         },
       ])
@@ -867,8 +918,8 @@ describe('M2.2 partitionFramePlan & computeCanonicalAudioBounds', () => {
       [1, 300, 600, 300],
       [2, 600, 900, 300],
     ])
-    expect(chunks30[1].startSec).toBeCloseTo(11.5, 9)
-    expect(chunks30[2].startSec).toBeCloseTo(21.5, 9)
+    expect(chunks30[1].startSec).toBeCloseTo(10.0, 9)
+    expect(chunks30[2].startSec).toBeCloseTo(20.0, 9)
 
     expect(partitionFramePlan(makePlan({ durationSec: 25, fps: 30 })).map((c) => c.frameCount)).toEqual([300, 450])
     expect(partitionFramePlan(makePlan({ durationSec: 16, fps: 30 })).map((c) => c.frameCount)).toEqual([300, 180])
@@ -889,7 +940,7 @@ describe('M2.2 partitionFramePlan & computeCanonicalAudioBounds', () => {
         const c = chunks[i]
         expect(c.index).toBe(i)
         expect(c.frameCount).toBe(c.endFrame - c.startFrame)
-        expect(c.startSec).toBeCloseTo(frameTimestampSec(plan, c.startFrame), 12)
+        expect(c.startSec).toBeCloseTo(c.startFrame / plan.fps, 12)
         if (i > 0) expect(c.startFrame).toBe(chunks[i - 1].endFrame)
         sum += c.frameCount
       }
@@ -897,26 +948,37 @@ describe('M2.2 partitionFramePlan & computeCanonicalAudioBounds', () => {
     }
   })
 
-  it('computes exact canonical 48 kHz audio bounds and filter strings', () => {
+  it('computes exact canonical 48 kHz audio bounds and filter strings including title card adelay', () => {
     const plan = makePlan({ startSec: 1.25, durationSec: 3.0, fps: 30 })
     expect(computeCanonicalAudioBounds(plan)).toEqual({
       sampleRate: 48_000,
       startSample: 60_000,
       endSample: 204_000,
       sourceSamples: 144_000,
+      introSamples: 0,
       outputSamples: 144_000,
     })
     expect(
-      computeCanonicalAudioBounds({ startSec: 0.5, sourceAudioSamples: 48_100, outputAudioSamples: 49_600 })
+      computeCanonicalAudioBounds({
+        startSec: 0.5,
+        introAudioSamples: 48_000,
+        sourceAudioSamples: 48_100,
+        outputAudioSamples: 144_000,
+      })
     ).toEqual({
       sampleRate: 48_000,
       startSample: 24_000,
       endSample: 72_100,
       sourceSamples: 48_100,
-      outputSamples: 49_600,
+      introSamples: 48_000,
+      outputSamples: 144_000,
     })
     expect(buildCanonicalAudioFilter(plan, true)).toBe(
-      'aresample=48000,atrim=start_sample=60000:end_sample=204000,asetpts=N/SR/TB,apad=whole_len=144000,atrim=end_sample=144000'
+      'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=60000:end_sample=204000,asetpts=N/SR/TB,apad=whole_len=144000,atrim=end_sample=144000,asetpts=N/SR/TB'
+    )
+    const planWithTitle = makePlan({ startSec: 1.0, durationSec: 2.0, fps: 30, introFrames: 30, outroFrames: 15 })
+    expect(buildCanonicalAudioFilter(planWithTitle, true)).toBe(
+      'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=48000:end_sample=144000,asetpts=N/SR/TB,adelay=48000S|48000S,apad=whole_len=168000,atrim=end_sample=168000,asetpts=N/SR/TB'
     )
     expect(buildCanonicalAudioFilter(plan, false)).toBe('atrim=end_sample=144000,asetpts=N/SR/TB')
   })
@@ -1191,14 +1253,14 @@ describe('M2.2 ExportJobManager resume() and discard() state transitions', () =>
   }) {
     const now = new Date().toISOString()
     new JobStore(opts.jobsDir, opts.exportsDir).saveRecordAtomic({
-      recordVersion: 1,
+      recordVersion: DURABLE_JOB_RECORD_VERSION,
       phase: 'terminal',
       sessionId: opts.sessionId,
       filename: opts.filename,
       plan: opts.plan,
       ...(opts.renderFingerprint ? { renderFingerprint: opts.renderFingerprint } : {}),
       request: {
-        schemaVersion: 2,
+        schemaVersion: 3,
         sessionId: opts.sessionId,
         resolution: '1080p',
         fps: 30,
@@ -1408,28 +1470,42 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
   async function runMockedPipeWorker(opts: {
     jobId: string
     frameCount: number
-    renderFrame: (seq: number, timeSec: number, timeoutMs: number, signal: AbortSignal) => Promise<{ seq: number; measure: number }>
+    introFrames?: number
+    outroFrames?: number
+    introFadeOutFrames?: number
+    outroFadeInFrames?: number
+    renderFrame: (req: CaptureRequest, timeoutMs: number, signal: AbortSignal) => Promise<{ seq: number; measure: number }>
     capturePng: () => Promise<Buffer>
     writeFrame: (png: Buffer) => Promise<void>
     onFinish?: (outputChunkTmpPath: string) => Promise<void>
     onAbortAndWait?: () => Promise<void>
     onProgress?: (submittedFrames: number) => void
+    onFrameCaptured?: (frameIndex: number, png: Buffer) => void
   }) {
     const tmp = makeTempDir('fermata-pipe-overlap-')
     const exportsDir = path.join(tmp, 'exports')
     fs.mkdirSync(exportsDir, { recursive: true })
     const { session } = createSealedSession(path.join(tmp, 'sessions'))
+    const introFrames = opts.introFrames ?? 0
+    const outroFrames = opts.outroFrames ?? 0
+    const scoreFrames = opts.frameCount - introFrames - outroFrames
     const plan: FramePlan = {
       startSec: 0,
-      endSec: opts.frameCount / 30,
+      endSec: scoreFrames / 30,
       fps: 30,
+      introFrames,
+      scoreFrames,
+      outroFrames,
+      introFadeOutFrames: opts.introFadeOutFrames ?? 0,
+      outroFadeInFrames: opts.outroFadeInFrames ?? 0,
       frameCount: opts.frameCount,
       viewportWidth: 1920,
       viewportHeight: 1080,
       deviceScaleFactor: 1,
       outputWidth: 1920,
       outputHeight: 1080,
-      sourceAudioSamples: opts.frameCount * 1600,
+      introAudioSamples: introFrames * 1600,
+      sourceAudioSamples: scoreFrames * 1600,
       outputAudioSamples: opts.frameCount * 1600,
       outputDurationSec: opts.frameCount / 30,
     }
@@ -1472,6 +1548,13 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
         },
       }
     })
+    vi.doMock('../../server/export/capabilities', async () => {
+      const actual = await vi.importActual<typeof import('../../server/export/capabilities')>('../../server/export/capabilities')
+      return {
+        ...actual,
+        probeEncoderRuntime: async () => ({ ok: true }),
+      }
+    })
     vi.doMock('../../server/export/validation', async () => {
       const actual = await vi.importActual<typeof import('../../server/export/validation')>('../../server/export/validation')
       return {
@@ -1502,12 +1585,14 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
         requestedWorkers: 1,
         onStage: () => {},
         onProgress: (p) => opts.onProgress?.(p.submittedFrames),
+        onFrameCaptured: opts.onFrameCaptured,
       })
       await new Promise((r) => setTimeout(r, 30))
       return { res, unhandled }
     } finally {
       process.off('unhandledRejection', onUnhandled)
       vi.doUnmock('../../server/export/browserDriver')
+      vi.doUnmock('../../server/export/capabilities')
       vi.doUnmock('../../server/export/ffmpeg')
       vi.doUnmock('../../server/export/validation')
       vi.resetModules()
@@ -1529,11 +1614,11 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     const { res, unhandled } = await runMockedPipeWorker({
       jobId: 'exp_overlap_ok_001',
       frameCount,
-      renderFrame: async (seq) => {
-        renderCursor = seq - 1
+      renderFrame: async (req) => {
+        renderCursor = req.sequence - 1
         if (inFlight > 0) overlapCount++
         await new Promise((r) => setTimeout(r, 4))
-        return { seq, measure: seq }
+        return { seq: req.sequence, measure: req.sequence }
       },
       capturePng: async () => pngs[renderCursor],
       writeFrame: async (png) => {
@@ -1576,10 +1661,10 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
       const { res, unhandled } = await runMockedPipeWorker({
         jobId: `exp_overlap_err_${tc.failAtFrame}`,
         frameCount: 6,
-        renderFrame: async (seq) => {
+        renderFrame: async (req) => {
           rendered++
           await new Promise((r) => setTimeout(r, 8))
-          return { seq, measure: seq }
+          return { seq: req.sequence, measure: req.sequence }
         },
         capturePng: async () => validPng,
         writeFrame: async () => {
@@ -1615,8 +1700,8 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     const { res, unhandled } = await runMockedPipeWorker({
       jobId: 'exp_overlap_enospc_wins',
       frameCount: 4,
-      renderFrame: async (seq, _t, _timeoutMs, signal) => {
-        if (seq === 1) return { seq, measure: 1 }
+      renderFrame: async (req, _timeoutMs, signal) => {
+        if (req.sequence === 1) return { seq: req.sequence, measure: 1 }
         const t0 = Date.now()
         return await new Promise((_resolve, reject) => {
           const timer = setTimeout(() => {
@@ -1702,12 +1787,16 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     fs.mkdirSync(exportsDir, { recursive: true })
     fs.writeFileSync(
       path.join(jobsDir, 'exp_no_progress1.json'),
-      JSON.stringify({ id: 'exp_no_progress1', status: 'completed', createdAt: '2026-12-16T10:00:00.000Z' })
+      JSON.stringify({
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
+        phase: 'terminal',
+        job: { id: 'exp_no_progress1', status: 'completed', createdAt: '2026-12-16T10:00:00.000Z' },
+      })
     )
     fs.writeFileSync(
       path.join(jobsDir, 'exp_cancelling01.json'),
       JSON.stringify({
-        recordVersion: 1,
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
         phase: 'rendering',
         sessionId: 'ses_cancel_123456',
         filename: 'cancel.mp4',
@@ -1731,4 +1820,114 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     expect(cancelling?.job.resumable).toBe(false)
     expect(expiredSessionIds).toContain('ses_cancel_123456')
   })
+
+  it('reuses static opaque title/outro hold PNGs per chunk while firing onFrameCaptured and progress for every frame', async () => {
+    const titlePng = makeSolidPng(1920, 1080, 247, 245, 240)
+    const scorePng = makeSolidPng(1920, 1080, 200, 220, 230)
+    const outroPng = makeSolidPng(1920, 1080, 241, 238, 231)
+    let renderCalls = 0
+    let captureCalls = 0
+    let lastPhase = 'title'
+    const capturedIndices: number[] = []
+    let writtenFrames = 0
+
+    // 10 frames: 4 title (3 static hold + 1 fade), 2 score, 4 outro (1 fade + 3 static hold)
+    const { res, unhandled } = await runMockedPipeWorker({
+      jobId: 'exp_static_card_001',
+      frameCount: 10,
+      introFrames: 4,
+      introFadeOutFrames: 1,
+      outroFrames: 4,
+      outroFadeInFrames: 1,
+      renderFrame: async (req) => {
+        renderCalls++
+        lastPhase = req.phase
+        return { seq: req.sequence, measure: 1 }
+      },
+      capturePng: async () => {
+        captureCalls++
+        return lastPhase === 'title' ? titlePng : lastPhase === 'outro' ? outroPng : scorePng
+      },
+      writeFrame: async () => {
+        writtenFrames++
+      },
+      onFinish: async (tmpPath) => {
+        fs.writeFileSync(tmpPath, Buffer.from('mock-chunk-mp4'))
+      },
+      onFrameCaptured: (idx) => {
+        capturedIndices.push(idx)
+      },
+    })
+
+    expect(unhandled).toEqual([])
+    expect(res.ok, res.ok ? '' : JSON.stringify(res)).toBe(true)
+    // 3 title hold -> 1 render, 1 title fade -> 1, 2 score -> 2, 1 outro fade -> 1, 3 outro hold -> 1 = 6 total!
+    expect(renderCalls).toBe(6)
+    expect(captureCalls).toBe(6)
+    expect(writtenFrames).toBe(10)
+    expect(capturedIndices).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+  })
+
+  it.runIf(FFMPEG_PROBE.available)(
+    'delays 44.1 kHz audio by exact title-card intro samples in real FFmpeg mux and validates stereo 48 kHz output',
+    async () => {
+      const tmp = makeTempDir('fermata-title-sync-')
+      const cpStore = new CheckpointStore(path.join(tmp, 'checkpoints'))
+      const jobId = 'exp_title_sync_001'
+      // 1.0s title card + 2.0s score starting at 1.0s + 0.5s outro = 3.5s @ 30fps (105 frames)
+      const plan = makePlan({ startSec: 1.0, durationSec: 2.0, fps: 30, introFrames: 30, outroFrames: 15 })
+      const chunks = partitionFramePlan(plan, { singleChunkMaxSec: 10 })
+      cpStore.prepareOrLoad({ jobId, renderFingerprint: 'fp-title-sync', plan, encoder: 'libx264', chunks })
+      const ac = new AbortController()
+      await encodeAndCommitRealChunk(cpStore, jobId, plan, chunks[0], makeSolidPng(1920, 1080, 247, 245, 240), ac.signal)
+
+      // Source clicks at 1.5s and 2.5s -> after startSec=1.0s + intro=1.0s -> expected at 1.5s and 2.5s in output!
+      const wavPath = path.join(tmp, 'clicks-44100.wav')
+      fs.writeFileSync(wavPath, makeClickTrackWav44100(4.0, [1.5, 2.5]))
+
+      const outMp4 = path.join(tmp, 'out-title-sync.mp4')
+      const concatListPath = cpStore.writeConcatList(jobId, chunks, plan.fps)
+      await muxChunksWithAudio({ plan, concatListPath, audioPath: wavPath, outputPartPath: outMp4, signal: ac.signal })
+
+      const validated = await ffprobeOutputMp4(outMp4, 1920, 1080, plan.outputDurationSec, {
+        expectedFrameCount: plan.frameCount,
+        expectedFps: plan.fps,
+        verifyTimestamps: true,
+      })
+      expect(validated.ok, validated.ok ? '' : validated.message).toBe(true)
+
+      // Decode audio back to 48 kHz f32le mono and confirm exact click positions
+      const { stdout: pcmBuf } = await execFileAsync(
+        'ffmpeg',
+        ['-hide_banner', '-loglevel', 'error', '-i', outMp4, '-ac', '1', '-ar', '48000', '-f', 'f32le', 'pipe:1'],
+        { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 }
+      )
+      const samples = new Float32Array(pcmBuf.buffer, pcmBuf.byteOffset, pcmBuf.byteLength / 4)
+      const findPeakSec = (centerSec: number) => {
+        const start = Math.max(0, Math.floor((centerSec - 0.15) * 48_000))
+        const end = Math.min(samples.length, Math.ceil((centerSec + 0.15) * 48_000))
+        let peakIdx = start
+        let peakVal = 0
+        for (let i = start; i < end; i++) {
+          const v = Math.abs(samples[i])
+          if (v > peakVal) {
+            peakVal = v
+            peakIdx = i
+          }
+        }
+        return { sec: peakIdx / 48_000, peakVal }
+      }
+      // Title card silence window (0.0s..0.9s) must be silent
+      const titleCheck = findPeakSec(0.5)
+      expect(titleCheck.peakVal).toBeLessThan(0.01)
+      // Shifted clicks at 1.5s and 2.5s must land within <= 1 frame (33.3ms)
+      const c1 = findPeakSec(1.5)
+      const c2 = findPeakSec(2.5)
+      expect(c1.peakVal).toBeGreaterThan(0.2)
+      expect(c2.peakVal).toBeGreaterThan(0.2)
+      expect(Math.abs(c1.sec - 1.5)).toBeLessThanOrEqual(1 / 30)
+      expect(Math.abs(c2.sec - 2.5)).toBeLessThanOrEqual(1 / 30)
+    },
+    30_000
+  )
 })

@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { tickToBarBeat, timeToTick } from '../core/tickMapper'
 import type { AlignmentPoint, MeterSpec } from '../core/types'
-import { computeFramePlan, frameTimestampSec } from '../export/framePlan'
+import {
+  computeCanonicalAudioBounds,
+  computeFramePlan,
+  resolveOutputFrame,
+  scoreFrameMediaTimeSec,
+} from '../export/framePlan'
 
 const METER_3_8_PICKUP: MeterSpec = {
   numerator: 3,
@@ -152,8 +157,8 @@ describe('export/framePlan', () => {
     expect(preview.plan.startSec).toBe(12)
     expect(preview.plan.endSec).toBe(20)
     expect(preview.plan.frameCount).toBe(480)
-    expect(frameTimestampSec(preview.plan, 0)).toBe(12)
-    expect(frameTimestampSec(preview.plan, 60)).toBe(13)
+    expect(scoreFrameMediaTimeSec(preview.plan, 0)).toBe(12)
+    expect(scoreFrameMediaTimeSec(preview.plan, 60)).toBe(13)
   })
 
   it('rejects measure range outside alignment coverage', () => {
@@ -192,8 +197,73 @@ describe('export/framePlan', () => {
     if (!res.ok) return
     expect(res.plan.frameCount).toBe(40)
     expect(res.plan.outputAudioSamples).toBe(64_000)
-    const firstTick = timeToTick(frameTimestampSec(res.plan, 0), align3)
+    const firstTick = timeToTick(scoreFrameMediaTimeSec(res.plan, 0), align3)
     expect(firstTick).toBeGreaterThanOrEqual(1920)
     expect(tickToBarBeat(firstTick, meter3).m).toBe(2)
+  })
+
+  it('computes dual-time-domain title/score/outro phases, clamps source audio to score capacity, and freezes outro on last score frame', () => {
+    const res = computeFramePlan({
+      meter: METER_4_4_NO_PICKUP,
+      alignment: ALIGN_4_4,
+      durationSec: 20,
+      globalDelayMs: 0,
+      resolution: '1080p',
+      fps: 30,
+      scope: { kind: 'measures', firstMeasure: 2, lastMeasure: 3 },
+      editorial: {
+        titleCard: { durationSec: 2.0, fadeOutSec: 0.5 },
+        outroCard: { durationSec: 1.5, fadeInSec: 0.5 },
+      },
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    const { plan } = res
+    expect(plan.introFrames).toBe(60)
+    expect(plan.introFadeOutFrames).toBe(15)
+    expect(plan.scoreFrames).toBe(120)
+    expect(plan.outroFrames).toBe(45)
+    expect(plan.outroFadeInFrames).toBe(15)
+    expect(plan.frameCount).toBe(225)
+    expect(plan.introAudioSamples).toBe(60 * 1600)
+    expect(plan.sourceAudioSamples).toBeLessThanOrEqual(plan.scoreFrames * 1600)
+    expect(plan.outputAudioSamples).toBe(225 * 1600)
+
+    const bounds = computeCanonicalAudioBounds(plan)
+    expect(bounds.introSamples).toBe(96_000)
+    expect(bounds.outputSamples).toBe(360_000)
+
+    // Title hold frames -> opaque & static
+    const titleHold = resolveOutputFrame(plan, 0)
+    expect(titleHold.phase).toBe('title')
+    expect(titleHold.overlayOpacity).toBe(1)
+    expect(titleHold.isStaticOpaqueHold).toBe(true)
+    expect(titleHold.mediaTimeSec).toBe(plan.startSec)
+
+    // Title fade-out ends strictly before score frame 0
+    const titleLastFade = resolveOutputFrame(plan, 59)
+    expect(titleLastFade.phase).toBe('title')
+    expect(titleLastFade.overlayOpacity).toBeGreaterThan(0)
+    expect(titleLastFade.overlayOpacity).toBeLessThan(1)
+    expect(titleLastFade.isStaticOpaqueHold).toBe(false)
+
+    // Score frame 0 -> mediaTimeSec === startSec, overlay 0
+    const scoreFirst = resolveOutputFrame(plan, 60)
+    expect(scoreFirst.phase).toBe('score')
+    expect(scoreFirst.overlayOpacity).toBe(0)
+    expect(scoreFirst.mediaTimeSec).toBe(plan.startSec)
+
+    // Outro freezes score on final rendered score frame (scoreFrames - 1), NOT endSec
+    const outroFirst = resolveOutputFrame(plan, 180)
+    expect(outroFirst.phase).toBe('outro')
+    expect(outroFirst.overlayOpacity).toBeGreaterThan(0)
+    expect(outroFirst.overlayOpacity).toBeLessThan(1)
+    expect(outroFirst.mediaTimeSec).toBe(scoreFrameMediaTimeSec(plan, plan.scoreFrames - 1))
+    expect(outroFirst.mediaTimeSec).toBeLessThan(plan.endSec)
+
+    const outroHold = resolveOutputFrame(plan, 224)
+    expect(outroHold.phase).toBe('outro')
+    expect(outroHold.overlayOpacity).toBe(1)
+    expect(outroHold.isStaticOpaqueHold).toBe(true)
   })
 })

@@ -16,29 +16,21 @@ import {
   isValidGlobalDelayMs,
   isValidSha256,
   readCachedAlignment,
+  resolveFeatureScore,
   sanitizeAudioExt,
   scoreBlobPath,
-  sha256Buffer,
   writeOverride,
   writeScoreBlob,
   type AlignmentPayload,
 } from './alignCache'
-import { resolveWorkDir } from './worksPlugin'
 
 const MAX_SCORE_BYTES = 32 * 1024 * 1024 // 32 MiB
 const MAX_AUDIO_BYTES = 512 * 1024 * 1024 // 512 MiB
 const MAX_QUEUED_JOBS = 8
 const JOB_TIMEOUT_MS = 5 * 60 * 1000 // 5 minutes
 const COMPLETED_JOB_TTL_MS = 10 * 60 * 1000 // 10 minutes
-const SAFE_ID_RE = /^[a-z0-9_-]{1,64}$/i
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i
-
-interface ResolvedFeatureScore {
-  filePath: string
-  reductionMapPath?: string
-  sha256: string
-}
 
 interface AlignJob {
   jobId: string
@@ -56,52 +48,6 @@ interface AlignJob {
   error?: string
   createdAt: number
   finishedAt?: number
-}
-
-function resolveFeatureScore(
-  webRoot: string,
-  workId: string | null,
-  movementId: string | null
-): ResolvedFeatureScore | null {
-  if (!workId || !movementId || !SAFE_ID_RE.test(workId) || !SAFE_ID_RE.test(movementId)) {
-    return null
-  }
-  const workDir = resolveWorkDir(webRoot, workId)
-  if (!workDir) return null
-  const manifestPath = path.join(workDir, 'work.json')
-  if (!fs.existsSync(manifestPath)) return null
-
-  try {
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as {
-      movements?: Array<{
-        id?: string
-        paths?: { featureScore?: string; reductionMap?: string }
-      }>
-    }
-    const mvt = manifest.movements?.find((m) => m.id === movementId)
-    const rel = mvt?.paths?.featureScore
-    if (!rel) return null
-    const mvtDir = path.resolve(workDir, 'movements', movementId)
-    const candidate = path.resolve(mvtDir, rel)
-    if (!candidate.startsWith(mvtDir + path.sep) || !fs.existsSync(candidate)) {
-      return null
-    }
-    let reductionMapPath: string | undefined
-    let rmapSha = ''
-    const rmapRel = mvt?.paths?.reductionMap
-    if (rmapRel) {
-      const rmapCandidate = path.resolve(mvtDir, rmapRel)
-      if (rmapCandidate.startsWith(mvtDir + path.sep) && fs.existsSync(rmapCandidate)) {
-        reductionMapPath = rmapCandidate
-        rmapSha = sha256Buffer(fs.readFileSync(rmapCandidate))
-      }
-    }
-    const featSha = sha256Buffer(fs.readFileSync(candidate))
-    const combinedSha = rmapSha ? sha256Buffer(`${featSha}:${rmapSha}`) : featSha
-    return { filePath: candidate, reductionMapPath, sha256: combinedSha }
-  } catch {
-    return null
-  }
 }
 
 function sanitizeLabel(raw: string): string {

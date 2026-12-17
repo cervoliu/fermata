@@ -4,9 +4,13 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
+  "bin": {
+    "fermata-export": "./dist-cli/fermata-export.mjs"
+  },
   "scripts": {
     "dev": "vite --port 5173",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && tsc -p tsconfig.server.json --noEmit && vite build && npm run build:cli",
+    "build:cli": "node scripts/build-cli.mjs",
     "preview": "vite preview --port 4173",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
     "test": "vitest run"
