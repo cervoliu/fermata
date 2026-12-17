@@ -10,9 +10,11 @@ import {
   getCachePaths,
   isValidCacheKey,
   isValidSha256,
+  lookupCachedMovementAlignment,
   readCachedAlignment,
   sanitizeAudioExt,
   scoreBlobPath,
+  sha256Buffer,
   writeOverride,
   writeScoreBlob,
   type AlignmentPayload,
@@ -148,6 +150,70 @@ describe('alignCache content-addressed storage', () => {
     if (read.hit) {
       expect(read.hasOverride).toBe(false)
       expect(read.alignment.points).toHaveLength(2)
+    }
+  })
+
+  it('lookupCachedMovementAlignment resolves featureScore + study XML hash and merges reviewed overrides', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fermata-align-lookup-'))
+    tempDirs.push(tmp)
+    const webRoot = path.join(tmp, 'web')
+    const mvtDir = path.join(webRoot, 'public', 'works', 'sym1', 'movements', 'm1')
+    fs.mkdirSync(mvtDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(webRoot, 'public', 'works', 'sym1', 'work.json'),
+      JSON.stringify({
+        workId: 'sym1',
+        title: 'Sym 1',
+        composer: 'Test',
+        movements: [{ id: 'm1', index: 1, title: 'I', paths: { featureScore: 'full.xml' } }],
+      })
+    )
+    const featureXml = '<score-partwise>full-orchestral</score-partwise>'
+    fs.writeFileSync(path.join(mvtDir, 'full.xml'), featureXml)
+
+    const cacheRoot = path.join(tmp, 'pipeline', 'cache')
+    const paths = getCachePaths(cacheRoot)
+    ensureCacheDirs(paths)
+
+    const studyXml = '<score-partwise>study-reduction</score-partwise>'
+    const studySha = sha256Buffer(studyXml)
+    const featSha = sha256Buffer(featureXml)
+    const key = computeCacheKey({ scoreSha256: studySha, featureScoreSha256: featSha, audioSha256: audioSha })
+    const base: AlignmentPayload = {
+      schemaVersion: 2,
+      recordingId: 'rec-1',
+      label: 'Test Rec',
+      durationSec: 100,
+      globalDelayMs: 0,
+      points: [
+        { tick: 0, m: 1, beat: 1, timeSec: 0 },
+        { tick: 1920, m: 2, beat: 1, timeSec: 5 },
+      ],
+    }
+    fs.writeFileSync(alignmentFilePath(paths, key), JSON.stringify(base))
+    writeOverride(paths, key, {
+      schemaVersion: 2,
+      updatedAt: new Date().toISOString(),
+      globalDelayMs: 85,
+      points: [
+        { tick: 0, m: 1, beat: 1, timeSec: 0.1, isPin: true },
+        { tick: 1920, m: 2, beat: 1, timeSec: 5.1, isPin: true },
+      ],
+    })
+
+    const res = lookupCachedMovementAlignment({
+      webRoot,
+      workId: 'sym1',
+      movementId: 'm1',
+      scoreSha256: studySha,
+      audioSha256: audioSha,
+      cacheRootOverride: cacheRoot,
+    })
+    expect(res.hit).toBe(true)
+    if (res.hit) {
+      expect(res.hasOverride).toBe(true)
+      expect(res.alignment.globalDelayMs).toBe(85)
+      expect(res.alignment.points[0].timeSec).toBe(0.1)
     }
   })
 })

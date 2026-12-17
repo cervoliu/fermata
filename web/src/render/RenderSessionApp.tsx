@@ -61,10 +61,14 @@ function buildCaptureUiState(
   snapshot: RenderSessionSnapshot,
   virtualSlot: RecordingSlot
 ): AppUIState {
+  const { mode, edition } = snapshot.score
   return {
     mode: 'broadcast',
-    scrollMode: snapshot.settings.scrollMode,
-    scoreEditionByMode: { ...snapshot.settings.scoreEditionByMode },
+    scrollMode: mode,
+    scoreEditionByMode: {
+      scroll: edition,
+      paged: edition,
+    },
     adaptiveCondense: snapshot.settings.adaptiveCondense,
     commentaryLevel: snapshot.settings.commentaryLevel,
     activeMotifId: snapshot.settings.activeMotifId,

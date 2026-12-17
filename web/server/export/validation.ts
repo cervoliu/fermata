@@ -1,8 +1,10 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import type {
-  ExportRequest,
-  RenderSessionSnapshot,
+import {
+  EXPORT_SCHEMA_VERSION,
+  isKnownExportEncoder,
+  type ExportRequest,
+  type RenderSessionSnapshot,
 } from '../../src/export/contracts'
 import { isValidAlignmentPoints, isValidGlobalDelayMs, isValidSha256 } from '../alignCache'
 import { isValidSessionId } from './sessionStore'
@@ -11,6 +13,12 @@ const execFileAsync = promisify(execFile)
 const DISALLOWED_FORMATS = new Set(['hls', 'applehttp', 'concat', 'm3u8', 'dash'])
 const VALID_CONDENSATION_TRANSITIONS = new Set(['smooth', 'snap'])
 const VALID_SCROLL_FRAMING_MODES = new Set(['fit-peak', 'adaptive-zoom', 'vertical-follow'])
+const VALID_PRESET_IDS = new Set([
+  'workbench-current',
+  'concert-score',
+  'study-commentary',
+  'clean-paged',
+])
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
@@ -27,8 +35,11 @@ function isFiniteInRange(v: unknown, min: number, max = Infinity): v is number {
 export function validateRenderSessionSnapshot(
   raw: unknown
 ): { ok: true; snapshot: RenderSessionSnapshot } | { ok: false; message: string } {
-  if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) {
-    return { ok: false, message: 'Snapshot must be schemaVersion 1 or 2 object.' }
+  if (!isRecord(raw) || raw.schemaVersion !== EXPORT_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      message: `Snapshot must be schemaVersion ${EXPORT_SCHEMA_VERSION} object.`,
+    }
   }
   if (typeof raw.locale !== 'string' || raw.locale.trim().length === 0 || raw.locale.length > 24) {
     return { ok: false, message: 'Invalid snapshot locale.' }
@@ -75,7 +86,11 @@ export function validateRenderSessionSnapshot(
   if (!isRecord(raw.recording)) {
     return { ok: false, message: 'Missing recording metadata in snapshot.' }
   }
-  if (typeof raw.recording.durationSec !== 'number' || !Number.isFinite(raw.recording.durationSec) || raw.recording.durationSec <= 0) {
+  if (
+    typeof raw.recording.durationSec !== 'number' ||
+    !Number.isFinite(raw.recording.durationSec) ||
+    raw.recording.durationSec <= 0
+  ) {
     return { ok: false, message: 'Invalid recording durationSec.' }
   }
   if (!isValidAlignmentPoints(raw.recording.alignment)) {
@@ -84,23 +99,24 @@ export function validateRenderSessionSnapshot(
   if (!isValidGlobalDelayMs(raw.recording.globalDelayMs)) {
     return { ok: false, message: 'Invalid globalDelayMs in snapshot.' }
   }
-  if (raw.recording.audioKind !== 'uploaded' && raw.recording.audioKind !== 'silence') {
-    return { ok: false, message: 'Invalid recording audioKind.' }
+  if (!isRecord(raw.recording.audio)) {
+    return { ok: false, message: 'Missing recording audio descriptor.' }
   }
-  if (
-    raw.recording.audioSha256 !== undefined &&
-    (typeof raw.recording.audioSha256 !== 'string' || !isValidSha256(raw.recording.audioSha256))
-  ) {
-    return { ok: false, message: 'Invalid recording audioSha256.' }
+  if (raw.recording.audio.kind === 'uploaded') {
+    if (
+      typeof raw.recording.audio.sha256 !== 'string' ||
+      !isValidSha256(raw.recording.audio.sha256)
+    ) {
+      return { ok: false, message: 'Uploaded recording audio must include a valid sha256 digest.' }
+    }
+  } else if (raw.recording.audio.kind !== 'silence') {
+    return { ok: false, message: 'Invalid recording audio kind.' }
   }
 
   if (!isRecord(raw.settings)) {
     return { ok: false, message: 'Missing visual settings in snapshot.' }
   }
   const s = raw.settings
-  if (s.scrollMode !== 'scroll' && s.scrollMode !== 'paged') {
-    return { ok: false, message: 'Invalid settings.scrollMode.' }
-  }
   if (s.commentaryLevel !== 'beginner' && s.commentaryLevel !== 'advanced') {
     return { ok: false, message: 'Invalid settings.commentaryLevel.' }
   }
@@ -113,19 +129,58 @@ export function validateRenderSessionSnapshot(
   if (!isFiniteInRange(s.commentaryFontScale, 0.7, 2.0)) {
     return { ok: false, message: 'Invalid settings.commentaryFontScale.' }
   }
-  if (raw.schemaVersion === 2) {
-    if (
-      s.condensationTransition !== undefined &&
-      (typeof s.condensationTransition !== 'string' ||
-        !VALID_CONDENSATION_TRANSITIONS.has(s.condensationTransition))
-    ) {
-      return { ok: false, message: 'Invalid settings.condensationTransition.' }
+  if (
+    typeof s.condensationTransition !== 'string' ||
+    !VALID_CONDENSATION_TRANSITIONS.has(s.condensationTransition)
+  ) {
+    return { ok: false, message: 'Invalid settings.condensationTransition.' }
+  }
+  if (typeof s.scrollFraming !== 'string' || !VALID_SCROLL_FRAMING_MODES.has(s.scrollFraming)) {
+    return { ok: false, message: 'Invalid settings.scrollFraming.' }
+  }
+
+  if (raw.editorial !== undefined) {
+    if (!isRecord(raw.editorial)) {
+      return { ok: false, message: 'Invalid editorial settings.' }
     }
+    const ed = raw.editorial
     if (
-      s.scrollFraming !== undefined &&
-      (typeof s.scrollFraming !== 'string' || !VALID_SCROLL_FRAMING_MODES.has(s.scrollFraming))
+      ed.presetId !== undefined &&
+      (typeof ed.presetId !== 'string' || !VALID_PRESET_IDS.has(ed.presetId))
     ) {
-      return { ok: false, message: 'Invalid settings.scrollFraming.' }
+      return { ok: false, message: 'Invalid editorial.presetId.' }
+    }
+    if (ed.titleCard !== undefined) {
+      if (!isRecord(ed.titleCard) || !isFiniteInRange(ed.titleCard.durationSec, 0.5, 15)) {
+        return { ok: false, message: 'Invalid editorial.titleCard.durationSec (must be 0.5–15s).' }
+      }
+      if (
+        ed.titleCard.fadeOutSec !== undefined &&
+        !isFiniteInRange(ed.titleCard.fadeOutSec, 0, ed.titleCard.durationSec)
+      ) {
+        return { ok: false, message: 'Invalid editorial.titleCard.fadeOutSec.' }
+      }
+    }
+    if (ed.outroCard !== undefined) {
+      if (!isRecord(ed.outroCard) || !isFiniteInRange(ed.outroCard.durationSec, 0.5, 15)) {
+        return { ok: false, message: 'Invalid editorial.outroCard.durationSec (must be 0.5–15s).' }
+      }
+      if (
+        ed.outroCard.fadeInSec !== undefined &&
+        !isFiniteInRange(ed.outroCard.fadeInSec, 0, ed.outroCard.durationSec)
+      ) {
+        return { ok: false, message: 'Invalid editorial.outroCard.fadeInSec.' }
+      }
+    }
+    if (ed.attribution !== undefined) {
+      if (
+        !isRecord(ed.attribution) ||
+        typeof ed.attribution.text !== 'string' ||
+        ed.attribution.text.trim().length === 0 ||
+        ed.attribution.text.length > 200
+      ) {
+        return { ok: false, message: 'Invalid editorial.attribution.' }
+      }
     }
   }
 
@@ -135,8 +190,11 @@ export function validateRenderSessionSnapshot(
 export function validateExportRequest(
   raw: unknown
 ): { ok: true; request: ExportRequest } | { ok: false; message: string } {
-  if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) {
-    return { ok: false, message: 'ExportRequest must have schemaVersion 1 or 2.' }
+  if (!isRecord(raw) || raw.schemaVersion !== EXPORT_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      message: `ExportRequest must have schemaVersion ${EXPORT_SCHEMA_VERSION}.`,
+    }
   }
   if (typeof raw.sessionId !== 'string' || !isValidSessionId(raw.sessionId)) {
     return { ok: false, message: 'Invalid sessionId.' }
@@ -147,7 +205,7 @@ export function validateExportRequest(
   if (raw.fps !== 30 && raw.fps !== 60) {
     return { ok: false, message: 'fps must be 30 or 60.' }
   }
-  if (raw.encoder !== 'libx264' && raw.encoder !== 'h264_videotoolbox') {
+  if (!isKnownExportEncoder(raw.encoder)) {
     return { ok: false, message: 'Unsupported video encoder.' }
   }
   if (
@@ -157,10 +215,13 @@ export function validateExportRequest(
   ) {
     return { ok: false, message: 'Invalid idempotencyKey.' }
   }
-  if (raw.filenameLabel !== undefined && (typeof raw.filenameLabel !== 'string' || raw.filenameLabel.length > 120)) {
+  if (
+    raw.filenameLabel !== undefined &&
+    (typeof raw.filenameLabel !== 'string' || raw.filenameLabel.length > 120)
+  ) {
     return { ok: false, message: 'Invalid filenameLabel.' }
   }
-  if (raw.schemaVersion === 2 && raw.workers !== undefined && !isIntInRange(raw.workers, 1, 16)) {
+  if (raw.workers !== undefined && !isIntInRange(raw.workers, 1, 16)) {
     return { ok: false, message: 'workers must be an integer between 1 and 16.' }
   }
   if (!isRecord(raw.scope)) {

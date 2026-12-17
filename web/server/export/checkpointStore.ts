@@ -1,10 +1,16 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { ExportEncoder, ExportFps, FramePlan } from '../../src/export/contracts'
+import {
+  isKnownExportEncoder,
+  type ExportEncoder,
+  type ExportFps,
+  type FramePlan,
+} from '../../src/export/contracts'
 import type { FrameChunk } from '../../src/export/framePlan'
 import { isValidJobId } from './jobStore'
 
+export const CHECKPOINT_MANIFEST_VERSION = 2 as const
 export const SAFE_CHUNK_FILENAME_RE = /^chunk-\d{4}\.mp4$/
 const SAFE_TEMP_NONCE_RE = /^[a-z0-9_-]{1,32}$/i
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
@@ -25,7 +31,7 @@ export interface CompletedChunkRecord {
 }
 
 export interface CheckpointManifest {
-  manifestVersion: 1
+  manifestVersion: 2
   jobId: string
   renderFingerprint: string
   totalFrames: number
@@ -132,7 +138,7 @@ export function sha256FileAsync(filePath: string, signal?: AbortSignal): Promise
 function parseManifestHeader(raw: unknown, expectedJobId: string): CheckpointManifest | null {
   if (!isRecordObj(raw)) return null
   if (
-    raw.manifestVersion !== 1 ||
+    raw.manifestVersion !== CHECKPOINT_MANIFEST_VERSION ||
     raw.jobId !== expectedJobId ||
     !isValidJobId(raw.jobId) ||
     typeof raw.renderFingerprint !== 'string' || !raw.renderFingerprint ||
@@ -141,7 +147,7 @@ function parseManifestHeader(raw: unknown, expectedJobId: string): CheckpointMan
     (raw.fps !== 30 && raw.fps !== 60) ||
     !isPositiveInt(raw.outputWidth) ||
     !isPositiveInt(raw.outputHeight) ||
-    (raw.encoder !== 'libx264' && raw.encoder !== 'h264_videotoolbox') ||
+    !isKnownExportEncoder(raw.encoder) ||
     !isRecordObj(raw.chunks) ||
     typeof raw.updatedAt !== 'string' || !raw.updatedAt
   ) {
@@ -279,7 +285,7 @@ export class CheckpointStore {
     try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
     fs.mkdirSync(dir, { recursive: true })
     const manifest: CheckpointManifest = {
-      manifestVersion: 1,
+      manifestVersion: CHECKPOINT_MANIFEST_VERSION,
       jobId: params.jobId,
       renderFingerprint: params.renderFingerprint,
       totalFrames: params.plan.frameCount,

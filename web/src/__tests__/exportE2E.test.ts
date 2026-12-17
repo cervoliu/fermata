@@ -26,7 +26,7 @@ import {
   type LocalSecurityContext,
 } from '../../server/localRequest'
 import type { ScoreScrollMode } from '../core/types'
-import type { FramePlan, RenderSessionSnapshotV2, ScrollFramingMode } from '../export/contracts'
+import type { FramePlan, RenderSessionSnapshot, ScrollFramingMode } from '../export/contracts'
 import { partitionFramePlan, type PartitionFramePlanOptions } from '../export/framePlan'
 
 const RUN_E2E = process.env.FERMATA_RUN_E2E === '1'
@@ -160,7 +160,7 @@ function buildOrchestral24StaffFixture() {
   }))
   const built = buildMusicXml(parts, totalMeasures, { divisions: 2, restMeasureAttr: true })
   const tpm = 4 * 480
-  const commentary: RenderSessionSnapshotV2['movement']['commentary'] = [
+  const commentary: RenderSessionSnapshot['movement']['commentary'] = [
     {
       id: 'c-top', sectionId: 'sec-a', tickStart: 0, tickEnd: 26 * tpm, mStart: 1, mEnd: 26, motifIds: [],
       focus: { families: ['woodwinds'], instruments: ['flute'] },
@@ -188,13 +188,13 @@ function makeSnapshotV2(opts: {
   adaptiveCondense?: boolean
   condensationTransition?: 'snap' | 'smooth'
   scrollFraming?: ScrollFramingMode
-  commentary?: RenderSessionSnapshotV2['movement']['commentary']
-}): RenderSessionSnapshotV2 {
+  commentary?: RenderSessionSnapshot['movement']['commentary']
+}): RenderSessionSnapshot {
   const totalMeasures = opts.totalMeasures ?? 16
   const half = Math.floor(totalMeasures / 2)
   const totalTicks = totalMeasures * 4 * 480
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     locale: 'en',
     movement: {
       work: { workId: 'e2e-fixture', title: 'E2E Duo', composer: 'Fermata Test' },
@@ -216,10 +216,13 @@ function makeSnapshotV2(opts: {
     recording: {
       id: 'e2e-rec', label: 'E2E Audio', durationSec: opts.durationSec,
       alignment: [{ tick: 0, m: 1, beat: 1, timeSec: 0 }, { tick: totalTicks, m: totalMeasures, beat: 4, timeSec: opts.durationSec }],
-      globalDelayMs: 0, audioKind: opts.audioKind ?? 'silence', ...(opts.audioSha256 ? { audioSha256: opts.audioSha256 } : {}),
+      globalDelayMs: 0,
+      audio:
+        opts.audioKind === 'uploaded'
+          ? { kind: 'uploaded', sha256: opts.audioSha256 ?? '0'.repeat(64) }
+          : { kind: 'silence' },
     },
     settings: {
-      scrollMode: opts.mode, scoreEditionByMode: { scroll: 'study', paged: 'study' },
       adaptiveCondense: opts.adaptiveCondense ?? true, commentaryLevel: 'beginner', activeMotifId: null,
       showMotifOverlay: false, sidebarOpen: false, sidebarWidth: 360, beatmapOpen: false, beatmapHeight: 68,
       beatmapColorBy: 'family', commentaryFontScale: 1, lyricsOpen: false,
@@ -472,7 +475,7 @@ describe.runIf(RUN_E2E)('Phase 2F deterministic E2E export harness', () => {
     minFramesPerChunk: 10,
   }
 
-  function createSealedSession(snapshot: RenderSessionSnapshotV2, xml: string, audioBuf?: Buffer): RenderSessionRecord {
+  function createSealedSession(snapshot: RenderSessionSnapshot, xml: string, audioBuf?: Buffer): RenderSessionRecord {
     const rec = sessions.create(snapshot)
     fs.writeFileSync(rec.scorePath, xml)
     rec.hasScore = true

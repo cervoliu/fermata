@@ -1,12 +1,13 @@
-import type {
-  ExportEncoder,
-  ExportFps,
-  ExportHealth,
-  ExportJob,
-  ExportRequestV2,
-  ExportResolution,
-  ExportScope,
-  RenderSessionSnapshot,
+import {
+  EXPORT_SCHEMA_VERSION,
+  type ExportEncoder,
+  type ExportFps,
+  type ExportHealth,
+  type ExportJob,
+  type ExportRequest,
+  type ExportResolution,
+  type ExportScope,
+  type RenderSessionSnapshot,
 } from './contracts'
 
 let cachedCsrfToken: string | null = null
@@ -205,7 +206,7 @@ export async function submitExportJob(params: SubmitExportParams): Promise<Expor
     )
     token = scoreAttempt.token
 
-    if (params.audioFile && params.snapshot.recording.audioKind === 'uploaded') {
+    if (params.audioFile && params.snapshot.recording.audio.kind === 'uploaded') {
       params.onUploadStage?.('audio')
       const audioAttempt = await fetchMutatingWithCsrfRetry(
         (csrf) =>
@@ -230,8 +231,8 @@ export async function submitExportJob(params: SubmitExportParams): Promise<Expor
         ? crypto.randomUUID()
         : `exp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 
-    const reqBody: ExportRequestV2 = {
-      schemaVersion: 2,
+    const reqBody: ExportRequest = {
+      schemaVersion: EXPORT_SCHEMA_VERSION,
       sessionId,
       resolution: params.resolution,
       fps: params.fps,

@@ -6,14 +6,6 @@ import { computeCanonicalAudioBounds, type FrameChunk } from '../../src/export/f
 
 const execFileAsync = promisify(execFile)
 
-export interface FfmpegPipeOptions {
-  plan: FramePlan
-  encoder: ExportEncoder
-  audioPath: string | null
-  outputPartPath: string
-  onEncodedFrames?: (frames: number) => void
-}
-
 export interface FfmpegChunkPipeOptions {
   plan: FramePlan
   chunk: FrameChunk
@@ -52,100 +44,9 @@ export function buildCanonicalAudioFilter(
 ): string {
   const bounds = computeCanonicalAudioBounds(plan)
   if (hasAudio) {
-    return `aresample=48000,atrim=start_sample=${bounds.startSample}:end_sample=${bounds.endSample},asetpts=N/SR/TB,apad=whole_len=${bounds.outputSamples},atrim=end_sample=${bounds.outputSamples}`
+    return `aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=${bounds.startSample}:end_sample=${bounds.endSample},asetpts=N/SR/TB,apad=whole_len=${bounds.outputSamples},atrim=end_sample=${bounds.outputSamples},asetpts=N/SR/TB`
   }
   return `atrim=end_sample=${bounds.outputSamples},asetpts=N/SR/TB`
-}
-
-export function buildFfmpegArgs(opts: FfmpegPipeOptions): string[] {
-  const { plan, encoder, audioPath, outputPartPath } = opts
-
-  const args: string[] = [
-    '-hide_banner',
-    '-nostdin',
-    '-loglevel',
-    'warning',
-    '-progress',
-    'pipe:3',
-    '-nostats',
-    '-y',
-    '-f',
-    'image2pipe',
-    '-framerate',
-    String(plan.fps),
-    '-c:v',
-    'png',
-    '-i',
-    'pipe:0',
-  ]
-
-  if (audioPath) {
-    args.push('-protocol_whitelist', 'file', '-i', audioPath)
-  } else {
-    args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo')
-  }
-
-  args.push('-map', '0:v:0', '-map', '1:a:0')
-  args.push('-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p')
-  args.push('-af', buildCanonicalAudioFilter(plan, Boolean(audioPath)))
-
-  if (encoder === 'h264_videotoolbox') {
-    args.push(
-      '-c:v',
-      'h264_videotoolbox',
-      '-b:v',
-      videoToolboxBitrate(plan),
-      '-pix_fmt',
-      'yuv420p',
-      '-fps_mode',
-      'cfr',
-      '-colorspace',
-      'bt709',
-      '-color_primaries',
-      'bt709',
-      '-color_trc',
-      'bt709',
-      '-color_range',
-      'tv'
-    )
-  } else {
-    args.push(
-      '-c:v',
-      'libx264',
-      '-preset',
-      'fast',
-      '-crf',
-      '16',
-      '-fps_mode',
-      'cfr',
-      '-colorspace',
-      'bt709',
-      '-color_primaries',
-      'bt709',
-      '-color_trc',
-      'bt709',
-      '-color_range',
-      'tv'
-    )
-  }
-
-  args.push(
-    '-c:a',
-    'aac',
-    '-b:a',
-    '192k',
-    '-ar',
-    '48000',
-    '-ac',
-    '2',
-    '-movflags',
-    '+faststart',
-    '-f',
-    'mp4',
-    outputPartPath
-  )
-
-  return args
 }
 
 export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): string[] {
@@ -515,10 +416,6 @@ function spawnFfmpegPipe(
     abortAndWait,
     getStderrTail: () => stderrTail,
   }
-}
-
-export function startFfmpegPipe(opts: FfmpegPipeOptions): FfmpegPipeHandle {
-  return spawnFfmpegPipe(buildFfmpegArgs(opts), opts.onEncodedFrames)
 }
 
 export function startFfmpegChunkPipe(opts: FfmpegChunkPipeOptions): FfmpegPipeHandle {

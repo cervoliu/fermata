@@ -215,7 +215,10 @@ export function buildExportFilename(params: {
       : params.scope.kind === 'preview'
         ? `preview-${Math.floor(params.scope.startSec)}s`
         : `m${params.scope.firstMeasure}-${params.scope.lastMeasure}`
-  const shortId = sanitizeSlugSegment(params.jobId.replace(/^exp_/, ''), 'render', 16)
+  const rawId = sanitizeSlugSegment(params.jobId.replace(/^exp_/, ''), 'render', 48)
+  // Preserve full run + item suffix (e.g. mxqq2us8_b2677d6a_i000) without lossy prefix truncation
+  const shortId =
+    rawId.length <= 28 ? rawId : `${rawId.slice(0, 14)}-${rawId.slice(-13)}`
   return `${baseTitle}_${scopeTag}_${params.resolution}${params.fps}_${shortId}.mp4`
 }
 

@@ -356,13 +356,21 @@ export function applyLocaleOverlay(
  */
 export async function loadMovementBundle(
   workBaseUrl: string,
-  movementId?: string
+  movementId?: string,
+  opts?: { strictMovement?: boolean }
 ): Promise<MovementBundle> {
   const manifest = await fetchJson<WorkManifest>(`${workBaseUrl}/work.json`)
   const mvt =
-    manifest.movements.find((item) => item.id === movementId) ?? manifest.movements[0]
+    movementId !== undefined
+      ? manifest.movements.find((item) => item.id === movementId) ??
+        (opts?.strictMovement ? undefined : manifest.movements[0])
+      : manifest.movements[0]
   if (!mvt) {
-    throw new Error(`No movement found in ${workBaseUrl}/work.json`)
+    throw new Error(
+      movementId !== undefined && opts?.strictMovement
+        ? `Movement "${movementId}" not found in ${workBaseUrl}/work.json`
+        : `No movement found in ${workBaseUrl}/work.json`
+    )
   }
 
   const mvtBase = `${workBaseUrl}/movements/${mvt.id}`

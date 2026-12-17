@@ -8,10 +8,12 @@ import {
   resolveCaptureSettingsFromSnapshot,
   type ExportHealth,
   type ExportJob,
-  type RenderSessionSnapshotV1,
 } from '../export/contracts'
 import * as exportClient from '../export/exportClient'
-import { buildRenderSessionSnapshot } from '../export/snapshot'
+import {
+  buildRenderSessionSnapshot,
+  buildRenderSessionSnapshotFromPrepared,
+} from '../export/snapshot'
 import { useExportJobs, type UseExportJobsState } from '../export/useExportJobs'
 import { SegmentedRadio } from '../layout/SegmentedRadio'
 import { CaptureCoordinator } from '../render/CaptureCoordinator'
@@ -108,7 +110,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       activeRecording: demoSlot,
     })
 
-    expect(built.snapshot.schemaVersion).toBe(2)
+    expect(built.snapshot.schemaVersion).toBe(3)
     expect(built.snapshot.settings.condensationTransition).toBe('smooth')
     expect(built.snapshot.settings.scrollFraming).toBe('fit-peak')
     expect(resolveCaptureSettingsFromSnapshot(built.snapshot)).toEqual({
@@ -117,26 +119,41 @@ describe('export/snapshot & CaptureCoordinator', () => {
       condensationTransition: 'smooth',
       scrollFraming: 'fit-peak',
     })
-    const legacyV1: RenderSessionSnapshotV1 = {
-      ...built.snapshot,
-      schemaVersion: 1,
-    }
-    expect(resolveCaptureSettingsFromSnapshot(legacyV1)).toEqual({
-      edition: 'study',
-      mode: 'scroll',
-      condensationTransition: 'snap',
-      scrollFraming: 'fit-peak',
-    })
     expect(built.snapshot.locale).toBe('zh-CN')
     expect(built.snapshot.score.edition).toBe('study')
+    expect(built.snapshot.score.mode).toBe('scroll')
     expect(built.snapshot.score.source).toBe('catalog')
     expect(built.snapshot.score.normalizedForDisplay).toBe(true)
     expect(built.snapshot.score.xmlSha256).toMatch(/^[0-9a-f]{64}$/)
-    expect(built.snapshot.recording.audioKind).toBe('silence')
+    expect(built.snapshot.recording.audio).toEqual({ kind: 'silence' })
     expect(built.snapshot.recording.globalDelayMs).toBe(120)
     expect(built.audioFile).toBeUndefined()
     expect(JSON.stringify(built.snapshot)).not.toContain('blob:')
     expect(JSON.stringify(built.snapshot)).not.toContain('fullScoreUrl')
+
+    // CLI prepared-recording path preserves uploaded audio metadata without a browser File handle
+    const cliAudioSha = 'a'.repeat(64)
+    const cliBuilt = await buildRenderSessionSnapshotFromPrepared({
+      bundle,
+      locale: 'en',
+      mode: 'scroll',
+      requestedEdition: 'study',
+      visualSettings: makeUi(demoSlot),
+      recording: {
+        id: 'cli-rec',
+        label: 'Karajan 1962',
+        durationSec: 16,
+        alignment: demoSlot.alignment,
+        globalDelayMs: -40,
+        audio: { kind: 'uploaded', sha256: cliAudioSha },
+      },
+    })
+    expect(cliBuilt.snapshot.schemaVersion).toBe(3)
+    expect(cliBuilt.snapshot.recording.audio).toEqual({
+      kind: 'uploaded',
+      sha256: cliAudioSha,
+    })
+    expect(cliBuilt.snapshot.recording.globalDelayMs).toBe(-40)
   })
 
   it('CaptureCoordinator enforces monotonic sequences, waits for React + Score acks, and rejects on error', async () => {

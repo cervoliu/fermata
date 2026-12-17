@@ -1,18 +1,24 @@
 import { resolveDisplayMusicXml } from '../core/scoreResources'
 import type {
+  AlignmentPoint,
   AppUIState,
   MovementBundle,
   RecordingSlot,
+  ScoreEdition,
+  ScoreScrollMode,
 } from '../core/types'
 import type { LocaleCode } from '../i18n/types'
-import type {
-  CondensationTransitionMode,
-  ExportVisualSettingsV2,
-  FrozenMovement,
-  FrozenRecording,
-  FrozenScore,
-  RenderSessionSnapshotV2,
-  ScrollFramingMode,
+import {
+  EXPORT_SCHEMA_VERSION,
+  type CondensationTransitionMode,
+  type ExportEditorialSettings,
+  type ExportVisualSettings,
+  type FrozenAudio,
+  type FrozenMovement,
+  type FrozenRecording,
+  type FrozenScore,
+  type RenderSessionSnapshot,
+  type ScrollFramingMode,
 } from './contracts'
 
 function toHex(buf: ArrayBuffer): string {
@@ -24,7 +30,7 @@ function toHex(buf: ArrayBuffer): string {
   return out
 }
 
-async function sha256Bytes(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+export async function sha256Bytes(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', bytes)
   return toHex(digest)
 }
@@ -90,18 +96,26 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
 }
 
 function freezeVisualSettings(
-  ui: AppUIState,
+  ui: Pick<
+    AppUIState,
+    | 'adaptiveCondense'
+    | 'commentaryLevel'
+    | 'activeMotifId'
+    | 'showMotifOverlay'
+    | 'sidebarOpen'
+    | 'sidebarWidth'
+    | 'beatmapOpen'
+    | 'beatmapHeight'
+    | 'beatmapColorBy'
+    | 'commentaryFontScale'
+    | 'lyricsOpen'
+  >,
   opts?: {
     condensationTransition?: CondensationTransitionMode
     scrollFraming?: ScrollFramingMode
   }
-): ExportVisualSettingsV2 {
+): ExportVisualSettings {
   return {
-    scrollMode: ui.scrollMode,
-    scoreEditionByMode: {
-      scroll: ui.scoreEditionByMode.scroll,
-      paged: ui.scoreEditionByMode.paged,
-    },
     adaptiveCondense: ui.adaptiveCondense,
     commentaryLevel: ui.commentaryLevel,
     activeMotifId: ui.activeMotifId,
@@ -118,47 +132,90 @@ function freezeVisualSettings(
   }
 }
 
-export interface BuildSnapshotParams {
-  bundle: MovementBundle
-  ui: AppUIState
-  locale: LocaleCode
+/**
+ * Pure, file-handle-independent recording descriptor shared by Workbench and headless CLI.
+ * Audio bytes live either in a browser File (Workbench) or on disk in Node (CLI), never transferred over Playwright.
+ */
+export interface PreparedRecording {
+  id: string
+  label: string
+  durationSec: number
+  alignment: AlignmentPoint[]
+  globalDelayMs: number
+  audio: FrozenAudio
+  syncState?: RecordingSlot['syncState']
+}
+
+export async function prepareRecordingFromSlot(
   activeRecording: RecordingSlot
+): Promise<{ recording: PreparedRecording; audioFile?: File }> {
+  const hasAudioFile = Boolean(!activeRecording.isDemoClock && activeRecording.sourceFile)
+  let audio: FrozenAudio = { kind: 'silence' }
+  if (hasAudioFile && activeRecording.sourceFile) {
+    let sha256 = activeRecording.audioSha256
+    if (!sha256) {
+      const buf = await activeRecording.sourceFile.arrayBuffer()
+      sha256 = await sha256Bytes(new Uint8Array(buf))
+    }
+    audio = { kind: 'uploaded', sha256: sha256.toLowerCase() }
+  }
+
+  return {
+    recording: {
+      id: activeRecording.id,
+      label: activeRecording.label,
+      durationSec: activeRecording.durationSec,
+      alignment: activeRecording.alignment,
+      globalDelayMs: activeRecording.globalDelayMs,
+      audio,
+      syncState: activeRecording.syncState,
+    },
+    audioFile: hasAudioFile ? activeRecording.sourceFile : undefined,
+  }
+}
+
+export interface BuildSnapshotFromPreparedParams {
+  bundle: MovementBundle
+  locale: LocaleCode
+  mode: ScoreScrollMode
+  requestedEdition: ScoreEdition
+  recording: PreparedRecording
+  visualSettings: Omit<ExportVisualSettings, 'condensationTransition' | 'scrollFraming'>
   condensationTransition?: CondensationTransitionMode
   scrollFraming?: ScrollFramingMode
+  editorial?: ExportEditorialSettings
   signal?: AbortSignal
 }
 
-export interface BuiltRenderSession {
-  snapshot: RenderSessionSnapshotV2
+export interface BuiltPreparedSession {
+  snapshot: RenderSessionSnapshot
   displayXml: string
-  audioFile?: File
 }
 
 /**
- * Freeze the exact visible workbench presentation (localized bundle, resolved display XML,
- * active alignment + globalDelayMs, and allowlisted visual settings) into a RenderSessionSnapshotV2.
+ * Core snapshot builder shared by Workbench UI and headless CLI prep.
+ * Resolves and hashes the exact display MusicXML without requiring a browser `File` handle for audio.
  */
-export async function buildRenderSessionSnapshot(
-  params: BuildSnapshotParams
-): Promise<BuiltRenderSession> {
-  const { bundle, ui, locale, activeRecording, condensationTransition, scrollFraming, signal } = params
-  const requestedEdition = ui.scoreEditionByMode[ui.scrollMode]
+export async function buildRenderSessionSnapshotFromPrepared(
+  params: BuildSnapshotFromPreparedParams
+): Promise<BuiltPreparedSession> {
+  const {
+    bundle,
+    locale,
+    mode,
+    requestedEdition,
+    recording,
+    visualSettings,
+    condensationTransition,
+    scrollFraming,
+    editorial,
+    signal,
+  } = params
 
   // Never silently downgrade from failed full edition to study edition during export
   const resolved = await resolveDisplayMusicXml(bundle, requestedEdition, signal)
   const xmlBytesArr = new TextEncoder().encode(resolved.xml)
   const xmlSha256 = await sha256Bytes(xmlBytesArr)
-
-  const hasAudioFile = Boolean(!activeRecording.isDemoClock && activeRecording.sourceFile)
-  let audioSha256: string | undefined
-  if (hasAudioFile && activeRecording.sourceFile) {
-    if (activeRecording.audioSha256) {
-      audioSha256 = activeRecording.audioSha256
-    } else {
-      const buf = await activeRecording.sourceFile.arrayBuffer()
-      audioSha256 = await sha256Bytes(new Uint8Array(buf))
-    }
-  }
 
   const scoreSource: FrozenScore['source'] = bundle.isExternalImport
     ? 'external'
@@ -168,7 +225,7 @@ export async function buildRenderSessionSnapshot(
 
   const frozenScore: FrozenScore = {
     edition: resolved.edition,
-    mode: ui.scrollMode,
+    mode,
     source: scoreSource,
     xmlSha256,
     xmlBytes: xmlBytesArr.byteLength,
@@ -176,10 +233,10 @@ export async function buildRenderSessionSnapshot(
   }
 
   const frozenRecording: FrozenRecording = {
-    id: activeRecording.id,
-    label: activeRecording.label,
-    durationSec: activeRecording.durationSec,
-    alignment: activeRecording.alignment.map((p) => ({
+    id: recording.id,
+    label: recording.label,
+    durationSec: recording.durationSec,
+    alignment: recording.alignment.map((p) => ({
       tick: p.tick,
       m: p.m,
       beat: p.beat,
@@ -188,25 +245,69 @@ export async function buildRenderSessionSnapshot(
       ...(p.note !== undefined ? { note: p.note } : {}),
       ...(p.confidence !== undefined ? { confidence: p.confidence } : {}),
     })),
-    globalDelayMs: activeRecording.globalDelayMs,
-    audioKind: hasAudioFile ? 'uploaded' : 'silence',
-    syncState: activeRecording.syncState,
-    ...(audioSha256 ? { audioSha256 } : {}),
+    globalDelayMs: recording.globalDelayMs,
+    audio:
+      recording.audio.kind === 'uploaded'
+        ? { kind: 'uploaded', sha256: recording.audio.sha256.toLowerCase() }
+        : { kind: 'silence' },
+    syncState: recording.syncState,
   }
 
-  const snapshot: RenderSessionSnapshotV2 = {
-    schemaVersion: 2,
+  const snapshot: RenderSessionSnapshot = {
+    schemaVersion: EXPORT_SCHEMA_VERSION,
     locale,
     movement: freezeMovement(bundle),
     score: frozenScore,
     recording: frozenRecording,
-    settings: freezeVisualSettings(ui, { condensationTransition, scrollFraming }),
+    settings: freezeVisualSettings(visualSettings, { condensationTransition, scrollFraming }),
+    ...(editorial ? { editorial } : {}),
     createdAt: new Date().toISOString(),
   }
 
   return {
     snapshot,
     displayXml: resolved.xml,
-    audioFile: hasAudioFile ? activeRecording.sourceFile : undefined,
+  }
+}
+
+export interface BuildSnapshotParams {
+  bundle: MovementBundle
+  ui: AppUIState
+  locale: LocaleCode
+  activeRecording: RecordingSlot
+  condensationTransition?: CondensationTransitionMode
+  scrollFraming?: ScrollFramingMode
+  editorial?: ExportEditorialSettings
+  signal?: AbortSignal
+}
+
+export interface BuiltRenderSession extends BuiltPreparedSession {
+  audioFile?: File
+}
+
+/**
+ * Workbench adapter: freezes live UI state and browser-uploaded `RecordingSlot` into a RenderSessionSnapshot.
+ */
+export async function buildRenderSessionSnapshot(
+  params: BuildSnapshotParams
+): Promise<BuiltRenderSession> {
+  const { bundle, ui, locale, activeRecording, condensationTransition, scrollFraming, editorial, signal } =
+    params
+  const { recording, audioFile } = await prepareRecordingFromSlot(activeRecording)
+  const built = await buildRenderSessionSnapshotFromPrepared({
+    bundle,
+    locale,
+    mode: ui.scrollMode,
+    requestedEdition: ui.scoreEditionByMode[ui.scrollMode],
+    recording,
+    visualSettings: ui,
+    condensationTransition,
+    scrollFraming,
+    editorial,
+    signal,
+  })
+  return {
+    ...built,
+    audioFile,
   }
 }

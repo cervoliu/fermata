@@ -49,7 +49,7 @@ import { ffprobeAudioFile, ffprobeOutputMp4, ffprobeVideoChunk } from './validat
 
 const MIN_FREE_DISK_BYTES = 50 * 1024 * 1024 // 50 MiB
 const WORKER_STAGGER_MS = 300
-export const RENDERER_PIPELINE_VERSION = 'phase2-v2'
+export const RENDERER_PIPELINE_VERSION = 'phase3-v3'
 
 export interface ComputeRenderFingerprintParams {
   snapshot: RenderSessionSnapshot
@@ -129,7 +129,7 @@ function isDiskFullError(err: unknown): boolean {
 
 export function computeRenderFingerprint(params: ComputeRenderFingerprintParams): string {
   const payload = {
-    fingerprintVersion: 2,
+    fingerprintVersion: 3,
     rendererPipelineVersion: params.rendererPipelineVersion ?? RENDERER_PIPELINE_VERSION,
     snapshot: {
       schemaVersion: params.snapshot.schemaVersion,
@@ -138,6 +138,7 @@ export function computeRenderFingerprint(params: ComputeRenderFingerprintParams)
       score: params.snapshot.score,
       recording: params.snapshot.recording,
       settings: params.snapshot.settings,
+      ...(params.snapshot.editorial ? { editorial: params.snapshot.editorial } : {}),
     },
     plan: params.plan,
     chunks: params.chunks.map((chunk) => ({
@@ -233,7 +234,7 @@ export async function runExportWorker(
   const partPath = getStagingPartPath(exportsDir, jobId)
   const finalPath = path.join(exportsDir, filename)
   const audioPath =
-    session.snapshot.recording.audioKind === 'uploaded' ? session.audioPath : null
+    session.snapshot.recording.audio.kind === 'uploaded' ? session.audioPath : null
 
   const progress: ExportProgress = {
     totalFrames: plan.frameCount,

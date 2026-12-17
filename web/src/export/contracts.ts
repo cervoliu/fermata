@@ -9,6 +9,7 @@ import type {
 } from '../core/types'
 import type { LocaleCode } from '../i18n/types'
 
+export const EXPORT_SCHEMA_VERSION = 3 as const
 export const EXPORT_PREVIEW_DURATION_SEC = 15
 export const EXPORT_AUDIO_SAMPLE_RATE = 48_000
 export const EXPORT_MAX_DURATION_SEC = 4 * 3600
@@ -17,10 +18,48 @@ export const EXPORT_MIN_DURATION_SEC = 0.25
 export type CondensationTransitionMode = 'smooth' | 'snap'
 export type ScrollFramingMode = 'fit-peak' | 'adaptive-zoom' | 'vertical-follow'
 
+export type ExportPresetId =
+  | 'workbench-current'
+  | 'concert-score'
+  | 'study-commentary'
+  | 'clean-paged'
+
+export interface TitleCardSpec {
+  durationSec: number
+  fadeOutSec?: number
+  composer?: string
+  workTitle?: string
+  movementTitle?: string
+  tempoMarking?: string
+  recordingCredit?: string
+  editionLabel?: string
+}
+
+export interface OutroCardSpec {
+  durationSec: number
+  fadeInSec?: number
+  heading?: string
+  creditLine?: string
+}
+
+export interface AttributionSpec {
+  text: string
+  position?: 'masthead' | 'bottom-right'
+}
+
+export interface ExportEditorialSettings {
+  presetId?: ExportPresetId
+  titleCard?: TitleCardSpec
+  outroCard?: OutroCardSpec
+  attribution?: AttributionSpec
+}
+
+/**
+ * Visual settings frozen into a render session snapshot.
+ * Active `mode` and `edition` live authoritatively on `snapshot.score` (no duplicated preferences).
+ */
 export type ExportVisualSettings = Pick<
   AppUIState,
-  | 'scrollMode'
-  | 'scoreEditionByMode'
   | 'adaptiveCondense'
   | 'commentaryLevel'
   | 'activeMotifId'
@@ -32,11 +71,9 @@ export type ExportVisualSettings = Pick<
   | 'beatmapColorBy'
   | 'commentaryFontScale'
   | 'lyricsOpen'
->
-
-export interface ExportVisualSettingsV2 extends ExportVisualSettings {
-  condensationTransition?: CondensationTransitionMode
-  scrollFraming?: ScrollFramingMode
+> & {
+  condensationTransition: CondensationTransitionMode
+  scrollFraming: ScrollFramingMode
 }
 
 export type FrozenMovement = Omit<
@@ -51,15 +88,18 @@ export type FrozenMovement = Omit<
   work: Pick<MovementBundle['work'], 'workId' | 'title' | 'composer'>
 }
 
+export type FrozenAudio =
+  | { kind: 'silence' }
+  | { kind: 'uploaded'; sha256: string }
+
 export interface FrozenRecording {
   id: string
   label: string
   durationSec: number
   alignment: AlignmentPoint[]
   globalDelayMs: number
-  audioKind: 'uploaded' | 'silence'
+  audio: FrozenAudio
   syncState?: RecordingSlot['syncState']
-  audioSha256?: string
 }
 
 export interface FrozenScore {
@@ -71,27 +111,16 @@ export interface FrozenScore {
   normalizedForDisplay: true
 }
 
-export interface RenderSessionSnapshotV1 {
-  schemaVersion: 1
+export interface RenderSessionSnapshot {
+  schemaVersion: 3
   locale: LocaleCode
   movement: FrozenMovement
   score: FrozenScore
   recording: FrozenRecording
   settings: ExportVisualSettings
+  editorial?: ExportEditorialSettings
   createdAt: string
 }
-
-export interface RenderSessionSnapshotV2 {
-  schemaVersion: 2
-  locale: LocaleCode
-  movement: FrozenMovement
-  score: FrozenScore
-  recording: FrozenRecording
-  settings: ExportVisualSettingsV2
-  createdAt: string
-}
-
-export type RenderSessionSnapshot = RenderSessionSnapshotV1 | RenderSessionSnapshotV2
 
 export interface CaptureSettings {
   edition: ScoreEdition
@@ -103,44 +132,50 @@ export interface CaptureSettings {
 export function resolveCaptureSettingsFromSnapshot(
   snapshot: RenderSessionSnapshot
 ): CaptureSettings {
-  if (snapshot.schemaVersion === 1) {
-    return {
-      edition: snapshot.score.edition,
-      mode: snapshot.score.mode,
-      condensationTransition: 'snap',
-      scrollFraming: 'fit-peak',
-    }
-  }
   return {
     edition: snapshot.score.edition,
     mode: snapshot.score.mode,
-    condensationTransition: snapshot.settings.condensationTransition ?? 'smooth',
-    scrollFraming: snapshot.settings.scrollFraming ?? 'fit-peak',
+    condensationTransition: snapshot.settings.condensationTransition,
+    scrollFraming: snapshot.settings.scrollFraming,
   }
 }
 
 export type ExportResolution = '1080p' | '4k'
 export type ExportFps = 30 | 60
-export type ExportEncoder = 'libx264' | 'h264_videotoolbox'
+export type ExportVideoCodec = 'h264' | 'hevc'
+export type ExportEncoder =
+  | 'libx264'
+  | 'h264_videotoolbox'
+  | 'h264_nvenc'
+  | 'h264_qsv'
+  | 'h264_vaapi'
+  | 'libx265'
+  | 'hevc_videotoolbox'
+  | 'hevc_nvenc'
+export type ExportEncoderChoice = 'auto' | ExportEncoder
+
+export const ALL_EXPORT_ENCODERS: readonly ExportEncoder[] = [
+  'libx264',
+  'h264_videotoolbox',
+  'h264_nvenc',
+  'h264_qsv',
+  'h264_vaapi',
+  'libx265',
+  'hevc_videotoolbox',
+  'hevc_nvenc',
+] as const
+
+export function isKnownExportEncoder(v: unknown): v is ExportEncoder {
+  return typeof v === 'string' && (ALL_EXPORT_ENCODERS as readonly string[]).includes(v)
+}
 
 export type ExportScope =
   | { kind: 'full' }
   | { kind: 'measures'; firstMeasure: number; lastMeasure: number }
   | { kind: 'preview'; startSec: number }
 
-export interface ExportRequestV1 {
-  schemaVersion: 1
-  sessionId: string
-  resolution: ExportResolution
-  fps: ExportFps
-  encoder: ExportEncoder
-  scope: ExportScope
-  filenameLabel?: string
-  idempotencyKey: string
-}
-
-export interface ExportRequestV2 {
-  schemaVersion: 2
+export interface ExportRequest {
+  schemaVersion: 3
   sessionId: string
   resolution: ExportResolution
   fps: ExportFps
@@ -150,8 +185,6 @@ export interface ExportRequestV2 {
   idempotencyKey: string
   workers?: number
 }
-
-export type ExportRequest = ExportRequestV1 | ExportRequestV2
 
 export interface FramePlan {
   startSec: number

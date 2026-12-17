@@ -24,8 +24,8 @@ import { CheckpointStore, chunkFilename } from '../../server/export/checkpointSt
 import { computeRenderFingerprint, runExportWorker } from '../../server/export/exportWorker'
 import {
   buildCanonicalAudioFilter,
-  buildFfmpegArgs,
   buildFfmpegVideoOnlyChunkArgs,
+  buildMuxChunksArgs,
   getFfmpegVersion,
   muxChunksWithAudio,
   startFfmpegChunkPipe,
@@ -33,6 +33,7 @@ import {
 import { ExportJobManager } from '../../server/export/jobManager'
 import {
   acquireExportStoreLock,
+  DURABLE_JOB_RECORD_VERSION,
   JobStore,
   RESUMABLE_RETENTION_MS,
   type DurableJobRecord,
@@ -69,11 +70,12 @@ import {
   verifyWorkerCapability,
 } from '../../server/localRequest'
 import { resolveSafeExternalWorkFile } from '../../server/worksPlugin'
-import type { ExportJob, FrameChunk, FramePlan, RenderSessionSnapshotV2 } from '../export/contracts'
+import type { ExportJob, FramePlan, RenderSessionSnapshot } from '../export/contracts'
 import {
   computeCanonicalAudioBounds,
   frameTimestampSec,
   partitionFramePlan,
+  type FrameChunk,
 } from '../export/framePlan'
 
 const execFileAsync = promisify(execFile)
@@ -136,13 +138,13 @@ function makePlan(opts: {
   }
 }
 
-function makeMinimalSnapshotV2(
+function makeMinimalSnapshot(
   xml: string,
   audioKind: 'silence' | 'uploaded' = 'silence',
   audioSha256?: string
-): RenderSessionSnapshotV2 {
+): RenderSessionSnapshot {
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     locale: 'en',
     movement: {
       work: { workId: 'w', title: 'Test Work', composer: 'Composer' },
@@ -179,12 +181,12 @@ function makeMinimalSnapshotV2(
         { tick: 7680, m: 4, beat: 4, timeSec: 5 },
       ],
       globalDelayMs: 0,
-      audioKind,
-      ...(audioSha256 ? { audioSha256 } : {}),
+      audio:
+        audioKind === 'uploaded'
+          ? { kind: 'uploaded', sha256: audioSha256 ?? '0'.repeat(64) }
+          : { kind: 'silence' },
     },
     settings: {
-      scrollMode: 'scroll',
-      scoreEditionByMode: { scroll: 'study', paged: 'study' },
       adaptiveCondense: true,
       commentaryLevel: 'beginner',
       activeMotifId: null,
@@ -210,7 +212,7 @@ function createSealedSession(
 ) {
   const store = new SessionStore(sessionsDir)
   const audioSha = audioBuf ? crypto.createHash('sha256').update(audioBuf).digest('hex') : undefined
-  const snapshot = makeMinimalSnapshotV2(xml, audioBuf ? 'uploaded' : 'silence', audioSha)
+  const snapshot = makeMinimalSnapshot(xml, audioBuf ? 'uploaded' : 'silence', audioSha)
   const session = store.create(snapshot)
   fs.writeFileSync(session.scorePath, xml)
   session.hasScore = true
@@ -576,8 +578,26 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     const fermataPart = getStagingPartPath(exportsDir, 'exp_interrupted_1')
     fs.writeFileSync(fermataPart, 'partial')
 
-    fs.writeFileSync(path.join(jobsDir, 'exp_malicious_1.json'), JSON.stringify({ id: '../../escape', status: 'rendering', createdAt: '2026-12-16T00:00:00.000Z' }))
-    fs.writeFileSync(path.join(jobsDir, 'exp_interrupted_1.json'), JSON.stringify(makeJob({ id: 'exp_interrupted_1' })))
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_malicious_1.json'),
+      JSON.stringify({
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
+        phase: 'rendering',
+        job: { id: '../../escape', status: 'rendering', createdAt: '2026-12-16T00:00:00.000Z' },
+      })
+    )
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_legacy_v1.json'),
+      JSON.stringify({ id: 'exp_legacy_v1', status: 'rendering', createdAt: '2026-12-16T00:00:00.000Z' })
+    )
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_interrupted_1.json'),
+      JSON.stringify({
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
+        phase: 'rendering',
+        job: makeJob({ id: 'exp_interrupted_1' }),
+      })
+    )
 
     const recovered = new JobStore(jobsDir, exportsDir).loadAndRecover()
     expect(recovered.map((j) => j.id)).toEqual(['exp_interrupted_1'])
@@ -595,24 +615,40 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(resolveLoopbackOriginFromAddress({ address: '::', family: 'IPv6', port: 5173 }, 5173)).toBe('http://localhost:5173')
   })
 
-  it('builds authoritative ffmpeg argv for real audio and silence fallback without -shortest', () => {
+  it('builds authoritative video-chunk and concat-mux ffmpeg argv without -shortest', () => {
     const plan = makePlan({ startSec: 5, durationSec: 10, fps: 60 })
-    const realArgs = buildFfmpegArgs({ plan, encoder: 'libx264', audioPath: '/tmp/audio.flac', outputPartPath: '/tmp/out.mp4.part' })
-    expect(realArgs).toEqual(expect.arrayContaining(['image2pipe', '-protocol_whitelist', 'libx264', '+faststart']))
-    expect(realArgs).not.toContain('-shortest')
+    const chunk: FrameChunk = { index: 0, startFrame: 0, endFrame: 600, frameCount: 600, startSec: 5, durationSec: 10 }
+    const chunkArgs = buildFfmpegVideoOnlyChunkArgs({ plan, chunk, encoder: 'libx264', outputChunkTmpPath: '/tmp/chunk-0000.mp4.tmp' })
+    expect(chunkArgs).toEqual(expect.arrayContaining(['image2pipe', '-an', 'libx264', '-bf', '0']))
+    expect(chunkArgs).not.toContain('-shortest')
 
-    const silentArgs = buildFfmpegArgs({ plan, encoder: 'h264_videotoolbox', audioPath: null, outputPartPath: '/tmp/out.mp4.part' })
-    expect(silentArgs).toEqual(expect.arrayContaining(['anullsrc=r=48000:cl=stereo', 'h264_videotoolbox']))
-    expect(silentArgs).not.toContain('-shortest')
+    const realMux = buildMuxChunksArgs({ plan, concatListPath: '/tmp/concat.txt', audioPath: '/tmp/audio.flac', outputPartPath: '/tmp/out.mp4.part' })
+    expect(realMux).toEqual(expect.arrayContaining(['-f', 'concat', '-protocol_whitelist', 'file', '+faststart']))
+    expect(realMux).not.toContain('-shortest')
+
+    const silentMux = buildMuxChunksArgs({ plan, concatListPath: '/tmp/concat.txt', audioPath: null, outputPartPath: '/tmp/out.mp4.part' })
+    expect(silentMux).toEqual(expect.arrayContaining(['anullsrc=r=48000:cl=stereo', '-c:v', 'copy']))
+    expect(silentMux).not.toContain('-shortest')
   })
 
-  it('rejects malformed snapshot and export requests and validates schemaVersion 1 and 2', () => {
-    expect(validateRenderSessionSnapshot({ schemaVersion: 3 }).ok).toBe(false)
-    expect(validateRenderSessionSnapshot({ schemaVersion: 2 }).ok).toBe(false)
+  it('accepts only schemaVersion 3 snapshots/requests and rejects legacy V1/V2 payloads', () => {
+    const validSnap = makeMinimalSnapshot('<score-partwise version="3.1"/>')
+    expect(validateRenderSessionSnapshot(validSnap).ok).toBe(true)
+    expect(validateRenderSessionSnapshot({ ...validSnap, schemaVersion: 2 }).ok).toBe(false)
+    expect(validateRenderSessionSnapshot({ ...validSnap, schemaVersion: 1 }).ok).toBe(false)
+    expect(
+      validateRenderSessionSnapshot({
+        ...validSnap,
+        recording: { ...validSnap.recording, audio: { kind: 'uploaded', sha256: 'not-a-sha' } },
+      }).ok
+    ).toBe(false)
+
     const baseReq = { resolution: '4k', fps: 60, encoder: 'libx264', scope: { kind: 'full' }, idempotencyKey: 'key-1234' }
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 1, sessionId: '../bad' }).ok).toBe(false)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 2, sessionId: 'ses_abc123456789', workers: 3 }).ok).toBe(true)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 2, sessionId: 'ses_abc123456789', workers: 99 }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 1, sessionId: 'ses_abc123456789' }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 2, sessionId: 'ses_abc123456789' }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: '../bad' }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: 'ses_abc123456789', workers: 3 }).ok).toBe(true)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: 'ses_abc123456789', workers: 99 }).ok).toBe(false)
   })
 
   it('persists sealed sessions, refuses public DELETE, protects from GC, and catches SHA-256 disk tampering', () => {
@@ -630,7 +666,7 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
 
     const store2 = new SessionStore(root)
     const hydrated = store2.loadSealed(rec.sessionId)
-    expect(hydrated?.snapshot.schemaVersion).toBe(2)
+    expect(hydrated?.snapshot.schemaVersion).toBe(3)
     store2.pruneAbandoned(new Set([rec.sessionId]))
     expect(fs.existsSync(rec.dir)).toBe(true)
 
@@ -653,7 +689,7 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     const dummyPlan = makePlan({ durationSec: 10, fps: 30 })
 
     const publishingRec: DurableJobRecord = {
-      recordVersion: 1,
+      recordVersion: DURABLE_JOB_RECORD_VERSION,
       phase: 'publishing',
       sessionId: 'ses_published_001',
       filename: 'reconciled.mp4',
@@ -676,7 +712,7 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
       ['exp_keep_resumable', 'ses_keep_resumable', resumableDate],
     ] as const) {
       store.saveRecordAtomic({
-        recordVersion: 1,
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
         phase: 'terminal',
         sessionId,
         filename: `${id}.mp4`,
@@ -916,7 +952,7 @@ describe('M2.2 partitionFramePlan & computeCanonicalAudioBounds', () => {
       outputSamples: 49_600,
     })
     expect(buildCanonicalAudioFilter(plan, true)).toBe(
-      'aresample=48000,atrim=start_sample=60000:end_sample=204000,asetpts=N/SR/TB,apad=whole_len=144000,atrim=end_sample=144000'
+      'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=60000:end_sample=204000,asetpts=N/SR/TB,apad=whole_len=144000,atrim=end_sample=144000,asetpts=N/SR/TB'
     )
     expect(buildCanonicalAudioFilter(plan, false)).toBe('atrim=end_sample=144000,asetpts=N/SR/TB')
   })
@@ -1191,14 +1227,14 @@ describe('M2.2 ExportJobManager resume() and discard() state transitions', () =>
   }) {
     const now = new Date().toISOString()
     new JobStore(opts.jobsDir, opts.exportsDir).saveRecordAtomic({
-      recordVersion: 1,
+      recordVersion: DURABLE_JOB_RECORD_VERSION,
       phase: 'terminal',
       sessionId: opts.sessionId,
       filename: opts.filename,
       plan: opts.plan,
       ...(opts.renderFingerprint ? { renderFingerprint: opts.renderFingerprint } : {}),
       request: {
-        schemaVersion: 2,
+        schemaVersion: 3,
         sessionId: opts.sessionId,
         resolution: '1080p',
         fps: 30,
@@ -1702,12 +1738,16 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     fs.mkdirSync(exportsDir, { recursive: true })
     fs.writeFileSync(
       path.join(jobsDir, 'exp_no_progress1.json'),
-      JSON.stringify({ id: 'exp_no_progress1', status: 'completed', createdAt: '2026-12-16T10:00:00.000Z' })
+      JSON.stringify({
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
+        phase: 'terminal',
+        job: { id: 'exp_no_progress1', status: 'completed', createdAt: '2026-12-16T10:00:00.000Z' },
+      })
     )
     fs.writeFileSync(
       path.join(jobsDir, 'exp_cancelling01.json'),
       JSON.stringify({
-        recordVersion: 1,
+        recordVersion: DURABLE_JOB_RECORD_VERSION,
         phase: 'rendering',
         sessionId: 'ses_cancel_123456',
         filename: 'cancel.mp4',

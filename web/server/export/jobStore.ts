@@ -13,15 +13,17 @@ import {
   resolveSafeArtifactPath,
 } from './outputStore'
 import { isValidSessionId } from './sessionStore'
+import { validateExportRequest } from './validation'
 
 const MAX_PERSISTED_HISTORY_JOBS = 40
 export const RESUMABLE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
 export const SAFE_JOB_ID_RE = /^exp_[a-z0-9_]{6,48}$/i
+export const DURABLE_JOB_RECORD_VERSION = 2 as const
 
 export type DurableJobPhase = 'queued' | 'rendering' | 'muxing' | 'publishing' | 'terminal'
 
 export interface DurableJobRecord {
-  recordVersion: 1
+  recordVersion: 2
   job: ExportJob
   sessionId?: string
   request?: ExportRequest
@@ -275,54 +277,41 @@ function normalizeProgress(raw: unknown): ExportJob['progress'] {
   }
 }
 
+function isValidPersistedFramePlan(raw: unknown): raw is FramePlan {
+  if (!isRecordObj(raw)) return false
+  return (
+    typeof raw.startSec === 'number' &&
+    Number.isFinite(raw.startSec) &&
+    raw.startSec >= 0 &&
+    typeof raw.endSec === 'number' &&
+    Number.isFinite(raw.endSec) &&
+    raw.endSec > raw.startSec &&
+    (raw.fps === 30 || raw.fps === 60) &&
+    typeof raw.frameCount === 'number' &&
+    Number.isInteger(raw.frameCount) &&
+    raw.frameCount > 0 &&
+    raw.viewportWidth === 1920 &&
+    raw.viewportHeight === 1080 &&
+    (raw.deviceScaleFactor === 1 || raw.deviceScaleFactor === 2) &&
+    (raw.outputWidth === 1920 || raw.outputWidth === 3840) &&
+    (raw.outputHeight === 1080 || raw.outputHeight === 2160) &&
+    typeof raw.sourceAudioSamples === 'number' &&
+    Number.isInteger(raw.sourceAudioSamples) &&
+    raw.sourceAudioSamples > 0 &&
+    typeof raw.outputAudioSamples === 'number' &&
+    Number.isInteger(raw.outputAudioSamples) &&
+    raw.outputAudioSamples >= raw.sourceAudioSamples &&
+    typeof raw.outputDurationSec === 'number' &&
+    Number.isFinite(raw.outputDurationSec) &&
+    raw.outputDurationSec > 0
+  )
+}
+
 function parsePersistedRecord(raw: unknown, expectedId: string): DurableJobRecord | null {
-  if (!isRecordObj(raw)) return null
-
-  if (raw.recordVersion === 1 && isRecordObj(raw.job)) {
-    const job = raw.job as unknown as ExportJob
-    if (
-      !isValidJobId(job.id) ||
-      job.id !== expectedId ||
-      typeof job.status !== 'string' ||
-      typeof job.createdAt !== 'string'
-    ) {
-      return null
-    }
-    job.progress = normalizeProgress((raw.job as Record<string, unknown>).progress)
-    const phaseRaw = raw.phase
-    const phase: DurableJobPhase =
-      phaseRaw === 'queued' ||
-      phaseRaw === 'rendering' ||
-      phaseRaw === 'muxing' ||
-      phaseRaw === 'publishing' ||
-      phaseRaw === 'terminal'
-        ? phaseRaw
-        : isExportJobActive(job.status)
-          ? 'rendering'
-          : 'terminal'
-
-    const sessionId =
-      typeof raw.sessionId === 'string' && isValidSessionId(raw.sessionId)
-        ? raw.sessionId
-        : undefined
-    const filename = isValidExportFilename(raw.filename) ? raw.filename : undefined
-    const renderFingerprint =
-      typeof raw.renderFingerprint === 'string' ? raw.renderFingerprint : undefined
-
-    return {
-      recordVersion: 1,
-      job,
-      sessionId,
-      request: isRecordObj(raw.request) ? (raw.request as unknown as ExportRequest) : undefined,
-      plan: isRecordObj(raw.plan) ? (raw.plan as unknown as FramePlan) : undefined,
-      filename,
-      renderFingerprint,
-      phase,
-    }
+  if (!isRecordObj(raw) || raw.recordVersion !== DURABLE_JOB_RECORD_VERSION || !isRecordObj(raw.job)) {
+    return null
   }
-
-  // Legacy Phase 1 plain ExportJob JSON
-  const job = raw as unknown as ExportJob
+  const job = raw.job as unknown as ExportJob
   if (
     !isValidJobId(job.id) ||
     job.id !== expectedId ||
@@ -331,11 +320,40 @@ function parsePersistedRecord(raw: unknown, expectedId: string): DurableJobRecor
   ) {
     return null
   }
-  job.progress = normalizeProgress((raw as Record<string, unknown>).progress)
+  job.progress = normalizeProgress((raw.job as Record<string, unknown>).progress)
+  const phaseRaw = raw.phase
+  const phase: DurableJobPhase =
+    phaseRaw === 'queued' ||
+    phaseRaw === 'rendering' ||
+    phaseRaw === 'muxing' ||
+    phaseRaw === 'publishing' ||
+    phaseRaw === 'terminal'
+      ? phaseRaw
+      : isExportJobActive(job.status)
+        ? 'rendering'
+        : 'terminal'
+
+  const sessionId =
+    typeof raw.sessionId === 'string' && isValidSessionId(raw.sessionId)
+      ? raw.sessionId
+      : undefined
+  const filename = isValidExportFilename(raw.filename) ? raw.filename : undefined
+  const renderFingerprint =
+    typeof raw.renderFingerprint === 'string' ? raw.renderFingerprint : undefined
+
+  const validatedReq = raw.request !== undefined ? validateExportRequest(raw.request) : null
+  const request = validatedReq?.ok ? validatedReq.request : undefined
+  const plan = isValidPersistedFramePlan(raw.plan) ? raw.plan : undefined
+
   return {
-    recordVersion: 1,
+    recordVersion: DURABLE_JOB_RECORD_VERSION,
     job,
-    phase: isExportJobActive(job.status) ? 'rendering' : 'terminal',
+    sessionId,
+    request,
+    plan,
+    filename,
+    renderFingerprint,
+    phase,
   }
 }
 
@@ -369,7 +387,7 @@ export class JobStore {
 
   public saveAtomic(job: ExportJob): void {
     this.saveRecordAtomic({
-      recordVersion: 1,
+      recordVersion: DURABLE_JOB_RECORD_VERSION,
       job,
       phase: isExportJobActive(job.status) ? 'rendering' : 'terminal',
     })

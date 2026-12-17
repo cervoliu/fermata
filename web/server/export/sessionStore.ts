@@ -131,7 +131,14 @@ export class SessionStore {
   }
 
   public create(snapshot: RenderSessionSnapshot): SessionRecord {
-    this.pruneAbandoned()
+    // Only prune stale in-memory unsealed sessions owned by this instance; never sweep unloaded
+    // on-disk directories without explicit protectedSessionIds from the lifecycle owner.
+    const now = Date.now()
+    for (const [id, rec] of this.sessions) {
+      if (!rec.sealed && rec.activeUploads === 0 && now - rec.createdAt > ABANDONED_SESSION_TTL_MS) {
+        this.deleteInternal(id)
+      }
+    }
     const sessionId = `ses_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`
     const dir = path.join(this.sessionsDir, sessionId)
     fs.mkdirSync(dir, { recursive: true })
@@ -196,12 +203,9 @@ export class SessionStore {
       if (sha256FileSync(scorePath) !== snapshot.score.xmlSha256.toLowerCase()) {
         return fail()
       }
-      if (snapshot.recording.audioKind === 'uploaded') {
+      if (snapshot.recording.audio.kind === 'uploaded') {
         if (!fs.statSync(audioPath).isFile()) return fail()
-        if (
-          snapshot.recording.audioSha256 &&
-          sha256FileSync(audioPath) !== snapshot.recording.audioSha256.toLowerCase()
-        ) {
+        if (sha256FileSync(audioPath) !== snapshot.recording.audio.sha256.toLowerCase()) {
           return fail()
         }
       }
@@ -218,7 +222,7 @@ export class SessionStore {
       audioPath,
       snapshot,
       hasScore: true,
-      hasAudio: snapshot.recording.audioKind === 'uploaded',
+      hasAudio: snapshot.recording.audio.kind === 'uploaded',
       activeUploads: 0,
       sealed: true,
       createdAt: Number.isFinite(createdMs) ? createdMs : Date.now(),
@@ -295,14 +299,14 @@ export class SessionStore {
     const rec = this.get(sessionId)
     if (!rec) return { ok: false, status: 404, message: 'Session not found' }
     if (rec.sealed) return { ok: false, status: 409, message: 'Session already sealed' }
-    if (rec.snapshot.recording.audioKind !== 'uploaded') {
-      return { ok: false, status: 409, message: 'Session does not accept audio upload (audioKind=silence)' }
+    if (rec.snapshot.recording.audio.kind !== 'uploaded') {
+      return { ok: false, status: 409, message: 'Session does not accept audio upload (audio.kind=silence)' }
     }
 
     return this.receiveUpload(rec, req, {
       destPath: rec.audioPath,
       maxBytes: EXPORT_LIMITS.maxAudioBytes,
-      expectedSha256: rec.snapshot.recording.audioSha256,
+      expectedSha256: rec.snapshot.recording.audio.sha256,
       emptyLabel: 'Empty audio payload',
       mismatchLabel: 'Audio SHA-256 mismatch against snapshot',
       onCommitted: () => {
@@ -321,7 +325,7 @@ export class SessionStore {
     if (!rec.hasScore || !fs.existsSync(rec.scorePath)) {
       return { ok: false, status: 422, message: 'Score XML has not been uploaded for this session' }
     }
-    if (rec.snapshot.recording.audioKind === 'uploaded' && (!rec.hasAudio || !fs.existsSync(rec.audioPath))) {
+    if (rec.snapshot.recording.audio.kind === 'uploaded' && (!rec.hasAudio || !fs.existsSync(rec.audioPath))) {
       return { ok: false, status: 422, message: 'Audio file has not been uploaded for this session' }
     }
     // Persist snapshot.json atomically so sealed sessions survive server restarts for crash-resume
