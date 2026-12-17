@@ -459,13 +459,16 @@ export function buildMuxChunksArgs(
   return args
 }
 
-export function muxChunksWithAudio(opts: MuxChunksOptions): Promise<void> {
-  const { signal, timeoutMs = 300_000 } = opts
+function runFfmpegCommand(
+  args: string[],
+  signal: AbortSignal,
+  timeoutMs: number,
+  label: string
+): Promise<void> {
   if (signal.aborted) {
     return Promise.reject(new DOMException('Aborted', 'AbortError'))
   }
 
-  const args = buildMuxChunksArgs(opts)
   const child: ChildProcess = spawn('ffmpeg', args, {
     shell: false,
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -562,7 +565,7 @@ export function muxChunksWithAudio(opts: MuxChunksOptions): Promise<void> {
     const timer = setTimeout(() => {
       terminateAndWait(
         new Error(
-          `ffmpeg concat mux timed out after ${timeoutMs}ms: ${stderrTail.slice(-600)}`
+          `ffmpeg ${label} timed out after ${timeoutMs}ms: ${stderrTail.slice(-600)}`
         )
       )
     }, timeoutMs)
@@ -589,12 +592,21 @@ export function muxChunksWithAudio(opts: MuxChunksOptions): Promise<void> {
       } else {
         settleErr(
           new Error(
-            `ffmpeg concat mux exited with code ${code} (signal=${sig}): ${stderrTail.slice(-600)}`
+            `ffmpeg ${label} exited with code ${code} (signal=${sig}): ${stderrTail.slice(-600)}`
           )
         )
       }
     })
   })
+}
+
+export function muxChunksWithAudio(opts: MuxChunksOptions): Promise<void> {
+  return runFfmpegCommand(
+    buildMuxChunksArgs(opts),
+    opts.signal,
+    opts.timeoutMs ?? 300_000,
+    'concat mux'
+  )
 }
 
 let cachedFfmpegVersion: Promise<string> | null = null
@@ -839,87 +851,11 @@ export async function synthesizeChapteredWorkMp4(
     opts.outputPartPath
   )
 
-  await runFfmpegSpawn(args, opts.signal, opts.timeoutMs ?? 600_000, 'chaptered full-work synthesis')
+  await runFfmpegCommand(args, opts.signal, opts.timeoutMs ?? 600_000, 'chaptered full-work synthesis')
 
   return {
     totalFrames: cumFrames,
     totalDurationSec: cumFrames / opts.fps,
     chapters,
   }
-}
-
-function runFfmpegSpawn(
-  args: string[],
-  signal: AbortSignal,
-  timeoutMs: number,
-  label: string
-): Promise<void> {
-  if (signal.aborted) {
-    return Promise.reject(new DOMException('Aborted', 'AbortError'))
-  }
-  const child = spawn('ffmpeg', args, {
-    shell: false,
-    stdio: ['ignore', 'ignore', 'pipe'],
-  })
-  return new Promise<void>((resolve, reject) => {
-    let stderrTail = ''
-    let settled = false
-    let exited = false
-    let killTimer: NodeJS.Timeout | null = null
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString('utf-8')).slice(-8000)
-    })
-
-    const cleanup = () => {
-      clearTimeout(timer)
-      if (killTimer) {
-        clearTimeout(killTimer)
-        killTimer = null
-      }
-      signal.removeEventListener('abort', onAbort)
-    }
-
-    const doneOk = () => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resolve()
-    }
-    const doneErr = (err: Error) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      reject(err)
-    }
-
-    const terminate = (err: Error) => {
-      if (!exited && !child.killed) {
-        try { child.kill('SIGTERM') } catch { /* ignore */ }
-        killTimer = setTimeout(() => {
-          if (!exited) {
-            try { child.kill('SIGKILL') } catch { /* ignore */ }
-          }
-        }, 3000)
-      }
-      doneErr(err)
-    }
-
-    const timer = setTimeout(() => {
-      terminate(new Error(`ffmpeg ${label} timed out after ${timeoutMs}ms: ${stderrTail.slice(-600)}`))
-    }, timeoutMs)
-
-    const onAbort = () => terminate(new DOMException('Aborted', 'AbortError'))
-    signal.addEventListener('abort', onAbort, { once: true })
-
-    child.on('error', (err) => {
-      exited = true
-      doneErr(err)
-    })
-    child.on('close', (code, sig) => {
-      exited = true
-      if (code === 0) doneOk()
-      else doneErr(new Error(`ffmpeg ${label} exited with code ${code} (signal=${sig}): ${stderrTail.slice(-600)}`))
-    })
-  })
 }

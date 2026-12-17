@@ -416,7 +416,8 @@ const inflightHealthProbes = new Map<string, Promise<ProbeExportHealthResult>>()
 
 async function runExportHealthProbe(
   webRoot: string,
-  checkPlaywright: () => Promise<{ ok: true } | { ok: false; reason: string }>
+  checkPlaywright: () => Promise<{ ok: true } | { ok: false; reason: string }>,
+  exportsDirOverride?: string
 ): Promise<ProbeExportHealthResult> {
   const node = isNodeSupportedForExport()
   const [playwrightCheck, browser, ffmpeg] = await Promise.all([
@@ -466,12 +467,19 @@ async function runExportHealthProbe(
   let freeBytes: number | undefined
 
   try {
-    const paths = await resolveExportPathsAsync(webRoot)
-    displayDirectory = paths.displayDirectory
-    await fsp.mkdir(paths.exportsDir, { recursive: true })
-    await fsp.access(paths.exportsDir, fs.constants.W_OK)
+    let targetDir: string
+    if (exportsDirOverride) {
+      targetDir = path.resolve(exportsDirOverride)
+      displayDirectory = targetDir
+    } else {
+      const paths = await resolveExportPathsAsync(webRoot)
+      targetDir = paths.exportsDir
+      displayDirectory = paths.displayDirectory
+    }
+    await fsp.mkdir(targetDir, { recursive: true })
+    await fsp.access(targetDir, fs.constants.W_OK)
     writable = true
-    freeBytes = await getFreeDiskBytes(paths.exportsDir)
+    freeBytes = await getFreeDiskBytes(targetDir)
   } catch (err) {
     writable = false
     problems.push({
@@ -520,10 +528,17 @@ async function runExportHealthProbe(
  */
 export function probeExportHealth(
   webRoot: string,
-  opts?: { checkPlaywright?: () => Promise<{ ok: true } | { ok: false; reason: string }> }
+  opts?: {
+    checkPlaywright?: () => Promise<{ ok: true } | { ok: false; reason: string }>
+    exportsDirOverride?: string
+  }
 ): Promise<ProbeExportHealthResult> {
-  if (opts?.checkPlaywright) {
-    return runExportHealthProbe(webRoot, opts.checkPlaywright)
+  if (opts?.checkPlaywright || opts?.exportsDirOverride) {
+    return runExportHealthProbe(
+      webRoot,
+      opts.checkPlaywright ?? checkPlaywrightCoreLoadable,
+      opts.exportsDirOverride
+    )
   }
   const key = path.resolve(webRoot)
   let shared = inflightHealthProbes.get(key)

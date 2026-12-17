@@ -79,9 +79,11 @@ export interface RunExportWorkerParams {
   requestedWorkers?: number
   partitionOptions?: PartitionFramePlanOptions
   rendererBuildId?: string
+  /** Rebuild missing chunks into checkpointStore without muxing or publishing the movement MP4. */
+  skipFinalPublish?: boolean
   onStage: (status: 'preparing' | 'rendering' | 'finalizing', progress: ExportProgress) => void
   onProgress: (progress: ExportProgress) => void
-  onBeforePublish?: (artifact: ExportArtifact) => void
+  onBeforePublish?: (artifact: ExportArtifact, stagedSha256: string) => void
   onFingerprint?: (fingerprint: string) => void
   onCheckpointUpdated?: (checkpointBytes: number) => void
   onFrameCaptured?: (
@@ -92,7 +94,7 @@ export interface RunExportWorkerParams {
 }
 
 export type ExportWorkerResult =
-  | { ok: true; artifact: ExportArtifact; progress: ExportProgress }
+  | { ok: true; artifact: ExportArtifact; progress: ExportProgress; sha256?: string }
   | { ok: false; cancelled: true }
   | { ok: false; cancelled: false; failure: ExportFailure }
 
@@ -990,7 +992,7 @@ export async function runExportWorker(
       }
     }
 
-    // 6. Finalizing & single-pass concat + canonical audio mux
+    // 6. Finalizing & single-pass concat + canonical audio mux (skipped when rebuilding chunks only)
     checkCancelled()
     progress.capturedFrames = plan.frameCount
     progress.submittedFrames = plan.frameCount
@@ -999,6 +1001,21 @@ export async function runExportWorker(
       total: chunks.length,
       completed: chunks.length,
       activeWorkers: 0,
+    }
+    if (params.skipFinalPublish) {
+      progress.percentage = 100
+      progress.etaSec = 0
+      progress.stageLabel = 'Checkpoints rebuilt'
+      return {
+        ok: true,
+        progress: cloneProgress(progress),
+        artifact: {
+          filename,
+          bytes: 0,
+          durationSec: Number(plan.outputDurationSec.toFixed(3)),
+          downloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/download`,
+        },
+      }
     }
     progress.stageLabel = 'Finalizing MP4 & muxing audio…'
     progress.percentage = 99
@@ -1059,15 +1076,17 @@ export async function runExportWorker(
     // Final cancellation guard right before atomic publication
     checkCancelled()
     const partStat = fs.statSync(partPath)
+    const stagedSha256 = await sha256FileAsync(partPath, signal)
+    checkCancelled()
     const artifact: ExportArtifact = {
       filename,
       bytes: partStat.size,
       durationSec: Number(validation.durationSec.toFixed(3)),
       downloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/download`,
     }
-    // Persist pending artifact metadata BEFORE atomic publish so a crash or failed terminal save
-    // after publication can still reconcile and serve the verified MP4 on restart.
-    params.onBeforePublish?.(artifact)
+    // Persist pending artifact metadata & staged SHA-256 BEFORE atomic publish so a crash
+    // after publication can verify ownership and reconcile the exact staged MP4 on restart.
+    params.onBeforePublish?.(artifact, stagedSha256)
     publishMp4Atomically(partPath, finalPath)
 
     progress.percentage = 100
@@ -1078,6 +1097,7 @@ export async function runExportWorker(
       ok: true,
       progress: cloneProgress(progress),
       artifact,
+      sha256: stagedSha256,
     }
   } catch (err) {
     if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {

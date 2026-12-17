@@ -527,20 +527,54 @@ export class SessionStore {
       throw new Error(`Sealed session "${sessionId}" is missing or failed integrity verification.`)
     }
     const resolvedDest = path.resolve(destDir)
-    fs.mkdirSync(resolvedDest, { recursive: true })
-    copyFileWithCow(rec.scorePath, path.join(resolvedDest, 'display.musicxml'))
-    if (rec.snapshot.recording.audio.kind === 'uploaded') {
-      copyFileWithCow(rec.audioPath, path.join(resolvedDest, 'audio.bin'))
+    if (fs.existsSync(resolvedDest)) {
+      const stat = fs.lstatSync(resolvedDest)
+      if (!stat.isDirectory()) {
+        throw new Error(`Bundle destination "${resolvedDest}" exists and is not a directory.`)
+      }
+      if (fs.readdirSync(resolvedDest).length > 0) {
+        throw new Error(
+          `Bundle destination "${resolvedDest}" already exists and is not empty. Choose an empty directory or remove it first.`
+        )
+      }
     }
-    if (renderRecipe) {
-      const tmpRecipe = path.join(resolvedDest, `.render.${process.pid}.tmp`)
-      fs.writeFileSync(tmpRecipe, JSON.stringify(renderRecipe, null, 2), 'utf-8')
-      fs.renameSync(tmpRecipe, path.join(resolvedDest, 'render.json'))
+
+    const parentDir = path.dirname(resolvedDest)
+    fs.mkdirSync(parentDir, { recursive: true })
+    const stageDir = path.join(
+      parentDir,
+      `.fermata-bundle-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`
+    )
+    fs.mkdirSync(stageDir, { recursive: true })
+    try {
+      copyFileWithCow(rec.scorePath, path.join(stageDir, 'display.musicxml'))
+      if (rec.snapshot.recording.audio.kind === 'uploaded') {
+        copyFileWithCow(rec.audioPath, path.join(stageDir, 'audio.bin'))
+      }
+      if (renderRecipe) {
+        fs.writeFileSync(
+          path.join(stageDir, 'render.json'),
+          JSON.stringify(renderRecipe, null, 2),
+          'utf-8'
+        )
+      }
+      fs.writeFileSync(
+        path.join(stageDir, 'snapshot.json'),
+        JSON.stringify(rec.snapshot, null, 2),
+        'utf-8'
+      )
+      if (fs.existsSync(resolvedDest)) {
+        fs.rmdirSync(resolvedDest)
+      }
+      fs.renameSync(stageDir, resolvedDest)
+    } catch (err) {
+      try {
+        fs.rmSync(stageDir, { recursive: true, force: true })
+      } catch {
+        // ignore cleanup error
+      }
+      throw err
     }
-    // Commit snapshot.json last atomically so an incomplete directory is never treated as valid
-    const tmpSnap = path.join(resolvedDest, `.snapshot.${process.pid}.tmp`)
-    fs.writeFileSync(tmpSnap, JSON.stringify(rec.snapshot, null, 2), 'utf-8')
-    fs.renameSync(tmpSnap, path.join(resolvedDest, 'snapshot.json'))
   }
 
   /**

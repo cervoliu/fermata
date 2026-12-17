@@ -9,12 +9,20 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { resolveOutputSettingsWithRecipe } from '../../server/cli/fermata-export'
 import {
   expandWorkMovementsToBatchItems,
+  loadBatchManifest,
   reconcilePendingPublications,
 } from '../../server/export/batchRunner'
 import {
   readBundleRenderRecipe,
   SessionStore,
 } from '../../server/export/sessionStore'
+import {
+  ffprobeChapters,
+  ffprobeOutputMp4,
+  ffprobeVideoChunk,
+  validateRenderSessionSnapshot,
+} from '../../server/export/validation'
+import { resolveSafeWorkAssetFile } from '../../server/worksPlugin'
 import { buildExportFilename } from '../../server/export/outputStore'
 import { CheckpointStore } from '../../server/export/checkpointStore'
 import {
@@ -49,7 +57,6 @@ import {
   computeRendererBuildId,
   startStandaloneRenderServer,
 } from '../../server/export/standaloneServer'
-import { ffprobeChapters, ffprobeOutputMp4, ffprobeVideoChunk } from '../../server/export/validation'
 import { mintWorkerCapability, revokeWorkerCapability } from '../../server/localRequest'
 import type { FramePlan, RenderSessionSnapshot } from '../export/contracts'
 import { partitionFramePlan } from '../export/framePlan'
@@ -211,6 +218,10 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
       encoder: 'hevc_videotoolbox',
       filenameLabel: undefined,
     })
+
+    // Exporting to a non-empty bundle directory must fail without touching the existing bundle
+    expect(() => store1.exportBundle(sealed.sessionId, bundleDir)).toThrow(/not empty/i)
+    expect(fs.existsSync(path.join(bundleDir, 'audio.bin'))).toBe(true)
 
     // Tampering with display.musicxml inside the bundle must fail import
     fs.writeFileSync(path.join(bundleDir, 'display.musicxml'), '<tampered/>')
@@ -412,6 +423,42 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
       )
       expect(gen.status).toBe(0)
       const stat = fs.statSync(mp4Path)
+      const realSha = crypto.createHash('sha256').update(fs.readFileSync(mp4Path)).digest('hex')
+
+      // Mismatched staged SHA-256 must reject reconciliation without marking completed
+      const mismatchState: CliRunState = {
+        stateVersion: CLI_RUN_STATE_VERSION,
+        runId,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        outDir,
+        resolution: '1080p',
+        fps: 30,
+        encoder: 'libx264',
+        scope: { kind: 'full' },
+        continueOnError: false,
+        items: [
+          {
+            itemId: 'item-mismatch',
+            jobId: buildCliItemJobId(runId, 0),
+            label: 'Test',
+            chapterTitle: 'I',
+            prepSpec: { locale: 'en', presetId: 'concert-score', scope: { kind: 'full' } },
+            status: 'publishing',
+            pendingArtifact: {
+              filename: 'published.mp4',
+              path: mp4Path,
+              bytes: stat.size,
+              sha256: 'f'.repeat(64),
+              durationSec: 0.5,
+            },
+          },
+        ],
+      }
+      await expect(
+        reconcilePendingPublications({ state: mismatchState, runPaths })
+      ).rejects.toThrow(/SHA-256 mismatch/i)
+      expect(mismatchState.items[0].status).toBe('publishing')
 
       const state: CliRunState = {
         stateVersion: CLI_RUN_STATE_VERSION,
@@ -436,6 +483,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
               filename: 'published.mp4',
               path: mp4Path,
               bytes: stat.size,
+              sha256: realSha,
               durationSec: 0.5,
             },
           },
@@ -450,6 +498,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
               filename: 'never-published.mp4',
               path: path.join(outDir, 'never-published.mp4'),
               bytes: 1234,
+              sha256: '0'.repeat(64),
               durationSec: 0.5,
             },
           },
@@ -880,8 +929,57 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
         })
         expect(outProbe.ok, outProbe.ok ? '' : `${enc}: ${outProbe.message}`).toBe(true)
       }
-      expect(tested).toBeGreaterThan(0)
+      const encList = spawnSync('ffmpeg', ['-hide_banner', '-encoders'], {
+        encoding: 'utf-8',
+        timeout: 3000,
+      }).stdout
+      if (/\blibx265\b|\bhevc_videotoolbox\b/.test(encList ?? '')) {
+        expect(tested).toBeGreaterThan(0)
+      }
     },
     45_000
   )
+
+  it('validates manifest boundaries, isolates work asset roots, and rejects non-string editorial card fields', () => {
+    const tmp = makeTempDir('fermata-boundaries-')
+    const badManifest = path.join(tmp, 'bad-fps.json')
+    fs.writeFileSync(
+      badManifest,
+      JSON.stringify({ fps: 24, items: [{ workId: 'w', movementId: 'm1' }] })
+    )
+    expect(() => loadBatchManifest(badManifest)).toThrow(/Invalid manifest fps/i)
+    expect(() =>
+      resolveOutputSettingsWithRecipe({ recipe: { fps: 24 as unknown as 30 } })
+    ).toThrow(/Invalid --fps/i)
+
+    // Selected external work root must never fall through to a bundled work sharing the same ID
+    const webRoot = path.join(tmp, 'web')
+    const bundledWork = path.join(webRoot, 'public', 'works', 'shared-sym')
+    const externalWorks = path.join(tmp, 'ext-works')
+    const externalWork = path.join(externalWorks, 'shared-sym')
+    fs.mkdirSync(bundledWork, { recursive: true })
+    fs.mkdirSync(externalWork, { recursive: true })
+    fs.writeFileSync(path.join(bundledWork, 'work.json'), '{}')
+    fs.writeFileSync(path.join(bundledWork, 'bundled-only.xml'), '<score/>')
+    fs.writeFileSync(path.join(externalWork, 'work.json'), '{}')
+
+    const prevExt = process.env.FERMATA_WORKS_DIR
+    process.env.FERMATA_WORKS_DIR = externalWorks
+    try {
+      expect(resolveSafeWorkAssetFile(webRoot, 'shared-sym/work.json')).toBe(
+        fs.realpathSync(path.join(externalWork, 'work.json'))
+      )
+      expect(resolveSafeWorkAssetFile(webRoot, 'shared-sym/bundled-only.xml')).toBeNull()
+    } finally {
+      if (prevExt === undefined) delete process.env.FERMATA_WORKS_DIR
+      else process.env.FERMATA_WORKS_DIR = prevExt
+    }
+
+    const xml = '<score-partwise version="3.1"/>'
+    const badCardSnap = {
+      ...makeSnapshot(xml),
+      editorial: { titleCard: { durationSec: 2, composer: { bad: true } } },
+    }
+    expect(validateRenderSessionSnapshot(badCardSnap).ok).toBe(false)
+  })
 })

@@ -109,20 +109,17 @@ export function listWorksCatalog(webRoot: string): {
 }
 
 export function resolveSafeWorkAssetFile(webRoot: string, relPath: string): string | null {
-  const externalDir = resolveExternalWorksDir(webRoot)
-  if (externalDir) {
-    const extHit = resolveSafeExternalWorkFile(externalDir, relPath)
-    if (extHit) return extHit
+  const firstSeg = relPath.split('/')[0]
+  if (!firstSeg || !SAFE_ID_RE.test(firstSeg)) {
+    return null
   }
-  for (const bundledDir of [
-    path.resolve(webRoot, 'public', 'works'),
-    path.resolve(webRoot, 'dist', 'works'),
-  ]) {
-    if (!fs.existsSync(bundledDir)) continue
-    const hit = resolveSafeExternalWorkFile(bundledDir, relPath)
-    if (hit) return hit
+  // Select the single authoritative work root once (external > public/works > dist/works)
+  // and never fall through to another root when an asset is absent in the selected work.
+  const workDir = resolveWorkDir(webRoot, firstSeg)
+  if (!workDir) {
+    return null
   }
-  return null
+  return resolveSafeExternalWorkFile(path.dirname(workDir), relPath)
 }
 
 export const WORK_ASSET_MIME_TYPES = MIME_TYPES

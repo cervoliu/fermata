@@ -161,6 +161,18 @@ export function validateRenderSessionSnapshot(
       ) {
         return { ok: false, message: 'Invalid editorial.titleCard.fadeOutSec.' }
       }
+      for (const field of [
+        'composer',
+        'workTitle',
+        'movementTitle',
+        'tempoMarking',
+        'recordingCredit',
+        'editionLabel',
+      ] as const) {
+        if (ed.titleCard[field] !== undefined && typeof ed.titleCard[field] !== 'string') {
+          return { ok: false, message: `Invalid editorial.titleCard.${field} (must be string).` }
+        }
+      }
     }
     if (ed.outroCard !== undefined) {
       if (!isRecord(ed.outroCard) || !isFiniteInRange(ed.outroCard.durationSec, 0.5, 15)) {
@@ -171,6 +183,11 @@ export function validateRenderSessionSnapshot(
         !isFiniteInRange(ed.outroCard.fadeInSec, 0, ed.outroCard.durationSec)
       ) {
         return { ok: false, message: 'Invalid editorial.outroCard.fadeInSec.' }
+      }
+      for (const field of ['heading', 'creditLine'] as const) {
+        if (ed.outroCard[field] !== undefined && typeof ed.outroCard[field] !== 'string') {
+          return { ok: false, message: `Invalid editorial.outroCard.${field} (must be string).` }
+        }
       }
     }
     if (ed.attribution !== undefined) {

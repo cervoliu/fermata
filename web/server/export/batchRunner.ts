@@ -1,15 +1,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ScoreEdition, ScoreScrollMode } from '../../src/core/types'
-import type {
-  CondensationTransitionMode,
-  ExportEditorialSettings,
-  ExportEncoderChoice,
-  ExportFps,
-  ExportPresetId,
-  ExportResolution,
-  ExportScope,
-  ScrollFramingMode,
+import {
+  isKnownExportEncoder,
+  type CondensationTransitionMode,
+  type ExportEditorialSettings,
+  type ExportEncoderChoice,
+  type ExportFps,
+  type ExportPresetId,
+  type ExportResolution,
+  type ExportScope,
+  type ScrollFramingMode,
 } from '../../src/export/contracts'
 import { computeFramePlan } from '../../src/export/framePlan'
 import type { LocaleCode } from '../../src/i18n/types'
@@ -98,6 +99,8 @@ export interface RunBatchParams {
   fps: ExportFps
   encoder: ExportEncoderChoice
   scope: ExportScope
+  /** Explicit CLI `--scope` override (takes precedence over bundle `render.json` scope). */
+  scopeOverride?: ExportScope
   workers?: number
   locale: LocaleCode
   presetId: Exclude<ExportPresetId, 'workbench-current'>
@@ -184,6 +187,33 @@ export function expandWorkMovementsToBatchItems(params: {
   }
 }
 
+function validateManifestScope(raw: unknown, label: string): ExportScope {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ${label}: expected scope object.`)
+  }
+  const s = raw as Record<string, unknown>
+  if (s.kind === 'full') return { kind: 'full' }
+  if (s.kind === 'preview') {
+    if (typeof s.startSec === 'number' && Number.isFinite(s.startSec) && s.startSec >= 0) {
+      return { kind: 'preview', startSec: s.startSec }
+    }
+    throw new Error(`Invalid ${label}: preview startSec must be a non-negative number.`)
+  }
+  if (s.kind === 'measures') {
+    if (
+      typeof s.firstMeasure === 'number' &&
+      Number.isInteger(s.firstMeasure) &&
+      typeof s.lastMeasure === 'number' &&
+      Number.isInteger(s.lastMeasure) &&
+      s.firstMeasure <= s.lastMeasure
+    ) {
+      return { kind: 'measures', firstMeasure: s.firstMeasure, lastMeasure: s.lastMeasure }
+    }
+    throw new Error(`Invalid ${label}: measures bounds must be integers with firstMeasure <= lastMeasure.`)
+  }
+  throw new Error(`Invalid ${label}: unsupported scope kind "${String(s.kind)}".`)
+}
+
 export function loadBatchManifest(manifestPath: string): BatchManifestFile {
   const resolved = path.resolve(manifestPath)
   const baseDir = path.dirname(resolved)
@@ -191,23 +221,48 @@ export function loadBatchManifest(manifestPath: string): BatchManifestFile {
   if (!raw || !Array.isArray(raw.items) || raw.items.length === 0) {
     throw new Error(`Batch manifest "${resolved}" must contain a non-empty items array.`)
   }
+  if (raw.resolution !== undefined && raw.resolution !== '1080p' && raw.resolution !== '4k') {
+    throw new Error(
+      `Invalid manifest resolution "${String(raw.resolution)}" in "${resolved}". Expected "1080p" or "4k".`
+    )
+  }
+  if (raw.fps !== undefined && raw.fps !== 30 && raw.fps !== 60) {
+    throw new Error(
+      `Invalid manifest fps "${String(raw.fps)}" in "${resolved}". Expected 30 or 60.`
+    )
+  }
+  if (
+    raw.encoder !== undefined &&
+    raw.encoder !== 'auto' &&
+    !isKnownExportEncoder(raw.encoder)
+  ) {
+    throw new Error(`Invalid manifest encoder "${String(raw.encoder)}" in "${resolved}".`)
+  }
+  if (raw.scope !== undefined) {
+    validateManifestScope(raw.scope, `manifest scope in "${resolved}"`)
+  }
   const resolveRel = (p: string | undefined) => (p ? path.resolve(baseDir, p) : undefined)
   return {
     ...raw,
     outDir: resolveRel(raw.outDir),
-    items: raw.items.map((item) => ({
-      ...item,
-      bundleDir: resolveRel(item.bundleDir),
-      saveBundleDir: resolveRel(item.saveBundleDir),
-      audioPath: resolveRel(item.audioPath),
-      alignmentPath: resolveRel(item.alignmentPath),
-    })),
+    items: raw.items.map((item, idx) => {
+      if (item.scope !== undefined) {
+        validateManifestScope(item.scope, `items[${idx}].scope in "${resolved}"`)
+      }
+      return {
+        ...item,
+        bundleDir: resolveRel(item.bundleDir),
+        saveBundleDir: resolveRel(item.saveBundleDir),
+        audioPath: resolveRel(item.audioPath),
+        alignmentPath: resolveRel(item.alignmentPath),
+      }
+    }),
   }
 }
 
 /**
  * Reconcile a crash that occurred right after atomic publication (before `completed` was persisted).
- * Promotes the verified on-disk MP4 cleanly to `completed` so resume never fails on the no-overwrite guard.
+ * Verifies exact SHA-256 identity against the staged MP4 before promoting to `completed`.
  */
 export async function reconcilePendingPublications(params: {
   state: CliRunState
@@ -234,6 +289,12 @@ export async function reconcilePendingPublications(params: {
         `Cannot reconcile pending published artifact "${pending.path}" for item "${item.itemId}" (size mismatch: expected ${pending.bytes}, got ${stat.size}).`
       )
     }
+    const actualSha256 = await sha256FileAsync(pending.path)
+    if (actualSha256 !== pending.sha256) {
+      throw new Error(
+        `Cannot reconcile pending published artifact "${pending.path}" for item "${item.itemId}": SHA-256 mismatch (file does not match staged bytes).`
+      )
+    }
     const check = await ffprobeOutputMp4(
       pending.path,
       expectedWidth,
@@ -251,13 +312,12 @@ export async function reconcilePendingPublications(params: {
         `Cannot reconcile pending published artifact "${pending.path}" for item "${item.itemId}": ${check.message}`
       )
     }
-    const sha256 = await sha256FileAsync(pending.path)
     item.status = 'completed'
     item.artifact = {
       filename: pending.filename,
       path: pending.path,
       bytes: pending.bytes,
-      sha256,
+      sha256: actualSha256,
       durationSec: pending.durationSec,
     }
     item.pendingArtifact = undefined
@@ -276,6 +336,12 @@ export async function reconcilePendingPublications(params: {
       if (!stat.isFile() || stat.size !== pending.bytes) {
         throw new Error(
           `Cannot reconcile pending published full-work MP4 "${pending.path}" (size mismatch: expected ${pending.bytes}, got ${stat.size}).`
+        )
+      }
+      const actualSha256 = await sha256FileAsync(pending.path)
+      if (actualSha256 !== pending.sha256) {
+        throw new Error(
+          `Cannot reconcile pending published full-work MP4 "${pending.path}": SHA-256 mismatch (file does not match staged bytes).`
         )
       }
       const mp4Check = await ffprobeOutputMp4(
@@ -321,33 +387,33 @@ export async function reconcilePendingPublications(params: {
   return dirty
 }
 
-async function isCompletedItemReusable(
-  item: CliRunItemState,
-  needSynthesisInputs: boolean,
-  sessions: SessionStore,
-  checkpoints: CheckpointStore
-): Promise<boolean> {
+async function isCompletedArtifactIntact(item: CliRunItemState): Promise<boolean> {
   if (item.status !== 'completed' || !item.artifact) return false
   if (!fs.existsSync(item.artifact.path)) return false
   try {
     const stat = fs.statSync(item.artifact.path)
     if (!stat.isFile() || stat.size !== item.artifact.bytes) return false
     const sha = await sha256FileAsync(item.artifact.path)
-    if (sha !== item.artifact.sha256) return false
+    return sha === item.artifact.sha256
   } catch {
     return false
   }
-  if (needSynthesisInputs) {
-    if (!item.sessionId || !sessions.loadSealed(item.sessionId, { verifyDisk: true })) {
-      return false
-    }
-    try {
-      checkpoints.listCommittedChunks(item.jobId)
-    } catch {
-      return false
-    }
+}
+
+function areSynthesisInputsIntact(
+  item: CliRunItemState,
+  sessions: SessionStore,
+  checkpoints: CheckpointStore
+): boolean {
+  if (!item.sessionId || !sessions.loadSealed(item.sessionId, { verifyDisk: true })) {
+    return false
   }
-  return true
+  try {
+    checkpoints.listCommittedChunks(item.jobId)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function safeBestEffortCleanup(fn: () => void, label: string, log: (msg: string) => void): void {
@@ -367,10 +433,6 @@ function safeBestEffortCleanup(fn: () => void, label: string, log: (msg: string)
  */
 export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRunState> {
   const log = params.log ?? ((msg: string) => process.stderr.write(`${msg}\n`))
-  const { health, browser } = await probeExportHealth(params.webRoot)
-  if (!health.available) {
-    throw new Error(health.problems.map((p) => p.message).join('; ') || 'Export host unavailable.')
-  }
 
   const stateRoot = resolveCliStateRoot(params.webRoot, params.stateDir)
   fs.mkdirSync(stateRoot, { recursive: true })
@@ -384,6 +446,20 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
     const runPaths = getCliRunPaths(stateRoot, runId)
     ensureCliRunDirs(runPaths)
 
+    const loadedResumeState = params.resumeRunId ? loadCliRunState(runPaths) : null
+    const effectiveOutDir = loadedResumeState
+      ? loadedResumeState.outDir
+      : params.outDir
+        ? path.resolve(params.outDir)
+        : resolveExportPaths(params.webRoot).exportsDir
+
+    const { health, browser } = await probeExportHealth(params.webRoot, {
+      exportsDirOverride: effectiveOutDir,
+    })
+    if (!health.available) {
+      throw new Error(health.problems.map((p) => p.message).join('; ') || 'Export host unavailable.')
+    }
+
     const sessions = new SessionStore(runPaths.sessionsDir)
     const checkpoints = new CheckpointStore(runPaths.checkpointsDir)
 
@@ -394,8 +470,8 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
     })
 
     let state: CliRunState
-    if (params.resumeRunId) {
-      state = loadCliRunState(runPaths)
+    if (loadedResumeState) {
+      state = loadedResumeState
       if (!health.ffmpeg.encoders.includes(state.encoder)) {
         throw new Error(
           `Resumed run "${state.runId}" requires encoder "${state.encoder}", which is unavailable on this host.`
@@ -412,9 +488,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
       if (params.concat && !isValidExportFilename(params.concat.outputFilename)) {
         throw new Error(`Invalid concat output filename: ${params.concat.outputFilename}`)
       }
-      const outDir = params.outDir
-        ? path.resolve(params.outDir)
-        : resolveExportPaths(params.webRoot).exportsDir
+      const outDir = effectiveOutDir
       fs.mkdirSync(outDir, { recursive: true })
 
       // Persist every normalized per-item prepSpec directly inside state.json (single source of truth
@@ -439,7 +513,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
           prepSpec: {
             locale: spec.locale ?? params.locale,
             presetId: spec.presetId ?? params.presetId,
-            scope: spec.scope ?? bundleRecipe?.scope ?? params.scope,
+            scope: spec.scope ?? params.scopeOverride ?? bundleRecipe?.scope ?? params.scope,
             editionOverride: spec.editionOverride,
             modeOverride: spec.modeOverride,
             scrollFramingOverride: spec.scrollFramingOverride,
@@ -498,11 +572,18 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         const item = state.items[i]
         const { prepSpec } = item
 
-        if (await isCompletedItemReusable(item, retainForSynthesis, sessions, checkpoints)) {
-          log(`[fermata-export] [${i + 1}/${state.items.length}] Skipping completed: ${item.label}`)
-          continue
+        const artifactAlreadyIntact = await isCompletedArtifactIntact(item)
+        if (artifactAlreadyIntact) {
+          if (!retainForSynthesis || areSynthesisInputsIntact(item, sessions, checkpoints)) {
+            log(`[fermata-export] [${i + 1}/${state.items.length}] Skipping completed: ${item.label}`)
+            continue
+          }
+          log(
+            `[fermata-export] [${i + 1}/${state.items.length}] Movement MP4 verified; rebuilding missing synthesis chunks only: ${item.label}`
+          )
         }
 
+        const rebuildChunksOnly = artifactAlreadyIntact && retainForSynthesis
         let itemPublishedOnDisk = false
         try {
           let session = item.sessionId
@@ -510,8 +591,10 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             : null
 
           if (!session) {
-            item.status = 'preparing'
-            saveCliRunState(runPaths, state)
+            if (!rebuildChunksOnly) {
+              item.status = 'preparing'
+              saveCliRunState(runPaths, state)
+            }
 
             if (item.bundleDir) {
               log(`[fermata-export] [${i + 1}/${state.items.length}] Importing bundle ${item.bundleDir}…`)
@@ -552,7 +635,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
               })
             }
 
-            if (prepSpec.saveBundleDir) {
+            if (prepSpec.saveBundleDir && !rebuildChunksOnly) {
               sessions.exportBundle(session.sessionId, prepSpec.saveBundleDir, {
                 recipeVersion: 1,
                 resolution: state.resolution,
@@ -565,6 +648,8 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             }
 
             item.sessionId = session.sessionId
+            // Invalidate any stale plan when a missing sealed session had to be recreated/re-imported
+            item.plan = undefined
             const workTitle = `${session.snapshot.movement.work.title} · ${session.snapshot.movement.title}`
             item.label = prepSpec.recordingLabel
               ? `${workTitle} (${prepSpec.recordingLabel})`
@@ -602,7 +687,9 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             })
           }
 
-          item.status = 'rendering'
+          if (!rebuildChunksOnly) {
+            item.status = 'rendering'
+          }
           item.error = undefined
           saveCliRunState(runPaths, state)
 
@@ -621,6 +708,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             checkpointStore: checkpoints,
             requestedWorkers: state.workers,
             rendererBuildId: server.rendererBuildId,
+            skipFinalPublish: rebuildChunksOnly,
             onFingerprint: (fp) => {
               item.renderFingerprint = fp
               saveCliRunState(runPaths, state)
@@ -638,12 +726,13 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
                 )
               }
             },
-            onBeforePublish: (artifact) => {
+            onBeforePublish: (artifact, stagedSha256) => {
               item.status = 'publishing'
               item.pendingArtifact = {
                 filename: artifact.filename,
                 path: path.join(state.outDir, artifact.filename),
                 bytes: artifact.bytes,
+                sha256: stagedSha256,
                 durationSec: artifact.durationSec,
               }
               saveCliRunState(runPaths, state)
@@ -651,39 +740,48 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
           })
 
           if (workerRes.ok) {
-            // MP4 is already atomically published on disk; preserve `publishing` + `pendingArtifact`
-            // if hashing or terminal state save fails so resume reconciles instead of hitting no-overwrite.
-            itemPublishedOnDisk = true
-            const finalPath = path.join(state.outDir, workerRes.artifact.filename)
-            const sha256 = await sha256FileAsync(finalPath)
-            item.status = 'completed'
-            item.pendingArtifact = undefined
-            item.artifact = {
-              filename: workerRes.artifact.filename,
-              path: finalPath,
-              bytes: workerRes.artifact.bytes,
-              sha256,
-              durationSec: workerRes.artifact.durationSec,
-            }
-            item.error = undefined
-            saveCliRunState(runPaths, state)
+            if (rebuildChunksOnly) {
+              item.status = 'completed'
+              item.error = undefined
+              saveCliRunState(runPaths, state)
+              log(`[fermata-export] [${i + 1}/${state.items.length}] Rebuilt synthesis chunks: ${item.label}`)
+            } else {
+              // MP4 is already atomically published on disk; preserve `publishing` + `pendingArtifact`
+              // if terminal state save fails so resume reconciles instead of hitting no-overwrite.
+              itemPublishedOnDisk = true
+              const finalPath = path.join(state.outDir, workerRes.artifact.filename)
+              const sha256 = workerRes.sha256 ?? (await sha256FileAsync(finalPath))
+              item.status = 'completed'
+              item.pendingArtifact = undefined
+              item.artifact = {
+                filename: workerRes.artifact.filename,
+                path: finalPath,
+                bytes: workerRes.artifact.bytes,
+                sha256,
+                durationSec: workerRes.artifact.durationSec,
+              }
+              item.error = undefined
+              saveCliRunState(runPaths, state)
 
-            if (!retainForSynthesis) {
-              safeBestEffortCleanup(
-                () => {
-                  checkpoints.deleteCheckpoint(item.jobId)
-                  sessions.deleteInternal(session.sessionId)
-                },
-                item.jobId,
-                log
-              )
+              if (!retainForSynthesis) {
+                safeBestEffortCleanup(
+                  () => {
+                    checkpoints.deleteCheckpoint(item.jobId)
+                    sessions.deleteInternal(session.sessionId)
+                  },
+                  item.jobId,
+                  log
+                )
+              }
+              log(`[fermata-export] [${i + 1}/${state.items.length}] Completed: ${finalPath}`)
             }
-            log(`[fermata-export] [${i + 1}/${state.items.length}] Completed: ${finalPath}`)
           } else if (workerRes.cancelled) {
-            item.status = 'interrupted'
-            item.pendingArtifact = undefined
-            item.error = 'Interrupted by signal'
-            saveCliRunState(runPaths, state)
+            if (!rebuildChunksOnly) {
+              item.status = 'interrupted'
+              item.pendingArtifact = undefined
+              item.error = 'Interrupted by signal'
+              saveCliRunState(runPaths, state)
+            }
             throw new Error(
               `Batch interrupted at item ${i + 1}/${state.items.length}. Resume with: fermata-export resume --run ${state.runId}`
             )
@@ -691,8 +789,8 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             throw new Error(`${workerRes.failure.code}: ${workerRes.failure.message}`)
           }
         } catch (err) {
-          if (itemPublishedOnDisk) {
-            // Never erase pendingArtifact once the file is already published on disk
+          if (itemPublishedOnDisk || rebuildChunksOnly) {
+            // Never overwrite an already-verified completed movement artifact or published pendingArtifact
             throw err
           }
           if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
@@ -794,6 +892,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
           }
 
           const partStat = fs.statSync(concatPartPath)
+          const stagedConcatSha256 = await sha256FileAsync(concatPartPath, ac.signal)
           const chapterSummaries = synth.chapters.map((c) => ({
             title: c.title,
             startSec: Number(c.startSec.toFixed(3)),
@@ -801,12 +900,13 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             youtubeTimestamp: c.youtubeTimestamp,
           }))
 
-          // Persist pending concat artifact BEFORE atomic publish for crash reconciliation
+          // Persist pending concat artifact & staged SHA-256 BEFORE atomic publish for crash reconciliation
           state.concat.status = 'publishing'
           state.concat.pendingArtifact = {
             filename: state.concat.outputFilename,
             path: concatFinalPath,
             bytes: partStat.size,
+            sha256: stagedConcatSha256,
             durationSec: Number(mp4Check.durationSec.toFixed(3)),
             totalFrames: synth.totalFrames,
             chapters: chapterSummaries,

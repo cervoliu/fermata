@@ -48,6 +48,7 @@ export interface CliPendingItemArtifact {
   filename: string
   path: string
   bytes: number
+  sha256: string
   durationSec: number
 }
 
@@ -95,6 +96,7 @@ export interface CliConcatPlan {
     filename: string
     path: string
     bytes: number
+    sha256: string
     durationSec: number
     totalFrames: number
     chapters: CliChapterSummary[]

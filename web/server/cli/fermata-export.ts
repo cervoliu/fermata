@@ -145,8 +145,35 @@ function parseFpsFlag(raw: string): ExportFps {
   throw new Error(`Invalid --fps "${raw}". Expected "30" or "60".`)
 }
 
+function validateScopeValue(scope: unknown): ExportScope {
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope)) {
+    throw new Error('Invalid export scope object.')
+  }
+  const s = scope as Record<string, unknown>
+  if (s.kind === 'full') return { kind: 'full' }
+  if (s.kind === 'preview') {
+    if (typeof s.startSec === 'number' && Number.isFinite(s.startSec) && s.startSec >= 0) {
+      return { kind: 'preview', startSec: s.startSec }
+    }
+    throw new Error('Invalid preview scope startSec.')
+  }
+  if (s.kind === 'measures') {
+    if (
+      typeof s.firstMeasure === 'number' &&
+      Number.isInteger(s.firstMeasure) &&
+      typeof s.lastMeasure === 'number' &&
+      Number.isInteger(s.lastMeasure) &&
+      s.firstMeasure <= s.lastMeasure
+    ) {
+      return { kind: 'measures', firstMeasure: s.firstMeasure, lastMeasure: s.lastMeasure }
+    }
+    throw new Error('Invalid measures scope bounds.')
+  }
+  throw new Error(`Unsupported scope kind: ${String(s.kind)}`)
+}
+
 /**
- * Resolve output settings with strict precedence:
+ * Resolve and validate output settings with strict precedence:
  * explicit CLI flag > portable bundle `render.json` (or manifest default) > CLI fallback default.
  */
 export function resolveOutputSettingsWithRecipe(params: {
@@ -163,15 +190,31 @@ export function resolveOutputSettingsWithRecipe(params: {
   filenameLabel?: string
 } {
   const { cliResolution, cliFps, cliScope, cliEncoder, recipe } = params
+  const resolution: ExportResolution = cliResolution
+    ? parseResolutionFlag(cliResolution)
+    : recipe?.resolution !== undefined
+      ? parseResolutionFlag(String(recipe.resolution))
+      : '1080p'
+  const fps: ExportFps = cliFps
+    ? parseFpsFlag(cliFps)
+    : recipe?.fps !== undefined
+      ? parseFpsFlag(String(recipe.fps))
+      : 60
+  const scope: ExportScope = cliScope
+    ? parseScopeFlag(cliScope)
+    : recipe?.scope !== undefined
+      ? validateScopeValue(recipe.scope)
+      : { kind: 'full' }
+  const encoder: ExportEncoderChoice = cliEncoder
+    ? parseEncoderChoice(cliEncoder)
+    : recipe?.encoder !== undefined
+      ? parseEncoderChoice(String(recipe.encoder))
+      : 'libx264'
   return {
-    resolution: cliResolution
-      ? parseResolutionFlag(cliResolution)
-      : (recipe?.resolution ?? '1080p'),
-    fps: cliFps ? parseFpsFlag(cliFps) : (recipe?.fps ?? 60),
-    scope: cliScope ? parseScopeFlag(cliScope) : (recipe?.scope ?? { kind: 'full' }),
-    encoder: cliEncoder
-      ? parseEncoderChoice(cliEncoder)
-      : (recipe?.encoder ? parseEncoderChoice(recipe.encoder) : 'libx264'),
+    resolution,
+    fps,
+    scope,
+    encoder,
     filenameLabel: recipe?.filenameLabel,
   }
 }
@@ -356,6 +399,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
           fps: resolvedOut.fps,
           encoder: resolvedOut.encoder,
           scope: resolvedOut.scope,
+          scopeOverride: values.scope ? parseScopeFlag(values.scope) : undefined,
           workers: values.workers ? Number.parseInt(values.workers, 10) : mf.workers,
           locale: mf.locale ?? ((values.locale || 'en') as LocaleCode),
           presetId: mf.presetId ?? presetId,
