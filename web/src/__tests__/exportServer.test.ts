@@ -638,11 +638,15 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(chunkArgs).not.toContain('-shortest')
 
     const realMux = buildMuxChunksArgs({ plan, concatListPath: '/tmp/concat.txt', audioPath: '/tmp/audio.flac', outputPartPath: '/tmp/out.mp4.part' })
-    expect(realMux).toEqual(expect.arrayContaining(['-f', 'concat', '-protocol_whitelist', 'file', '+faststart']))
+    expect(realMux).toEqual(expect.arrayContaining(['-f', 'concat', '-protocol_whitelist', 'file', '+faststart', '-map_chapters', '-map_metadata']))
+    expect(realMux[realMux.indexOf('-map_chapters') + 1]).toBe('-1')
+    expect(realMux[realMux.indexOf('-map_metadata') + 1]).toBe('-1')
     expect(realMux).not.toContain('-shortest')
 
     const silentMux = buildMuxChunksArgs({ plan, concatListPath: '/tmp/concat.txt', audioPath: null, outputPartPath: '/tmp/out.mp4.part' })
-    expect(silentMux).toEqual(expect.arrayContaining(['anullsrc=r=48000:cl=stereo', '-c:v', 'copy']))
+    expect(silentMux).toEqual(expect.arrayContaining(['anullsrc=r=48000:cl=stereo', '-c:v', 'copy', '-map_chapters', '-map_metadata']))
+    expect(silentMux[silentMux.indexOf('-map_chapters') + 1]).toBe('-1')
+    expect(silentMux[silentMux.indexOf('-map_metadata') + 1]).toBe('-1')
     expect(silentMux).not.toContain('-shortest')
   })
 
@@ -1164,6 +1168,70 @@ describe.runIf(FFMPEG_PROBE.available)('M2.2 real FFmpeg chunk concat & 44.1 kHz
     const badProbe = await ffprobeOutputMp4(brokenPtsMp4, 320, 240, 1.0, { expectedFrameCount: 30, expectedFps: 30, verifyTimestamps: true })
     expect(badProbe.ok).toBe(false)
     if (!badProbe.ok) expect(badProbe.message).toMatch(/PTS|DTS|timestamp/i)
+
+    // Source audio with long multi-movement chapters must NOT leak a chapter track into the muxed MP4
+    const chapterMetaPath = path.join(tmp, 'chapters.ffmeta')
+    fs.writeFileSync(
+      chapterMetaPath,
+      [
+        ';FFMETADATA1',
+        '[CHAPTER]',
+        'TIMEBASE=1/1',
+        'START=0',
+        'END=565',
+        'title=Movement I',
+        '[CHAPTER]',
+        'TIMEBASE=1/1',
+        'START=565',
+        'END=3634',
+        'title=Movement V',
+        '',
+      ].join('\n'),
+      'utf-8'
+    )
+    const chapteredAudioPath = path.join(tmp, 'chaptered-audio.m4a')
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', wavPath,
+        '-i', chapterMetaPath,
+        '-map', '0:a:0',
+        '-map_chapters', '1',
+        '-c:a', 'aac', '-b:a', '128k',
+        chapteredAudioPath,
+      ],
+      { timeout: 20_000 }
+    )
+    const strippedOutMp4 = path.join(tmp, 'out-chaptered-stripped.mp4')
+    await muxChunksWithAudio({ plan, concatListPath, audioPath: chapteredAudioPath, outputPartPath: strippedOutMp4, signal: ac.signal })
+    const strippedProbe = await ffprobeOutputMp4(strippedOutMp4, 1920, 1080, plan.outputDurationSec, {
+      expectedFrameCount: 90,
+      expectedFps: 30,
+      verifyTimestamps: true,
+    })
+    expect(strippedProbe.ok, strippedProbe.ok ? '' : strippedProbe.message).toBe(true)
+
+    // Directly confirm ffprobeOutputMp4 rejects an MP4 containing an unexpected chapter data track
+    const chapteredMp4 = path.join(tmp, 'leaked-chapters.mp4')
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', 'color=c=white:s=320x240:r=30:d=1',
+        '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+        '-i', chapterMetaPath,
+        '-t', '1',
+        '-map', '0:v:0', '-map', '1:a:0', '-map_chapters', '2',
+        '-c:v', 'libx264', '-bf', '0', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+        chapteredMp4,
+      ],
+      { timeout: 20_000 }
+    )
+    const chapteredProbe = await ffprobeOutputMp4(chapteredMp4, 320, 240, 1.0)
+    expect(chapteredProbe.ok).toBe(false)
+    if (!chapteredProbe.ok) expect(chapteredProbe.message).toMatch(/non-AV|chapter/i)
   }, 60_000)
 
   it('runs all-chunks-completed fast path in runExportWorker by muxing directly without launching Chromium', async () => {

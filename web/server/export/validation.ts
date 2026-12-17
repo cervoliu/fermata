@@ -448,6 +448,7 @@ export interface FfprobeOutputMp4Options {
   verifyTimestamps?: boolean
   expectedCodec?: ExportVideoCodec
   expectedTag?: string
+  allowChapters?: boolean
 }
 
 export async function ffprobeOutputMp4(
@@ -466,8 +467,8 @@ export async function ffprobeOutputMp4(
     probeArgs.push(
       '-show_entries',
       checkFrameCount
-        ? 'format=duration:stream=codec_type,codec_name,codec_tag_string,width,height,pix_fmt,sample_rate,channels,nb_read_packets'
-        : 'format=duration:stream=codec_type,codec_name,codec_tag_string,width,height,pix_fmt,sample_rate,channels',
+        ? 'format=duration:stream=codec_type,codec_name,codec_tag_string,width,height,pix_fmt,sample_rate,channels,nb_read_packets:chapter=id'
+        : 'format=duration:stream=codec_type,codec_name,codec_tag_string,width,height,pix_fmt,sample_rate,channels:chapter=id',
       '-of',
       'json',
       mp4Path
@@ -476,6 +477,7 @@ export async function ffprobeOutputMp4(
     const { stdout } = await execFileAsync('ffprobe', probeArgs, { timeout: 20_000 })
     const parsed = JSON.parse(stdout) as {
       format?: { duration?: string }
+      chapters?: Array<{ id?: number }>
       streams?: Array<{
         codec_type?: string
         codec_name?: string
@@ -487,6 +489,24 @@ export async function ffprobeOutputMp4(
         channels?: number
         nb_read_packets?: string | number
       }>
+    }
+    const unexpectedStreams = (parsed.streams ?? []).filter(
+      (s) =>
+        s.codec_type !== 'video' &&
+        s.codec_type !== 'audio' &&
+        !(opts?.allowChapters && s.codec_type === 'data')
+    )
+    if (unexpectedStreams.length > 0) {
+      return {
+        ok: false,
+        message: `Output MP4 contains unexpected non-AV stream(s): ${unexpectedStreams.map((s) => s.codec_type ?? 'unknown').join(', ')}.`,
+      }
+    }
+    if (!opts?.allowChapters && Array.isArray(parsed.chapters) && parsed.chapters.length > 0) {
+      return {
+        ok: false,
+        message: `Output MP4 contains ${parsed.chapters.length} unexpected chapter(s).`,
+      }
     }
     const video = parsed.streams?.find((s) => s.codec_type === 'video')
     const audio = parsed.streams?.find((s) => s.codec_type === 'audio')

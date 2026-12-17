@@ -729,6 +729,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
         expectedFrameCount: 105,
         expectedFps: 30,
         verifyTimestamps: true,
+        allowChapters: true,
       })
       expect(mp4Ok.ok, mp4Ok.ok ? '' : mp4Ok.message).toBe(true)
 

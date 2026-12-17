@@ -370,6 +370,7 @@ export async function reconcilePendingPublications(params: {
           expectedFps: state.fps,
           expectedCodec: encSpec.codec,
           expectedTag: encSpec.mp4Tag,
+          allowChapters: true,
         }
       )
       if (!mp4Check.ok) {
@@ -896,6 +897,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
               verifyTimestamps: true,
               expectedCodec: encSpec.codec,
               expectedTag: encSpec.mp4Tag,
+              allowChapters: true,
             }
           )
           if (!mp4Check.ok) {
