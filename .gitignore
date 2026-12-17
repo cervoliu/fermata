@@ -39,3 +39,6 @@ pipeline/workspace/
 .DS_Store
 .vscode/
 .idea/
+
+# Claude local overrides
+CLAUDE.local.md
