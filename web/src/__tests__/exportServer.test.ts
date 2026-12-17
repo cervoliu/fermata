@@ -1548,6 +1548,13 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
         },
       }
     })
+    vi.doMock('../../server/export/capabilities', async () => {
+      const actual = await vi.importActual<typeof import('../../server/export/capabilities')>('../../server/export/capabilities')
+      return {
+        ...actual,
+        probeEncoderRuntime: async () => ({ ok: true }),
+      }
+    })
     vi.doMock('../../server/export/validation', async () => {
       const actual = await vi.importActual<typeof import('../../server/export/validation')>('../../server/export/validation')
       return {
@@ -1585,6 +1592,7 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled)
       vi.doUnmock('../../server/export/browserDriver')
+      vi.doUnmock('../../server/export/capabilities')
       vi.doUnmock('../../server/export/ffmpeg')
       vi.doUnmock('../../server/export/validation')
       vi.resetModules()
