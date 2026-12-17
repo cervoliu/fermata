@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Download, RefreshCw, X } from 'lucide-react'
+import { Download, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react'
 import { useFermata } from '../core/context'
 import { formatTime } from '../core/tickMapper'
 import {
@@ -9,62 +9,18 @@ import {
   type ExportJob,
   type ExportResolution,
   type ExportScope,
+  type ScrollFramingMode,
 } from '../export/contracts'
 import { computeFramePlan } from '../export/framePlan'
 import type { UseExportJobsState } from '../export/useExportJobs'
 import { useLocale } from '../i18n/context'
+import { SegmentedRadio } from './SegmentedRadio'
 
 interface ExportPanelProps {
   open: boolean
   onClose: () => void
   triggerRef: React.RefObject<HTMLButtonElement | null>
   exportState: UseExportJobsState
-}
-
-function SegmentedChoice<T extends string>({
-  name,
-  value,
-  options,
-  onChange,
-  disabled = false,
-}: {
-  name: string
-  value: T
-  options: ReadonlyArray<{ value: T; label: string; disabled?: boolean }>
-  onChange: (next: T) => void
-  disabled?: boolean
-}) {
-  return (
-    <div
-      role="radiogroup"
-      aria-label={name}
-      className="inline-flex overflow-hidden rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] text-[11px]"
-    >
-      {options.map((opt, idx) => {
-        const checked = opt.value === value
-        const isDisabled = disabled || opt.disabled
-        return (
-          <button
-            key={opt.value}
-            type="button"
-            role="radio"
-            aria-checked={checked}
-            disabled={isDisabled}
-            onClick={() => onChange(opt.value)}
-            className={`cursor-pointer px-2.5 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-              idx > 0 ? 'border-l border-[var(--fm-hairline-strong)]' : ''
-            } ${
-              checked
-                ? 'bg-[var(--fm-accent-soft)] font-medium text-[var(--fm-accent)]'
-                : 'text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink)]'
-            }`}
-          >
-            {opt.label}
-          </button>
-        )
-      })}
-    </div>
-  )
 }
 
 function formatEta(etaSec: number | undefined): string {
@@ -75,6 +31,15 @@ function formatEta(etaSec: number | undefined): string {
   const r = s % 60
   return `${m}m ${String(r).padStart(2, '0')}s`
 }
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+type WorkersChoice = 'auto' | '1' | '2' | '4'
 
 export const ExportPanel: React.FC<ExportPanelProps> = ({
   open,
@@ -94,14 +59,35 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   const [resolution, setResolution] = useState<ExportResolution>('1080p')
   const [fps, setFps] = useState<ExportFps>(60)
   const [encoder, setEncoder] = useState<ExportEncoder>('libx264')
+  const [workersChoice, setWorkersChoice] = useState<WorkersChoice>('auto')
+  const [scrollFraming, setScrollFraming] = useState<ScrollFramingMode>('fit-peak')
   const [scopeKind, setScopeKind] = useState<ExportScope['kind']>('full')
   const [firstMeasure, setFirstMeasure] = useState<number>(minMeasure)
   const [lastMeasure, setLastMeasure] = useState<number>(Math.min(maxMeasure, minMeasure + 15))
   const [previewStartSec, setPreviewStartSec] = useState<number>(0)
   const [confirmUnverified, setConfirmUnverified] = useState(false)
+  const [busyJobIds, setBusyJobIds] = useState<Record<string, boolean>>({})
 
   const activeRecording = actions.getActiveRecording()
   const { health, healthLoading, jobs, submitting, uploadStage, submitError } = exportState
+  const workerBudget = health?.workers && health.workers.maxWorkers > 1 ? health.workers : null
+
+  const workerOptions = useMemo(() => {
+    if (!workerBudget) return []
+    const explicitCounts = Array.from(
+      new Set([1, 2, 4].filter((n) => n <= workerBudget.maxWorkers))
+    )
+    return [
+      {
+        value: 'auto' as const,
+        label: t('export.workersAuto', { count: workerBudget.defaultWorkers }),
+      },
+      ...explicitCounts.map((n) => ({
+        value: String(n) as Exclude<WorkersChoice, 'auto'>,
+        label: String(n),
+      })),
+    ]
+  }, [workerBudget, t])
 
   // Sync measure bounds, refresh job list & playhead snapshot whenever panel opens or movement changes
   useEffect(() => {
@@ -133,6 +119,17 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       }
     }
   }, [health, encoder])
+
+  // Reset workers choice if host maxWorkers shrinks or becomes single-worker
+  useEffect(() => {
+    if (!workerBudget) {
+      if (workersChoice !== 'auto') setWorkersChoice('auto')
+      return
+    }
+    if (workersChoice !== 'auto' && Number(workersChoice) > workerBudget.maxWorkers) {
+      setWorkersChoice('auto')
+    }
+  }, [workerBudget, workersChoice])
 
   // Dismiss on outside click / Escape
   useEffect(() => {
@@ -206,6 +203,8 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
 
   const handleSubmit = async () => {
     if (!canSubmit || !activeRecording) return
+    const workers =
+      workerBudget && workersChoice !== 'auto' ? Number.parseInt(workersChoice, 10) : undefined
     await exportState.startExport({
       bundle,
       ui,
@@ -215,7 +214,22 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       fps,
       encoder,
       scope,
+      workers,
+      scrollFraming: ui.scrollMode === 'scroll' ? scrollFraming : 'fit-peak',
     })
+  }
+
+  const handleJobAction = async (jobId: string, action: (id: string) => Promise<void>) => {
+    setBusyJobIds((prev) => ({ ...prev, [jobId]: true }))
+    try {
+      await action(jobId)
+    } finally {
+      setBusyJobIds((prev) => {
+        const next = { ...prev }
+        delete next[jobId]
+        return next
+      })
+    }
   }
 
   const uploadStageText =
@@ -374,7 +388,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
 
           <div className="flex min-h-[30px] items-center justify-between gap-2">
             <span className="text-[var(--fm-ink-secondary)]">{t('export.resolution')}</span>
-            <SegmentedChoice
+            <SegmentedRadio
               name={t('export.resolution')}
               value={resolution}
               options={[
@@ -388,7 +402,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
 
           <div className="flex min-h-[30px] items-center justify-between gap-2">
             <span className="text-[var(--fm-ink-secondary)]">{t('export.fps')}</span>
-            <SegmentedChoice
+            <SegmentedRadio
               name={t('export.fps')}
               value={String(fps) as '30' | '60'}
               options={[
@@ -403,7 +417,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
           {hasVideoToolbox && (
             <div className="flex min-h-[30px] items-center justify-between gap-2">
               <span className="text-[var(--fm-ink-secondary)]">{t('export.encoder')}</span>
-              <SegmentedChoice
+              <SegmentedRadio
                 name={t('export.encoder')}
                 value={encoder}
                 options={[
@@ -416,9 +430,41 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             </div>
           )}
 
+          {workerBudget && (
+            <div className="flex min-h-[30px] items-center justify-between gap-2">
+              <span className="text-[var(--fm-ink-secondary)]">{t('export.workers')}</span>
+              <SegmentedRadio
+                name={t('export.workers')}
+                value={workersChoice}
+                options={workerOptions}
+                onChange={setWorkersChoice}
+                disabled={submitting}
+              />
+            </div>
+          )}
+
+          {ui.scrollMode === 'scroll' && (
+            <div className="flex min-h-[30px] items-center justify-between gap-2">
+              <span className="shrink-0 text-[var(--fm-ink-secondary)]">
+                {t('export.scrollFraming')}
+              </span>
+              <SegmentedRadio
+                name={t('export.scrollFraming')}
+                value={scrollFraming}
+                options={[
+                  { value: 'fit-peak', label: t('export.framingFitPeak') },
+                  { value: 'adaptive-zoom', label: t('export.framingAdaptiveZoom') },
+                  { value: 'vertical-follow', label: t('export.framingVerticalFollow') },
+                ]}
+                onChange={setScrollFraming}
+                disabled={submitting}
+              />
+            </div>
+          )}
+
           <div className="flex min-h-[30px] items-center justify-between gap-2">
             <span className="text-[var(--fm-ink-secondary)]">{t('export.scope')}</span>
-            <SegmentedChoice
+            <SegmentedRadio
               name={t('export.scope')}
               value={scopeKind}
               options={[
@@ -571,10 +617,16 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             <div className="mt-2 space-y-2">
               {(() => {
                 const activeJobs = jobs.filter((j) => isExportJobActive(j.status))
-                const historyJobs = jobs.filter((j) => !isExportJobActive(j.status)).slice(0, 8)
-                return [...activeJobs, ...historyJobs]
+                const resumableJobs = jobs.filter(
+                  (j) => !isExportJobActive(j.status) && Boolean(j.resumable)
+                )
+                const historyJobs = jobs
+                  .filter((j) => !isExportJobActive(j.status) && !j.resumable)
+                  .slice(0, 8)
+                return [...activeJobs, ...resumableJobs, ...historyJobs]
               })().map((job) => {
                 const isActive = isExportJobActive(job.status)
+                const isJobBusy = Boolean(busyJobIds[job.id])
 
                 return (
                   <div
@@ -600,6 +652,29 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
                         >
                           {job.status === 'cancelling' ? t('export.cancelling') : t('export.cancel')}
                         </button>
+                      )}
+
+                      {!isActive && job.resumable && (
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={isJobBusy}
+                            onClick={() => void handleJobAction(job.id, exportState.resumeJob)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--fm-accent)] bg-[var(--fm-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fm-accent)] hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                            {t('export.resume')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isJobBusy}
+                            onClick={() => void handleJobAction(job.id, exportState.discardJob)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--fm-hairline-strong)] px-2 py-0.5 text-[10.5px] text-[var(--fm-ink-secondary)] hover:border-[#9e432e] hover:text-[#9e432e] disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            <Trash2 className="h-2.5 w-2.5" />
+                            {t('export.discard')}
+                          </button>
+                        </div>
                       )}
 
                       {job.status === 'completed' && job.artifact && (
@@ -641,8 +716,28 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
                               : ''}
                           </span>
                         </div>
+                        {job.progress.chunks && job.progress.chunks.total > 1 && (
+                          <div className="font-mono-tabular mt-0.5 text-[10px] text-[var(--fm-ink-muted)]">
+                            {t('export.chunksProgress', {
+                              completed: job.progress.chunks.completed,
+                              total: job.progress.chunks.total,
+                              workers: job.progress.chunks.activeWorkers,
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
+
+                    {!isActive &&
+                      job.resumable &&
+                      job.checkpointBytes !== undefined &&
+                      job.checkpointBytes > 0 && (
+                        <div className="font-mono-tabular mt-1 text-[10px] text-[var(--fm-ink-muted)]">
+                          {t('export.checkpointCached', {
+                            size: formatBytes(job.checkpointBytes),
+                          })}
+                        </div>
+                      )}
 
                     {job.status === 'completed' && job.artifact && (
                       <div className="font-mono-tabular mt-1 truncate text-[10px] text-[var(--fm-ink-muted)]">
