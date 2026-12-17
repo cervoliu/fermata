@@ -287,20 +287,38 @@ function isValidPersistedFramePlan(raw: unknown): raw is FramePlan {
     Number.isFinite(raw.endSec) &&
     raw.endSec > raw.startSec &&
     (raw.fps === 30 || raw.fps === 60) &&
+    typeof raw.introFrames === 'number' &&
+    Number.isInteger(raw.introFrames) &&
+    raw.introFrames >= 0 &&
+    typeof raw.scoreFrames === 'number' &&
+    Number.isInteger(raw.scoreFrames) &&
+    raw.scoreFrames > 0 &&
+    typeof raw.outroFrames === 'number' &&
+    Number.isInteger(raw.outroFrames) &&
+    raw.outroFrames >= 0 &&
+    typeof raw.introFadeOutFrames === 'number' &&
+    Number.isInteger(raw.introFadeOutFrames) &&
+    raw.introFadeOutFrames >= 0 &&
+    typeof raw.outroFadeInFrames === 'number' &&
+    Number.isInteger(raw.outroFadeInFrames) &&
+    raw.outroFadeInFrames >= 0 &&
     typeof raw.frameCount === 'number' &&
     Number.isInteger(raw.frameCount) &&
-    raw.frameCount > 0 &&
+    raw.frameCount === raw.introFrames + raw.scoreFrames + raw.outroFrames &&
     raw.viewportWidth === 1920 &&
     raw.viewportHeight === 1080 &&
     (raw.deviceScaleFactor === 1 || raw.deviceScaleFactor === 2) &&
     (raw.outputWidth === 1920 || raw.outputWidth === 3840) &&
     (raw.outputHeight === 1080 || raw.outputHeight === 2160) &&
+    typeof raw.introAudioSamples === 'number' &&
+    Number.isInteger(raw.introAudioSamples) &&
+    raw.introAudioSamples >= 0 &&
     typeof raw.sourceAudioSamples === 'number' &&
     Number.isInteger(raw.sourceAudioSamples) &&
     raw.sourceAudioSamples > 0 &&
     typeof raw.outputAudioSamples === 'number' &&
     Number.isInteger(raw.outputAudioSamples) &&
-    raw.outputAudioSamples >= raw.sourceAudioSamples &&
+    raw.outputAudioSamples >= raw.introAudioSamples + raw.sourceAudioSamples &&
     typeof raw.outputDurationSec === 'number' &&
     Number.isFinite(raw.outputDurationSec) &&
     raw.outputDurationSec > 0

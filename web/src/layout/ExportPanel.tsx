@@ -4,6 +4,7 @@ import { useFermata } from '../core/context'
 import { formatTime } from '../core/tickMapper'
 import {
   isExportJobActive,
+  type ExportEditorialSettings,
   type ExportEncoder,
   type ExportFps,
   type ExportJob,
@@ -12,6 +13,12 @@ import {
   type ScrollFramingMode,
 } from '../export/contracts'
 import { computeFramePlan } from '../export/framePlan'
+import {
+  DEFAULT_OUTRO_CARD_DURATION_SEC,
+  DEFAULT_OUTRO_CARD_FADEIN_SEC,
+  DEFAULT_TITLE_CARD_DURATION_SEC,
+  DEFAULT_TITLE_CARD_FADEOUT_SEC,
+} from '../export/presets'
 import type { UseExportJobsState } from '../export/useExportJobs'
 import { useLocale } from '../i18n/context'
 import { SegmentedRadio } from './SegmentedRadio'
@@ -61,6 +68,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   const [encoder, setEncoder] = useState<ExportEncoder>('libx264')
   const [workersChoice, setWorkersChoice] = useState<WorkersChoice>('auto')
   const [scrollFraming, setScrollFraming] = useState<ScrollFramingMode>('fit-peak')
+  const [cardsChoice, setCardsChoice] = useState<'none' | 'title-outro'>('none')
   const [scopeKind, setScopeKind] = useState<ExportScope['kind']>('full')
   const [firstMeasure, setFirstMeasure] = useState<number>(minMeasure)
   const [lastMeasure, setLastMeasure] = useState<number>(Math.min(maxMeasure, minMeasure + 15))
@@ -167,6 +175,21 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     return { kind: 'full' }
   }, [scopeKind, firstMeasure, lastMeasure, previewStartSec])
 
+  const editorial: ExportEditorialSettings | undefined = useMemo(() => {
+    if (cardsChoice === 'none') return undefined
+    return {
+      presetId: 'workbench-current',
+      titleCard: {
+        durationSec: DEFAULT_TITLE_CARD_DURATION_SEC,
+        fadeOutSec: DEFAULT_TITLE_CARD_FADEOUT_SEC,
+      },
+      outroCard: {
+        durationSec: DEFAULT_OUTRO_CARD_DURATION_SEC,
+        fadeInSec: DEFAULT_OUTRO_CARD_FADEIN_SEC,
+      },
+    }
+  }, [cardsChoice])
+
   const planEstimate = useMemo(() => {
     if (!activeRecording) return null
     return computeFramePlan({
@@ -177,8 +200,9 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       resolution,
       fps,
       scope,
+      editorial,
     })
-  }, [activeRecording, bundle.meter, resolution, fps, scope])
+  }, [activeRecording, bundle.meter, resolution, fps, scope, editorial])
 
   if (!open) return null
 
@@ -216,6 +240,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       scope,
       workers,
       scrollFraming: ui.scrollMode === 'scroll' ? scrollFraming : 'fit-peak',
+      editorial,
     })
   }
 
@@ -461,6 +486,20 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
               />
             </div>
           )}
+
+          <div className="flex min-h-[30px] items-center justify-between gap-2">
+            <span className="shrink-0 text-[var(--fm-ink-secondary)]">{t('export.cards')}</span>
+            <SegmentedRadio
+              name={t('export.cards')}
+              value={cardsChoice}
+              options={[
+                { value: 'none', label: t('export.cardsNone') },
+                { value: 'title-outro', label: t('export.cardsTitleOutro') },
+              ]}
+              onChange={setCardsChoice}
+              disabled={submitting}
+            />
+          </div>
 
           <div className="flex min-h-[30px] items-center justify-between gap-2">
             <span className="text-[var(--fm-ink-secondary)]">{t('export.scope')}</span>

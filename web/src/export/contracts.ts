@@ -186,16 +186,24 @@ export interface ExportRequest {
   workers?: number
 }
 
+export type CapturePhase = 'title' | 'score' | 'outro'
+
 export interface FramePlan {
   startSec: number
   endSec: number
   fps: ExportFps
+  introFrames: number
+  scoreFrames: number
+  outroFrames: number
+  introFadeOutFrames: number
+  outroFadeInFrames: number
   frameCount: number
   viewportWidth: 1920
   viewportHeight: 1080
   deviceScaleFactor: 1 | 2
   outputWidth: 1920 | 3840
   outputHeight: 1080 | 2160
+  introAudioSamples: number
   sourceAudioSamples: number
   outputAudioSamples: number
   outputDurationSec: number
@@ -341,7 +349,10 @@ export interface ExportHealth {
 
 export interface CaptureRequest {
   sequence: number
+  outputFrame: number
   timeSec: number
+  phase: CapturePhase
+  overlayOpacity: number
 }
 
 export interface CaptureReceipt {

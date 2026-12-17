@@ -5,11 +5,17 @@ import {
   EXPORT_MAX_DURATION_SEC,
   EXPORT_MIN_DURATION_SEC,
   EXPORT_PREVIEW_DURATION_SEC,
+  type CapturePhase,
+  type ExportEditorialSettings,
   type ExportFps,
   type ExportResolution,
   type ExportScope,
   type FramePlan,
 } from './contracts'
+import {
+  DEFAULT_OUTRO_CARD_FADEIN_SEC,
+  DEFAULT_TITLE_CARD_FADEOUT_SEC,
+} from './presets'
 
 export interface ComputeFramePlanInput {
   meter: MeterSpec
@@ -19,6 +25,7 @@ export interface ComputeFramePlanInput {
   resolution: ExportResolution
   fps: ExportFps
   scope: ExportScope
+  editorial?: ExportEditorialSettings
 }
 
 export type FramePlanResult =
@@ -30,6 +37,7 @@ export interface FrameChunk {
   startFrame: number
   endFrame: number
   frameCount: number
+  /** Output timeline start time in seconds (`startFrame / fps`). */
   startSec: number
   durationSec: number
 }
@@ -45,41 +53,148 @@ export interface CanonicalAudioBounds {
   startSample: number
   endSample: number
   sourceSamples: number
+  introSamples: number
   outputSamples: number
 }
 
+export interface ResolvedOutputFrame {
+  outputFrame: number
+  phase: CapturePhase
+  phaseFrame: number
+  phaseTotalFrames: number
+  mediaTimeSec: number
+  overlayOpacity: number
+  /** True when an opaque title/outro card fully covers the stage and is pixel-identical across adjacent plateau frames. */
+  isStaticOpaqueHold: boolean
+}
+
+function cosineEase(t: number): number {
+  const clamped = Math.max(0, Math.min(1, t))
+  return 0.5 * (1 - Math.cos(Math.PI * clamped))
+}
+
 /**
- * Deterministic frame timestamp without cumulative floating-point drift.
+ * Deterministic score media timestamp for a 0-based score frame index.
  */
-export function frameTimestampSec(plan: Pick<FramePlan, 'startSec' | 'fps'>, frameIndex: number): number {
-  return plan.startSec + frameIndex / plan.fps
+export function scoreFrameMediaTimeSec(
+  plan: Pick<FramePlan, 'startSec' | 'fps'>,
+  scoreFrameIndex: number
+): number {
+  return plan.startSec + scoreFrameIndex / plan.fps
+}
+
+/**
+ * Authoritative pure mapping from global output frame index `k in [0, plan.frameCount)`
+ * into `{ phase, phaseFrame, mediaTimeSec, overlayOpacity, isStaticOpaqueHold }`.
+ *
+ * - Title frames freeze the score underneath at frame 0 (`plan.startSec`) and complete fade-out
+ *   right before `outputFrame === introFrames` so music begins with the score 100% visible.
+ * - Score frames step deterministically from `0..scoreFrames-1`.
+ * - Outro frames freeze the score underneath at the final rendered score frame (`scoreFrames - 1`)
+ *   rather than `endSec`, avoiding advancing into the next measure/page during outro fade-in.
+ */
+export function resolveOutputFrame(
+  plan: Pick<
+    FramePlan,
+    | 'startSec'
+    | 'fps'
+    | 'introFrames'
+    | 'scoreFrames'
+    | 'outroFrames'
+    | 'introFadeOutFrames'
+    | 'outroFadeInFrames'
+  >,
+  outputFrameIndex: number
+): ResolvedOutputFrame {
+  const introFrames = plan.introFrames
+  const scoreFrames = plan.scoreFrames
+  const outroFrames = plan.outroFrames
+
+  if (outputFrameIndex < introFrames) {
+    const phaseFrame = outputFrameIndex
+    const fadeFrames = Math.min(introFrames, Math.max(0, plan.introFadeOutFrames))
+    const holdFrames = introFrames - fadeFrames
+    let overlayOpacity = 1
+    let isStaticOpaqueHold = true
+    if (fadeFrames > 0 && phaseFrame >= holdFrames) {
+      // Fade strictly from <1 toward >0 across [holdFrames .. introFrames-1], reaching 0 at score frame 0
+      const progress = (phaseFrame - holdFrames + 1) / (fadeFrames + 1)
+      overlayOpacity = Number((1 - cosineEase(progress)).toFixed(6))
+      isStaticOpaqueHold = false
+    }
+    return {
+      outputFrame: outputFrameIndex,
+      phase: 'title',
+      phaseFrame,
+      phaseTotalFrames: introFrames,
+      mediaTimeSec: scoreFrameMediaTimeSec(plan, 0),
+      overlayOpacity,
+      isStaticOpaqueHold,
+    }
+  }
+
+  const scoreFrame = outputFrameIndex - introFrames
+  if (scoreFrame < scoreFrames) {
+    return {
+      outputFrame: outputFrameIndex,
+      phase: 'score',
+      phaseFrame: scoreFrame,
+      phaseTotalFrames: scoreFrames,
+      mediaTimeSec: scoreFrameMediaTimeSec(plan, scoreFrame),
+      overlayOpacity: 0,
+      isStaticOpaqueHold: false,
+    }
+  }
+
+  const phaseFrame = scoreFrame - scoreFrames
+  const fadeFrames = Math.min(outroFrames, Math.max(0, plan.outroFadeInFrames))
+  const finalScoreFrame = Math.max(0, scoreFrames - 1)
+  let overlayOpacity = 1
+  let isStaticOpaqueHold = true
+  if (fadeFrames > 0 && phaseFrame < fadeFrames) {
+    const progress = (phaseFrame + 1) / (fadeFrames + 1)
+    overlayOpacity = Number(cosineEase(progress).toFixed(6))
+    isStaticOpaqueHold = false
+  }
+  return {
+    outputFrame: outputFrameIndex,
+    phase: 'outro',
+    phaseFrame,
+    phaseTotalFrames: outroFrames,
+    mediaTimeSec: scoreFrameMediaTimeSec(plan, finalScoreFrame),
+    overlayOpacity,
+    isStaticOpaqueHold,
+  }
 }
 
 /**
  * Canonical 48 kHz sample bounds computed directly on the resampled timeline so
- * non-48 kHz inputs (e.g. 44.1 kHz MP3/FLAC) never suffer pre-resample -ss/-t truncation.
+ * non-48 kHz inputs (e.g. 44.1 kHz MP3/FLAC) never suffer pre-resample -ss/-t truncation
+ * and title/outro cards stay sample-exact.
  */
 export function computeCanonicalAudioBounds(
-  plan: Pick<FramePlan, 'startSec' | 'sourceAudioSamples' | 'outputAudioSamples'>
+  plan: Pick<FramePlan, 'startSec' | 'introAudioSamples' | 'sourceAudioSamples' | 'outputAudioSamples'>
 ): CanonicalAudioBounds {
   const startSample = Math.max(0, Math.round(plan.startSec * EXPORT_AUDIO_SAMPLE_RATE))
+  const introSamples = Math.max(0, Math.round(plan.introAudioSamples))
   const sourceSamples = Math.max(1, Math.round(plan.sourceAudioSamples))
-  const outputSamples = Math.max(sourceSamples, Math.round(plan.outputAudioSamples))
+  const outputSamples = Math.max(introSamples + sourceSamples, Math.round(plan.outputAudioSamples))
   return {
     sampleRate: EXPORT_AUDIO_SAMPLE_RATE,
     startSample,
     endSample: startSample + sourceSamples,
     sourceSamples,
+    introSamples,
     outputSamples,
   }
 }
 
 /**
- * Partition an immutable FramePlan into contiguous, non-overlapping frame chunks.
+ * Partition an immutable FramePlan into contiguous, non-overlapping output-frame chunks.
  * Clips <= singleChunkMaxSec (default 15s) stay single-chunk to avoid unnecessary overhead.
  */
 export function partitionFramePlan(
-  plan: Pick<FramePlan, 'startSec' | 'fps' | 'frameCount' | 'outputDurationSec'>,
+  plan: Pick<FramePlan, 'fps' | 'frameCount' | 'outputDurationSec'>,
   opts: PartitionFramePlanOptions = {}
 ): FrameChunk[] {
   const targetChunkSec = opts.targetChunkSec ?? 10
@@ -97,7 +212,7 @@ export function partitionFramePlan(
         startFrame: 0,
         endFrame: plan.frameCount,
         frameCount: plan.frameCount,
-        startSec: frameTimestampSec(plan, 0),
+        startSec: 0,
         durationSec: plan.frameCount / plan.fps,
       },
     ]
@@ -109,7 +224,6 @@ export function partitionFramePlan(
   while (cursor < plan.frameCount) {
     const remaining = plan.frameCount - cursor
     let take = Math.min(targetFrames, remaining)
-    // Merge an undersized trailing sliver into the current chunk so every chunk is substantial
     if (remaining > take && remaining - take < minFramesPerChunk) {
       take = remaining
     }
@@ -120,7 +234,7 @@ export function partitionFramePlan(
       startFrame,
       endFrame,
       frameCount: take,
-      startSec: frameTimestampSec(plan, startFrame),
+      startSec: startFrame / plan.fps,
       durationSec: take / plan.fps,
     })
     cursor = endFrame
@@ -130,11 +244,11 @@ export function partitionFramePlan(
 }
 
 /**
- * Compute authoritative FramePlan for full movement, measure range, or 15s preview clip.
- * Shared between server validation and client UI estimation.
+ * Compute authoritative FramePlan for full movement, measure range, or 15s preview clip,
+ * including optional integer-frame title/outro editorial phases and sample-exact 48 kHz bounds.
  */
 export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult {
-  const { meter, alignment, durationSec, globalDelayMs, resolution, fps, scope } = input
+  const { meter, alignment, durationSec, globalDelayMs, resolution, fps, scope, editorial } = input
 
   if (!Number.isFinite(durationSec) || durationSec <= 0) {
     return {
@@ -215,7 +329,6 @@ export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult 
     startSec = Math.max(0, Math.min(durationSec, rawStart))
     endSec = Math.max(0, Math.min(durationSec, rawEnd))
 
-    // Preserve tickToTime()'s upper-bound invariant so frame 0 never lands in (firstMeasure - 1)
     if (startSec < durationSec && timeToTick(Math.max(0, startSec + delaySec), alignment) < startTick) {
       startSec = Math.min(durationSec, startSec + 1e-6)
     }
@@ -245,13 +358,45 @@ export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult 
     }
   }
 
+  const introFrames = editorial?.titleCard
+    ? Math.max(1, Math.round(editorial.titleCard.durationSec * fps))
+    : 0
+  const introFadeOutFrames =
+    introFrames > 0
+      ? Math.min(
+          Math.floor(introFrames / 2),
+          Math.max(
+            0,
+            Math.round((editorial?.titleCard?.fadeOutSec ?? DEFAULT_TITLE_CARD_FADEOUT_SEC) * fps)
+          )
+        )
+      : 0
+
+  const outroFrames = editorial?.outroCard
+    ? Math.max(1, Math.round(editorial.outroCard.durationSec * fps))
+    : 0
+  const outroFadeInFrames =
+    outroFrames > 0
+      ? Math.min(
+          Math.floor(outroFrames / 2),
+          Math.max(
+            0,
+            Math.round((editorial?.outroCard?.fadeInSec ?? DEFAULT_OUTRO_CARD_FADEIN_SEC) * fps)
+          )
+        )
+      : 0
+
   // Numerical tolerance avoids spilling an exact integer frame count (e.g. 4/3 * 30 = 40.000000) to 41
-  const frameCount = Math.max(1, Math.ceil(spanSec * fps - 1e-6))
+  const scoreFrames = Math.max(1, Math.ceil(spanSec * fps - 1e-6))
+  const frameCount = introFrames + scoreFrames + outroFrames
 
   const samplesPerFrame = EXPORT_AUDIO_SAMPLE_RATE / fps // 1600 @ 30fps, 800 @ 60fps
-  const sourceAudioSamples = Math.max(1, Math.round(spanSec * EXPORT_AUDIO_SAMPLE_RATE))
+  const introAudioSamples = introFrames * samplesPerFrame
+  const scoreAudioCapacitySamples = scoreFrames * samplesPerFrame
+  const rawSourceAudioSamples = Math.max(1, Math.round(spanSec * EXPORT_AUDIO_SAMPLE_RATE))
+  // Clamp strictly against score capacity so source audio can never bleed into an outro card
+  const sourceAudioSamples = Math.min(rawSourceAudioSamples, scoreAudioCapacitySamples)
   const outputAudioSamples = frameCount * samplesPerFrame
-  const clampedSourceSamples = Math.min(sourceAudioSamples, outputAudioSamples)
 
   const deviceScaleFactor: 1 | 2 = resolution === '4k' ? 2 : 1
   const outputWidth: 1920 | 3840 = resolution === '4k' ? 3840 : 1920
@@ -263,13 +408,19 @@ export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult 
       startSec,
       endSec,
       fps,
+      introFrames,
+      scoreFrames,
+      outroFrames,
+      introFadeOutFrames,
+      outroFadeInFrames,
       frameCount,
       viewportWidth: 1920,
       viewportHeight: 1080,
       deviceScaleFactor,
       outputWidth,
       outputHeight,
-      sourceAudioSamples: clampedSourceSamples,
+      introAudioSamples,
+      sourceAudioSamples,
       outputAudioSamples,
       outputDurationSec: frameCount / fps,
     },

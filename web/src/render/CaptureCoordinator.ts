@@ -3,11 +3,18 @@ import type { PlaybackController } from '../core/playbackController'
 import type { ScoreEdition, ScoreScrollMode } from '../core/types'
 import type {
   CaptureDiagnostics,
+  CapturePhase,
   CaptureReady,
   CaptureReceipt,
   CaptureRequest,
   FermataCaptureBridge,
 } from '../export/contracts'
+
+export interface CaptureCommitPayload {
+  sequence: number
+  phase: CapturePhase
+  overlayOpacity: number
+}
 
 export const REQUIRED_CAPTURE_FONT_SPECS = [
   '400 16px "Cormorant Garamond"',
@@ -61,7 +68,7 @@ export class CaptureCoordinator {
   private layoutRevision = 0
   private lastError: string | undefined
 
-  private reactCommitTrigger: ((seq: number) => void) | null = null
+  private reactCommitTrigger: ((payload: CaptureCommitPayload) => void) | null = null
   private reapplyCallbacks = new Set<() => void>()
 
   private activeFrameWaiter: PendingFrameWaiter | null = null
@@ -78,7 +85,7 @@ export class CaptureCoordinator {
     this.requiredViews = new Set(opts.requiredViews)
   }
 
-  public bindReactCommitTrigger(fn: ((seq: number) => void) | null): void {
+  public bindReactCommitTrigger(fn: ((payload: CaptureCommitPayload) => void) | null): void {
     this.reactCommitTrigger = fn
   }
 
@@ -435,7 +442,11 @@ export class CaptureCoordinator {
           try {
             flushSync(() => {
               controller.renderAtDeterministic(request.timeSec)
-              this.reactCommitTrigger?.(request.sequence)
+              this.reactCommitTrigger?.({
+                sequence: request.sequence,
+                phase: request.phase,
+                overlayOpacity: request.overlayOpacity,
+              })
             })
           } catch (err) {
             this.activeFrameWaiter = null

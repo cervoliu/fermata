@@ -1,6 +1,7 @@
 import type {
   CaptureReady,
   CaptureReceipt,
+  CaptureRequest,
   FermataCaptureBridge,
   FramePlan,
 } from '../../src/export/contracts'
@@ -9,8 +10,7 @@ import type { DiscoveredBrowser } from './capabilities'
 export interface CaptureBrowserSession {
   waitReady(timeoutMs: number, signal?: AbortSignal): Promise<CaptureReady>
   renderFrame(
-    sequence: number,
-    timeSec: number,
+    request: CaptureRequest,
     timeoutMs: number,
     signal?: AbortSignal
   ): Promise<CaptureReceipt>
@@ -231,24 +231,20 @@ export async function launchCaptureBrowser(params: {
     }
 
     const renderFrame = async (
-      sequence: number,
-      timeSec: number,
+      request: CaptureRequest,
       timeoutMs: number,
       signal?: AbortSignal
     ): Promise<CaptureReceipt> => {
       return withTimeoutAndAbort(
-        page.evaluate(
-          ({ seq, t }) => {
-            const bridge = (globalThis as { __fermataCapture?: FermataCaptureBridge }).__fermataCapture
-            if (!bridge) {
-              throw new Error('window.__fermataCapture unavailable')
-            }
-            return bridge.renderFrame({ sequence: seq, timeSec: t })
-          },
-          { seq: sequence, t: timeSec }
-        ),
+        page.evaluate((req) => {
+          const bridge = (globalThis as { __fermataCapture?: FermataCaptureBridge }).__fermataCapture
+          if (!bridge) {
+            throw new Error('window.__fermataCapture unavailable')
+          }
+          return bridge.renderFrame(req)
+        }, request),
         timeoutMs,
-        `renderFrame(seq=${sequence}, t=${timeSec.toFixed(3)})`,
+        `renderFrame(seq=${request.sequence}, frame=${request.outputFrame}, phase=${request.phase}, t=${request.timeSec.toFixed(3)})`,
         signal
       )
     }

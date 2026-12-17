@@ -233,21 +233,27 @@ function makeSnapshotV2(opts: {
 }
 
 function makePlan(startSec: number, durationSec: number, fps: 30 | 60 = 30): FramePlan {
-  const frameCount = Math.max(1, Math.ceil(durationSec * fps - 1e-6))
-  const outputAudioSamples = frameCount * (48_000 / fps)
+  const scoreFrames = Math.max(1, Math.ceil(durationSec * fps - 1e-6))
+  const outputAudioSamples = scoreFrames * (48_000 / fps)
   return {
     startSec,
     endSec: startSec + durationSec,
     fps,
-    frameCount,
+    introFrames: 0,
+    scoreFrames,
+    outroFrames: 0,
+    introFadeOutFrames: 0,
+    outroFadeInFrames: 0,
+    frameCount: scoreFrames,
     viewportWidth: 1920,
     viewportHeight: 1080,
     deviceScaleFactor: 1,
     outputWidth: 1920,
     outputHeight: 1080,
+    introAudioSamples: 0,
     sourceAudioSamples: Math.min(Math.max(1, Math.round(durationSec * 48_000)), outputAudioSamples),
     outputAudioSamples,
-    outputDurationSec: frameCount / fps,
+    outputDurationSec: scoreFrames / fps,
   }
 }
 

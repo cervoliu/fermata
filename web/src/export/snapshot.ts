@@ -20,6 +20,7 @@ import {
   type RenderSessionSnapshot,
   type ScrollFramingMode,
 } from './contracts'
+import { resolveEditorialSettings } from './presets'
 
 function toHex(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf)
@@ -253,6 +254,13 @@ export async function buildRenderSessionSnapshotFromPrepared(
     syncState: recording.syncState,
   }
 
+  const resolvedEditorial = resolveEditorialSettings({
+    bundle,
+    recordingLabel: recording.label,
+    edition: resolved.edition,
+    editorial,
+  })
+
   const snapshot: RenderSessionSnapshot = {
     schemaVersion: EXPORT_SCHEMA_VERSION,
     locale,
@@ -260,7 +268,7 @@ export async function buildRenderSessionSnapshotFromPrepared(
     score: frozenScore,
     recording: frozenRecording,
     settings: freezeVisualSettings(visualSettings, { condensationTransition, scrollFraming }),
-    ...(editorial ? { editorial } : {}),
+    ...(resolvedEditorial ? { editorial: resolvedEditorial } : {}),
     createdAt: new Date().toISOString(),
   }
 

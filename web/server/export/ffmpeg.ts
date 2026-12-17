@@ -39,12 +39,27 @@ function videoToolboxBitrate(plan: FramePlan): string {
 }
 
 export function buildCanonicalAudioFilter(
-  plan: Pick<FramePlan, 'startSec' | 'sourceAudioSamples' | 'outputAudioSamples'>,
+  plan: Pick<FramePlan, 'startSec' | 'introAudioSamples' | 'sourceAudioSamples' | 'outputAudioSamples'>,
   hasAudio: boolean
 ): string {
   const bounds = computeCanonicalAudioBounds(plan)
   if (hasAudio) {
-    return `aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=${bounds.startSample}:end_sample=${bounds.endSample},asetpts=N/SR/TB,apad=whole_len=${bounds.outputSamples},atrim=end_sample=${bounds.outputSamples},asetpts=N/SR/TB`
+    const parts = [
+      'aresample=48000',
+      'aformat=sample_fmts=fltp:channel_layouts=stereo',
+      `atrim=start_sample=${bounds.startSample}:end_sample=${bounds.endSample}`,
+      'asetpts=N/SR/TB',
+    ]
+    if (bounds.introSamples > 0) {
+      // Explicit per-channel sample delay (after stereo normalization) works across all FFmpeg versions
+      parts.push(`adelay=${bounds.introSamples}S|${bounds.introSamples}S`)
+    }
+    parts.push(
+      `apad=whole_len=${bounds.outputSamples}`,
+      `atrim=end_sample=${bounds.outputSamples}`,
+      'asetpts=N/SR/TB'
+    )
+    return parts.join(',')
   }
   return `atrim=end_sample=${bounds.outputSamples},asetpts=N/SR/TB`
 }

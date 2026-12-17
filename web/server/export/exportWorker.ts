@@ -11,8 +11,8 @@ import type {
   RenderSessionSnapshot,
 } from '../../src/export/contracts'
 import {
-  frameTimestampSec,
   partitionFramePlan,
+  resolveOutputFrame,
   type FrameChunk,
   type PartitionFramePlanOptions,
 } from '../../src/export/framePlan'
@@ -652,6 +652,9 @@ export async function runExportWorker(
             }
 
             try {
+              let cachedTitleHold: { png: Buffer; measure: number; page?: number } | null = null
+              let cachedOutroHold: { png: Buffer; measure: number; page?: number } | null = null
+
               for (let frameIdx = chunk.startFrame; frameIdx < chunk.endFrame; frameIdx++) {
                 if (combinedSignal.aborted) return
 
@@ -662,66 +665,101 @@ export async function runExportWorker(
                   return
                 }
 
-                const timeSec = frameTimestampSec(plan, frameIdx)
+                const resolvedFrame = resolveOutputFrame(plan, frameIdx)
+                const timeSec = resolvedFrame.mediaTimeSec
 
-                let receipt
-                try {
-                  receipt = await browserSession.renderFrame(
-                    ++localSeq,
-                    timeSec,
-                    frameTimeoutMs,
-                    combinedSignal
-                  )
-                } catch (err) {
-                  if (combinedSignal.aborted) return
-                  failPool(
-                    makeFailure(
-                      'FRAME_TIMEOUT',
-                      err instanceof Error ? err.message : String(err),
-                      true,
-                      { frameIndex: frameIdx }
-                    )
-                  )
-                  return
-                }
-
-                if (combinedSignal.aborted) return
-
-                // Fail fast before capturePng if FFmpeg errored while Chromium rendered.
-                if (pendingWrite?.error !== undefined) {
-                  await awaitPendingWrite()
-                  return
-                }
+                const staticCache =
+                  resolvedFrame.isStaticOpaqueHold
+                    ? resolvedFrame.phase === 'title'
+                      ? cachedTitleHold
+                      : resolvedFrame.phase === 'outro'
+                        ? cachedOutroHold
+                        : null
+                    : null
 
                 let png: Buffer
-                try {
-                  png = await browserSession.capturePng(30_000, combinedSignal)
-                } catch (err) {
-                  if (combinedSignal.aborted) return
-                  failPool(
-                    makeFailure(
-                      'FRAME_TIMEOUT',
-                      err instanceof Error ? err.message : String(err),
-                      true,
-                      { frameIndex: frameIdx, measure: receipt.measure, page: receipt.page }
-                    )
-                  )
-                  return
-                }
+                let receiptMeasure: number
+                let receiptPage: number | undefined
 
-                if (!checkedPngDimensions) {
-                  checkedPngDimensions = true
-                  const dims = parsePngDimensions(png)
-                  if (!dims || dims.width !== plan.outputWidth || dims.height !== plan.outputHeight) {
+                if (staticCache) {
+                  png = staticCache.png
+                  receiptMeasure = staticCache.measure
+                  receiptPage = staticCache.page
+                } else {
+                  let receipt
+                  try {
+                    receipt = await browserSession.renderFrame(
+                      {
+                        sequence: ++localSeq,
+                        outputFrame: frameIdx,
+                        timeSec,
+                        phase: resolvedFrame.phase,
+                        overlayOpacity: resolvedFrame.overlayOpacity,
+                      },
+                      frameTimeoutMs,
+                      combinedSignal
+                    )
+                  } catch (err) {
+                    if (combinedSignal.aborted) return
                     failPool(
                       makeFailure(
-                        'FRAME_MISMATCH',
-                        `Captured PNG dimensions ${dims ? `${dims.width}x${dims.height}` : 'invalid'} did not match expected ${plan.outputWidth}x${plan.outputHeight}.`,
-                        false,
+                        'FRAME_TIMEOUT',
+                        err instanceof Error ? err.message : String(err),
+                        true,
                         { frameIndex: frameIdx }
                       )
                     )
                     return
+                  }
+
+                  if (combinedSignal.aborted) return
+
+                  // Fail fast before capturePng if FFmpeg errored while Chromium rendered.
+                  if (pendingWrite?.error !== undefined) {
+                    await awaitPendingWrite()
+                    return
+                  }
+
+                  try {
+                    png = await browserSession.capturePng(30_000, combinedSignal)
+                  } catch (err) {
+                    if (combinedSignal.aborted) return
+                    failPool(
+                      makeFailure(
+                        'FRAME_TIMEOUT',
+                        err instanceof Error ? err.message : String(err),
+                        true,
+                        { frameIndex: frameIdx, measure: receipt.measure, page: receipt.page }
+                      )
+                    )
+                    return
+                  }
+
+                  if (!checkedPngDimensions) {
+                    checkedPngDimensions = true
+                    const dims = parsePngDimensions(png)
+                    if (!dims || dims.width !== plan.outputWidth || dims.height !== plan.outputHeight) {
+                      failPool(
+                        makeFailure(
+                          'FRAME_MISMATCH',
+                          `Captured PNG dimensions ${dims ? `${dims.width}x${dims.height}` : 'invalid'} did not match expected ${plan.outputWidth}x${plan.outputHeight}.`,
+                          false,
+                          { frameIndex: frameIdx }
+                        )
+                      )
+                      return
+                    }
+                  }
+
+                  receiptMeasure = receipt.measure
+                  receiptPage = receipt.page
+
+                  if (resolvedFrame.isStaticOpaqueHold) {
+                    if (resolvedFrame.phase === 'title') {
+                      cachedTitleHold = { png, measure: receiptMeasure, page: receiptPage }
+                    } else if (resolvedFrame.phase === 'outro') {
+                      cachedOutroHold = { png, measure: receiptMeasure, page: receiptPage }
+                    }
                   }
                 }
 
@@ -737,7 +775,7 @@ export async function runExportWorker(
                 if (combinedSignal.aborted) return
 
                 workerInflight[workerIndex].captured += 1
-                progress.currentMeasure = receipt.measure
+                progress.currentMeasure = receiptMeasure
                 progress.currentMediaTimeSec = Number(timeSec.toFixed(3))
 
                 // Bounded 1-in-flight pipe write: strictly settle frame i-1 before writing frame i.
@@ -751,8 +789,8 @@ export async function runExportWorker(
                   error?: unknown
                 } = {
                   frameIndex: frameIdx,
-                  measure: receipt.measure,
-                  page: receipt.page,
+                  measure: receiptMeasure,
+                  page: receiptPage,
                   promise: Promise.resolve(),
                 }
                 const p = chunkPipe.writeFrame(png, combinedSignal)

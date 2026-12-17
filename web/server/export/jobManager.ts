@@ -325,6 +325,7 @@ export class ExportJobManager {
       resolution: req.resolution,
       fps: req.fps,
       scope: req.scope,
+      editorial: rec.snapshot.editorial,
     })
     if (!planResult.ok) {
       return { ok: false, status: 422, message: planResult.message }

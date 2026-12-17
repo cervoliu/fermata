@@ -432,8 +432,8 @@ export async function ffprobeOutputMp4(
     probeArgs.push(
       '-show_entries',
       checkFrameCount
-        ? 'format=duration:stream=codec_type,codec_name,width,height,pix_fmt,sample_rate,nb_read_packets'
-        : 'format=duration:stream=codec_type,codec_name,width,height,pix_fmt,sample_rate',
+        ? 'format=duration:stream=codec_type,codec_name,codec_tag_string,width,height,pix_fmt,sample_rate,channels,nb_read_packets'
+        : 'format=duration:stream=codec_type,codec_name,codec_tag_string,width,height,pix_fmt,sample_rate,channels',
       '-of',
       'json',
       mp4Path
@@ -445,9 +445,12 @@ export async function ffprobeOutputMp4(
       streams?: Array<{
         codec_type?: string
         codec_name?: string
+        codec_tag_string?: string
         width?: number
         height?: number
         pix_fmt?: string
+        sample_rate?: string | number
+        channels?: number
         nb_read_packets?: string | number
       }>
     }
@@ -474,11 +477,27 @@ export async function ffprobeOutputMp4(
     if (!audio || audio.codec_name !== 'aac') {
       return { ok: false, message: 'Output MP4 is missing an AAC audio stream.' }
     }
-    const actualDur = Number.parseFloat(parsed.format?.duration ?? '')
-    if (!Number.isFinite(actualDur) || Math.abs(actualDur - expectedDurationSec) > Math.max(1.0, expectedDurationSec * 0.05)) {
+    const audioSampleRate = Number(audio.sample_rate)
+    if (Number.isFinite(audioSampleRate) && audioSampleRate !== 48_000) {
       return {
         ok: false,
-        message: `Output duration ${actualDur}s diverged from expected ${expectedDurationSec.toFixed(2)}s.`,
+        message: `Output audio sample rate ${audio.sample_rate} does not match canonical 48000 Hz.`,
+      }
+    }
+    if (audio.channels !== undefined && audio.channels !== 2) {
+      return {
+        ok: false,
+        message: `Output audio channel count ${audio.channels} does not match canonical stereo (2).`,
+      }
+    }
+    const actualDur = Number.parseFloat(parsed.format?.duration ?? '')
+    const durationTolSec = opts?.expectedFps
+      ? Math.max(0.5, 4 / opts.expectedFps + 0.25)
+      : 0.75
+    if (!Number.isFinite(actualDur) || Math.abs(actualDur - expectedDurationSec) > durationTolSec) {
+      return {
+        ok: false,
+        message: `Output duration ${actualDur}s diverged from expected ${expectedDurationSec.toFixed(2)}s (tolerance ${durationTolSec.toFixed(2)}s).`,
       }
     }
 
@@ -497,7 +516,7 @@ export async function ffprobeOutputMp4(
           '-select_streams',
           'v:0',
           '-show_entries',
-          'packet=dts,pts_time',
+          'packet=pts,dts,pts_time',
           '-of',
           'csv=p=0',
           mp4Path,
@@ -519,15 +538,15 @@ export async function ffprobeOutputMp4(
         }
       }
 
-      // ffprobe emits packet fields in AVPacket struct order (pts_time before dts)
-      // regardless of the field order given to -show_entries packet=dts,pts_time.
+      // ffprobe emits packet fields in AVPacket struct order: pts, pts_time, dts
       const ptsTimes: number[] = []
       let prevDts: number | null = null
       for (let i = 0; i < lines.length; i++) {
-        const [ptsRaw = '', dtsRaw = ''] = lines[i].split(',')
-        const ptsTime = ptsRaw.trim() ? Number(ptsRaw.trim()) : Number.NaN
+        const [ptsRaw = '', ptsTimeRaw = '', dtsRaw = ''] = lines[i].split(',')
+        const ptsInt = ptsRaw.trim() ? Number(ptsRaw.trim()) : Number.NaN
+        const ptsTime = ptsTimeRaw.trim() ? Number(ptsTimeRaw.trim()) : Number.NaN
         const dts = dtsRaw.trim() ? Number(dtsRaw.trim()) : Number.NaN
-        if (!Number.isFinite(ptsTime) || !Number.isFinite(dts)) {
+        if (!Number.isInteger(ptsInt) || !Number.isFinite(ptsTime) || !Number.isInteger(dts)) {
           return {
             ok: false,
             message: `Invalid video packet timestamp at index ${i}: "${lines[i]}".`,
@@ -544,7 +563,7 @@ export async function ffprobeOutputMp4(
       }
 
       ptsTimes.sort((a, b) => a - b)
-      const tolSec = 1.5 / fps
+      const tolSec = 0.5 / fps
       const minStepSec = 0.5 / fps
       const maxStepSec = 1.5 / fps
       if (Math.abs(ptsTimes[0]) > tolSec) {

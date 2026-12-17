@@ -175,24 +175,31 @@ describe('export/snapshot & CaptureCoordinator', () => {
 
     const coord = new CaptureCoordinator()
     coord.configure({ edition: 'study', mode: 'paged', requiredViews: [] })
-    coord.bindReactCommitTrigger((seq) => {
+    const observedCommits: Array<{ sequence: number; phase: string; overlayOpacity: number }> = []
+    coord.bindReactCommitTrigger((payload) => {
+      observedCommits.push(payload)
       // Simulate React useLayoutEffect commit
-      queueMicrotask(() => coord.reportReactCommitted(seq))
+      queueMicrotask(() => coord.reportReactCommitted(payload.sequence))
     })
 
     const bridge = coord.buildBridge(ctrl)
 
     // Start frame 1 -> should stay pending until ScoreAck arrives (simulating async page turn)
     let resolved = false
-    const framePromise = bridge.renderFrame({ sequence: 1, timeSec: 4.0 }).then((r) => {
-      resolved = true
-      return r
-    })
+    const framePromise = bridge
+      .renderFrame({ sequence: 1, outputFrame: 0, timeSec: 4.0, phase: 'title', overlayOpacity: 0.75 })
+      .then((r) => {
+        resolved = true
+        return r
+      })
 
     // Concurrent renderFrame must reject
-    await expect(bridge.renderFrame({ sequence: 2, timeSec: 4.1 })).rejects.toThrow(/already in flight/i)
+    await expect(
+      bridge.renderFrame({ sequence: 2, outputFrame: 1, timeSec: 4.1, phase: 'score', overlayOpacity: 0 })
+    ).rejects.toThrow(/already in flight/i)
     await Promise.resolve()
     expect(resolved).toBe(false)
+    expect(observedCommits[0]).toEqual({ sequence: 1, phase: 'title', overlayOpacity: 0.75 })
 
     // Deliver ScoreAck for sequence 1
     coord.reportScoreAck({
@@ -213,10 +220,18 @@ describe('export/snapshot & CaptureCoordinator', () => {
     expect(receipt.scoreReady).toBe(true)
 
     // Non-monotonic sequence rejected
-    await expect(bridge.renderFrame({ sequence: 1, timeSec: 4.0 })).rejects.toThrow(/non-monotonic/i)
+    await expect(
+      bridge.renderFrame({ sequence: 1, outputFrame: 0, timeSec: 4.0, phase: 'score', overlayOpacity: 0 })
+    ).rejects.toThrow(/non-monotonic/i)
 
     // Fatal score error rejects active waiter
-    const p2 = bridge.renderFrame({ sequence: 2, timeSec: 8.0 })
+    const p2 = bridge.renderFrame({
+      sequence: 2,
+      outputFrame: 1,
+      timeSec: 8.0,
+      phase: 'score',
+      overlayOpacity: 0,
+    })
     coord.reportScoreError('Verovio worker crashed')
     await expect(p2).rejects.toThrow(/Verovio worker crashed/)
 
@@ -257,12 +272,18 @@ describe('export/snapshot & CaptureCoordinator', () => {
         geometryRevision: 2,
       })
     })
-    coord.bindReactCommitTrigger((seq) => {
-      queueMicrotask(() => coord.reportReactCommitted(seq))
+    coord.bindReactCommitTrigger((payload) => {
+      queueMicrotask(() => coord.reportReactCommitted(payload.sequence))
     })
 
     const bridge = coord.buildBridge(ctrl)
-    const p = bridge.renderFrame({ sequence: 1, timeSec: 4.0 })
+    const p = bridge.renderFrame({
+      sequence: 1,
+      outputFrame: 0,
+      timeSec: 4.0,
+      phase: 'score',
+      overlayOpacity: 0,
+    })
     coord.reportScoreAck({
       sequence: 1,
       generation: 1,

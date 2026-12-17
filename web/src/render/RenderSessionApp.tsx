@@ -15,7 +15,26 @@ import {
 import { LocaleProvider } from '../i18n/context'
 import { FermataShell } from '../layout/FermataShell'
 import { CaptureCoordinator } from './CaptureCoordinator'
-import { CaptureProvider } from './CaptureProvider'
+import { CaptureProvider, useCapturePresentation } from './CaptureProvider'
+import { EditorialOverlays } from './EditorialOverlays'
+
+const CaptureStageWithEditorial: React.FC<{
+  snapshot: RenderSessionSnapshot
+}> = ({ snapshot }) => {
+  const presentation = useCapturePresentation()
+  return (
+    <div className="fm-capture-surface relative h-screen w-screen overflow-hidden">
+      <FermataShell />
+      <EditorialOverlays
+        phase={presentation.phase}
+        overlayOpacity={presentation.overlayOpacity}
+        titleCard={snapshot.editorial?.titleCard}
+        outroCard={snapshot.editorial?.outroCard}
+        attribution={snapshot.editorial?.attribution}
+      />
+    </div>
+  )
+}
 
 interface HydratedSession {
   snapshot: RenderSessionSnapshot
@@ -260,9 +279,7 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
             actions,
           }}
         >
-          <div className="fm-capture-surface h-screen w-screen overflow-hidden">
-            <FermataShell />
-          </div>
+          <CaptureStageWithEditorial snapshot={session.snapshot} />
         </FermataContext.Provider>
       </CaptureProvider>
     </LocaleProvider>
