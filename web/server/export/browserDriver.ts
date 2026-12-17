@@ -82,7 +82,11 @@ export async function launchCaptureBrowser(params: {
   sessionId: string
   workerToken: string
   launchTimeoutMs?: number
+  signal?: AbortSignal
 }): Promise<CaptureBrowserSession> {
+  if (params.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
   if (!params.browser.available || !params.browser.executablePath) {
     throw new Error('No compatible Chromium browser available for headless capture.')
   }
@@ -111,6 +115,16 @@ export async function launchCaptureBrowser(params: {
       '--font-render-hinting=none',
     ],
   })
+
+  if (params.signal?.aborted) {
+    await browser.close().catch(() => {})
+    throw new DOMException('Aborted', 'AbortError')
+  }
+
+  const onLaunchAbort = () => {
+    void browser.close().catch(() => {})
+  }
+  params.signal?.addEventListener('abort', onLaunchAbort, { once: true })
 
   try {
     const context = await browser.newContext({
@@ -208,7 +222,16 @@ export async function launchCaptureBrowser(params: {
     const waitReady = async (timeoutMs: number, signal?: AbortSignal): Promise<CaptureReady> => {
       await withTimeoutAndAbort(
         page.waitForFunction(
-          () => Boolean((globalThis as { __fermataCapture?: FermataCaptureBridge }).__fermataCapture),
+          () => {
+            const doc = (globalThis as { document?: { querySelector: (s: string) => { getAttribute: (k: string) => string | null; textContent: string | null } | null } }).document
+            const fatal = doc?.querySelector('[data-fermata-fatal]')
+            if (fatal) {
+              throw new Error(
+                fatal.getAttribute('data-fermata-fatal') || fatal.textContent || 'Fatal capture boot error'
+              )
+            }
+            return Boolean((globalThis as { __fermataCapture?: FermataCaptureBridge }).__fermataCapture)
+          },
           undefined,
           { timeout: timeoutMs }
         ),
@@ -347,8 +370,10 @@ export async function launchCaptureBrowser(params: {
       return closePromise
     }
 
+    params.signal?.removeEventListener('abort', onLaunchAbort)
     return { waitReady, renderFrame, capturePng, close }
   } catch (err) {
+    params.signal?.removeEventListener('abort', onLaunchAbort)
     await browser.close().catch(() => {})
     throw err
   }

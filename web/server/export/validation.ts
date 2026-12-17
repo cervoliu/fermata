@@ -4,6 +4,7 @@ import {
   EXPORT_SCHEMA_VERSION,
   isKnownExportEncoder,
   type ExportRequest,
+  type ExportVideoCodec,
   type RenderSessionSnapshot,
 } from '../../src/export/contracts'
 import { isValidAlignmentPoints, isValidGlobalDelayMs, isValidSha256 } from '../alignCache'
@@ -299,7 +300,9 @@ export async function ffprobeVideoChunk(
   expectedWidth: number,
   expectedHeight: number,
   expectedFrameCount: number,
-  expectedFps: number
+  expectedFps: number,
+  expectedCodec: ExportVideoCodec = 'h264',
+  expectedTag?: string
 ): Promise<
   | { ok: true; frameCount: number; durationSec: number; codecSignature: string }
   | { ok: false; message: string }
@@ -316,7 +319,7 @@ export async function ffprobeVideoChunk(
         '-show_data_hash',
         'sha256',
         '-show_entries',
-        'format=duration:stream=codec_type,codec_name,profile,level,width,height,pix_fmt,time_base,start_time,nb_read_packets,extradata_hash',
+        'format=duration:stream=codec_type,codec_name,codec_tag_string,profile,level,width,height,pix_fmt,time_base,start_time,nb_read_packets,extradata_hash',
         '-of',
         'json',
         chunkPath,
@@ -328,6 +331,7 @@ export async function ffprobeVideoChunk(
       streams?: Array<{
         codec_type?: string
         codec_name?: string
+        codec_tag_string?: string
         profile?: string
         level?: number | string
         width?: number
@@ -340,8 +344,17 @@ export async function ffprobeVideoChunk(
       }>
     }
     const video = parsed.streams?.find((s) => s.codec_type === 'video')
-    if (!video || video.codec_name !== 'h264') {
-      return { ok: false, message: 'Video chunk is missing an H.264 video stream.' }
+    if (!video || video.codec_name !== expectedCodec) {
+      return {
+        ok: false,
+        message: `Video chunk codec "${video?.codec_name ?? 'missing'}" does not match expected ${expectedCodec}.`,
+      }
+    }
+    if (expectedTag && video.codec_tag_string !== expectedTag) {
+      return {
+        ok: false,
+        message: `Video chunk tag "${video.codec_tag_string ?? 'missing'}" does not match expected ${expectedTag}.`,
+      }
     }
     if (video.width !== expectedWidth || video.height !== expectedHeight) {
       return {
@@ -414,6 +427,8 @@ export interface FfprobeOutputMp4Options {
   expectedFrameCount?: number
   expectedFps?: number
   verifyTimestamps?: boolean
+  expectedCodec?: ExportVideoCodec
+  expectedTag?: string
 }
 
 export async function ffprobeOutputMp4(
@@ -456,8 +471,18 @@ export async function ffprobeOutputMp4(
     }
     const video = parsed.streams?.find((s) => s.codec_type === 'video')
     const audio = parsed.streams?.find((s) => s.codec_type === 'audio')
-    if (!video || video.codec_name !== 'h264') {
-      return { ok: false, message: 'Output MP4 is missing an H.264 video stream.' }
+    const expectedCodec: ExportVideoCodec = opts?.expectedCodec ?? 'h264'
+    if (!video || video.codec_name !== expectedCodec) {
+      return {
+        ok: false,
+        message: `Output MP4 video codec "${video?.codec_name ?? 'missing'}" does not match expected ${expectedCodec}.`,
+      }
+    }
+    if (opts?.expectedTag && video.codec_tag_string !== opts.expectedTag) {
+      return {
+        ok: false,
+        message: `Output MP4 video tag "${video.codec_tag_string ?? 'missing'}" does not match expected ${opts.expectedTag}.`,
+      }
     }
     if (video.width !== expectedWidth || video.height !== expectedHeight) {
       return {
@@ -605,6 +630,51 @@ export async function ffprobeOutputMp4(
     return {
       ok: false,
       message: `Output MP4 validation failed: ${err instanceof Error ? err.message : String(err)}`,
+    }
+  }
+}
+
+export interface ProbedChapter {
+  startSec: number
+  endSec: number
+  title: string
+}
+
+export async function ffprobeChapters(
+  mp4Path: string
+): Promise<{ ok: true; chapters: ProbedChapter[] } | { ok: false; message: string }> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-protocol_whitelist',
+        'file',
+        '-show_chapters',
+        '-of',
+        'json',
+        mp4Path,
+      ],
+      { timeout: 15_000 }
+    )
+    const parsed = JSON.parse(stdout) as {
+      chapters?: Array<{
+        start_time?: string
+        end_time?: string
+        tags?: { title?: string }
+      }>
+    }
+    const chapters: ProbedChapter[] = (parsed.chapters ?? []).map((ch) => ({
+      startSec: Number.parseFloat(ch.start_time ?? '0'),
+      endSec: Number.parseFloat(ch.end_time ?? '0'),
+      title: ch.tags?.title ?? '',
+    }))
+    return { ok: true, chapters }
+  } catch (err) {
+    return {
+      ok: false,
+      message: `ffprobe chapters failed: ${err instanceof Error ? err.message : String(err)}`,
     }
   }
 }

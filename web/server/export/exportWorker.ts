@@ -29,9 +29,11 @@ import {
 import {
   computeWorkerBudget,
   getFreeDiskBytes,
+  probeEncoderRuntime,
   type DiscoveredBrowser,
 } from './capabilities'
 import { sha256FileAsync, type CheckpointStore } from './checkpointStore'
+import { getEncoderSpec } from './encoders'
 import {
   buildFfmpegVideoOnlyChunkArgs,
   getFfmpegVersion,
@@ -76,6 +78,7 @@ export interface RunExportWorkerParams {
   checkpointStore: CheckpointStore
   requestedWorkers?: number
   partitionOptions?: PartitionFramePlanOptions
+  rendererBuildId?: string
   onStage: (status: 'preparing' | 'rendering' | 'finalizing', progress: ExportProgress) => void
   onProgress: (progress: ExportProgress) => void
   onBeforePublish?: (artifact: ExportArtifact) => void
@@ -280,6 +283,9 @@ export async function runExportWorker(
       browserVersion: browser.version,
       ffmpegVersion,
       chunkArgsTemplate,
+      rendererPipelineVersion: params.rendererBuildId
+        ? `${RENDERER_PIPELINE_VERSION}:${params.rendererBuildId}`
+        : RENDERER_PIPELINE_VERSION,
     })
     params.onFingerprint?.(renderFingerprint)
 
@@ -376,14 +382,38 @@ export async function runExportWorker(
         ? Math.min(98, Math.round((completedFramesBase / plan.frameCount) * 98))
         : 0
 
+    const encoderSpec = getEncoderSpec(encoder)
+    const resolutionTag = plan.outputWidth >= 3840 ? '4k' : '1080p'
+
     // 4 & 5. Render remaining chunks via persistent multi-worker Chromium pool.
     // All-chunks-completed fast path skips browser launch entirely and jumps to finalizing/muxing.
     if (remainingChunks.length > 0) {
-      const budget = computeWorkerBudget(plan.outputWidth >= 3840 ? '4k' : '1080p')
+      // Qualify encoder at target resolution & fps before spawning Chromium workers (catches 4K HW limits)
+      const encProbe = await probeEncoderRuntime(encoder, {
+        resolution: resolutionTag,
+        fps: plan.fps,
+      })
+      if (!encProbe.ok) {
+        return {
+          ok: false,
+          cancelled: false,
+          failure: makeFailure(
+            'ENCODER_UNAVAILABLE',
+            `Encoder "${encoder}" failed runtime check for ${resolutionTag}@${plan.fps}: ${encProbe.reason ?? 'unknown error'}`,
+            false
+          ),
+        }
+      }
+
+      const budget = computeWorkerBudget(resolutionTag)
+      const defaultWorkers =
+        encoderSpec.defaultWorkerCap !== undefined
+          ? Math.min(budget.defaultWorkers, encoderSpec.defaultWorkerCap)
+          : budget.defaultWorkers
       const requested =
         params.requestedWorkers !== undefined && Number.isFinite(params.requestedWorkers)
           ? Math.floor(params.requestedWorkers)
-          : budget.defaultWorkers
+          : defaultWorkers
       const workerCount = Math.max(
         1,
         Math.min(remainingChunks.length, budget.maxWorkers, requested)
@@ -515,6 +545,7 @@ export async function runExportWorker(
               sessionId: session.sessionId,
               workerToken,
               launchTimeoutMs: 25_000,
+              signal: combinedSignal,
             })
           } catch (err) {
             if (combinedSignal.aborted) return
@@ -847,7 +878,9 @@ export async function runExportWorker(
               plan.outputWidth,
               plan.outputHeight,
               chunk.frameCount,
-              plan.fps
+              plan.fps,
+              encoderSpec.codec,
+              encoderSpec.mp4Tag
             )
             if (!chunkProbe.ok) {
               safeUnlink(tmpPath)
@@ -980,6 +1013,7 @@ export async function runExportWorker(
         concatListPath,
         audioPath,
         outputPartPath: partPath,
+        encoder,
         signal,
       })
     } catch (err) {
@@ -1009,6 +1043,8 @@ export async function runExportWorker(
         expectedFrameCount: plan.frameCount,
         expectedFps: plan.fps,
         verifyTimestamps: true,
+        expectedCodec: encoderSpec.codec,
+        expectedTag: encoderSpec.mp4Tag,
       }
     )
     if (!validation.ok) {

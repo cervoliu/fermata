@@ -1,8 +1,11 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 import type { Readable } from 'node:stream'
 import { promisify } from 'node:util'
-import type { ExportEncoder, FramePlan } from '../../src/export/contracts'
+import type { ExportEncoder, ExportFps, FramePlan } from '../../src/export/contracts'
 import { computeCanonicalAudioBounds, type FrameChunk } from '../../src/export/framePlan'
+import { getEncoderSpec } from './encoders'
 
 const execFileAsync = promisify(execFile)
 
@@ -19,6 +22,7 @@ export interface MuxChunksOptions {
   concatListPath: string
   audioPath: string | null
   outputPartPath: string
+  encoder?: ExportEncoder
   signal: AbortSignal
   timeoutMs?: number
 }
@@ -29,13 +33,6 @@ export interface FfmpegPipeHandle {
   abort(): void
   abortAndWait(timeoutMs?: number): Promise<void>
   getStderrTail(): string
-}
-
-function videoToolboxBitrate(plan: FramePlan): string {
-  if (plan.outputWidth >= 3840) {
-    return plan.fps >= 60 ? '55M' : '35M'
-  }
-  return plan.fps >= 60 ? '18M' : '12M'
 }
 
 export function buildCanonicalAudioFilter(
@@ -66,10 +63,11 @@ export function buildCanonicalAudioFilter(
 
 export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): string[] {
   const { plan, chunk, encoder, outputChunkTmpPath } = opts
+  const spec = getEncoderSpec(encoder)
   const gopSize = plan.fps * 2
   const timescale = plan.fps * 1000
 
-  const args: string[] = [
+  return [
     '-hide_banner',
     '-nostdin',
     '-loglevel',
@@ -78,6 +76,7 @@ export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): str
     'pipe:3',
     '-nostats',
     '-y',
+    ...spec.buildDeviceArgs(),
     '-f',
     'image2pipe',
     '-framerate',
@@ -88,40 +87,10 @@ export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): str
     'pipe:0',
     '-an',
     '-vf',
-    'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p',
-  ]
-
-  if (encoder === 'h264_videotoolbox') {
-    args.push(
-      '-c:v',
-      'h264_videotoolbox',
-      '-b:v',
-      videoToolboxBitrate(plan),
-      '-allow_sw',
-      '1'
-    )
-  } else {
-    args.push(
-      '-c:v',
-      'libx264',
-      '-preset',
-      'fast',
-      '-crf',
-      '16',
-      '-x264-params',
-      'open-gop=0:scenecut=0'
-    )
-  }
-
-  args.push(
-    '-profile:v',
-    'high',
-    '-bf',
-    '0',
+    spec.buildVideoFilter(),
+    ...spec.buildCodecArgs(plan),
     '-g',
     String(gopSize),
-    '-pix_fmt',
-    'yuv420p',
     '-fps_mode',
     'cfr',
     '-video_track_timescale',
@@ -138,10 +107,8 @@ export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): str
     'tv',
     '-f',
     'mp4',
-    outputChunkTmpPath
-  )
-
-  return args
+    outputChunkTmpPath,
+  ]
 }
 
 function spawnFfmpegPipe(
@@ -463,6 +430,7 @@ export function buildMuxChunksArgs(
     args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo')
   }
 
+  const mp4Tag = opts.encoder ? getEncoderSpec(opts.encoder).mp4Tag : undefined
   args.push(
     '-map',
     '0:v:0',
@@ -470,6 +438,7 @@ export function buildMuxChunksArgs(
     '1:a:0',
     '-c:v',
     'copy',
+    ...(mp4Tag ? ['-tag:v', mp4Tag] : []),
     '-af',
     buildCanonicalAudioFilter(plan, Boolean(audioPath)),
     '-c:a',
@@ -643,4 +612,314 @@ export function getFfmpegVersion(): Promise<string> {
       .catch(() => 'unknown')
   }
   return cachedFfmpegVersion
+}
+
+export function escapeFfmetadataValue(raw: string): string {
+  return raw
+    .replace(/\\/g, '\\\\')
+    .replace(/=/g, '\\=')
+    .replace(/;/g, '\\;')
+    .replace(/#/g, '\\#')
+    .replace(/\r?\n/g, '\\\n')
+}
+
+export function formatYoutubeTimestamp(sec: number): string {
+  const total = Math.max(0, Math.floor(sec))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+export interface ChapteredWorkMovementInput {
+  chapterTitle: string
+  plan: FramePlan
+  audioPath: string | null
+  chunks: Array<{ path: string; frameCount: number; codecSignature?: string }>
+}
+
+export interface SynthesizeChapteredWorkOptions {
+  assemblyDir: string
+  fps: ExportFps
+  title: string
+  artist?: string
+  album?: string
+  movements: readonly ChapteredWorkMovementInput[]
+  outputPartPath: string
+  videoTag?: string
+  signal: AbortSignal
+  timeoutMs?: number
+}
+
+export interface SynthesizedChapterInfo {
+  title: string
+  startFrame: number
+  endFrame: number
+  startSec: number
+  endSec: number
+  youtubeTimestamp: string
+}
+
+/**
+ * Synthesize a full-work chaptered MP4 directly from validated video-only checkpoint chunks
+ * (`-c:v copy` with cumulative frame-derived concat durations) + a SINGLE continuous 48 kHz
+ * PCM->AAC audio encode across all movements (zero AAC priming seams, zero cumulative drift)
+ * + exact frame-indexed FFMETADATA1 chapters.
+ */
+export async function synthesizeChapteredWorkMp4(
+  opts: SynthesizeChapteredWorkOptions
+): Promise<{ totalFrames: number; totalDurationSec: number; chapters: SynthesizedChapterInfo[] }> {
+  if (opts.signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+  if (opts.movements.length === 0) {
+    throw new Error('Cannot synthesize chaptered work with 0 movements.')
+  }
+
+  // Verify uniform codecSignature across all movement chunks before stream-copy concat
+  let referenceSig: string | undefined
+  for (let m = 0; m < opts.movements.length; m++) {
+    const mov = opts.movements[m]
+    if (mov.plan.fps !== opts.fps) {
+      throw new Error(`Movement ${m} fps (${mov.plan.fps}) does not match batch fps (${opts.fps}).`)
+    }
+    for (const chunk of mov.chunks) {
+      if (chunk.codecSignature) {
+        if (referenceSig === undefined) {
+          referenceSig = chunk.codecSignature
+        } else if (chunk.codecSignature !== referenceSig) {
+          throw new Error(
+            `Movement ${m} chunk codec signature "${chunk.codecSignature}" diverged from "${referenceSig}".`
+          )
+        }
+      }
+    }
+  }
+
+  const assemblyDir = path.resolve(opts.assemblyDir)
+  fs.rmSync(assemblyDir, { recursive: true, force: true })
+  fs.mkdirSync(assemblyDir, { recursive: true })
+
+  // Stage ASCII relative chunk links inside assemblyDir so `-f concat -safe 1` works for any Unicode work/path
+  const concatLines: string[] = ['ffconcat version 1.0']
+  const chapters: SynthesizedChapterInfo[] = []
+  let segCounter = 0
+  let cumFrames = 0
+  let prevBoundarySec = 0
+
+  for (const mov of opts.movements) {
+    const startFrame = cumFrames
+    let movChunkFrames = 0
+    for (const chunk of mov.chunks) {
+      const segName = `seg-${String(segCounter++).padStart(5, '0')}.mp4`
+      const linkPath = path.join(assemblyDir, segName)
+      try {
+        fs.linkSync(chunk.path, linkPath)
+      } catch {
+        fs.copyFileSync(chunk.path, linkPath)
+      }
+      cumFrames += chunk.frameCount
+      movChunkFrames += chunk.frameCount
+      const nextBoundarySec = Number((cumFrames / opts.fps).toFixed(9))
+      const dur = nextBoundarySec - prevBoundarySec
+      prevBoundarySec = nextBoundarySec
+      concatLines.push(`file '${segName}'`, `duration ${dur.toFixed(9)}`)
+    }
+    if (movChunkFrames !== mov.plan.frameCount) {
+      throw new Error(
+        `Movement "${mov.chapterTitle}" chunk frame sum (${movChunkFrames}) != planned frameCount (${mov.plan.frameCount}).`
+      )
+    }
+    const endFrame = cumFrames
+    const startSec = startFrame / opts.fps
+    const endSec = endFrame / opts.fps
+    chapters.push({
+      title: mov.chapterTitle,
+      startFrame,
+      endFrame,
+      startSec,
+      endSec,
+      youtubeTimestamp: formatYoutubeTimestamp(startSec),
+    })
+  }
+
+  const concatListPath = path.join(assemblyDir, 'concat.txt')
+  fs.writeFileSync(concatListPath, `${concatLines.join('\n')}\n`, 'utf-8')
+
+  const metaLines: string[] = [';FFMETADATA1', `title=${escapeFfmetadataValue(opts.title)}`]
+  if (opts.artist) metaLines.push(`artist=${escapeFfmetadataValue(opts.artist)}`)
+  if (opts.album) metaLines.push(`album=${escapeFfmetadataValue(opts.album)}`)
+  for (const ch of chapters) {
+    metaLines.push(
+      '',
+      '[CHAPTER]',
+      `TIMEBASE=1/${opts.fps}`,
+      `START=${ch.startFrame}`,
+      `END=${ch.endFrame}`,
+      `title=${escapeFfmetadataValue(ch.title)}`
+    )
+  }
+  const metaPath = path.join(assemblyDir, 'chapters.ffmetadata')
+  fs.writeFileSync(metaPath, `${metaLines.join('\n')}\n`, 'utf-8')
+
+  // Build FFmpeg invocation: input 0 = video concat, inputs 1..M = movement audio sources, input M+1 = ffmetadata
+  const args: string[] = [
+    '-hide_banner',
+    '-nostdin',
+    '-loglevel',
+    'warning',
+    '-y',
+    '-f',
+    'concat',
+    '-safe',
+    '1',
+    '-protocol_whitelist',
+    'file',
+    '-i',
+    concatListPath,
+  ]
+
+  const filterChains: string[] = []
+  const audioLabels: string[] = []
+  for (let i = 0; i < opts.movements.length; i++) {
+    const mov = opts.movements[i]
+    const inputIdx = i + 1
+    if (mov.audioPath) {
+      args.push('-protocol_whitelist', 'file', '-i', mov.audioPath)
+    } else {
+      args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo')
+    }
+    const chain = buildCanonicalAudioFilter(mov.plan, Boolean(mov.audioPath))
+    const label = `[a${i}]`
+    filterChains.push(`[${inputIdx}:a:0]${chain}${label}`)
+    audioLabels.push(label)
+  }
+
+  const metaInputIdx = opts.movements.length + 1
+  args.push('-protocol_whitelist', 'file', '-f', 'ffmetadata', '-i', metaPath)
+
+  const filterComplex =
+    opts.movements.length === 1
+      ? `${filterChains[0].replace('[a0]', '[aout]')}`
+      : `${filterChains.join(';')};${audioLabels.join('')}concat=n=${opts.movements.length}:v=0:a=1,asetpts=N/SR/TB[aout]`
+
+  args.push(
+    '-filter_complex',
+    filterComplex,
+    '-map',
+    '0:v:0',
+    '-map',
+    '[aout]',
+    '-map_metadata',
+    String(metaInputIdx),
+    '-map_chapters',
+    String(metaInputIdx),
+    '-c:v',
+    'copy'
+  )
+  if (opts.videoTag) {
+    args.push('-tag:v', opts.videoTag)
+  }
+  args.push(
+    '-c:a',
+    'aac',
+    '-b:a',
+    '192k',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
+    '-movflags',
+    '+faststart',
+    '-f',
+    'mp4',
+    opts.outputPartPath
+  )
+
+  await runFfmpegSpawn(args, opts.signal, opts.timeoutMs ?? 600_000, 'chaptered full-work synthesis')
+
+  return {
+    totalFrames: cumFrames,
+    totalDurationSec: cumFrames / opts.fps,
+    chapters,
+  }
+}
+
+function runFfmpegSpawn(
+  args: string[],
+  signal: AbortSignal,
+  timeoutMs: number,
+  label: string
+): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  }
+  const child = spawn('ffmpeg', args, {
+    shell: false,
+    stdio: ['ignore', 'ignore', 'pipe'],
+  })
+  return new Promise<void>((resolve, reject) => {
+    let stderrTail = ''
+    let settled = false
+    let exited = false
+    let killTimer: NodeJS.Timeout | null = null
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf-8')).slice(-8000)
+    })
+
+    const cleanup = () => {
+      clearTimeout(timer)
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = null
+      }
+      signal.removeEventListener('abort', onAbort)
+    }
+
+    const doneOk = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve()
+    }
+    const doneErr = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+
+    const terminate = (err: Error) => {
+      if (!exited && !child.killed) {
+        try { child.kill('SIGTERM') } catch { /* ignore */ }
+        killTimer = setTimeout(() => {
+          if (!exited) {
+            try { child.kill('SIGKILL') } catch { /* ignore */ }
+          }
+        }, 3000)
+      }
+      doneErr(err)
+    }
+
+    const timer = setTimeout(() => {
+      terminate(new Error(`ffmpeg ${label} timed out after ${timeoutMs}ms: ${stderrTail.slice(-600)}`))
+    }, timeoutMs)
+
+    const onAbort = () => terminate(new DOMException('Aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    child.on('error', (err) => {
+      exited = true
+      doneErr(err)
+    })
+    child.on('close', (code, sig) => {
+      exited = true
+      if (code === 0) doneOk()
+      else doneErr(new Error(`ffmpeg ${label} exited with code ${code} (signal=${sig}): ${stderrTail.slice(-600)}`))
+    })
+  })
 }

@@ -215,7 +215,27 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     !activeRecording?.isDemoClock &&
     (activeRecording?.syncState === 'estimated' || activeRecording?.syncState === 'failed')
   const isSilent = Boolean(!activeRecording || activeRecording.isDemoClock || !activeRecording.sourceFile)
-  const hasVideoToolbox = Boolean(health?.ffmpeg.encoders.includes('h264_videotoolbox'))
+  const availableEncoders = health?.ffmpeg.encoders ?? []
+  const encoderLabel = (enc: ExportEncoder): string => {
+    switch (enc) {
+      case 'libx264':
+        return t('export.encoderSoftware')
+      case 'h264_videotoolbox':
+        return t('export.encoderVideoToolbox')
+      case 'h264_nvenc':
+        return 'NVIDIA NVENC (H.264)'
+      case 'h264_qsv':
+        return 'Intel QuickSync (H.264)'
+      case 'h264_vaapi':
+        return 'VAAPI (H.264)'
+      case 'libx265':
+        return 'HEVC (libx265)'
+      case 'hevc_videotoolbox':
+        return 'HEVC (VideoToolbox)'
+      case 'hevc_nvenc':
+        return 'HEVC (NVENC)'
+    }
+  }
 
   const canSubmit =
     Boolean(health?.available) &&
@@ -439,19 +459,35 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             />
           </div>
 
-          {hasVideoToolbox && (
+          {availableEncoders.length > 1 && (
             <div className="flex min-h-[30px] items-center justify-between gap-2">
               <span className="text-[var(--fm-ink-secondary)]">{t('export.encoder')}</span>
-              <SegmentedRadio
-                name={t('export.encoder')}
-                value={encoder}
-                options={[
-                  { value: 'libx264', label: t('export.encoderSoftware') },
-                  { value: 'h264_videotoolbox', label: t('export.encoderVideoToolbox') },
-                ]}
-                onChange={setEncoder}
-                disabled={submitting}
-              />
+              {availableEncoders.length === 2 ? (
+                <SegmentedRadio
+                  name={t('export.encoder')}
+                  value={encoder}
+                  options={availableEncoders.map((enc) => ({
+                    value: enc,
+                    label: encoderLabel(enc),
+                  }))}
+                  onChange={setEncoder}
+                  disabled={submitting}
+                />
+              ) : (
+                <select
+                  aria-label={t('export.encoder')}
+                  value={encoder}
+                  onChange={(e) => setEncoder(e.target.value as ExportEncoder)}
+                  disabled={submitting}
+                  className="cursor-pointer rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2 py-1 text-[11px] text-[var(--fm-ink)]"
+                >
+                  {availableEncoders.map((enc) => (
+                    <option key={enc} value={enc}>
+                      {encoderLabel(enc)}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
           )}
 

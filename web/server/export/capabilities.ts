@@ -10,7 +10,10 @@ import type {
   ExportHealth,
   ExportResolution,
 } from '../../src/export/contracts'
-import { buildFfmpegVideoOnlyChunkArgs } from './ffmpeg'
+import {
+  getEncoderSpec,
+  listCandidateEncodersForPlatform,
+} from './encoders'
 import { resolveExportPathsAsync } from './outputStore'
 
 const execFileAsync = promisify(execFile)
@@ -235,56 +238,43 @@ export function buildEncoderProbeArgs(
   const width = is4k ? 3840 : 1920
   const height = is4k ? 2160 : 1080
   const frameCount = 2
-  const durationSec = frameCount / fps
-  const audioSamples = Math.round(durationSec * 48_000)
+  const gopSize = fps * 2
+  const timescale = fps * 1000
+  const spec = getEncoderSpec(encoder)
 
-  // Share the exact production chunk encoder flags (cfr, timescale, gop, bf=0, profile=high,
-  // bt709 scale/tags, mp4 mux) from buildFfmpegVideoOnlyChunkArgs so probes catch any runtime
-  // mismatch before launching a render pool.
-  const prodArgs = buildFfmpegVideoOnlyChunkArgs({
-    plan: {
-      startSec: 0,
-      endSec: durationSec,
-      fps,
-      introFrames: 0,
-      scoreFrames: frameCount,
-      outroFrames: 0,
-      introFadeOutFrames: 0,
-      outroFadeInFrames: 0,
-      frameCount,
-      viewportWidth: 1920,
-      viewportHeight: 1080,
-      deviceScaleFactor: is4k ? 2 : 1,
-      outputWidth: width,
-      outputHeight: height,
-      introAudioSamples: 0,
-      sourceAudioSamples: audioSamples,
-      outputAudioSamples: audioSamples,
-      outputDurationSec: durationSec,
-    },
-    chunk: {
-      index: 0,
-      startFrame: 0,
-      endFrame: frameCount,
-      frameCount,
-      startSec: 0,
-      durationSec,
-    },
-    encoder,
-    outputChunkTmpPath: 'pipe:1',
-  })
-  const anIdx = prodArgs.indexOf('-an')
-  const sharedEncodeArgs = anIdx >= 0 ? prodArgs.slice(anIdx, -1) : prodArgs.slice(0, -1)
-
+  // Staged assembly directly from EncoderSpec preserves pre-input device args (e.g. -vaapi_device),
+  // exact video filters (e.g. hwupload), codec/profile/tag flags, and production CFR/timescale.
   return [
     '-hide_banner',
     '-loglevel',
     'error',
+    ...spec.buildDeviceArgs(),
     '-f',
     'lavfi',
     '-i',
     `color=c=white:s=${width}x${height}:r=${fps}:d=0.1`,
-    ...sharedEncodeArgs,
+    '-an',
+    '-vf',
+    spec.buildVideoFilter(),
+    ...spec.buildCodecArgs({ outputWidth: width, fps }),
+    '-g',
+    String(gopSize),
+    '-fps_mode',
+    'cfr',
+    '-video_track_timescale',
+    String(timescale),
+    '-frames:v',
+    String(frameCount),
+    '-colorspace',
+    'bt709',
+    '-color_primaries',
+    'bt709',
+    '-color_trc',
+    'bt709',
+    '-color_range',
+    'tv',
+    '-f',
+    'mp4',
     '-movflags',
     'frag_keyframe+empty_moov',
     'pipe:1',
@@ -359,11 +349,7 @@ export async function probeFfmpegCapabilities(): Promise<{
   if (ffmpegRes) {
     const out = String(ffmpegRes.stdout)
     available = true
-    const candidates: ExportEncoder[] = []
-    if (/\blibx264\b/.test(out)) candidates.push('libx264')
-    if (process.platform === 'darwin' && /\bh264_videotoolbox\b/.test(out)) {
-      candidates.push('h264_videotoolbox')
-    }
+    const candidates = listCandidateEncodersForPlatform(out)
     if (candidates.length > 0) {
       const probed = await Promise.all(
         candidates.map(async (encoder) => ({
