@@ -25,6 +25,7 @@ Always invoke Python tools via `uv run` from `pipeline/`:
 | `cd pipeline && uv run pyright` | Static typecheck (`standard` mode) |
 | `cd pipeline && uv run pytest` | Run pipeline invariant and schema tests |
 | `cd pipeline && uv run python reduce_study_score.py --help` | Condense full orchestral MusicXML into 4–6 staff Study Score + reduction map |
+| `cd pipeline && uv run python split_movements.py --help` | Inspect pauses and losslessly split multi-movement classical audio into verified movement tracks |
 | `cd pipeline && uv run python align_audio.py --help` | SyncToolbox 50 Hz `MrMsDTW` audio-to-score alignment + `--cross-check` |
 | `cd pipeline && uv run python inspect_score_facts.py --help` | Extract deterministic score facts for guide authoring |
 | `cd pipeline && uv run python xcheck_cards.py --help` | Validate guide bundles and i18n overlays against `schemas/` |
@@ -48,7 +49,7 @@ web/
 pipeline/               # Offline uv Python toolchain + invariants.py & tests/
 schemas/                # Cross-language JSON Schemas (common, guide, alignment)
 assets/instruments/     # Orchestral SVG silhouettes (aliased as @assets)
-.claude/skills/         # Project skills: produce-symphony-video, author-movement-guide, find-classical-score, find-classical-audio
+.claude/skills/         # Project skills: produce-symphony-video, author-movement-guide, find-classical-score, find-classical-audio, split-symphony-audio
 ```
 
 ## Environment & Data Boundaries

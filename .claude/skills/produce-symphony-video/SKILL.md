@@ -10,6 +10,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
 本 skill 作为总控工作流，各专项环节直接复用项目内既有 skill，不重复造轮子：
 - 找谱：调用 `find-classical-score`
 - 找无损音频：调用 `find-classical-audio`
+- 整轨按乐章分轨：调用 `split-symphony-audio`（`pipeline/split_movements.py`）
 - 写曲式/动机/导赏：调用 `author-movement-guide`
 
 ---
@@ -46,7 +47,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
 调用 **`find-classical-audio`** 准备合法、无 DRM 的 **16-bit / 44.1 kHz FLAC 或 WAV**（商业无损或公版录音，存放于本地 gitignored 目录如 `recordings/local/`，绝不提交进仓库）。
 
 **入库前硬核对：**
-1. **一乐章一轨**：若获取的是整部交响曲单文件（含 CUE/章节），先无损切分为逐乐章独立音频文件；
+1. **一乐章一轨**：若获取的是整部交响曲单文件（或 FLAC+CUE），调用 **`split-symphony-audio`**（`pipeline/split_movements.py`）先 `--inspect` 审看乐章间歇再无损切分为逐乐章独立音频文件，并确认零 `WARN`；
 2. **核对反复一致性**：确认目标录音在呈示部、谐谑曲等处的反复处理与 Stage 1 总谱一致；若不一致，明确记录需要在对齐阶段启用 `--expand-repeats` 或调整总谱反复；
 3. 如做多版本对比，建议至少配 1 版音质干净、节奏稳健的现代参考录音作为主对齐基准。
 
