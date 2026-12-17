@@ -2,8 +2,9 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import path from 'node:path'
-import type { RenderSessionSnapshotV1 } from '../../src/export/contracts'
+import type { RenderSessionSnapshot } from '../../src/export/contracts'
 import { EXPORT_LIMITS } from './capabilities'
+import { validateRenderSessionSnapshot } from './validation'
 
 const SAFE_SESSION_ID_RE = /^ses_[a-z0-9_]{8,48}$/i
 const ABANDONED_SESSION_TTL_MS = 30 * 60 * 1000 // 30 minutes
@@ -11,9 +12,10 @@ const ABANDONED_SESSION_TTL_MS = 30 * 60 * 1000 // 30 minutes
 export interface SessionRecord {
   sessionId: string
   dir: string
+  snapshotPath: string
   scorePath: string
   audioPath: string
-  snapshot: RenderSessionSnapshotV1
+  snapshot: RenderSessionSnapshot
   hasScore: boolean
   hasAudio: boolean
   activeUploads: number
@@ -31,6 +33,21 @@ function safeUnlink(filePath: string): void {
   } catch {
     // ignore
   }
+}
+
+function sha256FileSync(filePath: string): string {
+  const hash = crypto.createHash('sha256')
+  const fd = fs.openSync(filePath, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    let bytesRead = 0
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead))
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
+  return hash.digest('hex')
 }
 
 function streamReqToFile(
@@ -87,9 +104,10 @@ export class SessionStore {
     fs.mkdirSync(this.sessionsDir, { recursive: true })
   }
 
-  public pruneAbandoned(): void {
+  public pruneAbandoned(protectedSessionIds?: ReadonlySet<string>): void {
     const now = Date.now()
     for (const [id, rec] of this.sessions) {
+      if (protectedSessionIds?.has(id)) continue
       if (!rec.sealed && rec.activeUploads === 0 && now - rec.createdAt > ABANDONED_SESSION_TTL_MS) {
         this.deleteInternal(id)
       }
@@ -97,11 +115,10 @@ export class SessionStore {
     try {
       for (const ent of fs.readdirSync(this.sessionsDir, { withFileTypes: true })) {
         if (!ent.isDirectory() || !isValidSessionId(ent.name)) continue
-        if (this.sessions.has(ent.name)) continue
+        if (this.sessions.has(ent.name) || protectedSessionIds?.has(ent.name)) continue
         const full = path.join(this.sessionsDir, ent.name)
         try {
-          const stat = fs.statSync(full)
-          if (now - stat.mtimeMs > ABANDONED_SESSION_TTL_MS) {
+          if (now - fs.statSync(full).mtimeMs > ABANDONED_SESSION_TTL_MS) {
             fs.rmSync(full, { recursive: true, force: true })
           }
         } catch {
@@ -113,17 +130,19 @@ export class SessionStore {
     }
   }
 
-  public create(snapshot: RenderSessionSnapshotV1): SessionRecord {
+  public create(snapshot: RenderSessionSnapshot): SessionRecord {
     this.pruneAbandoned()
     const sessionId = `ses_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`
     const dir = path.join(this.sessionsDir, sessionId)
     fs.mkdirSync(dir, { recursive: true })
+    const snapshotPath = path.join(dir, 'snapshot.json')
     const scorePath = path.join(dir, 'display.musicxml')
     const audioPath = path.join(dir, 'audio.bin')
 
     const record: SessionRecord = {
       sessionId,
       dir,
+      snapshotPath,
       scorePath,
       audioPath,
       snapshot,
@@ -140,6 +159,72 @@ export class SessionStore {
   public get(sessionId: string): SessionRecord | undefined {
     if (!isValidSessionId(sessionId)) return undefined
     return this.sessions.get(sessionId)
+  }
+
+  /**
+   * Re-hydrate a persisted sealed session from disk after a server restart, validating
+   * schema validity and SHA-256 digests. When `opts.verifyDisk` is true, bypasses the
+   * in-memory cache and re-verifies on-disk integrity, refreshing or evicting the cached entry.
+   */
+  public loadSealed(sessionId: string, opts?: { verifyDisk?: boolean }): SessionRecord | null {
+    if (!isValidSessionId(sessionId)) return null
+    const existing = this.sessions.get(sessionId)
+    if (!opts?.verifyDisk && existing?.sealed) return existing
+
+    const fail = (): null => {
+      if (this.sessions.get(sessionId)?.sealed) {
+        this.sessions.delete(sessionId)
+      }
+      return null
+    }
+
+    const dir = path.resolve(this.sessionsDir, sessionId)
+    if (!dir.startsWith(this.sessionsDir + path.sep)) return fail()
+
+    const snapshotPath = path.join(dir, 'snapshot.json')
+    const scorePath = path.join(dir, 'display.musicxml')
+    const audioPath = path.join(dir, 'audio.bin')
+
+    let snapshot: RenderSessionSnapshot
+    try {
+      const valid = validateRenderSessionSnapshot(
+        JSON.parse(fs.readFileSync(snapshotPath, 'utf-8'))
+      )
+      if (!valid.ok) return fail()
+      snapshot = valid.snapshot
+
+      if (sha256FileSync(scorePath) !== snapshot.score.xmlSha256.toLowerCase()) {
+        return fail()
+      }
+      if (snapshot.recording.audioKind === 'uploaded') {
+        if (!fs.statSync(audioPath).isFile()) return fail()
+        if (
+          snapshot.recording.audioSha256 &&
+          sha256FileSync(audioPath) !== snapshot.recording.audioSha256.toLowerCase()
+        ) {
+          return fail()
+        }
+      }
+    } catch {
+      return fail()
+    }
+
+    const createdMs = Date.parse(snapshot.createdAt)
+    const record: SessionRecord = {
+      sessionId,
+      dir,
+      snapshotPath,
+      scorePath,
+      audioPath,
+      snapshot,
+      hasScore: true,
+      hasAudio: snapshot.recording.audioKind === 'uploaded',
+      activeUploads: 0,
+      sealed: true,
+      createdAt: Number.isFinite(createdMs) ? createdMs : Date.now(),
+    }
+    this.sessions.set(sessionId, record)
+    return record
   }
 
   private async receiveUpload(
@@ -239,13 +324,29 @@ export class SessionStore {
     if (rec.snapshot.recording.audioKind === 'uploaded' && (!rec.hasAudio || !fs.existsSync(rec.audioPath))) {
       return { ok: false, status: 422, message: 'Audio file has not been uploaded for this session' }
     }
+    // Persist snapshot.json atomically so sealed sessions survive server restarts for crash-resume
+    const tmpSnap = `${rec.snapshotPath}.${process.pid}.${Date.now()}.tmp`
+    try {
+      fs.writeFileSync(tmpSnap, JSON.stringify(rec.snapshot, null, 2), 'utf-8')
+      fs.renameSync(tmpSnap, rec.snapshotPath)
+    } catch (err) {
+      safeUnlink(tmpSnap)
+      return {
+        ok: false,
+        status: 507,
+        message: `Failed to persist sealed render session snapshot: ${err instanceof Error ? err.message : String(err)}`,
+      }
+    }
     rec.sealed = true
     return { ok: true, record: rec }
   }
 
   public unseal(sessionId: string): void {
     const rec = this.get(sessionId)
-    if (rec) rec.sealed = false
+    if (rec) {
+      rec.sealed = false
+      safeUnlink(rec.snapshotPath)
+    }
   }
 
   /** Public HTTP DELETE endpoint: refuses to delete a sealed session owned by an active/queued job. */
@@ -261,7 +362,7 @@ export class SessionStore {
     return { ok: true }
   }
 
-  /** Internal job-manager cleanup after job completes, fails, or cancels. */
+  /** Internal job-manager cleanup after job completes, fails non-retryably, cancels, or is discarded. */
   public deleteInternal(sessionId: string): boolean {
     const rec = this.sessions.get(sessionId)
     this.sessions.delete(sessionId)

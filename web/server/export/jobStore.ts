@@ -1,11 +1,35 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { isExportJobActive, type ExportJob } from '../../src/export/contracts'
-import { removeStagingPartForJob, resolveSafeArtifactPath } from './outputStore'
+import {
+  isExportJobActive,
+  type ExportJob,
+  type ExportRequest,
+  type FramePlan,
+} from '../../src/export/contracts'
+import {
+  isValidExportFilename,
+  removeStagingPartForJob,
+  resolveSafeArtifactPath,
+} from './outputStore'
+import { isValidSessionId } from './sessionStore'
 
-const MAX_PERSISTED_JOBS = 40
+const MAX_PERSISTED_HISTORY_JOBS = 40
+export const RESUMABLE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
 export const SAFE_JOB_ID_RE = /^exp_[a-z0-9_]{6,48}$/i
+
+export type DurableJobPhase = 'queued' | 'rendering' | 'muxing' | 'publishing' | 'terminal'
+
+export interface DurableJobRecord {
+  recordVersion: 1
+  job: ExportJob
+  sessionId?: string
+  request?: ExportRequest
+  plan?: FramePlan
+  filename?: string
+  renderFingerprint?: string
+  phase: DurableJobPhase
+}
 
 export interface ExportStoreLock {
   readonly lockPath: string
@@ -66,8 +90,8 @@ function readLockMetadata(lockPath: string): { pid?: number; token?: string } | 
 
 /**
  * Acquire exclusive ownership of `.fermata-export-state` before running destructive startup
- * recovery, so a second Vite process in the same checkout cannot mark a live server's active
- * export jobs interrupted or delete their staging `.part` files.
+ * recovery, so a second Vite or CLI process in the same checkout cannot mark a live server's
+ * active export jobs interrupted or delete their staging `.part` files.
  *
  * Uses atomic hard-link publication from pre-written temp files for both `export.lock` and
  * `export.lock.reclaim`. Challengers never unlink an existing `export.lock.reclaim` (failing
@@ -172,7 +196,6 @@ export function acquireExportStoreLock(
 
     try {
       opts?.onReclaimAcquired?.()
-      // Re-verify under the exclusive reclaim mutex before unlinking
       const rechecked = inspectLockFile(lockPath)
       if (rechecked.state === 'unreadable') {
         return {
@@ -184,9 +207,6 @@ export function acquireExportStoreLock(
         return busyResult(rechecked.pid)
       }
       opts?.onReclaimChecked?.()
-      // Only unlink if a stale/corrupt lock was actually observed; when export.lock is already
-      // missing (previous owner released it), skip unlink so we cannot delete a new fast-path
-      // owner's lock published while we paused.
       if (rechecked.state !== 'missing') {
         try {
           fs.unlinkSync(lockPath)
@@ -226,6 +246,99 @@ export function isValidJobId(id: unknown): id is string {
   return typeof id === 'string' && SAFE_JOB_ID_RE.test(id)
 }
 
+function isRecordObj(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+}
+
+function normalizeProgress(raw: unknown): ExportJob['progress'] {
+  if (!isRecordObj(raw)) {
+    return { totalFrames: 0, capturedFrames: 0, submittedFrames: 0, percentage: 0 }
+  }
+  const num = (v: unknown, fallback = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback)
+  return {
+    ...(raw as unknown as ExportJob['progress']),
+    totalFrames: num(raw.totalFrames),
+    capturedFrames: num(raw.capturedFrames),
+    submittedFrames: num(raw.submittedFrames),
+    percentage: num(raw.percentage),
+    chunks:
+      isRecordObj(raw.chunks) &&
+      typeof raw.chunks.total === 'number' &&
+      typeof raw.chunks.completed === 'number' &&
+      typeof raw.chunks.activeWorkers === 'number'
+        ? {
+            total: raw.chunks.total,
+            completed: raw.chunks.completed,
+            activeWorkers: raw.chunks.activeWorkers,
+          }
+        : undefined,
+  }
+}
+
+function parsePersistedRecord(raw: unknown, expectedId: string): DurableJobRecord | null {
+  if (!isRecordObj(raw)) return null
+
+  if (raw.recordVersion === 1 && isRecordObj(raw.job)) {
+    const job = raw.job as unknown as ExportJob
+    if (
+      !isValidJobId(job.id) ||
+      job.id !== expectedId ||
+      typeof job.status !== 'string' ||
+      typeof job.createdAt !== 'string'
+    ) {
+      return null
+    }
+    job.progress = normalizeProgress((raw.job as Record<string, unknown>).progress)
+    const phaseRaw = raw.phase
+    const phase: DurableJobPhase =
+      phaseRaw === 'queued' ||
+      phaseRaw === 'rendering' ||
+      phaseRaw === 'muxing' ||
+      phaseRaw === 'publishing' ||
+      phaseRaw === 'terminal'
+        ? phaseRaw
+        : isExportJobActive(job.status)
+          ? 'rendering'
+          : 'terminal'
+
+    const sessionId =
+      typeof raw.sessionId === 'string' && isValidSessionId(raw.sessionId)
+        ? raw.sessionId
+        : undefined
+    const filename = isValidExportFilename(raw.filename) ? raw.filename : undefined
+    const renderFingerprint =
+      typeof raw.renderFingerprint === 'string' ? raw.renderFingerprint : undefined
+
+    return {
+      recordVersion: 1,
+      job,
+      sessionId,
+      request: isRecordObj(raw.request) ? (raw.request as unknown as ExportRequest) : undefined,
+      plan: isRecordObj(raw.plan) ? (raw.plan as unknown as FramePlan) : undefined,
+      filename,
+      renderFingerprint,
+      phase,
+    }
+  }
+
+  // Legacy Phase 1 plain ExportJob JSON
+  const job = raw as unknown as ExportJob
+  if (
+    !isValidJobId(job.id) ||
+    job.id !== expectedId ||
+    typeof job.status !== 'string' ||
+    typeof job.createdAt !== 'string'
+  ) {
+    return null
+  }
+  job.progress = normalizeProgress((raw as Record<string, unknown>).progress)
+  return {
+    recordVersion: 1,
+    job,
+    phase: isExportJobActive(job.status) ? 'rendering' : 'terminal',
+  }
+}
+
 export class JobStore {
   private readonly jobsDir: string
   private readonly exportsDir: string
@@ -247,21 +360,35 @@ export class JobStore {
     return target
   }
 
-  public saveAtomic(job: ExportJob): void {
-    const target = this.filePathFor(job.id)
+  public saveRecordAtomic(record: DurableJobRecord): void {
+    const target = this.filePathFor(record.job.id)
     const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(job, null, 2), 'utf-8')
+    fs.writeFileSync(tmp, JSON.stringify(record, null, 2), 'utf-8')
     fs.renameSync(tmp, target)
   }
 
-  public loadAndRecover(): ExportJob[] {
-    if (!fs.existsSync(this.jobsDir)) return []
-    const recovered: ExportJob[] = []
+  public saveAtomic(job: ExportJob): void {
+    this.saveRecordAtomic({
+      recordVersion: 1,
+      job,
+      phase: isExportJobActive(job.status) ? 'rendering' : 'terminal',
+    })
+  }
+
+  public loadAndRecoverRecords(nowMs = Date.now()): {
+    records: DurableJobRecord[]
+    expiredSessionIds: string[]
+    hadReadErrors: boolean
+  } {
+    if (!fs.existsSync(this.jobsDir)) return { records: [], expiredSessionIds: [], hadReadErrors: false }
+    const recovered: DurableJobRecord[] = []
+    const expiredSessionIds: string[] = []
+    let hadReadErrors = false
     let entries: fs.Dirent[]
     try {
       entries = fs.readdirSync(this.jobsDir, { withFileTypes: true })
     } catch {
-      return []
+      return { records: [], expiredSessionIds: [], hadReadErrors: true }
     }
 
     for (const ent of entries) {
@@ -270,18 +397,35 @@ export class JobStore {
       if (!isValidJobId(expectedId)) continue
       const fullPath = this.filePathFor(expectedId)
       try {
-        const job = JSON.parse(fs.readFileSync(fullPath, 'utf-8')) as ExportJob
-        if (
-          !job ||
-          !isValidJobId(job.id) ||
-          job.id !== expectedId ||
-          typeof job.status !== 'string' ||
-          typeof job.createdAt !== 'string'
-        ) {
-          continue
-        }
+        const lstat = fs.lstatSync(fullPath)
+        if (lstat.isSymbolicLink() || !lstat.isFile()) continue
+        const raw = JSON.parse(fs.readFileSync(fullPath, 'utf-8')) as unknown
+        const record = parsePersistedRecord(raw, expectedId)
+        if (!record) continue
 
-        if (isExportJobActive(job.status)) {
+        let dirty = false
+        const { job } = record
+
+        if (job.status === 'cancelling') {
+          // Preserve user cancellation intent across restarts so cancelled jobs never become resumable
+          job.status = 'cancelled'
+          job.artifact = undefined
+          job.queuePosition = undefined
+          job.resumable = false
+          job.checkpointBytes = undefined
+          job.finishedAt = new Date(nowMs).toISOString()
+          job.error = undefined
+          if (job.progress) {
+            job.progress = { ...job.progress, stageLabel: 'Cancelled' }
+          }
+          if (record.sessionId) {
+            expiredSessionIds.push(record.sessionId)
+            record.sessionId = undefined
+          }
+          record.phase = 'terminal'
+          removeStagingPartForJob(this.exportsDir, job.id)
+          dirty = true
+        } else if (isExportJobActive(job.status)) {
           // Reconcile verified MP4 published right before a crash or failed terminal metadata save
           const publishedPath = job.artifact
             ? resolveSafeArtifactPath(this.exportsDir, job.artifact.filename)
@@ -290,7 +434,8 @@ export class JobStore {
             const stat = fs.statSync(publishedPath)
             job.status = 'completed'
             job.queuePosition = undefined
-            job.finishedAt = job.finishedAt ?? new Date().toISOString()
+            job.resumable = false
+            job.finishedAt = job.finishedAt ?? new Date(nowMs).toISOString()
             job.error = undefined
             job.artifact = {
               ...job.artifact,
@@ -305,56 +450,96 @@ export class JobStore {
                 stageLabel: 'Completed',
               }
             }
-            removeStagingPartForJob(this.exportsDir, job.id)
-            try {
-              this.saveAtomic(job)
-            } catch (saveErr) {
-              console.warn(
-                `[fermata-export] Failed to persist reconciled completed job ${job.id}:`,
-                saveErr instanceof Error ? saveErr.message : String(saveErr)
-              )
+            if (record.sessionId) {
+              expiredSessionIds.push(record.sessionId)
+              record.sessionId = undefined
             }
+            record.phase = 'terminal'
+            removeStagingPartForJob(this.exportsDir, job.id)
+            dirty = true
           } else {
+            const hasDurableInputs = Boolean(
+              record.sessionId && record.request && record.plan && record.filename
+            )
             job.status = 'interrupted'
             job.artifact = undefined
             job.queuePosition = undefined
-            job.finishedAt = new Date().toISOString()
+            job.finishedAt = new Date(nowMs).toISOString()
+            job.resumable = hasDurableInputs
             job.error = {
               code: 'SERVER_INTERRUPTED',
               message: 'Export was interrupted when the local server restarted.',
               retryable: true,
             }
+            record.phase = 'terminal'
             // Only remove staging part belonging strictly to THIS interrupted Fermata job
             removeStagingPartForJob(this.exportsDir, job.id)
-            try {
-              this.saveAtomic(job)
-            } catch (saveErr) {
-              console.warn(
-                `[fermata-export] Failed to persist recovered interrupted job ${job.id}:`,
-                saveErr instanceof Error ? saveErr.message : String(saveErr)
-              )
-            }
+            dirty = true
           }
         } else if (job.status === 'completed' && job.artifact) {
           const exists = resolveSafeArtifactPath(this.exportsDir, job.artifact.filename)
           if (!exists) {
             job.artifact = undefined
+            dirty = true
           }
         }
-        recovered.push(job)
+
+        // Enforce 7-day retention on resumable jobs so abandoned sessions/checkpoints don't accumulate forever
+        if (job.resumable) {
+          const refTime = Date.parse(job.finishedAt ?? job.createdAt)
+          if (Number.isFinite(refTime) && nowMs - refTime > RESUMABLE_RETENTION_MS) {
+            job.resumable = false
+            job.checkpointBytes = undefined
+            if (record.sessionId) {
+              expiredSessionIds.push(record.sessionId)
+              record.sessionId = undefined
+            }
+            dirty = true
+          }
+        }
+
+        if (dirty) {
+          try {
+            const hasExtraFields = Boolean(
+              record.sessionId ||
+                record.request ||
+                record.plan ||
+                record.filename ||
+                record.renderFingerprint
+            )
+            if (hasExtraFields) {
+              this.saveRecordAtomic(record)
+            } else {
+              this.saveAtomic(job)
+            }
+          } catch (saveErr) {
+            console.warn(
+              `[fermata-export] Failed to persist recovered job ${job.id}:`,
+              saveErr instanceof Error ? saveErr.message : String(saveErr)
+            )
+          }
+        }
+        recovered.push(record)
       } catch {
-        // Skip corrupted job JSON
+        // Flag read error so startup GC does not treat an unreadable owner as an orphan
+        hadReadErrors = true
       }
     }
 
-    recovered.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    recovered.sort((a, b) => b.job.createdAt.localeCompare(a.job.createdAt))
 
-    if (recovered.length > MAX_PERSISTED_JOBS) {
-      const drop = recovered.splice(MAX_PERSISTED_JOBS)
+    // Exempt resumable jobs from the 40-item history cap so durable checkpoints are never silently evicted
+    const resumableRecords = recovered.filter((r) => r.job.resumable)
+    const historyRecords = recovered.filter((r) => !r.job.resumable)
+    if (historyRecords.length > MAX_PERSISTED_HISTORY_JOBS) {
+      const drop = historyRecords.splice(MAX_PERSISTED_HISTORY_JOBS)
       for (const old of drop) {
+        if (old.sessionId) {
+          expiredSessionIds.push(old.sessionId)
+        }
         try {
-          if (isValidJobId(old.id)) {
-            fs.unlinkSync(this.filePathFor(old.id))
+          if (isValidJobId(old.job.id)) {
+            fs.unlinkSync(this.filePathFor(old.job.id))
           }
         } catch {
           // ignore
@@ -362,6 +547,13 @@ export class JobStore {
       }
     }
 
-    return recovered
+    const kept = [...resumableRecords, ...historyRecords].sort((a, b) =>
+      b.job.createdAt.localeCompare(a.job.createdAt)
+    )
+    return { records: kept, expiredSessionIds, hadReadErrors }
+  }
+
+  public loadAndRecover(): ExportJob[] {
+    return this.loadAndRecoverRecords().records.map((r) => r.job)
   }
 }

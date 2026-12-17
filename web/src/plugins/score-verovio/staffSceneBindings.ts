@@ -423,19 +423,33 @@ function updateBarLineSegment(
     return
   }
 
-  let firstVis = -1
-  let lastVis = -1
+  // Partition [seg.startStaffIdx .. seg.endStaffIdx] into contiguous coupled blocks so a coupled
+  // grand staff (e.g. piano/harp) is interpolated as ONE rigid block rather than collapsing into
+  // the empty gap between its two staves at fractional weights.
+  const blockIds = layout.staffToBlockIdx
+  const segBlocks: Array<{ start: number; end: number; weight: number }> = []
   let maxW = 0
-  for (let s = seg.startStaffIdx; s <= seg.endStaffIdx; s++) {
-    const w = layout.weights[s] ?? 0
-    if (w > 0.01) {
-      if (firstVis === -1) firstVis = s
-      lastVis = s
-      if (w > maxW) maxW = w
+  let s = seg.startStaffIdx
+  while (s <= seg.endStaffIdx) {
+    const bStart = s
+    let bEnd = s
+    if (blockIds && blockIds.length > bStart) {
+      const bId = blockIds[bStart]
+      while (bEnd + 1 <= seg.endStaffIdx && blockIds[bEnd + 1] === bId) {
+        bEnd++
+      }
     }
+    let bw = 0
+    for (let k = bStart; k <= bEnd; k++) {
+      const w = Math.max(0, Math.min(1, layout.weights[k] ?? 0))
+      if (w > bw) bw = w
+    }
+    if (bw > maxW) maxW = bw
+    segBlocks.push({ start: bStart, end: bEnd, weight: bw })
+    s = bEnd + 1
   }
 
-  if (firstVis === -1 || lastVis === -1) {
+  if (maxW <= 0.002) {
     if (seg.pathEl.style.display !== 'none') seg.pathEl.style.display = 'none'
     return
   }
@@ -447,21 +461,55 @@ function updateBarLineSegment(
     seg.pathEl.style.opacity = maxW.toFixed(3)
   }
 
-  // Native-space endpoints derived from world deltaY (M8)
-  const topDyNative = layout.deltaY[firstVis] * seg.nativeScaleY
-  const botDyNative = layout.deltaY[lastVis] * seg.nativeScaleY
-  const newY1 =
-    firstVis === seg.startStaffIdx
-      ? seg.origY1 + topDyNative
-      : seg.origY1 +
-        (layout.compactedTopY[firstVis] - (layout.compactedTopY[seg.startStaffIdx] - layout.deltaY[seg.startStaffIdx])) *
-          seg.nativeScaleY
-  const newY2 =
-    lastVis === seg.endStaffIdx
-      ? seg.origY2 + botDyNative
-      : seg.origY2 +
-        (layout.compactedBottomY[lastVis] - (layout.compactedBottomY[seg.endStaffIdx] - layout.deltaY[seg.endStaffIdx])) *
-          seg.nativeScaleY
+  // Smoothly interpolated native-space endpoints across coupled blocks (M8): preserves exact outer
+  // endpoints for a single active coupled block at any fractional weight while smoothly blending
+  // outer endpoints across multiple active blocks.
+  const origStartTopWorld =
+    layout.compactedTopY[seg.startStaffIdx] - layout.deltaY[seg.startStaffIdx]
+  const origEndBotWorld =
+    layout.compactedBottomY[seg.endStaffIdx] - layout.deltaY[seg.endStaffIdx]
+
+  let remTop = 1
+  let topSum = 0
+  let topWSum = 0
+  for (let bi = 0; bi < segBlocks.length && remTop > 0; bi++) {
+    const blk = segBlocks[bi]
+    const share = Math.min(remTop, blk.weight)
+    if (share > 0) {
+      const y1Native =
+        blk.start === seg.startStaffIdx
+          ? seg.origY1 + layout.deltaY[blk.start] * seg.nativeScaleY
+          : seg.origY1 + (layout.compactedTopY[blk.start] - origStartTopWorld) * seg.nativeScaleY
+      topSum += y1Native * share
+      topWSum += share
+      remTop -= share
+    }
+  }
+
+  let remBot = 1
+  let botSum = 0
+  let botWSum = 0
+  for (let bi = segBlocks.length - 1; bi >= 0 && remBot > 0; bi--) {
+    const blk = segBlocks[bi]
+    const share = Math.min(remBot, blk.weight)
+    if (share > 0) {
+      const y2Native =
+        blk.end === seg.endStaffIdx
+          ? seg.origY2 + layout.deltaY[blk.end] * seg.nativeScaleY
+          : seg.origY2 + (layout.compactedBottomY[blk.end] - origEndBotWorld) * seg.nativeScaleY
+      botSum += y2Native * share
+      botWSum += share
+      remBot -= share
+    }
+  }
+
+  if (topWSum <= 0 || botWSum <= 0) {
+    if (seg.pathEl.style.display !== 'none') seg.pathEl.style.display = 'none'
+    return
+  }
+
+  const newY1 = topSum / topWSum
+  const newY2 = botSum / botWSum
 
   const nextD = `M${seg.x.toFixed(1)} ${newY1.toFixed(1)} L${seg.x.toFixed(1)} ${newY2.toFixed(1)}`
   seg.pathEl.setAttribute('d', nextD)

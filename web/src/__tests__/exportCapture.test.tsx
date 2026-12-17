@@ -4,10 +4,16 @@ import { describe, expect, it, vi } from 'vitest'
 import { PlaybackController } from '../core/playbackController'
 import { acquireFullScoreXml, buildFullScoreCacheKey, evictFullScoreCacheKey } from '../core/scoreResources'
 import type { AppUIState, MovementBundle, RecordingSlot } from '../core/types'
-import type { ExportHealth, ExportJob } from '../export/contracts'
+import {
+  resolveCaptureSettingsFromSnapshot,
+  type ExportHealth,
+  type ExportJob,
+  type RenderSessionSnapshotV1,
+} from '../export/contracts'
 import * as exportClient from '../export/exportClient'
 import { buildRenderSessionSnapshot } from '../export/snapshot'
 import { useExportJobs, type UseExportJobsState } from '../export/useExportJobs'
+import { SegmentedRadio } from '../layout/SegmentedRadio'
 import { CaptureCoordinator } from '../render/CaptureCoordinator'
 
 const SAMPLE_XML = `<?xml version="1.0" encoding="UTF-8"?>
@@ -102,7 +108,25 @@ describe('export/snapshot & CaptureCoordinator', () => {
       activeRecording: demoSlot,
     })
 
-    expect(built.snapshot.schemaVersion).toBe(1)
+    expect(built.snapshot.schemaVersion).toBe(2)
+    expect(built.snapshot.settings.condensationTransition).toBe('smooth')
+    expect(built.snapshot.settings.scrollFraming).toBe('fit-peak')
+    expect(resolveCaptureSettingsFromSnapshot(built.snapshot)).toEqual({
+      edition: 'study',
+      mode: 'scroll',
+      condensationTransition: 'smooth',
+      scrollFraming: 'fit-peak',
+    })
+    const legacyV1: RenderSessionSnapshotV1 = {
+      ...built.snapshot,
+      schemaVersion: 1,
+    }
+    expect(resolveCaptureSettingsFromSnapshot(legacyV1)).toEqual({
+      edition: 'study',
+      mode: 'scroll',
+      condensationTransition: 'snap',
+      scrollFraming: 'fit-peak',
+    })
     expect(built.snapshot.locale).toBe('zh-CN')
     expect(built.snapshot.score.edition).toBe('study')
     expect(built.snapshot.score.source).toBe('catalog')
@@ -239,6 +263,158 @@ describe('export/snapshot & CaptureCoordinator', () => {
 
     coord.dispose()
     ctrl.dispose()
+  })
+
+  it('exportClient reads plain-text and JSON error bodies once and retries once after CSRF rotation', async () => {
+    exportClient.resetCachedCsrfTokenForTests()
+    const jsonRes = new Response(JSON.stringify({ error: 'Disk full' }), { status: 507 })
+    expect(await exportClient.readErrorMessage(jsonRes, 'fallback')).toBe('Disk full')
+
+    const textRes = new Response('Plain upstream error', { status: 502 })
+    expect(await exportClient.readErrorMessage(textRes, 'fallback')).toBe('Plain upstream error')
+
+    const cancelJobFixture: ExportJob = {
+      id: 'exp_retry_1',
+      status: 'cancelled',
+      resolution: '1080p',
+      fps: 30,
+      encoder: 'libx264',
+      scope: { kind: 'full' },
+      workTitle: 'Work',
+      recordingLabel: 'Rec',
+      createdAt: '2026-12-16T00:00:00.000Z',
+      progress: { totalFrames: 30, capturedFrames: 0, submittedFrames: 0, percentage: 0 },
+    }
+    let healthCalls = 0
+    let cancelCalls = 0
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url === '/api/export/health') {
+        healthCalls += 1
+        return new Response(
+          JSON.stringify({ available: true, csrfToken: `tok_${healthCalls}` }),
+          { status: 200 }
+        )
+      }
+      if (url.endsWith('/cancel')) {
+        cancelCalls += 1
+        if (cancelCalls === 1) {
+          return new Response(
+            JSON.stringify({ error: 'Missing or invalid X-Fermata-Csrf header' }),
+            { status: 403 }
+          )
+        }
+        return new Response(JSON.stringify(cancelJobFixture), { status: 200 })
+      }
+      return new Response('Not found', { status: 404 })
+    })
+    try {
+      const res = await exportClient.cancelExportJob('exp_retry_1')
+      expect(res.status).toBe('cancelled')
+      expect(healthCalls).toBe(2)
+      expect(cancelCalls).toBe(2)
+    } finally {
+      fetchSpy.mockRestore()
+      exportClient.resetCachedCsrfTokenForTests()
+    }
+  })
+
+  it('CaptureCoordinator rejects ready() when required local fonts fail to load', async () => {
+    const slot: RecordingSlot = {
+      id: 'demo',
+      label: 'Demo',
+      durationSec: 16,
+      alignment: [
+        { tick: 0, m: 1, beat: 1, timeSec: 0 },
+        { tick: 7680, m: 4, beat: 4, timeSec: 16 },
+      ],
+      globalDelayMs: 0,
+      isDemoClock: true,
+    }
+    const ctrl = new PlaybackController(
+      { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 4 },
+      slot
+    )
+    const stage = document.createElement('div')
+    stage.setAttribute('data-fermata-stage', '')
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 1920,
+      height: 1080,
+      top: 0,
+      left: 0,
+      bottom: 1080,
+      right: 1920,
+      toJSON: () => ({}),
+    })
+    document.body.appendChild(stage)
+
+    const origFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: {
+        ready: Promise.resolve(),
+        load: vi.fn().mockResolvedValue([]),
+      },
+    })
+
+    const coord = new CaptureCoordinator()
+    coord.configure({ edition: 'study', mode: 'scroll', requiredViews: [] })
+    const bridge = coord.buildBridge(ctrl)
+    try {
+      const readyPromise = bridge.ready()
+      coord.setSessionHydrated(true)
+      coord.setLocaleReady(true)
+      coord.reportScoreAck({
+        sequence: 0,
+        generation: 1,
+        mode: 'scroll',
+        tick: 0,
+        measure: 1,
+        geometryRevision: 1,
+      })
+      await expect(readyPromise).rejects.toThrow(/Required local capture fonts unavailable/i)
+    } finally {
+      coord.dispose()
+      ctrl.dispose()
+      stage.remove()
+      if (origFonts) {
+        Object.defineProperty(document, 'fonts', origFonts)
+      } else {
+        delete (document as unknown as { fonts?: unknown }).fonts
+      }
+    }
+  })
+
+  it('SegmentedRadio keeps a focusable tab stop even when the selected option is disabled', async () => {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          <SegmentedRadio
+            name="Encoder"
+            value="hw"
+            options={[
+              { value: 'sw', label: 'Software' },
+              { value: 'hw', label: 'Hardware', disabled: true },
+            ]}
+            onChange={() => {}}
+          />
+        )
+      })
+      const radios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+      expect(radios).toHaveLength(2)
+      expect(radios[0].tabIndex).toBe(0)
+      expect(radios[1].tabIndex).toBe(-1)
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+      container.remove()
+    }
   })
 
   it('useExportJobs discards stale in-flight poll responses after queue submit and cancel mutations', async () => {

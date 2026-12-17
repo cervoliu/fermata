@@ -228,7 +228,7 @@ body,
   background: #bdb8aa;
 }
 
-/* Deterministic headless capture surface: zero transitions/animations, zero scrollbars, crisp full-bleed */
+/* Deterministic headless capture surface: zero transitions/animations, zero GPU tile-cache drift, zero scrollbars, crisp full-bleed */
 .fm-capture-surface,
 .fm-capture-surface *,
 .fm-capture-surface *::before,
@@ -236,6 +236,7 @@ body,
   transition: none !important;
   animation: none !important;
   caret-color: transparent !important;
+  will-change: auto !important;
 }
 
 .fm-capture-surface ::-webkit-scrollbar {

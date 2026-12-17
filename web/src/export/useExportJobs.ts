@@ -4,6 +4,7 @@ import type { LocaleCode } from '../i18n/types'
 import {
   isExportJobActive,
   isExportJobRunning,
+  type CondensationTransitionMode,
   type ExportEncoder,
   type ExportFps,
   type ExportHealth,
@@ -11,11 +12,14 @@ import {
   type ExportJobStatus,
   type ExportResolution,
   type ExportScope,
+  type ScrollFramingMode,
 } from './contracts'
 import {
   cancelExportJob,
+  discardExportJob,
   fetchExportHealth,
   listExportJobs,
+  resumeExportJob,
   submitExportJob,
   type SubmitUploadStage,
 } from './exportClient'
@@ -33,6 +37,9 @@ export interface StartExportArgs {
   encoder: ExportEncoder
   scope: ExportScope
   filenameLabel?: string
+  workers?: number
+  scrollFraming?: ScrollFramingMode
+  condensationTransition?: CondensationTransitionMode
 }
 
 export function useExportJobs(enabled = true) {
@@ -151,6 +158,8 @@ export function useExportJobs(enabled = true) {
           ui: args.ui,
           locale: args.locale,
           activeRecording: args.activeRecording,
+          scrollFraming: args.scrollFraming,
+          condensationTransition: args.condensationTransition,
         })
         const created = await submitExportJob({
           snapshot: built.snapshot,
@@ -161,6 +170,7 @@ export function useExportJobs(enabled = true) {
           encoder: args.encoder,
           scope: args.scope,
           filenameLabel: args.filenameLabel,
+          workers: args.workers,
           onUploadStage: (stage) => setUploadStage(stage),
         })
         mutationEpochRef.current += 1
@@ -189,6 +199,42 @@ export function useExportJobs(enabled = true) {
     }
   }, [])
 
+  const resumeJob = useCallback(
+    async (jobId: string) => {
+      setSubmitError(null)
+      try {
+        const updated = await resumeExportJob(jobId)
+        mutationEpochRef.current += 1
+        prevStatusesRef.current.set(updated.id, updated.status)
+        setJobs((prev) =>
+          prev.some((j) => j.id === updated.id)
+            ? prev.map((j) => (j.id === updated.id ? updated : j))
+            : [updated, ...prev]
+        )
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : String(err))
+        void fetchAndApplyJobs()
+      }
+    },
+    [fetchAndApplyJobs]
+  )
+
+  const discardJob = useCallback(
+    async (jobId: string) => {
+      setSubmitError(null)
+      try {
+        const updated = await discardExportJob(jobId)
+        mutationEpochRef.current += 1
+        prevStatusesRef.current.set(updated.id, updated.status)
+        setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : String(err))
+        void fetchAndApplyJobs()
+      }
+    },
+    [fetchAndApplyJobs]
+  )
+
   const clearRecentCompleted = useCallback(() => {
     setRecentCompletedId(null)
   }, [])
@@ -210,6 +256,8 @@ export function useExportJobs(enabled = true) {
     refreshJobs,
     startExport,
     cancelJob,
+    resumeJob,
+    discardJob,
     clearRecentCompleted,
     clearSubmitError,
   }

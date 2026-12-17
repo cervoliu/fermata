@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { PluginProps, RenderFrame } from '../../core/types'
 import { useFermata } from '../../core/context'
-import { useCaptureCoordinator } from '../../render/CaptureProvider'
+import type { ScrollFramingMode } from '../../export/contracts'
+import { useCaptureCoordinator, useCaptureSettings } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { localizeStaffLabel } from '../../core/instrumentAssets'
 import { tickToBarBeat, ticksPerMeasure } from '../../core/tickMapper'
@@ -46,9 +47,13 @@ import {
   StaffActivityIndex,
 } from './staffActivity'
 import {
+  buildDeterministicCondensationPlan,
   CompactedVerticalLayout,
   computeCompactedVerticalLayout,
   computeContinuousScoreScale,
+  computePeakCondensedWorldHForPlan,
+  DeterministicCondensationPlan,
+  sampleDeterministicCondensation,
   StaffCondensationController,
   StaffInkEnvelope,
 } from './staffCondensation'
@@ -62,6 +67,16 @@ import {
   MeasureCondenseBinding,
   SystemCondenseBinding,
 } from './staffSceneBindings'
+import {
+  AdaptiveZoomPlan,
+  buildAdaptiveZoomPlan,
+  buildVerticalFollowPlan,
+  computeCanonicalFrameProjection,
+  computeCenteredOffsetY,
+  computePlayheadXForScale,
+  sampleAdaptiveZoomScale,
+  VerticalFollowPlan,
+} from './scrollFraming'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -113,6 +128,18 @@ export function computeStripWidth(scoreAreaW: number, dpr: number): number {
     Math.min(safeScoreW + 1024, Math.ceil(safeScoreW * 2.5))
   )
   return Math.max(safeScoreW + 128, Math.min(desiredStripW, maxTextureCssW))
+}
+
+export function formatStripViewBox(
+  originPx: number,
+  offsetY: number,
+  stripW: number,
+  svgH: number,
+  scale: number,
+  deterministic: boolean
+): string {
+  const decimals = deterministic ? 4 : 2
+  return `${(originPx / scale).toFixed(decimals)} ${(-offsetY / scale).toFixed(decimals)} ${(stripW / scale).toFixed(decimals)} ${(svgH / scale).toFixed(decimals)}`
 }
 
 /**
@@ -176,6 +203,13 @@ interface WorldScene {
   systemBinding: SystemCondenseBinding
   condenseLayout: CompactedVerticalLayout
   condenseVersion: number
+  lastCondenserVersion: number
+  deterministicCondensationPlan: DeterministicCondensationPlan | null
+  adaptiveZoomPlan: AdaptiveZoomPlan | null
+  verticalFollowPlan: VerticalFollowPlan | null
+  noteToStaffIdx: Map<string, number>
+  baseScale: number
+  basePlayheadX: number
   medianStaffHeight: number
   origWorldTopY: number
   origWorldBottomY: number
@@ -334,6 +368,14 @@ function prefersReducedMotion(): boolean {
   }
 }
 
+function weightsDiffer(a: Float32Array, b: Float32Array): boolean {
+  if (a.length !== b.length) return true
+  for (let i = 0; i < a.length; i++) {
+    if (Math.abs(a[i] - b[i]) > 1e-6) return true
+  }
+  return false
+}
+
 export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.memo(({
   bundle,
   ui,
@@ -344,7 +386,31 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 }) => {
   const { controller, actions, surface } = useFermata()
   const captureCoordinator = useCaptureCoordinator()
+  const captureSettings = useCaptureSettings()
   const isCaptureSurface = surface === 'capture'
+  const condensationTransition = isCaptureSurface
+    ? (captureSettings?.condensationTransition ?? 'snap')
+    : 'snap'
+  const scrollFraming: ScrollFramingMode = isCaptureSurface
+    ? (captureSettings?.scrollFraming ?? 'fit-peak')
+    : 'fit-peak'
+  const captureActiveRecording = useMemo(() => {
+    if (!isCaptureSurface) return null
+    return (
+      actions.getActiveRecording() ??
+      ui.recordings.find((r) => r.id === ui.activeRecordingId) ??
+      null
+    )
+  }, [isCaptureSurface, actions, ui.recordings, ui.activeRecordingId])
+  const captureAlignment = isCaptureSurface
+    ? (captureActiveRecording?.alignment ?? bundle.defaultAlignment.points)
+    : null
+  const captureDurationSec = isCaptureSurface
+    ? (captureActiveRecording?.durationSec ?? bundle.defaultAlignment.durationSec)
+    : 0
+  const captureGlobalDelayMs = isCaptureSurface
+    ? (captureActiveRecording?.globalDelayMs ?? ui.globalDelayMs ?? 0)
+    : 0
   const { t } = useLocale()
   const geometryRevisionRef = useRef(0)
   const tRef = useRef(t)
@@ -389,6 +455,22 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const partStaffMap = useMemo(() => buildPartStaffMap(musicXml), [musicXml])
   const staffGroups = useMemo(() => extractStaffGroups(musicXml), [musicXml])
   const fallbackLabels = useMemo(() => extractFallbackStaffLabels(musicXml), [musicXml])
+  const focusMetaRef = useRef({
+    commentary: bundle.commentary,
+    commentaryLevel: ui.commentaryLevel,
+    motifs: bundle.motifs,
+    partStaffMap,
+    showMotifOverlay: ui.showMotifOverlay,
+    activeMotifId: ui.activeMotifId,
+  })
+  focusMetaRef.current = {
+    commentary: bundle.commentary,
+    commentaryLevel: ui.commentaryLevel,
+    motifs: bundle.motifs,
+    partStaffMap,
+    showMotifOverlay: ui.showMotifOverlay,
+    activeMotifId: ui.activeMotifId,
+  }
 
   const stopCondenseRaf = useCallback(() => {
     if (condenseRafIdRef.current !== null) {
@@ -407,15 +489,37 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     const worldH = Math.max(1, condenseLayout.worldBottomY - condenseLayout.worldTopY)
     const contentH = worldH * layout.scale
+    const captureSpanWorldH =
+      deterministic || isCaptureSurface
+        ? Math.max(
+            worldH,
+            Math.max(condenseLayout.worldBottomY, condenseLayout.inkWorldBottomY) -
+              Math.min(condenseLayout.worldTopY, condenseLayout.inkWorldTopY)
+          )
+        : worldH
     const nextSvgH = Math.max(
       layout.hostH,
-      Math.ceil(contentH + PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX)
+      Math.ceil(captureSpanWorldH * layout.scale + PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX)
     )
-    const spareH = Math.max(0, nextSvgH - contentH - PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BOTTOM_PAD_PX)
-    const nextOffsetY = PLAYHEAD_TOP_PAD_PX + spareH * 0.5 - condenseLayout.worldTopY * layout.scale
+    const nextOffsetY =
+      deterministic || isCaptureSurface
+        ? computeCenteredOffsetY(
+            condenseLayout,
+            layout.scale,
+            nextSvgH,
+            PLAYHEAD_TOP_PAD_PX,
+            PLAYHEAD_BOTTOM_PAD_PX
+          )
+        : PLAYHEAD_TOP_PAD_PX +
+          Math.max(0, nextSvgH - contentH - PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BOTTOM_PAD_PX) * 0.5 -
+          condenseLayout.worldTopY * layout.scale
 
+    // Never suppress offsetY/viewBox/gutter updates via the 0.05px tolerance on deterministic capture
+    // frames so chunk-boundary renders are 100% independent of prior frame history.
     const projectionChanged =
-      nextSvgH !== layout.svgH || Math.abs(nextOffsetY - layout.offsetY) > 0.05
+      deterministic ||
+      nextSvgH !== layout.svgH ||
+      Math.abs(nextOffsetY - layout.offsetY) > 0.05
 
     if (projectionChanged) {
       const host = hostRef.current
@@ -435,7 +539,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (layout.windowInitialized) {
         stripSvg.setAttribute(
           'viewBox',
-          `${(layout.windowOriginPx / layout.scale).toFixed(2)} ${(-nextOffsetY / layout.scale).toFixed(2)} ${(layout.stripW / layout.scale).toFixed(2)} ${(nextSvgH / layout.scale).toFixed(2)}`
+          formatStripViewBox(
+            layout.windowOriginPx,
+            nextOffsetY,
+            layout.stripW,
+            nextSvgH,
+            layout.scale,
+            deterministic || isCaptureSurface
+          )
         )
       }
       syncFixedPlayheadEl(playheadLineEl, playheadBadgeRef.current, layout.playheadX, nextSvgH)
@@ -462,7 +573,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         applyCondensationToMotifItem(item, condenseLayout, condenseVersion)
       }
     }
-  }, [])
+  }, [isCaptureSurface])
 
   const ensureCondenseRaf = useCallback(() => {
     if (condenseRafIdRef.current !== null) return
@@ -480,8 +591,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
       if (!scene.condenser.isAnimating()) return
 
-      if (scene.condenser.sample(now) || scene.condenser.getVersion() !== scene.condenseVersion) {
-        scene.condenseVersion = scene.condenser.getVersion()
+      if (
+        scene.condenser.sample(now) ||
+        scene.condenser.getVersion() !== scene.lastCondenserVersion
+      ) {
+        scene.lastCondenserVersion = scene.condenser.getVersion()
+        scene.condenseVersion += 1
         scene.condenseLayout = computeCompactedVerticalLayout(
           scene.staffGeoms,
           scene.origWorldTopY,
@@ -501,7 +616,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   }, [commitCondenseLayoutToDom, controller])
 
   const syncStripWindow = useCallback(
-    (scene: WorldScene, tx: number, deterministic: boolean, forceCull = false) => {
+    (scene: WorldScene, tx: number, forceCull = false) => {
       const { layout, stripSvg, measures, motifItems, condenseLayout, condenseVersion } = scene
       const scoreAreaW = Math.max(1, layout.hostW - layout.gutterWidth)
       const visLeftPx = layout.gutterWidth - tx
@@ -511,26 +626,15 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       let targetOrigin = layout.windowOriginPx
       let needsRecenter = !layout.windowInitialized
 
-      if (deterministic) {
-        const stepPx = Math.max(128, Math.floor(slack * 0.45))
-        targetOrigin = Math.floor((visLeftPx - slack * 0.25) / stepPx) * stepPx
-        if (visLeftPx < targetOrigin || visRightPx > targetOrigin + layout.stripW) {
-          targetOrigin = Math.floor(visLeftPx - slack * 0.25)
-        }
-        if (targetOrigin !== layout.windowOriginPx) {
-          needsRecenter = true
-        }
-      } else {
-        const edgePad = Math.min(96, slack * 0.15)
-        if (
-          needsRecenter ||
-          visLeftPx < layout.windowOriginPx + edgePad ||
-          visRightPx > layout.windowOriginPx + layout.stripW - edgePad
-        ) {
-          // Forward-biased hysteresis: 25% slack behind, 75% ahead (re-centers once every ~15-30s)
-          targetOrigin = Math.round(visLeftPx - slack * 0.25)
-          needsRecenter = true
-        }
+      const edgePad = Math.min(96, slack * 0.15)
+      if (
+        needsRecenter ||
+        visLeftPx < layout.windowOriginPx + edgePad ||
+        visRightPx > layout.windowOriginPx + layout.stripW - edgePad
+      ) {
+        // Forward-biased hysteresis: 25% slack behind, 75% ahead (re-centers once every ~15-30s)
+        targetOrigin = Math.round(visLeftPx - slack * 0.25)
+        needsRecenter = true
       }
 
       if (needsRecenter || forceCull) {
@@ -539,7 +643,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           layout.windowInitialized = true
           stripSvg.setAttribute(
             'viewBox',
-            `${(targetOrigin / layout.scale).toFixed(2)} ${(-layout.offsetY / layout.scale).toFixed(2)} ${(layout.stripW / layout.scale).toFixed(2)} ${(layout.svgH / layout.scale).toFixed(2)}`
+            formatStripViewBox(
+              targetOrigin,
+              layout.offsetY,
+              layout.stripW,
+              layout.svgH,
+              layout.scale,
+              isCaptureSurface
+            )
           )
         }
 
@@ -579,7 +690,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const stripTranslateX = tx + layout.windowOriginPx - layout.gutterWidth
       stripSvg.style.transform = `translate3d(${stripTranslateX.toFixed(2)}px, 0, 0)`
     },
-    []
+    [isCaptureSurface]
   )
 
   const renderVisualState = useCallback(
@@ -589,66 +700,222 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       forceHighlightRefresh: boolean,
       deterministic: boolean,
       forceCull = false,
-      explicitMeasure?: number
+      explicitMeasure?: number,
+      timeSec?: number
     ) => {
       const scene = sceneRef.current
       if (!scene) return
       const { layout, timemap, noteIndex, colorMap, gutter } = scene
       if (layout.hostW <= 0 || layout.scale <= 0) return
 
-      // 1. Smoothly moving score world via GPU-composited sliding SVG strip (playhead stays strictly fixed)
-      const tx = layout.playheadX - worldX * layout.scale
-      layout.lastTx = tx
-      syncStripWindow(scene, tx, deterministic, forceCull)
-
-      // 2. Adaptive vertical-only staff condensation (frozen while pointer-dragging so gestures stay calm)
-      const scoreAreaWorldW = Math.max(1, (layout.hostW - layout.gutterWidth) / layout.scale)
-      const largeJump =
-        Number.isFinite(scene.lastWorldX) && Math.abs(worldX - scene.lastWorldX) > scoreAreaWorldW * 2
-      scene.lastWorldX = worldX
-
-      if (deterministic) {
+      if (deterministic || isCaptureSurface) {
+        // Strict canonical deterministic commit order for capture frames:
+        // 1. Sample condensation weights & CompactedVerticalLayout
+        // 2. Compute CanonicalFrameProjection (scale, svgH, offsetY, scrollTop, playheadX, tx)
+        // 3. Update stageEl, stripSvg height/viewBox (4-decimal) & comment-anchored SVG virtualization + bindings
+        // 4. Update gutter via scale-aware placement & sync fixed playhead, set host.scrollTop = projection.scrollTop
         stopCondenseRaf()
-        // M-03: Always establish deterministic vertical scroll position unconditionally (even if version unchanged)
-        if (hostRef.current && hostRef.current.scrollTop !== 0) {
-          hostRef.current.scrollTop = 0
-        }
-      }
+        const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
 
-      if (scene.staffGeoms.length > 1 && (deterministic || interactionStateRef.current !== 'drag')) {
-        const visWorldLeft = (layout.gutterWidth - tx) / layout.scale
-        const visWorldRight = (layout.hostW - tx) / layout.scale
-        const { first, last } = findVisibleMeasureRange(
-          scene.measureGeoms,
-          visWorldLeft,
-          visWorldRight
-        )
-        const nowMs = deterministic ? 0 : performance.now()
-        scene.condenser.updateTarget(first, last, nowMs, {
-          enabled: adaptiveCondenseRef.current,
-          deterministic,
-          reducedMotion: prefersReducedMotion(),
-          snapImmediate: largeJump,
+        if (scene.staffGeoms.length > 1) {
+          if (
+            adaptiveCondenseRef.current &&
+            condensationTransition === 'smooth' &&
+            scene.deterministicCondensationPlan
+          ) {
+            const nextWeights = sampleDeterministicCondensation(
+              scene.deterministicCondensationPlan,
+              effectiveTimeSec
+            )
+            scene.condenseVersion += 1
+            scene.condenseLayout = computeCompactedVerticalLayout(
+              scene.staffGeoms,
+              scene.origWorldTopY,
+              scene.origWorldBottomY,
+              nextWeights,
+              scene.inkEnvelopes,
+              scene.activityIndex.staffToGroupIdx
+            )
+          } else {
+            const probeScale =
+              scrollFraming === 'adaptive-zoom' && scene.adaptiveZoomPlan
+                ? sampleAdaptiveZoomScale(scene.adaptiveZoomPlan, effectiveTimeSec)
+                : scrollFraming === 'vertical-follow' && scene.verticalFollowPlan
+                  ? scene.verticalFollowPlan.scale
+                  : scene.baseScale
+            const probePlayheadX =
+              scrollFraming === 'adaptive-zoom' && scene.adaptiveZoomPlan
+                ? scene.adaptiveZoomPlan.playheadX
+                : scrollFraming === 'vertical-follow' && scene.verticalFollowPlan
+                  ? scene.verticalFollowPlan.playheadX
+                  : scene.basePlayheadX
+            const probeTx = probePlayheadX - worldX * probeScale
+            const visWorldLeft = (layout.gutterWidth - probeTx) / probeScale
+            const visWorldRight = (layout.hostW - probeTx) / probeScale
+            const { first, last } = findVisibleMeasureRange(
+              scene.measureGeoms,
+              visWorldLeft,
+              visWorldRight
+            )
+            scene.condenser.updateTarget(first, last, 0, {
+              enabled: adaptiveCondenseRef.current,
+              deterministic: true,
+              reducedMotion: true,
+              snapImmediate: true,
+            })
+            scene.lastCondenserVersion = scene.condenser.getVersion()
+            scene.condenseVersion += 1
+            scene.condenseLayout = computeCompactedVerticalLayout(
+              scene.staffGeoms,
+              scene.origWorldTopY,
+              scene.origWorldBottomY,
+              scene.condenser.getCurrentWeights(),
+              scene.inkEnvelopes,
+              scene.activityIndex.staffToGroupIdx
+            )
+          }
+        }
+
+        const projection = computeCanonicalFrameProjection({
+          mode: scrollFraming,
+          layout: scene.condenseLayout,
+          worldX,
+          timeSec: effectiveTimeSec,
+          hostW: layout.hostW,
+          hostH: layout.hostH,
+          gutterWidth: layout.gutterWidth,
+          topPadPx: PLAYHEAD_TOP_PAD_PX,
+          bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+          baseScale: scene.baseScale,
+          basePlayheadX: scene.basePlayheadX,
+          deterministic: true,
+          isCaptureSurface,
+          adaptiveZoomPlan: scene.adaptiveZoomPlan,
+          verticalFollowPlan: scene.verticalFollowPlan,
         })
-        if (scene.condenser.isAnimating() && !deterministic) {
-          scene.condenser.sample(nowMs)
-        }
-        // M-02: Compare versions UNCONDITIONALLY so a final settling sample inside updateTarget() never drops its DOM commit
-        const nextVer = scene.condenser.getVersion()
-        if (nextVer !== scene.condenseVersion) {
-          scene.condenseVersion = nextVer
-          scene.condenseLayout = computeCompactedVerticalLayout(
-            scene.staffGeoms,
-            scene.origWorldTopY,
-            scene.origWorldBottomY,
-            scene.condenser.getCurrentWeights(),
-            scene.inkEnvelopes,
-            scene.activityIndex.staffToGroupIdx
+
+        layout.scale = projection.scale
+        layout.svgH = projection.svgH
+        layout.offsetY = projection.offsetY
+        layout.playheadX = projection.playheadX
+        layout.topLineY = PLAYHEAD_LINE_TOP_PX
+        layout.lastTx = projection.tx
+        layout.windowOriginPx = projection.visLeftPx
+        layout.windowInitialized = true
+        scene.lastWorldX = worldX
+
+        scene.stageEl.style.height = `${projection.svgH}px`
+        scene.stripSvg.setAttribute('height', String(projection.svgH))
+        scene.stripSvg.setAttribute(
+          'viewBox',
+          formatStripViewBox(
+            projection.visLeftPx,
+            projection.offsetY,
+            layout.stripW,
+            projection.svgH,
+            projection.scale,
+            true
           )
-          commitCondenseLayoutToDom(scene, deterministic)
+        )
+        scene.stripSvg.style.transform = 'none'
+
+        const stripWorldLeft = (projection.visLeftPx - 64) / projection.scale
+        const stripWorldRight = (projection.visRightPx + 64) / projection.scale
+        const { condenseLayout, condenseVersion } = scene
+
+        syncAnchoredVirtualList(
+          scene.measures,
+          (m) => m.geom.inkRight >= stripWorldLeft && m.geom.inkLeft <= stripWorldRight,
+          (m) => applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
+        )
+        syncAnchoredVirtualList(
+          scene.motifItems,
+          (item) => item.right >= stripWorldLeft && item.left <= stripWorldRight,
+          (item) => applyCondensationToMotifItem(item, condenseLayout, condenseVersion)
+        )
+
+        applyCondensationToSystem(scene.systemBinding, condenseLayout, condenseVersion)
+        for (let i = 0; i < scene.measures.length; i++) {
+          const m = scene.measures[i]
+          if (m.attached) {
+            applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
+          }
         }
-        if (scene.condenser.isAnimating() && !deterministic) {
-          ensureCondenseRaf()
+        for (let i = 0; i < scene.motifItems.length; i++) {
+          const item = scene.motifItems[i]
+          if (item.attached) {
+            applyCondensationToMotifItem(item, condenseLayout, condenseVersion)
+          }
+        }
+
+        gutter.updateScaleAndPlacement(
+          projection.scale,
+          projection.offsetY,
+          projection.svgH,
+          condenseLayout
+        )
+        syncFixedPlayheadEl(
+          scene.playheadLineEl,
+          playheadBadgeRef.current,
+          projection.playheadX,
+          projection.svgH
+        )
+        if (hostRef.current) {
+          hostRef.current.scrollTop = projection.scrollTop
+        }
+      } else {
+        // Interactive mode (100% preserved)
+        // 1. Smoothly moving score world via GPU-composited sliding SVG strip (playhead stays strictly fixed)
+        const tx = layout.playheadX - worldX * layout.scale
+        layout.lastTx = tx
+        syncStripWindow(scene, tx, forceCull)
+
+        // 2. Adaptive vertical-only staff condensation (frozen while pointer-dragging so gestures stay calm)
+        const scoreAreaWorldW = Math.max(1, (layout.hostW - layout.gutterWidth) / layout.scale)
+        const largeJump =
+          Number.isFinite(scene.lastWorldX) && Math.abs(worldX - scene.lastWorldX) > scoreAreaWorldW * 2
+        scene.lastWorldX = worldX
+
+        if (scene.staffGeoms.length > 1 && interactionStateRef.current !== 'drag') {
+          const visWorldLeft = (layout.gutterWidth - tx) / layout.scale
+          const visWorldRight = (layout.hostW - tx) / layout.scale
+          const { first, last } = findVisibleMeasureRange(
+            scene.measureGeoms,
+            visWorldLeft,
+            visWorldRight
+          )
+          const nowMs = performance.now()
+          scene.condenser.updateTarget(first, last, nowMs, {
+            enabled: adaptiveCondenseRef.current,
+            deterministic: false,
+            reducedMotion: prefersReducedMotion(),
+            snapImmediate: largeJump,
+          })
+          if (scene.condenser.isAnimating()) {
+            scene.condenser.sample(nowMs)
+          }
+          // M-02: Compare versions UNCONDITIONALLY so a final settling sample inside updateTarget() never drops its DOM commit
+          const nextCondenserVer = scene.condenser.getVersion()
+          const curWeights = scene.condenser.getCurrentWeights()
+          if (
+            nextCondenserVer !== scene.lastCondenserVersion ||
+            weightsDiffer(curWeights, scene.condenseLayout.weights)
+          ) {
+            scene.lastCondenserVersion = nextCondenserVer
+            scene.condenseVersion += 1
+            scene.condenseLayout = computeCompactedVerticalLayout(
+              scene.staffGeoms,
+              scene.origWorldTopY,
+              scene.origWorldBottomY,
+              curWeights,
+              scene.inkEnvelopes,
+              scene.activityIndex.staffToGroupIdx
+            )
+            commitCondenseLayoutToDom(scene, false)
+          }
+          if (scene.condenser.isAnimating()) {
+            ensureCondenseRaf()
+          }
         }
       }
 
@@ -679,7 +946,17 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         }
       }
     },
-    [bundle.meter, commitCondenseLayoutToDom, ensureCondenseRaf, stopCondenseRaf, syncStripWindow]
+    [
+      bundle.meter,
+      commitCondenseLayoutToDom,
+      condensationTransition,
+      controller,
+      ensureCondenseRaf,
+      isCaptureSurface,
+      scrollFraming,
+      stopCondenseRaf,
+      syncStripWindow,
+    ]
   )
 
   // Stage 5: Synchronous, stateless 60-120fps frame application
@@ -698,7 +975,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         forceHighlightRefresh,
         controller.isDeterministic(),
         forceCull,
-        frame.m
+        frame.m,
+        frame.timeSec
       )
       if (activeRef.current && captureCoordinator && geometryRevisionRef.current > 0) {
         captureCoordinator.reportScoreAck({
@@ -733,10 +1011,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     // never on dynamically changing current-frame active staves, so horizontal zoom stays 100%
     // feedback-loop-free. In capture mode with adaptiveCondense enabled, converge to the largest
     // scale (up to interactive preview scale) that fits the movement's peak active condensed window.
-    const scale = computeContinuousScoreScale({
+    const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
+    const availH = Math.max(1, hostH - verticalPadPx)
+    let scale = computeContinuousScoreScale({
       hostH,
       scoreAreaW,
-      verticalPadPx: PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX,
+      verticalPadPx,
       medianStaffHeight: scene.medianStaffHeight,
       typicalRefWorldH: scene.typicalRefWorldH,
       adaptiveCondense: adaptiveCondenseRef.current,
@@ -751,27 +1031,155 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       },
     })
 
+    const localPlayheadXForScale = (s: number) =>
+      computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, s)
+
+    let nextPlan: DeterministicCondensationPlan | null = null
+    if (
+      isCaptureSurface &&
+      scrollFraming !== 'vertical-follow' &&
+      adaptiveCondenseRef.current &&
+      condensationTransition === 'smooth' &&
+      captureAlignment
+    ) {
+      const floorScale6 = (v: number) => Math.max(0.001, Number((Math.floor(v * 1e6) / 1e6).toFixed(6)))
+      const buildPlanForScale = (s: number) => {
+        const phX = localPlayheadXForScale(s)
+        return buildDeterministicCondensationPlan({
+          staffGeoms: scene.staffGeoms,
+          measureGeoms: scene.measureGeoms,
+          activityIndex: scene.activityIndex,
+          alignment: captureAlignment,
+          durationSec: captureDurationSec,
+          globalDelayMs: captureGlobalDelayMs,
+          worldXAtTick: (tick) => scene.worldCamera.xAtTick(tick),
+          leftMarginWorld: Math.max(0, (phX - gutterWidth) / s),
+          rightMarginWorld: Math.max(0, (hostW - phX) / s),
+          origWorldTopY: scene.origWorldTopY,
+          origWorldBottomY: scene.origWorldBottomY,
+          inkEnvelopes: scene.inkEnvelopes,
+        })
+      }
+
+      let smoothFits = false
+      for (let pass = 0; pass < 2; pass++) {
+        nextPlan = buildPlanForScale(scale)
+        const smoothPeakWorldH = computePeakCondensedWorldHForPlan(nextPlan)
+        if (smoothPeakWorldH * scale <= availH + 0.5 || scale <= 0.001) {
+          smoothFits = true
+          break
+        }
+        scale = Math.min(scale, floorScale6(availH / smoothPeakWorldH))
+      }
+      if (!smoothFits) {
+        const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
+        scale = Math.min(scale, floorScale6(availH / fullWorldH))
+        nextPlan = buildPlanForScale(scale)
+      }
+    }
+
+    let playheadX = localPlayheadXForScale(scale)
+    if (
+      isCaptureSurface &&
+      (scrollFraming === 'adaptive-zoom' || scrollFraming === 'vertical-follow') &&
+      captureAlignment
+    ) {
+      const commonFramingInput = {
+        staffGeoms: scene.staffGeoms,
+        measureGeoms: scene.measureGeoms,
+        activityIndex: scene.activityIndex,
+        alignment: captureAlignment,
+        durationSec: captureDurationSec,
+        globalDelayMs: captureGlobalDelayMs,
+        worldXAtTick: (tick: number) => scene.worldCamera.xAtTick(tick),
+        hostW,
+        hostH,
+        gutterWidth,
+        topPadPx: PLAYHEAD_TOP_PAD_PX,
+        bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+        openingHeaderUnits: scene.openingHeaderUnits,
+        medianStaffHeight: scene.medianStaffHeight,
+        origWorldTopY: scene.origWorldTopY,
+        origWorldBottomY: scene.origWorldBottomY,
+        inkEnvelopes: scene.inkEnvelopes,
+        fitPeakScale: scale,
+        adaptiveCondense: adaptiveCondenseRef.current,
+        condensationTransition,
+      }
+      if (scrollFraming === 'adaptive-zoom') {
+        const azPlan = buildAdaptiveZoomPlan({
+          ...commonFramingInput,
+          initialCondensationPlan: nextPlan,
+        })
+        scene.adaptiveZoomPlan = azPlan
+        scene.verticalFollowPlan = null
+        scene.deterministicCondensationPlan = azPlan.condensationPlan
+        scene.baseScale = azPlan.fitPeakScale
+        scene.basePlayheadX = azPlan.playheadX
+        scale = sampleAdaptiveZoomScale(azPlan, controller.getFrame().timeSec)
+        playheadX = azPlan.playheadX
+      } else {
+        const focusMeta = focusMetaRef.current
+        const vfPlan = buildVerticalFollowPlan({
+          ...commonFramingInput,
+          commentary: focusMeta.commentary,
+          commentaryLevel: focusMeta.commentaryLevel,
+          motifs: focusMeta.motifs,
+          partStaffMap: focusMeta.partStaffMap,
+          showMotifOverlay: focusMeta.showMotifOverlay,
+          activeMotifId: focusMeta.activeMotifId,
+          soundingStates: scene.timemap.soundingStates,
+          noteToStaffIdx: scene.noteToStaffIdx,
+        })
+        scene.verticalFollowPlan = vfPlan
+        scene.adaptiveZoomPlan = null
+        scene.deterministicCondensationPlan = vfPlan.condensationPlan
+        scale = vfPlan.scale
+        playheadX = vfPlan.playheadX
+        scene.baseScale = scale
+        scene.basePlayheadX = playheadX
+      }
+    } else {
+      scene.adaptiveZoomPlan = null
+      scene.verticalFollowPlan = null
+      scene.deterministicCondensationPlan = nextPlan
+      scene.baseScale = scale
+      scene.basePlayheadX = playheadX
+    }
+
     const activeWorldH = Math.max(
       1,
       scene.condenseLayout.worldBottomY - scene.condenseLayout.worldTopY
     )
     const contentH = activeWorldH * scale
-    const svgH = Math.max(
-      hostH,
-      Math.ceil(contentH + PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX)
-    )
-    const spareH = Math.max(0, svgH - contentH - PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BOTTOM_PAD_PX)
-    const offsetY = PLAYHEAD_TOP_PAD_PX + spareH * 0.5 - scene.condenseLayout.worldTopY * scale
+    const captureSpanWorldH = isCaptureSurface
+      ? Math.max(
+          activeWorldH,
+          Math.max(scene.condenseLayout.worldBottomY, scene.condenseLayout.inkWorldBottomY) -
+            Math.min(scene.condenseLayout.worldTopY, scene.condenseLayout.inkWorldTopY)
+        )
+      : activeWorldH
+    const svgH =
+      isCaptureSurface && scrollFraming === 'vertical-follow'
+        ? hostH
+        : Math.max(hostH, Math.ceil(captureSpanWorldH * scale + verticalPadPx))
+    const offsetY = isCaptureSurface
+      ? computeCenteredOffsetY(
+          scene.condenseLayout,
+          scale,
+          svgH,
+          PLAYHEAD_TOP_PAD_PX,
+          PLAYHEAD_BOTTOM_PAD_PX
+        )
+      : PLAYHEAD_TOP_PAD_PX +
+        Math.max(0, svgH - contentH - verticalPadPx) * 0.5 -
+        scene.condenseLayout.worldTopY * scale
 
-    const defaultPlayheadX = gutterWidth + scoreAreaW * 0.3
-    // Keep opening clef/key/meter visible between gutter and fixed playhead even on narrow viewports
-    const openingHeaderPx = scene.openingHeaderUnits * scale
-    const maxPlayheadX = gutterWidth + scoreAreaW * 0.45
-    const minPlayheadX = Math.min(maxPlayheadX, gutterWidth + openingHeaderPx + 14)
-    const playheadX = Math.max(defaultPlayheadX, minPlayheadX)
-
-    // Keep sliding SVG strip safely <= 10,240 device px and bounded forward slack for <3ms re-centers
-    const stripW = computeStripWidth(scoreAreaW, window.devicePixelRatio || 1)
+    // Keep sliding SVG strip safely <= 10,240 device px and bounded forward slack for <3ms re-centers;
+    // on the deterministic capture surface, size the strip directly to the visible viewport width.
+    const stripW = isCaptureSurface
+      ? Math.max(1, Math.round(scoreAreaW))
+      : computeStripWidth(scoreAreaW, window.devicePixelRatio || 1)
 
     const topLineY = PLAYHEAD_LINE_TOP_PX
 
@@ -821,7 +1229,18 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     if (activeRef.current) {
       window.__fermataScoreReady = true
     }
-  }, [applyFrameToDom, captureCoordinator, controller, isCaptureSurface, renderVisualState])
+  }, [
+    applyFrameToDom,
+    captureAlignment,
+    captureCoordinator,
+    captureDurationSec,
+    captureGlobalDelayMs,
+    condensationTransition,
+    controller,
+    isCaptureSurface,
+    renderVisualState,
+    scrollFraming,
+  ])
 
   // Stage 1: Engrave MusicXML into single continuous Verovio system off the main thread (Web Worker)
   useEffect(() => {
@@ -1279,6 +1698,29 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     const systemBinding = indexSystemCondenseBinding(systemEl, staffGeoms, mapPtForEl, mapBBoxForEl)
     const inkEnvelopes = buildDefaultInkEnvelopes(staffGeoms)
+    // Measure actual per-staff ink envelopes before virtualization detaches measures (H1)
+    const extendEnvelope = (staffIdx: number, el: SVGGraphicsElement) => {
+      const env = inkEnvelopes[staffIdx]
+      const sg = staffGeoms[staffIdx]
+      if (!env || !sg) return
+      const box = mapBBoxForEl(el)
+      if (!box || !Number.isFinite(box.top) || !Number.isFinite(box.bottom)) return
+      env.topPad = Math.max(env.topPad, Math.ceil(sg.topY - box.top))
+      env.bottomPad = Math.max(env.bottomPad, Math.ceil(box.bottom - sg.bottomY))
+    }
+    const staffOfRef = (id?: string | null) => {
+      const clean = id?.trim().replace(/^#/, '')
+      return clean ? (noteToStaffIdx.get(clean) ?? restToStaffIdx.get(clean) ?? null) : null
+    }
+    for (const { binding } of measures) {
+      for (const { staffIdx, el } of binding.staves) extendEnvelope(staffIdx, el)
+      for (const { staffIdx, el } of binding.attachedEls) {
+        const s0 = staffOfRef(el.getAttribute('data-startid'))
+        const s1 = staffOfRef(el.getAttribute('data-endid'))
+        if (s0 !== null && s1 !== null && s0 !== s1) continue
+        extendEnvelope(staffIdx, el)
+      }
+    }
     const activityIndex = buildStaffActivityIndex(
       staffGeoms.length,
       measures.length,
@@ -1425,6 +1867,13 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       systemBinding,
       condenseLayout: initialCondenseLayout,
       condenseVersion: condenser.getVersion(),
+      lastCondenserVersion: condenser.getVersion(),
+      deterministicCondensationPlan: null,
+      adaptiveZoomPlan: null,
+      verticalFollowPlan: null,
+      noteToStaffIdx,
+      baseScale: 0.055,
+      basePlayheadX: 400,
       medianStaffHeight,
       origWorldTopY,
       origWorldBottomY,

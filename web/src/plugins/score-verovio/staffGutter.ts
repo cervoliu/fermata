@@ -6,6 +6,7 @@ import {
   resolveStaffVisual,
 } from '../../core/instrumentAssets'
 import { findLastIndexAtOrBefore } from './timemapIndex'
+import type { CompactedVerticalLayout } from './staffCondensation'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const XLINK_NS = 'http://www.w3.org/1999/xlink'
@@ -84,6 +85,13 @@ export interface StaffGutterController {
     offsetY: number,
     compactedCenterYs: Float32Array,
     weights: Float32Array
+  ) => void
+  /** Scale-aware placement update for dynamic adaptive-zoom and vertical-follow capture frames. */
+  updateScaleAndPlacement: (
+    scale: number,
+    offsetY: number,
+    svgH: number,
+    layout: Pick<CompactedVerticalLayout, 'compactedCenterY' | 'weights'>
   ) => void
   updateLabels: (labels: readonly string[]) => void
   updateForTick: (tick: number) => void
@@ -975,6 +983,37 @@ export function createStaffGutterController(
   }
 
   let curSvgH = 480
+  const rowFittedScale = new Float64Array(rows.length).fill(Number.NaN)
+  let allRowsFittedAtCurScale = false
+
+  const getActiveEventForRow = (row: GutterRowHandle): StaffSignatureEvent | null =>
+    row.lastEventIdx >= 0 && row.lastEventIdx < row.events.length
+      ? row.events[row.lastEventIdx]
+      : row.events[0] ?? null
+
+  const syncScaleMetricsIfNeeded = (nextScale: number) => {
+    if (nextScale !== curScale) {
+      curScale = nextScale
+      allRowsFittedAtCurScale = false
+    }
+    if (allRowsFittedAtCurScale) return
+
+    let hasUnfittedHidden = false
+    for (let i = 0; i < rows.length; i++) {
+      if (rowFittedScale[i] === nextScale) continue
+      const row = rows[i]
+      if (row.rowGroup.style.display === 'none') {
+        hasUnfittedHidden = true
+        continue
+      }
+      fitRowIconAndLabel(row)
+      renderRowSignature(row, getActiveEventForRow(row))
+      rowFittedScale[i] = nextScale
+    }
+    if (!hasUnfittedHidden) {
+      allRowsFittedAtCurScale = true
+    }
+  }
 
   const applyRowPlacement = (
     scale: number,
@@ -1042,15 +1081,13 @@ export function createStaffGutterController(
 
     applyRowPlacement(scale, offsetY, compactedCenterYs, weights)
 
-    for (const row of rows) {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]
       fitRowIconAndLabel(row)
-
-      const activeEv =
-        row.lastEventIdx >= 0 && row.lastEventIdx < row.events.length
-          ? row.events[row.lastEventIdx]
-          : row.events[0] ?? null
-      renderRowSignature(row, activeEv)
+      renderRowSignature(row, getActiveEventForRow(row))
+      rowFittedScale[i] = scale
     }
+    allRowsFittedAtCurScale = true
   }
 
   const updatePlacement = (
@@ -1062,6 +1099,18 @@ export function createStaffGutterController(
   ) => {
     syncGutterHeight(svgHeight)
     applyRowPlacement(scale, offsetY, compactedCenterYs, weights)
+    syncScaleMetricsIfNeeded(scale)
+  }
+
+  const updateScaleAndPlacement = (
+    scale: number,
+    offsetY: number,
+    svgH: number,
+    layout: Pick<CompactedVerticalLayout, 'compactedCenterY' | 'weights'>
+  ) => {
+    syncGutterHeight(svgH)
+    applyRowPlacement(scale, offsetY, layout.compactedCenterY, layout.weights)
+    syncScaleMetricsIfNeeded(scale)
   }
 
   const updateLabels = (labels: readonly string[]) => {
@@ -1072,6 +1121,7 @@ export function createStaffGutterController(
         row.labelText.textContent = next
       }
       fitRowIconAndLabel(row)
+      rowFittedScale[i] = curScale
     }
   }
 
@@ -1096,6 +1146,7 @@ export function createStaffGutterController(
     extraSignatureWidth,
     updateLayout,
     updatePlacement,
+    updateScaleAndPlacement,
     updateLabels,
     updateForTick,
   }

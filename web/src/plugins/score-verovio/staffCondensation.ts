@@ -1,6 +1,51 @@
+import type { AlignmentPoint } from '../../core/types'
+import { timeToTick } from '../../core/tickMapper'
 import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
 import { queryActiveStavesInRange, StaffActivityIndex } from './staffActivity'
+
+export const SMOOTH_CONDENSE_RISE_SEC = 0.24
+export const SMOOTH_CONDENSE_HOLD_SEC = 0.60
+export const SMOOTH_CONDENSE_FALL_SEC = 0.24
+
+export interface TimeInterval {
+  readonly startSec: number
+  readonly endSec: number
+}
+
+export interface BuildDeterministicCondensationPlanInput {
+  readonly staffGeoms: readonly StaffGeom[]
+  readonly measureGeoms: readonly MeasureGeom[]
+  readonly activityIndex: StaffActivityIndex
+  readonly alignment: readonly AlignmentPoint[]
+  readonly durationSec: number
+  readonly globalDelayMs: number
+  readonly worldXAtTick: (tick: number) => number
+  readonly leftMarginWorld: number
+  readonly rightMarginWorld: number
+  readonly origWorldTopY: number
+  readonly origWorldBottomY: number
+  readonly inkEnvelopes?: readonly StaffInkEnvelope[]
+}
+
+export interface DeterministicCondensationPlan {
+  readonly staffCount: number
+  readonly groupCount: number
+  readonly durationSec: number
+  readonly staffGeoms: readonly StaffGeom[]
+  readonly origWorldTopY: number
+  readonly origWorldBottomY: number
+  readonly inkEnvelopes?: readonly StaffInkEnvelope[]
+  readonly staffGroups: readonly (readonly number[])[]
+  readonly staffToGroupIdx: Int32Array
+  /** Merged, sorted, non-overlapping active media-time intervals per group index */
+  readonly groupActiveIntervals: readonly (readonly TimeInterval[])[]
+  /** Per-measure visible media-time intervals (null if never visible) */
+  readonly measureVisibleIntervals: readonly (TimeInterval | null)[]
+  readonly riseSec: number
+  readonly holdSec: number
+  readonly fallSec: number
+}
 
 export interface MaxCondensedHeightInput {
   readonly staffGeoms: readonly StaffGeom[]
@@ -35,11 +80,17 @@ export interface CompactedVerticalLayout {
   readonly compactedBottomY: Float32Array
   readonly compactedCenterY: Float32Array
   readonly deltaY: Float32Array
+  /** Contiguous rigid block index for each staff (staves sharing a coupled block have equal index) */
+  readonly staffToBlockIdx: Int32Array
   /** Smoothly interpolated top-of-system deltaY for measure numbers, tempo, and rehearsal marks */
   readonly topAnchorDeltaY: number
+  /** Continuous compacted bounds used for smooth vertical centering (zero step jumps) */
   readonly worldTopY: number
   readonly worldBottomY: number
-  /** True when every staff has full weight 1 (exact identity with uncondensed Verovio layout) */
+  /** Clipping-safe union of continuous bounds and actual rigid translated ink extents of all visible blocks */
+  readonly inkWorldTopY: number
+  readonly inkWorldBottomY: number
+  /** True when every staff has exact full weight 1 (exact identity with uncondensed Verovio layout) */
   readonly isIdentity: boolean
 }
 
@@ -153,16 +204,42 @@ export function computeCompactedVerticalLayout(
       compactedBottomY,
       compactedCenterY,
       deltaY,
+      staffToBlockIdx: new Int32Array(0),
       topAnchorDeltaY: 0,
       worldTopY: origWorldTopY,
       worldBottomY: origWorldBottomY,
+      inkWorldTopY: origWorldTopY,
+      inkWorldBottomY: origWorldBottomY,
       isIdentity: true,
     }
   }
 
+  // M-R4: Partition contiguous coupled staves (e.g. Harp I grand staff) into rigid vertical blocks.
+  // Every staff inside a coupled block receives the EXACT SAME deltaY at ALL animation weights (0..1),
+  // so internal grand-staff spacing and opening braces NEVER distort or overlap mid-animation!
+  const blocks: Array<{ start: number; end: number }> = []
+  const staffToBlockIdx = new Int32Array(n)
+  let bStart = 0
+  while (bStart < n) {
+    let bEnd = bStart
+    if (staffToGroupIdx) {
+      const gId = staffToGroupIdx[bStart]
+      while (bEnd + 1 < n && staffToGroupIdx[bEnd + 1] === gId) {
+        bEnd++
+      }
+    }
+    const bi = blocks.length
+    for (let s = bStart; s <= bEnd; s++) {
+      staffToBlockIdx[s] = bi
+    }
+    blocks.push({ start: bStart, end: bEnd })
+    bStart = bEnd + 1
+  }
+
+  // Restrict identity shortcut strictly to exact w === 1 for all staves (zero discontinuity near 1)
   let isIdentity = true
   for (let i = 0; i < n; i++) {
-    if (weightSnapshot[i] < 0.9999) {
+    if (weightSnapshot[i] !== 1) {
       isIdentity = false
       break
     }
@@ -181,60 +258,63 @@ export function computeCompactedVerticalLayout(
       compactedBottomY,
       compactedCenterY,
       deltaY,
+      staffToBlockIdx,
       topAnchorDeltaY: 0,
       worldTopY: origWorldTopY,
       worldBottomY: origWorldBottomY,
+      inkWorldTopY: origWorldTopY,
+      inkWorldBottomY: origWorldBottomY,
       isIdentity: true,
     }
   }
 
-  // Compute natural inter-staff gaps from Verovio's own layout
-  const origGaps = new Float32Array(Math.max(0, n - 1))
+  // Compute median natural inter-staff gap from Verovio's own layout
   const finiteGaps: number[] = []
   for (let i = 0; i < n - 1; i++) {
-    const g = Math.max(240, staffGeoms[i + 1].topY - staffGeoms[i].bottomY)
-    origGaps[i] = g
-    finiteGaps.push(g)
+    finiteGaps.push(Math.max(240, staffGeoms[i + 1].topY - staffGeoms[i].bottomY))
   }
   finiteGaps.sort((a, b) => a - b)
-  const medianGap =
-    finiteGaps.length > 0 ? finiteGaps[finiteGaps.length >>> 1] : 1100
+  const medianGap = finiteGaps.length > 0 ? finiteGaps[finiteGaps.length >>> 1] : 1100
 
-  // M-R4: Partition contiguous coupled staves (e.g. Harp I grand staff) into rigid vertical blocks.
-  // Every staff inside a coupled block receives the EXACT SAME deltaY at ALL animation weights (0..1),
-  // so internal grand-staff spacing and opening braces NEVER distort or overlap mid-animation!
-  const blocks: Array<{ start: number; end: number }> = []
-  let bStart = 0
-  while (bStart < n) {
-    let bEnd = bStart
-    if (staffToGroupIdx) {
-      const gId = staffToGroupIdx[bStart]
-      while (bEnd + 1 < n && staffToGroupIdx[bEnd + 1] === gId) {
-        bEnd++
-      }
+  let minWeight = 1
+  let maxWeight = 0
+  const blockCount = blocks.length
+  const blockWeights = new Float32Array(blockCount)
+  for (let bi = 0; bi < blockCount; bi++) {
+    const { start, end } = blocks[bi]
+    let bw = 0
+    for (let s = start; s <= end; s++) {
+      const w = clamp01(weightSnapshot[s])
+      if (w < minWeight) minWeight = w
+      if (w > maxWeight) maxWeight = w
+      if (w > bw) bw = w
     }
-    blocks.push({ start: bStart, end: bEnd })
-    bStart = bEnd + 1
+    blockWeights[bi] = bw
+  }
+
+  const suffixMaxBlockW = new Float32Array(blockCount)
+  for (let bi = blockCount - 2; bi >= 0; bi--) {
+    suffixMaxBlockW[bi] = Math.max(blockWeights[bi + 1], suffixMaxBlockW[bi + 1])
   }
 
   const topOrigin = staffGeoms[0].topY
+  const origHeadroom = Math.max(320, staffGeoms[0].topY - origWorldTopY)
+  const origFootroom = Math.max(320, origWorldBottomY - staffGeoms[n - 1].bottomY)
+
   let cursorY = topOrigin
-  let anyVisible = false
-  let minVisTop = Number.POSITIVE_INFINITY
-  let maxVisBot = Number.NEGATIVE_INFINITY
+  let minVisTop = topOrigin - origHeadroom
+  let maxVisBot = topOrigin + origFootroom
+  let minInkTop = Number.POSITIVE_INFINITY
+  let maxInkBot = Number.NEGATIVE_INFINITY
 
   let remainingAbove = 1
   let smoothTopY = topOrigin
   let smoothTopWeightSum = 0
   let weightedTopAccum = 0
 
-  for (let bi = 0; bi < blocks.length; bi++) {
+  for (let bi = 0; bi < blockCount; bi++) {
     const { start, end } = blocks[bi]
-    let blockW = 0
-    for (let s = start; s <= end; s++) {
-      const w = Math.max(0, Math.min(1, weightSnapshot[s]))
-      if (w > blockW) blockW = w
-    }
+    const blockW = blockWeights[bi]
 
     const blockOrigTop = staffGeoms[start].topY
     const blockOrigBot = staffGeoms[end].bottomY
@@ -251,12 +331,12 @@ export function computeCompactedVerticalLayout(
       deltaY[s] = blockDeltaY
     }
 
-    if (blockW > 0.001) {
-      anyVisible = true
-      const padTop = inkEnvelopes?.[start]?.topPad ?? 520
-      const padBot = inkEnvelopes?.[end]?.bottomPad ?? 520
+    const padTop = inkEnvelopes?.[start]?.topPad ?? 520
+    const padBot = inkEnvelopes?.[end]?.bottomPad ?? 520
+
+    if (blockW > 0) {
       minVisTop = Math.min(minVisTop, cursorY - padTop * blockW)
-      maxVisBot = Math.max(maxVisBot, cursorY + blockSpan + padBot * blockW)
+      maxVisBot = Math.max(maxVisBot, cursorY + (blockSpan + padBot) * blockW)
 
       const share = Math.min(remainingAbove, blockW)
       if (share > 0) {
@@ -266,26 +346,33 @@ export function computeCompactedVerticalLayout(
       }
     }
 
-    // Inter-block gap: continuous blend from origGaps[end] (when next block is fully visible)
-    // toward ink-safe gap only as intervening blocks collapse (zero discontinuity at identity!)
-    let effectiveGap = 0
-    if (bi < blocks.length - 1) {
-      let nextVisibleWeight = 0
-      for (let bj = bi + 1; bj < blocks.length; bj++) {
-        for (let s = blocks[bj].start; s <= blocks[bj].end; s++) {
-          const w = Math.max(0, Math.min(1, weightSnapshot[s]))
-          if (w > nextVisibleWeight) nextVisibleWeight = w
-        }
+    // Track actual rigid translated ink extents across EVERY staff in the block (matches visibility threshold 0.002)
+    if (blockW > 0.002) {
+      for (let s = start; s <= end; s++) {
+        const sg = staffGeoms[s]
+        const sPadTop = inkEnvelopes?.[s]?.topPad ?? 520
+        const sPadBot = inkEnvelopes?.[s]?.bottomPad ?? 520
+        minInkTop = Math.min(minInkTop, sg.topY + blockDeltaY - sPadTop)
+        maxInkBot = Math.max(maxInkBot, sg.bottomY + blockDeltaY + sPadBot)
       }
-      if (nextVisibleWeight > 0.001) {
-        const nextDirectW = Math.max(0, Math.min(1, weightSnapshot[end + 1]))
+    }
+
+    // Inter-block gap: continuous blend from rawOrigGaps[end] (when next block is fully visible)
+    // toward ink-safe gap only as intervening blocks collapse (zero discontinuity at 0 or identity)
+    let effectiveGap = 0
+    if (bi < blockCount - 1) {
+      const nextVisibleWeight = suffixMaxBlockW[bi]
+      const gapWeight = Math.min(blockW, nextVisibleWeight)
+      if (gapWeight > 0) {
+        const nextDirectW = blockWeights[bi + 1]
         const skipBlend = 1 - nextDirectW
         const env = inkEnvelopes?.[end]
         const safeGap = env
           ? Math.max(medianGap, (env.bottomPad + (inkEnvelopes?.[end + 1]?.topPad ?? 360)) * 0.85)
           : medianGap
-        const targetGap = origGaps[end] + (Math.max(origGaps[end], safeGap) - origGaps[end]) * skipBlend
-        effectiveGap = targetGap * Math.min(blockW, nextVisibleWeight)
+        const rawGap = Math.max(0, staffGeoms[end + 1].topY - staffGeoms[end].bottomY)
+        const targetGap = rawGap + (Math.max(rawGap, Math.max(240, safeGap)) - rawGap) * skipBlend
+        effectiveGap = targetGap * gapWeight
       }
     }
 
@@ -296,12 +383,13 @@ export function computeCompactedVerticalLayout(
     smoothTopY = weightedTopAccum / smoothTopWeightSum
   }
 
-  const origHeadroom = Math.max(320, staffGeoms[0].topY - origWorldTopY)
-  const origFootroom = Math.max(320, origWorldBottomY - staffGeoms[n - 1].bottomY)
-  const worldTopY = anyVisible ? Math.min(minVisTop, topOrigin - origHeadroom) : origWorldTopY
-  const worldBottomY = anyVisible
-    ? Math.max(maxVisBot, cursorY + origFootroom)
-    : origWorldBottomY
+  // Smoothly blend bounds to original system extents at both identity (minWeight -> 1) and all-zero (maxWeight -> 0)
+  const rawWorldBottomY = Math.max(maxVisBot, cursorY + origFootroom)
+  const origBlend = Math.max(minWeight, 1 - maxWeight)
+  const worldTopY = minVisTop + (origWorldTopY - minVisTop) * origBlend
+  const worldBottomY = rawWorldBottomY + (origWorldBottomY - rawWorldBottomY) * origBlend
+  const inkWorldTopY = Math.min(worldTopY, minInkTop)
+  const inkWorldBottomY = Math.max(worldBottomY, maxInkBot)
 
   return {
     weights: weightSnapshot,
@@ -309,9 +397,12 @@ export function computeCompactedVerticalLayout(
     compactedBottomY,
     compactedCenterY,
     deltaY,
+    staffToBlockIdx,
     topAnchorDeltaY: smoothTopY - staffGeoms[0].topY,
     worldTopY,
     worldBottomY,
+    inkWorldTopY,
+    inkWorldBottomY,
     isIdentity: false,
   }
 }
@@ -519,6 +610,14 @@ function quantizeScaleFloor(scale: number): number {
   return Number((Math.floor(clamped * 1e6) / 1e6).toFixed(6))
 }
 
+function requiredSpanWorldH(layout: CompactedVerticalLayout): number {
+  return Math.max(
+    1,
+    Math.max(layout.worldBottomY, layout.inkWorldBottomY) -
+      Math.min(layout.worldTopY, layout.inkWorldTopY)
+  )
+}
+
 /**
  * Compute the peak compacted vertical world height across EVERY reachable contiguous measure
  * sub-window `[first, last]` that can intersect a score viewport of width `visibleWorldWidth`.
@@ -607,7 +706,7 @@ export function computeMaxActiveCondensedWorldH(
       inkEnvelopes,
       activityIndex.staffToGroupIdx
     )
-    const h = Math.max(1, layout.worldBottomY - layout.worldTopY)
+    const h = requiredSpanWorldH(layout)
     if (h > maxWorldH) maxWorldH = h
   }
 
@@ -749,4 +848,341 @@ export function computeContinuousScoreScale(params: ContinuousScoreScaleParams):
   }
 
   return Number(Math.max(0.001, Math.min(maxScale, candidateScale)).toFixed(6))
+}
+
+function clamp01(v: number): number {
+  if (v <= 0) return 0
+  if (v >= 1) return 1
+  return v
+}
+
+function easeOutCubic(u: number): number {
+  const inv = 1 - clamp01(u)
+  return 1 - inv * inv * inv
+}
+
+function mergeTimeIntervals(raw: TimeInterval[]): TimeInterval[] {
+  if (raw.length <= 1) return raw.slice()
+  const sorted = raw
+    .slice()
+    .sort((a, b) => (a.startSec !== b.startSec ? a.startSec - b.startSec : a.endSec - b.endSec))
+  const merged: TimeInterval[] = [sorted[0]]
+  for (let i = 1; i < sorted.length; i++) {
+    const next = sorted[i]
+    const prev = merged[merged.length - 1]
+    if (next.startSec <= prev.endSec + 1e-6) {
+      if (next.endSec > prev.endSec) {
+        merged[merged.length - 1] = { startSec: prev.startSec, endSec: next.endSec }
+      }
+    } else {
+      merged.push(next)
+    }
+  }
+  return merged
+}
+
+/**
+ * Build a pure, history-independent time-domain condensation plan via exact forward-playback
+ * preimages of each measure's visible media-time interval `[tEnter(m), tExit(m)]`.
+ *
+ * Silent passages inherit the active group mask from the nearest preceding sounding measure
+ * (or nearest following sounding measure / all groups if the movement begins with silence)
+ * BEFORE any release hold is applied, ensuring grand pauses never collapse to empty space or
+ * bloat to the full ensemble.
+ */
+export function buildDeterministicCondensationPlan(
+  input: BuildDeterministicCondensationPlanInput
+): DeterministicCondensationPlan {
+  const {
+    staffGeoms,
+    measureGeoms,
+    activityIndex,
+    alignment,
+    durationSec,
+    globalDelayMs,
+    worldXAtTick,
+    leftMarginWorld,
+    rightMarginWorld,
+    origWorldTopY,
+    origWorldBottomY,
+    inkEnvelopes,
+  } = input
+
+  const safeDuration = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0)
+  const staffCount = staffGeoms.length
+  const groupCount = activityIndex.staffGroups.length
+  const measureCount = Math.min(measureGeoms.length, activityIndex.measureCount)
+  const delaySec = (Number.isFinite(globalDelayMs) ? globalDelayMs : 0) / 1000
+  const alignPoints = alignment as AlignmentPoint[]
+
+  const playheadXAtTime = (t: number): number => {
+    const visualTime = Math.max(0, t + delaySec)
+    const tick = timeToTick(visualTime, alignPoints)
+    return worldXAtTick(tick)
+  }
+
+  const measureVisibleIntervals: Array<TimeInterval | null> = new Array(measureCount).fill(null)
+  let anyMeasureVisible = false
+
+  if (measureCount > 0) {
+    const xStart = playheadXAtTime(0)
+    const xEnd = playheadXAtTime(safeDuration)
+
+    for (let m = 0; m < measureCount; m++) {
+      const geom = measureGeoms[m]
+      const enterTargetX = geom.left - rightMarginWorld
+      const exitTargetX = geom.right + leftMarginWorld
+
+      // Monotone playhead never brings measure into [X(t) - leftMarginWorld, X(t) + rightMarginWorld]
+      if (xEnd < enterTargetX || xStart > exitTargetX) {
+        measureVisibleIntervals[m] = null
+        continue
+      }
+
+      let tEnter: number
+      if (xStart >= enterTargetX || safeDuration <= 0) {
+        tEnter = 0
+      } else {
+        let lo = 0
+        let hi = safeDuration
+        for (let iter = 0; iter < 48; iter++) {
+          const mid = (lo + hi) * 0.5
+          if (playheadXAtTime(mid) >= enterTargetX) {
+            hi = mid
+          } else {
+            lo = mid
+          }
+        }
+        tEnter = hi
+      }
+
+      let tExit: number
+      if (xEnd <= exitTargetX || safeDuration <= 0) {
+        tExit = safeDuration
+      } else {
+        let lo = tEnter
+        let hi = safeDuration
+        for (let iter = 0; iter < 48; iter++) {
+          const mid = (lo + hi) * 0.5
+          if (playheadXAtTime(mid) <= exitTargetX) {
+            lo = mid
+          } else {
+            hi = mid
+          }
+        }
+        tExit = lo
+      }
+
+      if (tExit < tEnter) {
+        measureVisibleIntervals[m] = null
+        continue
+      }
+
+      // Verify midpoint lies inside the visible window (rejects skipped measures on alignment jumps)
+      const midX = playheadXAtTime((tEnter + tExit) * 0.5)
+      if (midX < enterTargetX || midX > exitTargetX) {
+        measureVisibleIntervals[m] = null
+        continue
+      }
+
+      measureVisibleIntervals[m] = { startSec: tEnter, endSec: tExit }
+      anyMeasureVisible = true
+    }
+  }
+
+  const makePlan = (
+    groupActiveIntervals: readonly (readonly TimeInterval[])[]
+  ): DeterministicCondensationPlan => ({
+    staffCount,
+    groupCount,
+    durationSec: safeDuration,
+    staffGeoms,
+    origWorldTopY,
+    origWorldBottomY,
+    inkEnvelopes,
+    staffGroups: activityIndex.staffGroups,
+    staffToGroupIdx: activityIndex.staffToGroupIdx,
+    groupActiveIntervals,
+    measureVisibleIntervals,
+    riseSec: SMOOTH_CONDENSE_RISE_SEC,
+    holdSec: SMOOTH_CONDENSE_HOLD_SEC,
+    fallSec: SMOOTH_CONDENSE_FALL_SEC,
+  })
+
+  const fullRange: readonly TimeInterval[] = [{ startSec: 0, endSec: safeDuration }]
+
+  // Non-condensable single-group / empty / all-silent / never-visible fallback: all groups always visible
+  if (staffCount <= 1 || groupCount <= 1 || measureCount === 0 || !anyMeasureVisible) {
+    return makePlan(Array.from({ length: groupCount }, () => fullRange))
+  }
+
+  let firstSoundingMeasure = -1
+  for (let m = 0; m < measureCount; m++) {
+    if (hasAnyActive(activityIndex.measureActivity[m])) {
+      firstSoundingMeasure = m
+      break
+    }
+  }
+
+  if (firstSoundingMeasure === -1) {
+    return makePlan(Array.from({ length: groupCount }, () => fullRange))
+  }
+
+  const rawGroupIntervals: TimeInterval[][] = Array.from({ length: groupCount }, () => [])
+  let lastSoundingMeasure = -1
+
+  for (let m = 0; m < measureCount; m++) {
+    const row = activityIndex.measureActivity[m]
+    let effectiveMask: Uint8Array
+    if (hasAnyActive(row)) {
+      lastSoundingMeasure = m
+      effectiveMask = row
+    } else {
+      const fallbackIdx = lastSoundingMeasure >= 0 ? lastSoundingMeasure : firstSoundingMeasure
+      effectiveMask = activityIndex.measureActivity[fallbackIdx]
+    }
+
+    const vis = measureVisibleIntervals[m]
+    if (!vis) continue
+
+    for (let g = 0; g < groupCount; g++) {
+      const rep = activityIndex.staffGroups[g][0]
+      if (effectiveMask[rep]) {
+        rawGroupIntervals[g].push(vis)
+      }
+    }
+  }
+
+  return makePlan(rawGroupIntervals.map((list) => mergeTimeIntervals(list)))
+}
+
+/**
+ * Pure, stateless random-access sampler for a `DeterministicCondensationPlan`.
+ * Evaluating at any `timeSec` produces bit-identical per-staff weights regardless of frame order
+ * or chunk boundaries.
+ */
+export function sampleDeterministicCondensation(
+  plan: DeterministicCondensationPlan,
+  timeSec: number
+): Float32Array {
+  const weights = new Float32Array(plan.staffCount)
+  if (plan.staffCount === 0) return weights
+  if (plan.staffCount === 1 || plan.groupCount <= 1) {
+    weights.fill(1)
+    return weights
+  }
+
+  const t = Math.max(0, Math.min(plan.durationSec, Number.isFinite(timeSec) ? timeSec : 0))
+  const { riseSec, holdSec, fallSec, durationSec } = plan
+
+  for (let g = 0; g < plan.groupCount; g++) {
+    const intervals = plan.groupActiveIntervals[g]
+    let w = 0
+
+    for (let i = 0; i < intervals.length; i++) {
+      const { startSec, endSec } = intervals[i]
+      const isAtStart = startSec <= 1e-6
+      if (!isAtStart && t <= startSec - riseSec) {
+        // Intervals are sorted by startSec ascending, so no later interval can contribute
+        break
+      }
+
+      const isAtEnd = endSec >= durationSec - 1e-6
+      const holdEnd = endSec + holdSec
+      const fallEnd = holdEnd + fallSec
+      if (!isAtEnd && t >= fallEnd) {
+        continue
+      }
+
+      let contrib = 0
+      if (isAtStart && t <= startSec) {
+        contrib = 1
+      } else if (!isAtStart && t < startSec) {
+        const rampStart = startSec - riseSec
+        if (t > rampStart) {
+          contrib = riseSec > 0 ? easeOutCubic((t - rampStart) / riseSec) : 1
+        }
+      } else if (isAtEnd || t <= holdEnd) {
+        contrib = 1
+      } else if (t < fallEnd) {
+        contrib = fallSec > 0 ? 1 - easeOutCubic((t - holdEnd) / fallSec) : 0
+      }
+
+      if (contrib > w) w = contrib
+      if (w >= 1) {
+        w = 1
+        break
+      }
+    }
+
+    const grp = plan.staffGroups[g]
+    for (let k = 0; k < grp.length; k++) {
+      weights[grp[k]] = w
+    }
+  }
+
+  return weights
+}
+
+/**
+ * Evaluate the peak compacted vertical world height (including rigid translated ink extents) across
+ * a uniform time lattice plus exact transition boundaries and midpoints of `plan`.
+ */
+export function computePeakCondensedWorldHForPlan(
+  plan: DeterministicCondensationPlan,
+  sampleFps = 30
+): number {
+  const fullWorldH = Math.max(1, plan.origWorldBottomY - plan.origWorldTopY)
+  if (plan.staffCount <= 1 || plan.groupCount <= 1) {
+    return fullWorldH
+  }
+
+  const fps = Number.isFinite(sampleFps) && sampleFps > 0 ? sampleFps : 30
+  const duration = plan.durationSec
+  const prevWeights = new Float32Array(plan.staffCount)
+  let hasPrev = false
+  let peakH = 1
+
+  const evaluateAt = (rawT: number) => {
+    const t = Math.max(0, Math.min(duration, rawT))
+    const weights = sampleDeterministicCondensation(plan, t)
+    if (hasPrev && weights.every((w, i) => w === prevWeights[i])) return
+    prevWeights.set(weights)
+    hasPrev = true
+    const layout = computeCompactedVerticalLayout(
+      plan.staffGeoms,
+      plan.origWorldTopY,
+      plan.origWorldBottomY,
+      weights,
+      plan.inkEnvelopes,
+      plan.staffToGroupIdx
+    )
+    const h = requiredSpanWorldH(layout)
+    if (h > peakH) peakH = h
+  }
+
+  const totalSteps = Math.max(1, Math.ceil(duration * fps))
+  for (let k = 0; k <= totalSteps; k++) {
+    evaluateAt(k === totalSteps ? duration : k / fps)
+  }
+
+  const { riseSec, holdSec, fallSec } = plan
+  for (let g = 0; g < plan.groupCount; g++) {
+    for (const { startSec, endSec } of plan.groupActiveIntervals[g]) {
+      if (startSec > 1e-6) {
+        evaluateAt(startSec - riseSec)
+        evaluateAt(startSec - riseSec * 0.5)
+      }
+      evaluateAt(startSec)
+      evaluateAt(endSec)
+      if (endSec < duration - 1e-6) {
+        const holdEnd = endSec + holdSec
+        evaluateAt(holdEnd)
+        evaluateAt(holdEnd + fallSec * 0.5)
+        evaluateAt(holdEnd + fallSec)
+      }
+    }
+  }
+
+  return peakH
 }

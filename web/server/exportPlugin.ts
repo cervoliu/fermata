@@ -490,6 +490,30 @@ export function fermataExportPlugin(): Plugin {
             return
           }
 
+          // POST /api/export/jobs/:id/resume
+          if (method === 'POST' && pathname.startsWith('/api/export/jobs/') && pathname.endsWith('/resume')) {
+            const jobId = pathname.slice('/api/export/jobs/'.length, -'/resume'.length)
+            const resResume = await activeManager.resume(jobId)
+            if (!resResume.ok) {
+              sendJson(res, resResume.status, { error: resResume.message })
+              return
+            }
+            sendJson(res, 202, resResume.job)
+            return
+          }
+
+          // POST /api/export/jobs/:id/discard
+          if (method === 'POST' && pathname.startsWith('/api/export/jobs/') && pathname.endsWith('/discard')) {
+            const jobId = pathname.slice('/api/export/jobs/'.length, -'/discard'.length)
+            const resDiscard = activeManager.discard(jobId)
+            if (!resDiscard.ok) {
+              sendJson(res, resDiscard.status, { error: resDiscard.message })
+              return
+            }
+            sendJson(res, 200, resDiscard.job)
+            return
+          }
+
           sendJson(res, 404, { error: 'Unknown export API endpoint' })
         })().catch((err: unknown) => {
           const status = (err as { statusCode?: number }).statusCode ?? 500
