@@ -1,0 +1,453 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import type { ScoreEdition, ScoreScrollMode } from '../../src/core/types'
+import {
+  isKnownExportEncoder,
+  type ExportEditorialSettings,
+  type ExportEncoderChoice,
+  type ExportFps,
+  type ExportPresetId,
+  type ExportResolution,
+  type ExportScope,
+  type ScrollFramingMode,
+} from '../../src/export/contracts'
+import {
+  DEFAULT_OUTRO_CARD_DURATION_SEC,
+  DEFAULT_OUTRO_CARD_FADEIN_SEC,
+  DEFAULT_TITLE_CARD_DURATION_SEC,
+  DEFAULT_TITLE_CARD_FADEOUT_SEC,
+} from '../../src/export/presets'
+import type { LocaleCode } from '../../src/i18n/types'
+import {
+  expandWorkMovementsToBatchItems,
+  loadBatchManifest,
+  runCliBatchOrSingle,
+  type BatchConcatSpec,
+  type BatchItemSpec,
+} from '../export/batchRunner'
+import {
+  readBundleRenderRecipe,
+  type PortableRenderRecipe,
+} from '../export/sessionStore'
+
+/**
+ * Resolve `web/` root relative to this module's location (`dist-cli/fermata-export.mjs` or `server/cli/fermata-export.ts`),
+ * completely independent of `process.cwd()`.
+ */
+export function resolveWebRootFromCliModule(moduleUrl = import.meta.url): string {
+  const selfDir = path.dirname(fileURLToPath(moduleUrl))
+  if (path.basename(selfDir) === 'dist-cli') {
+    return path.resolve(selfDir, '..')
+  }
+  return path.resolve(selfDir, '..', '..')
+}
+
+function parseScopeFlag(raw: string | undefined): ExportScope {
+  if (!raw || raw === 'full') return { kind: 'full' }
+  const previewMatch = /^preview(?::(\d+(?:\.\d+)?))?$/i.exec(raw)
+  if (previewMatch) {
+    return { kind: 'preview', startSec: previewMatch[1] ? Number(previewMatch[1]) : 0 }
+  }
+  const mMatch = /^m?(\d+)-m?(\d+)$/i.exec(raw)
+  if (mMatch) {
+    return { kind: 'measures', firstMeasure: Number(mMatch[1]), lastMeasure: Number(mMatch[2]) }
+  }
+  throw new Error(`Invalid --scope "${raw}". Expected "full", "preview[:sec]", or "m1-m16".`)
+}
+
+function parseEditorialFlags(
+  values: Record<string, string | boolean | undefined>
+): ExportEditorialSettings | undefined {
+  const titleCard = values['title-card']
+  const outroCard = values['outro-card']
+  const attribution = typeof values.attribution === 'string' ? values.attribution.trim() : ''
+  const titleDur =
+    typeof values['title-duration'] === 'string'
+      ? Number(values['title-duration'])
+      : DEFAULT_TITLE_CARD_DURATION_SEC
+  const outroDur =
+    typeof values['outro-duration'] === 'string'
+      ? Number(values['outro-duration'])
+      : DEFAULT_OUTRO_CARD_DURATION_SEC
+
+  if (!titleCard && !outroCard && !attribution) return undefined
+  return {
+    ...(titleCard
+      ? { titleCard: { durationSec: titleDur, fadeOutSec: DEFAULT_TITLE_CARD_FADEOUT_SEC } }
+      : {}),
+    ...(outroCard
+      ? { outroCard: { durationSec: outroDur, fadeInSec: DEFAULT_OUTRO_CARD_FADEIN_SEC } }
+      : {}),
+    ...(attribution ? { attribution: { text: attribution } } : {}),
+  }
+}
+
+function formatHelp(): string {
+  return [
+    'Usage:',
+    '  fermata-export render --work <workId> --movement <mvtId> [options]',
+    '  fermata-export render --bundle <dir> [options]',
+    '  fermata-export batch --manifest <batch.json> [options]',
+    '  fermata-export batch --work <workId> --movements <all|m1,m2> [--audio-dir <dir>] [--concat <full.mp4>]',
+    '  fermata-export resume --run <runId> [--state-dir <dir>]',
+    '',
+    'Options:',
+    '  --work <id>            Work ID from bundled or FERMATA_WORKS_DIR catalog',
+    '  --movement <id>        Exact movement ID inside work.json',
+    '  --movements <list>     Comma-separated movement IDs or "all" (batch mode)',
+    '  --manifest <file>      Batch manifest JSON file (batch mode)',
+    '  --audio-dir <dir>      Directory of <movementId>.{flac,wav,mp3,m4a} files (batch shorthand)',
+    '  --concat <file.mp4>    Synthesize chaptered full-work MP4 with continuous AAC audio',
+    '  --continue-on-error    Continue remaining batch items when one fails',
+    '  --bundle <dir>         Render directly from a portable session directory',
+    '  --save-bundle <dir>    Export prepared sealed session as a portable directory',
+    '  --audio <file>         Local recording audio file (FLAC/WAV/MP3/M4A)',
+    '  --alignment <file>     Explicit alignment JSON (otherwise looks up pipeline/cache)',
+    '  --label <text>         Recording label override',
+    '  --locale <code>        Locale code (default: en)',
+    '  --preset <id>          concert-score | study-commentary | clean-paged (default: concert-score)',
+    '  --edition <ed>         study | full',
+    '  --mode <mode>          scroll | paged',
+    '  --framing <mode>       fit-peak | adaptive-zoom | vertical-follow',
+    '  --scope <spec>         full | preview[:startSec] | m1-m16 (default: full)',
+    '  --resolution <res>     1080p | 4k (default: 1080p)',
+    '  --fps <fps>            30 | 60 (default: 60)',
+    '  --encoder <enc>        libx264 | h264_videotoolbox | libx265 | hevc_videotoolbox | ...',
+    '  --workers <n>          Parallel Chromium/FFmpeg worker count',
+    '  --title-card           Prepend Urtext title card',
+    '  --outro-card           Append Urtext outro card',
+    '  --attribution <text>   Quiet score-playback credit stamp',
+    '  --out-dir <dir>        Output MP4 directory (default: recordings/exports)',
+    '  --state-dir <dir>      CLI state root (default: .fermata-export-cli)',
+    '  --dist-dir <dir>       Built web/dist directory override',
+    '  --works-dir <dir>      External FERMATA_WORKS_DIR override',
+    '  --run <runId>          Run ID to resume',
+    '  --json                 Emit machine-readable JSON summary to stdout',
+  ].join('\n')
+}
+
+function parseEncoderChoice(raw: string): ExportEncoderChoice {
+  if (raw === 'auto') return 'auto'
+  if (isKnownExportEncoder(raw)) return raw
+  throw new Error(`Unsupported encoder: ${raw}`)
+}
+
+function parseResolutionFlag(raw: string): ExportResolution {
+  if (raw === '1080p' || raw === '4k') return raw
+  throw new Error(`Invalid --resolution "${raw}". Expected "1080p" or "4k".`)
+}
+
+function parseFpsFlag(raw: string): ExportFps {
+  if (raw === '30') return 30
+  if (raw === '60') return 60
+  throw new Error(`Invalid --fps "${raw}". Expected "30" or "60".`)
+}
+
+/**
+ * Resolve output settings with strict precedence:
+ * explicit CLI flag > portable bundle `render.json` (or manifest default) > CLI fallback default.
+ */
+export function resolveOutputSettingsWithRecipe(params: {
+  cliResolution?: string
+  cliFps?: string
+  cliScope?: string
+  cliEncoder?: string
+  recipe?: Partial<Pick<PortableRenderRecipe, 'resolution' | 'fps' | 'scope' | 'encoder' | 'filenameLabel'>>
+}): {
+  resolution: ExportResolution
+  fps: ExportFps
+  scope: ExportScope
+  encoder: ExportEncoderChoice
+  filenameLabel?: string
+} {
+  const { cliResolution, cliFps, cliScope, cliEncoder, recipe } = params
+  return {
+    resolution: cliResolution
+      ? parseResolutionFlag(cliResolution)
+      : (recipe?.resolution ?? '1080p'),
+    fps: cliFps ? parseFpsFlag(cliFps) : (recipe?.fps ?? 60),
+    scope: cliScope ? parseScopeFlag(cliScope) : (recipe?.scope ?? { kind: 'full' }),
+    encoder: cliEncoder
+      ? parseEncoderChoice(cliEncoder)
+      : (recipe?.encoder ? parseEncoderChoice(recipe.encoder) : 'libx264'),
+    filenameLabel: recipe?.filenameLabel,
+  }
+}
+
+export async function runCliMain(argv: string[]): Promise<number> {
+  const [command, ...rest] = argv
+  if (!command || command === '-h' || command === '--help') {
+    process.stdout.write(`${formatHelp()}\n`)
+    return 0
+  }
+
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      work: { type: 'string' },
+      movement: { type: 'string' },
+      movements: { type: 'string' },
+      manifest: { type: 'string' },
+      'audio-dir': { type: 'string' },
+      concat: { type: 'string' },
+      'continue-on-error': { type: 'boolean', default: false },
+      bundle: { type: 'string' },
+      'save-bundle': { type: 'string' },
+      audio: { type: 'string' },
+      alignment: { type: 'string' },
+      label: { type: 'string' },
+      locale: { type: 'string', default: 'en' },
+      preset: { type: 'string', default: 'concert-score' },
+      edition: { type: 'string' },
+      mode: { type: 'string' },
+      framing: { type: 'string' },
+      scope: { type: 'string' },
+      resolution: { type: 'string' },
+      fps: { type: 'string' },
+      encoder: { type: 'string' },
+      workers: { type: 'string' },
+      'title-card': { type: 'boolean', default: false },
+      'outro-card': { type: 'boolean', default: false },
+      'title-duration': { type: 'string' },
+      'outro-duration': { type: 'string' },
+      attribution: { type: 'string' },
+      'out-dir': { type: 'string' },
+      'state-dir': { type: 'string' },
+      'dist-dir': { type: 'string' },
+      'works-dir': { type: 'string' },
+      run: { type: 'string' },
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+    strict: true,
+  })
+
+  if (values.help) {
+    process.stdout.write(`${formatHelp()}\n`)
+    return 0
+  }
+
+  if (values['works-dir']) {
+    process.env.FERMATA_WORKS_DIR = path.resolve(values['works-dir'])
+  }
+
+  const webRoot = resolveWebRootFromCliModule()
+  const presetRaw = values.preset
+  const presetId: Exclude<ExportPresetId, 'workbench-current'> =
+    presetRaw === 'study-commentary' || presetRaw === 'clean-paged' ? presetRaw : 'concert-score'
+
+  const editionOverride: ScoreEdition | undefined =
+    values.edition === 'study' || values.edition === 'full' ? values.edition : undefined
+  const modeOverride: ScoreScrollMode | undefined =
+    values.mode === 'scroll' || values.mode === 'paged' ? values.mode : undefined
+  const scrollFramingOverride: ScrollFramingMode | undefined =
+    values.framing === 'fit-peak' ||
+    values.framing === 'adaptive-zoom' ||
+    values.framing === 'vertical-follow'
+      ? values.framing
+      : undefined
+
+  const ac = new AbortController()
+  const onSig = () => {
+    process.stderr.write(
+      '\n[fermata-export] Signal received — aborting gracefully and preserving checkpoints…\n'
+    )
+    ac.abort()
+  }
+  process.once('SIGINT', onSig)
+  process.once('SIGTERM', onSig)
+
+  try {
+    if (command === 'resume') {
+      if (!values.run) throw new Error('resume requires --run <runId>')
+      const defaults = resolveOutputSettingsWithRecipe({
+        cliResolution: values.resolution,
+        cliFps: values.fps,
+        cliScope: values.scope,
+        cliEncoder: values.encoder,
+      })
+      const state = await runCliBatchOrSingle({
+        webRoot,
+        distDir: values['dist-dir'],
+        stateDir: values['state-dir'],
+        resolution: defaults.resolution,
+        fps: defaults.fps,
+        encoder: defaults.encoder,
+        scope: defaults.scope,
+        locale: (values.locale || 'en') as LocaleCode,
+        presetId,
+        resumeRunId: values.run,
+        signal: ac.signal,
+      })
+      if (values.json) process.stdout.write(`${JSON.stringify(state, null, 2)}\n`)
+      return 0
+    }
+
+    if (command === 'render') {
+      if (!values.bundle && (!values.work || !values.movement)) {
+        throw new Error('render requires --bundle <dir> or both --work <id> and --movement <id>.')
+      }
+      const bundleRecipe = values.bundle ? readBundleRenderRecipe(values.bundle) : undefined
+      const resolvedOut = resolveOutputSettingsWithRecipe({
+        cliResolution: values.resolution,
+        cliFps: values.fps,
+        cliScope: values.scope,
+        cliEncoder: values.encoder,
+        recipe: bundleRecipe,
+      })
+      const item: BatchItemSpec = {
+        id: values.movement || 'item-0',
+        workId: values.work,
+        movementId: values.movement,
+        bundleDir: values.bundle,
+        saveBundleDir: values['save-bundle'],
+        audioPath: values.audio,
+        alignmentPath: values.alignment,
+        recordingLabel: values.label,
+        filenameLabel: resolvedOut.filenameLabel,
+        scope: resolvedOut.scope,
+        editionOverride,
+        modeOverride,
+        scrollFramingOverride,
+      }
+      const state = await runCliBatchOrSingle({
+        webRoot,
+        distDir: values['dist-dir'],
+        stateDir: values['state-dir'],
+        outDir: values['out-dir'],
+        resolution: resolvedOut.resolution,
+        fps: resolvedOut.fps,
+        encoder: resolvedOut.encoder,
+        scope: resolvedOut.scope,
+        workers: values.workers ? Number.parseInt(values.workers, 10) : undefined,
+        locale: (values.locale || 'en') as LocaleCode,
+        presetId,
+        editorial: parseEditorialFlags(values),
+        items: [item],
+        signal: ac.signal,
+      })
+      if (values.json) process.stdout.write(`${JSON.stringify(state, null, 2)}\n`)
+      return 0
+    }
+
+    if (command === 'batch') {
+      if (values.manifest) {
+        const mf = loadBatchManifest(values.manifest)
+        const resolvedOut = resolveOutputSettingsWithRecipe({
+          cliResolution: values.resolution,
+          cliFps: values.fps,
+          cliScope: values.scope,
+          cliEncoder: values.encoder,
+          recipe: {
+            resolution: mf.resolution,
+            fps: mf.fps,
+            scope: mf.scope,
+            encoder: mf.encoder,
+          },
+        })
+        const state = await runCliBatchOrSingle({
+          webRoot,
+          distDir: values['dist-dir'],
+          stateDir: values['state-dir'],
+          outDir: values['out-dir'] ?? mf.outDir,
+          resolution: resolvedOut.resolution,
+          fps: resolvedOut.fps,
+          encoder: resolvedOut.encoder,
+          scope: resolvedOut.scope,
+          workers: values.workers ? Number.parseInt(values.workers, 10) : mf.workers,
+          locale: mf.locale ?? ((values.locale || 'en') as LocaleCode),
+          presetId: mf.presetId ?? presetId,
+          editorial: mf.editorial ?? parseEditorialFlags(values),
+          continueOnError: values['continue-on-error'] || mf.continueOnError,
+          items: mf.items,
+          concat: mf.concat,
+          signal: ac.signal,
+        })
+        if (values.json) process.stdout.write(`${JSON.stringify(state, null, 2)}\n`)
+        return 0
+      }
+
+      if (!values.work || !values.movements) {
+        throw new Error('batch requires either --manifest <batch.json> or --work <id> --movements <all|m1,m2>.')
+      }
+      const resolvedOut = resolveOutputSettingsWithRecipe({
+        cliResolution: values.resolution,
+        cliFps: values.fps,
+        cliScope: values.scope,
+        cliEncoder: values.encoder,
+      })
+      const expanded = expandWorkMovementsToBatchItems({
+        webRoot,
+        workId: values.work,
+        movementsSpec: values.movements,
+        audioDir: values['audio-dir'],
+      })
+      const items = expanded.items.map((it) => ({
+        ...it,
+        editionOverride,
+        modeOverride,
+        scrollFramingOverride,
+      }))
+      const concat: BatchConcatSpec | undefined = values.concat
+        ? {
+            outputFilename: path.basename(values.concat),
+            title: expanded.workTitle,
+            artist: expanded.artist,
+            album: expanded.workTitle,
+          }
+        : undefined
+
+      const state = await runCliBatchOrSingle({
+        webRoot,
+        distDir: values['dist-dir'],
+        stateDir: values['state-dir'],
+        outDir: values['out-dir'],
+        resolution: resolvedOut.resolution,
+        fps: resolvedOut.fps,
+        encoder: resolvedOut.encoder,
+        scope: resolvedOut.scope,
+        workers: values.workers ? Number.parseInt(values.workers, 10) : undefined,
+        locale: (values.locale || 'en') as LocaleCode,
+        presetId,
+        editorial: parseEditorialFlags(values),
+        continueOnError: values['continue-on-error'],
+        items,
+        concat,
+        signal: ac.signal,
+      })
+      if (values.json) process.stdout.write(`${JSON.stringify(state, null, 2)}\n`)
+      return 0
+    }
+
+    throw new Error(`Unknown command "${command}". Run \`fermata-export --help\`.`)
+  } finally {
+    process.off('SIGINT', onSig)
+    process.off('SIGTERM', onSig)
+  }
+}
+
+function isDirectCliExecution(moduleUrl: string): boolean {
+  const entry = process.argv[1]
+  if (!entry) return false
+  const selfPath = fileURLToPath(moduleUrl)
+  try {
+    return fs.realpathSync(entry) === fs.realpathSync(selfPath)
+  } catch {
+    return path.resolve(entry) === path.resolve(selfPath)
+  }
+}
+
+if (isDirectCliExecution(import.meta.url)) {
+  runCliMain(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code
+    })
+    .catch((err) => {
+      process.stderr.write(
+        `[fermata-export] Error: ${err instanceof Error ? err.message : String(err)}\n`
+      )
+      process.exitCode = 1
+    })
+}

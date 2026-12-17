@@ -16,11 +16,13 @@
 recordings/local/
 recordings/exports/
 .fermata-export-state/
+.fermata-export-cli/
 *.local.json
 
 # Node & Vite
 node_modules/
 web/dist/
+web/dist-cli/
 web/.vite/
 *.tsbuildinfo
 .env.local

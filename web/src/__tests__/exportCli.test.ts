@@ -1,0 +1,887 @@
+// @vitest-environment node
+import { spawnSync } from 'node:child_process'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import zlib from 'node:zlib'
+import { afterEach, describe, expect, it } from 'vitest'
+import { resolveOutputSettingsWithRecipe } from '../../server/cli/fermata-export'
+import {
+  expandWorkMovementsToBatchItems,
+  reconcilePendingPublications,
+} from '../../server/export/batchRunner'
+import {
+  readBundleRenderRecipe,
+  SessionStore,
+} from '../../server/export/sessionStore'
+import { buildExportFilename } from '../../server/export/outputStore'
+import { CheckpointStore } from '../../server/export/checkpointStore'
+import {
+  acquireCliStateLock,
+  buildCliItemJobId,
+  buildCliRunId,
+  CLI_RUN_STATE_VERSION,
+  ensureCliRunDirs,
+  getCliRunPaths,
+  loadCliRunState,
+  saveCliRunState,
+  type CliRunState,
+} from '../../server/export/cliRunStore'
+import {
+  buildEncoderProbeArgs,
+  probeEncoderRuntime,
+} from '../../server/export/capabilities'
+import {
+  getEncoderSpec,
+  listCandidateEncodersForPlatform,
+  resolveConcreteEncoder,
+} from '../../server/export/encoders'
+import {
+  buildFfmpegVideoOnlyChunkArgs,
+  escapeFfmetadataValue,
+  formatYoutubeTimestamp,
+  muxChunksWithAudio,
+  startFfmpegChunkPipe,
+  synthesizeChapteredWorkMp4,
+} from '../../server/export/ffmpeg'
+import {
+  computeRendererBuildId,
+  startStandaloneRenderServer,
+} from '../../server/export/standaloneServer'
+import { ffprobeChapters, ffprobeOutputMp4, ffprobeVideoChunk } from '../../server/export/validation'
+import { mintWorkerCapability, revokeWorkerCapability } from '../../server/localRequest'
+import type { FramePlan, RenderSessionSnapshot } from '../export/contracts'
+import { partitionFramePlan } from '../export/framePlan'
+
+const HAS_FFMPEG =
+  spawnSync('ffmpeg', ['-version'], { timeout: 3000 }).status === 0 &&
+  spawnSync('ffprobe', ['-version'], { timeout: 3000 }).status === 0
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // ignore
+    }
+  }
+})
+
+function makeSnapshot(xml: string, audioSha?: string): RenderSessionSnapshot {
+  return {
+    schemaVersion: 3,
+    locale: 'en',
+    movement: {
+      work: { workId: 'sym-test', title: 'Test Symphony', composer: 'Test Composer' },
+      movementId: 'm1',
+      title: 'I. Allegro',
+      tempoMarking: 'Allegro',
+      keySignature: 'C major',
+      timeSignature: '4/4',
+      meter: { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 4 },
+      enabledPlugins: ['score-verovio'],
+      scoreMeasureOffset: 0,
+      partLabels: { P1: 'Violin' },
+      form: [],
+      motifs: [],
+      commentary: [],
+      beatmapFamilies: [],
+      beatmapEvents: [],
+      lyrics: [],
+    },
+    score: {
+      edition: 'study',
+      mode: 'scroll',
+      source: 'external',
+      xmlSha256: crypto.createHash('sha256').update(xml).digest('hex'),
+      xmlBytes: Buffer.byteLength(xml),
+      normalizedForDisplay: true,
+    },
+    recording: {
+      id: 'cli-rec',
+      label: 'Karajan',
+      durationSec: 12,
+      alignment: [
+        { tick: 0, m: 1, beat: 1, timeSec: 0 },
+        { tick: 7680, m: 4, beat: 4, timeSec: 12 },
+      ],
+      globalDelayMs: 0,
+      audio: audioSha ? { kind: 'uploaded', sha256: audioSha } : { kind: 'silence' },
+    },
+    settings: {
+      adaptiveCondense: true,
+      condensationTransition: 'smooth',
+      scrollFraming: 'fit-peak',
+      commentaryLevel: 'beginner',
+      activeMotifId: null,
+      showMotifOverlay: true,
+      sidebarOpen: false,
+      sidebarWidth: 360,
+      beatmapOpen: false,
+      beatmapHeight: 68,
+      beatmapColorBy: 'family',
+      commentaryFontScale: 1,
+      lyricsOpen: false,
+    },
+    createdAt: new Date().toISOString(),
+  }
+}
+
+describe('M3.2 standalone server, portable session bundles, and CLI run state', () => {
+  it('seals local files into a portable bundle, isolates audio from source deletion, and detects tampering', () => {
+    const tmp = makeTempDir('fermata-bundle-')
+    const srcAudio = path.join(tmp, 'recording.flac')
+    const audioBytes = Buffer.from('fake-flac-bytes-for-bundle-isolation-test')
+    fs.writeFileSync(srcAudio, audioBytes)
+    const audioSha = crypto.createHash('sha256').update(audioBytes).digest('hex')
+
+    const xml = '<score-partwise version="3.1"><part id="P1"/></score-partwise>'
+    const snapshot = makeSnapshot(xml, audioSha)
+
+    const store1 = new SessionStore(path.join(tmp, 'sessions-1'))
+    const sealed = store1.sealFromLocalFiles({
+      snapshot,
+      displayXml: xml,
+      audioSourcePath: srcAudio,
+    })
+
+    // Removing the original source file does not affect the sealed session or exported bundle
+    fs.unlinkSync(srcAudio)
+    const bundleDir = path.join(tmp, 'portable-bundle')
+    store1.exportBundle(sealed.sessionId, bundleDir, {
+      recipeVersion: 1,
+      resolution: '4k',
+      fps: 60,
+      scope: { kind: 'full' },
+      encoder: 'libx264',
+    })
+    expect(fs.existsSync(path.join(bundleDir, 'snapshot.json'))).toBe(true)
+    expect(fs.existsSync(path.join(bundleDir, 'display.musicxml'))).toBe(true)
+    expect(fs.existsSync(path.join(bundleDir, 'audio.bin'))).toBe(true)
+    expect(fs.existsSync(path.join(bundleDir, 'render.json'))).toBe(true)
+
+    const store2 = new SessionStore(path.join(tmp, 'sessions-2'))
+    const imported = store2.importBundle(bundleDir)
+    expect(imported.record.snapshot.recording.audio).toEqual({
+      kind: 'uploaded',
+      sha256: audioSha,
+    })
+    expect(imported.renderRecipe?.resolution).toBe('4k')
+    expect(fs.readFileSync(imported.record.audioPath)).toEqual(audioBytes)
+
+    // Bundle render.json recipe is automatically applied when CLI flags are omitted,
+    // while explicit CLI flags override it cleanly
+    const recipe = readBundleRenderRecipe(bundleDir)
+    expect(recipe).toEqual({
+      recipeVersion: 1,
+      resolution: '4k',
+      fps: 60,
+      scope: { kind: 'full' },
+      encoder: 'libx264',
+    })
+    expect(resolveOutputSettingsWithRecipe({ recipe })).toEqual({
+      resolution: '4k',
+      fps: 60,
+      scope: { kind: 'full' },
+      encoder: 'libx264',
+      filenameLabel: undefined,
+    })
+    expect(
+      resolveOutputSettingsWithRecipe({
+        recipe,
+        cliResolution: '1080p',
+        cliFps: '30',
+        cliScope: 'm2-m8',
+        cliEncoder: 'hevc_videotoolbox',
+      })
+    ).toEqual({
+      resolution: '1080p',
+      fps: 30,
+      scope: { kind: 'measures', firstMeasure: 2, lastMeasure: 8 },
+      encoder: 'hevc_videotoolbox',
+      filenameLabel: undefined,
+    })
+
+    // Tampering with display.musicxml inside the bundle must fail import
+    fs.writeFileSync(path.join(bundleDir, 'display.musicxml'), '<tampered/>')
+    expect(() => store2.importBundle(bundleDir)).toThrow(/SHA-256 mismatch/i)
+  })
+
+  it('serves built dist assets, works catalog, and worker-token-gated render endpoints on 127.0.0.1:0', async () => {
+    const tmp = makeTempDir('fermata-standalone-')
+    const webRoot = path.join(tmp, 'web')
+    const distDir = path.join(webRoot, 'dist')
+    const workDir = path.join(webRoot, 'public', 'works', 'demo-sym')
+    fs.mkdirSync(distDir, { recursive: true })
+    fs.mkdirSync(workDir, { recursive: true })
+    fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><html><body>ok</body></html>')
+    fs.writeFileSync(
+      path.join(workDir, 'work.json'),
+      JSON.stringify({
+        workId: 'demo-sym',
+        title: 'Demo Symphony',
+        composer: 'Tester',
+        movements: [{ id: 'm1', index: 1, title: 'I. Allegro' }],
+      })
+    )
+
+    const xml = '<score-partwise version="3.1"/>'
+    const sessions = new SessionStore(path.join(tmp, 'sessions'))
+    const sealed = sessions.sealFromLocalFiles({
+      snapshot: makeSnapshot(xml),
+      displayXml: xml,
+    })
+
+    const server = await startStandaloneRenderServer({ webRoot, distDir, sessions })
+    try {
+      expect(server.origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      expect(server.rendererBuildId).toBe(computeRendererBuildId(distDir))
+
+      const indexRes = await fetch(`${server.origin}/`)
+      expect(indexRes.status).toBe(200)
+      expect(await indexRes.text()).toContain('ok')
+
+      const worksRes = await fetch(`${server.origin}/api/works`)
+      expect(worksRes.status).toBe(200)
+      const worksJson = (await worksRes.json()) as { works: Array<{ workId: string }> }
+      expect(worksJson.works.map((w) => w.workId)).toEqual(['demo-sym'])
+
+      const workFileRes = await fetch(`${server.origin}/works/demo-sym/work.json`)
+      expect(workFileRes.status).toBe(200)
+
+      // Unauthenticated render hydration must be rejected with 403
+      const unauth = await fetch(`${server.origin}/api/export/render/${sealed.sessionId}`)
+      expect(unauth.status).toBe(403)
+
+      const token = mintWorkerCapability(server.security, sealed.sessionId)
+      const snapRes = await fetch(`${server.origin}/api/export/render/${sealed.sessionId}`, {
+        headers: { 'X-Fermata-Worker-Token': token },
+      })
+      expect(snapRes.status).toBe(200)
+      const snapBody = (await snapRes.json()) as RenderSessionSnapshot
+      expect(snapBody.schemaVersion).toBe(3)
+
+      const scoreRes = await fetch(`${server.origin}/api/export/render/${sealed.sessionId}/score`, {
+        headers: { 'X-Fermata-Worker-Token': token },
+      })
+      expect(scoreRes.status).toBe(200)
+      expect(await scoreRes.text()).toBe(xml)
+
+      revokeWorkerCapability(server.security, token)
+      const revoked = await fetch(`${server.origin}/api/export/render/${sealed.sessionId}`, {
+        headers: { 'X-Fermata-Worker-Token': token },
+      })
+      expect(revoked.status).toBe(403)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('persists CLI run state atomically, derives report.json, and enforces exclusive state lock', () => {
+    const tmp = makeTempDir('fermata-cli-state-')
+    const lock = acquireCliStateLock(tmp)
+    try {
+      expect(() => acquireCliStateLock(tmp)).toThrow(/already owned/i)
+      const runId = buildCliRunId()
+      const paths = getCliRunPaths(tmp, runId)
+      ensureCliRunDirs(paths)
+      const jobId = buildCliItemJobId(runId, 0)
+      const state: CliRunState = {
+        stateVersion: CLI_RUN_STATE_VERSION,
+        runId,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        outDir: path.join(tmp, 'out'),
+        resolution: '1080p',
+        fps: 30,
+        encoder: 'libx264',
+        scope: { kind: 'full' },
+        continueOnError: false,
+        items: [
+          {
+            itemId: 'item-0',
+            jobId,
+            label: 'Test · I',
+            chapterTitle: 'I. Allegro',
+            prepSpec: {
+              locale: 'zh-CN',
+              presetId: 'study-commentary',
+              scope: { kind: 'measures', firstMeasure: 1, lastMeasure: 8 },
+              recordingLabel: 'Abbado',
+              explicitChapterTitle: true,
+            },
+            status: 'pending',
+          },
+        ],
+      }
+      saveCliRunState(paths, state)
+      const loaded = loadCliRunState(paths)
+      expect(loaded.runId).toBe(runId)
+      expect(loaded.items[0].jobId).toBe(jobId)
+      expect(loaded.items[0].prepSpec.locale).toBe('zh-CN')
+      expect(loaded.items[0].prepSpec.presetId).toBe('study-commentary')
+      expect(loaded.items[0].prepSpec.explicitChapterTitle).toBe(true)
+      expect(fs.existsSync(paths.reportPath)).toBe(true)
+
+      // Multi-recording batch filenames never collide across item indices
+      const fn0 = buildExportFilename({
+        workTitle: 'Mahler 2 · I',
+        scope: { kind: 'full' },
+        resolution: '4k',
+        fps: 60,
+        jobId: buildCliItemJobId(runId, 0),
+      })
+      const fn1 = buildExportFilename({
+        workTitle: 'Mahler 2 · I',
+        scope: { kind: 'full' },
+        resolution: '4k',
+        fps: 60,
+        jobId: buildCliItemJobId(runId, 1),
+      })
+      expect(fn0).not.toBe(fn1)
+    } finally {
+      lock.release()
+    }
+
+    // SessionStore.create() never sweeps unloaded retained sessions older than 30 min
+    const sesDir = path.join(tmp, 'sessions-gc-guard')
+    const storeA = new SessionStore(sesDir)
+    const xml = '<score-partwise version="3.1"/>'
+    const retained = storeA.sealFromLocalFiles({ snapshot: makeSnapshot(xml), displayXml: xml })
+    const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000)
+    fs.utimesSync(retained.dir, oldTime, oldTime)
+    const storeB = new SessionStore(sesDir)
+    storeB.create(makeSnapshot(xml))
+    expect(fs.existsSync(retained.dir)).toBe(true)
+    expect(storeB.loadSealed(retained.sessionId, { verifyDisk: true })).not.toBeNull()
+  })
+
+  it.runIf(HAS_FFMPEG)(
+    'reconciles publishing-crash items cleanly to completed without triggering no-overwrite failure',
+    async () => {
+      const tmp = makeTempDir('fermata-reconcile-')
+      const outDir = path.join(tmp, 'out')
+      fs.mkdirSync(outDir, { recursive: true })
+      const runId = buildCliRunId()
+      const runPaths = getCliRunPaths(path.join(tmp, 'state'), runId)
+      ensureCliRunDirs(runPaths)
+
+      // Produce a real tiny valid MP4 on disk simulating a crash right after publishMp4Atomically
+      const mp4Path = path.join(outDir, 'published.mp4')
+      const gen = spawnSync(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-y',
+          '-f',
+          'lavfi',
+          '-i',
+          'color=c=white:s=1920x1080:r=30:d=0.5',
+          '-f',
+          'lavfi',
+          '-i',
+          'anullsrc=r=48000:cl=stereo:d=0.5',
+          '-c:v',
+          'libx264',
+          '-pix_fmt',
+          'yuv420p',
+          '-frames:v',
+          '15',
+          '-c:a',
+          'aac',
+          '-ar',
+          '48000',
+          '-ac',
+          '2',
+          '-shortest',
+          mp4Path,
+        ],
+        { timeout: 15_000 }
+      )
+      expect(gen.status).toBe(0)
+      const stat = fs.statSync(mp4Path)
+
+      const state: CliRunState = {
+        stateVersion: CLI_RUN_STATE_VERSION,
+        runId,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        outDir,
+        resolution: '1080p',
+        fps: 30,
+        encoder: 'libx264',
+        scope: { kind: 'full' },
+        continueOnError: false,
+        items: [
+          {
+            itemId: 'item-0',
+            jobId: buildCliItemJobId(runId, 0),
+            label: 'Test',
+            chapterTitle: 'I',
+            prepSpec: { locale: 'en', presetId: 'concert-score', scope: { kind: 'full' } },
+            status: 'publishing',
+            pendingArtifact: {
+              filename: 'published.mp4',
+              path: mp4Path,
+              bytes: stat.size,
+              durationSec: 0.5,
+            },
+          },
+          {
+            itemId: 'item-1',
+            jobId: buildCliItemJobId(runId, 1),
+            label: 'Missing',
+            chapterTitle: 'II',
+            prepSpec: { locale: 'en', presetId: 'concert-score', scope: { kind: 'full' } },
+            status: 'publishing',
+            pendingArtifact: {
+              filename: 'never-published.mp4',
+              path: path.join(outDir, 'never-published.mp4'),
+              bytes: 1234,
+              durationSec: 0.5,
+            },
+          },
+        ],
+      }
+      saveCliRunState(runPaths, state)
+
+      const changed = await reconcilePendingPublications({ state, runPaths })
+      expect(changed).toBe(true)
+      expect(state.items[0].status).toBe('completed')
+      expect(state.items[0].artifact?.bytes).toBe(stat.size)
+      expect(state.items[0].artifact?.sha256).toMatch(/^[0-9a-f]{64}$/)
+      expect(state.items[1].status).toBe('interrupted')
+      expect(state.items[1].pendingArtifact).toBeUndefined()
+    },
+    20_000
+  )
+
+  it('expands work movements strictly, formats YouTube timestamps, and escapes FFMETADATA values', () => {
+    const tmp = makeTempDir('fermata-batch-expand-')
+    const webRoot = path.join(tmp, 'web')
+    const workDir = path.join(webRoot, 'public', 'works', 'sym9')
+    fs.mkdirSync(workDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(workDir, 'work.json'),
+      JSON.stringify({
+        workId: 'sym9',
+        title: 'Symphony No. 9',
+        composer: 'Beethoven',
+        movements: [
+          { id: 'm1', index: 1, title: 'I. Allegro' },
+          { id: 'm2', index: 2, title: 'II. Molto vivace' },
+        ],
+      })
+    )
+
+    const all = expandWorkMovementsToBatchItems({
+      webRoot,
+      workId: 'sym9',
+      movementsSpec: 'all',
+    })
+    expect(all.items.map((i) => i.movementId)).toEqual(['m1', 'm2'])
+
+    expect(() =>
+      expandWorkMovementsToBatchItems({
+        webRoot,
+        workId: 'sym9',
+        movementsSpec: 'm1,nonexistent',
+      })
+    ).toThrow(/Movement "nonexistent" not found/)
+
+    // Passing --audio-dir with missing movement audio must fail loudly instead of silently rendering silence
+    const audioDir = path.join(tmp, 'audio')
+    fs.mkdirSync(audioDir, { recursive: true })
+    fs.writeFileSync(path.join(audioDir, '01 - Allegro.flac'), 'wrong-name')
+    expect(() =>
+      expandWorkMovementsToBatchItems({
+        webRoot,
+        workId: 'sym9',
+        movementsSpec: 'm1',
+        audioDir,
+      })
+    ).toThrow(/No audio file matching "m1\./)
+
+    fs.writeFileSync(path.join(audioDir, 'm1.flac'), 'ok')
+    const matched = expandWorkMovementsToBatchItems({
+      webRoot,
+      workId: 'sym9',
+      movementsSpec: 'm1',
+      audioDir,
+    })
+    expect(matched.items[0].audioPath).toBe(path.join(audioDir, 'm1.flac'))
+
+    expect(formatYoutubeTimestamp(0)).toBe('00:00')
+    expect(formatYoutubeTimestamp(125.9)).toBe('02:05')
+    expect(formatYoutubeTimestamp(3661)).toBe('1:01:01')
+    expect(escapeFfmetadataValue('I. Allegro = #1; Fast\\Vivace')).toBe(
+      'I. Allegro \\= \\#1\\; Fast\\\\Vivace'
+    )
+  })
+
+  it.runIf(HAS_FFMPEG)(
+    'synthesizes a 2-movement chaptered full-work MP4 directly from video chunks with continuous AAC audio and Unicode chapters',
+    async () => {
+      const makeSolidPng = (r: number, g: number, b: number): Buffer => {
+        const w = 1920
+        const h = 1080
+        const row = Buffer.alloc(1 + w * 3)
+        for (let x = 0; x < w; x++) {
+          row[1 + x * 3] = r
+          row[2 + x * 3] = g
+          row[3 + x * 3] = b
+        }
+        const raw = Buffer.concat(Array.from({ length: h }, () => row))
+        const idat = zlib.deflateSync(raw, { level: 1 })
+        const crcTable = new Uint32Array(256)
+        for (let n = 0; n < 256; n++) {
+          let c = n
+          for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+          crcTable[n] = c >>> 0
+        }
+        const pngChunk = (type: string, data: Buffer) => {
+          const head = Buffer.concat([Buffer.from(type, 'ascii'), data])
+          let crc = 0xffffffff
+          for (let i = 0; i < head.length; i++) crc = crcTable[(crc ^ head[i]) & 0xff] ^ (crc >>> 8)
+          const len = Buffer.alloc(4)
+          len.writeUInt32BE(data.length, 0)
+          const tail = Buffer.alloc(4)
+          tail.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0)
+          return Buffer.concat([len, head, tail])
+        }
+        const ihdr = Buffer.alloc(13)
+        ihdr.writeUInt32BE(w, 0)
+        ihdr.writeUInt32BE(h, 4)
+        ihdr[8] = 8
+        ihdr[9] = 2
+        return Buffer.concat([
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          pngChunk('IHDR', ihdr),
+          pngChunk('IDAT', idat),
+          pngChunk('IEND', Buffer.alloc(0)),
+        ])
+      }
+
+      const makeMonoWav44100 = (durationSec: number): Buffer => {
+        const sr = 44_100
+        const samples = Math.round(durationSec * sr)
+        const dataBytes = samples * 2
+        const buf = Buffer.alloc(44 + dataBytes)
+        buf.write('RIFF', 0)
+        buf.writeUInt32LE(36 + dataBytes, 4)
+        buf.write('WAVEfmt ', 8)
+        buf.writeUInt32LE(16, 16)
+        buf.writeUInt16LE(1, 20)
+        buf.writeUInt16LE(1, 22)
+        buf.writeUInt32LE(sr, 24)
+        buf.writeUInt32LE(sr * 2, 28)
+        buf.writeUInt16LE(2, 32)
+        buf.writeUInt16LE(16, 34)
+        buf.write('data', 36)
+        buf.writeUInt32LE(dataBytes, 40)
+        for (let i = 0; i < samples; i++) {
+          const val = Math.round(Math.sin((2 * Math.PI * 440 * i) / sr) * 8000)
+          buf.writeInt16LE(val, 44 + i * 2)
+        }
+        return buf
+      }
+
+      const buildSimplePlan = (scoreFrames: number, introFrames = 0): FramePlan => {
+        const fps = 30
+        const frameCount = introFrames + scoreFrames
+        return {
+          startSec: 0,
+          endSec: scoreFrames / fps,
+          fps,
+          introFrames,
+          scoreFrames,
+          outroFrames: 0,
+          introFadeOutFrames: 0,
+          outroFadeInFrames: 0,
+          frameCount,
+          viewportWidth: 1920,
+          viewportHeight: 1080,
+          deviceScaleFactor: 1,
+          outputWidth: 1920,
+          outputHeight: 1080,
+          introAudioSamples: introFrames * 1600,
+          sourceAudioSamples: scoreFrames * 1600,
+          outputAudioSamples: frameCount * 1600,
+          outputDurationSec: frameCount / fps,
+        }
+      }
+
+      const tmp = makeTempDir('fermata-chapter-synth-')
+      const cpStore = new CheckpointStore(path.join(tmp, 'checkpoints'))
+      const ac = new AbortController()
+
+      const encodeMovement = async (jobId: string, plan: FramePlan, png: Buffer) => {
+        const chunks = partitionFramePlan(plan, { singleChunkMaxSec: 10 })
+        cpStore.prepareOrLoad({ jobId, renderFingerprint: `fp-${jobId}`, plan, encoder: 'libx264', chunks })
+        for (const chunk of chunks) {
+          const tmpPath = cpStore.chunkTempPath(jobId, chunk.index)
+          const pipe = startFfmpegChunkPipe({ plan, chunk, encoder: 'libx264', outputChunkTmpPath: tmpPath })
+          for (let f = 0; f < chunk.frameCount; f++) {
+            await pipe.writeFrame(png, ac.signal)
+          }
+          await pipe.finish(ac.signal, 30_000)
+          const probe = await ffprobeVideoChunk(tmpPath, 1920, 1080, chunk.frameCount, plan.fps)
+          expect(probe.ok, probe.ok ? '' : probe.message).toBe(true)
+          cpStore.commitChunk({
+            jobId,
+            chunk,
+            tmpFilePath: tmpPath,
+            codecSignature: probe.ok ? probe.codecSignature : undefined,
+          })
+        }
+        return cpStore.listCommittedChunks(jobId)
+      }
+
+      // Movement 1: 0.5s title + 1.5s mono 44.1kHz audio = 60 frames (2.0s)
+      // Movement 2: 1.5s silent = 45 frames (1.5s) -> Total 105 frames (3.5s)
+      const plan1 = buildSimplePlan(45, 15)
+      const plan2 = buildSimplePlan(45, 0)
+      const wav1 = path.join(tmp, 'm1-mono-44100.wav')
+      fs.writeFileSync(wav1, makeMonoWav44100(2.0))
+
+      const chunks1 = await encodeMovement('exp_synth_m1_001', plan1, makeSolidPng(245, 240, 230))
+      const chunks2 = await encodeMovement('exp_synth_m2_002', plan2, makeSolidPng(230, 236, 244))
+
+      const outMp4 = path.join(tmp, 'full-work.mp4')
+      const synth = await synthesizeChapteredWorkMp4({
+        assemblyDir: path.join(tmp, 'assembly'),
+        fps: 30,
+        title: '测试交响曲',
+        artist: 'Mahler',
+        movements: [
+          { chapterTitle: 'I. 第一乐章 · 快板', plan: plan1, audioPath: wav1, chunks: chunks1 },
+          { chapterTitle: 'II. 第二乐章 = 行板', plan: plan2, audioPath: null, chunks: chunks2 },
+        ],
+        outputPartPath: outMp4,
+        signal: ac.signal,
+      })
+
+      expect(synth.totalFrames).toBe(105)
+      expect(synth.chapters.map((c) => c.youtubeTimestamp)).toEqual(['00:00', '00:02'])
+
+      const mp4Ok = await ffprobeOutputMp4(outMp4, 1920, 1080, synth.totalDurationSec, {
+        expectedFrameCount: 105,
+        expectedFps: 30,
+        verifyTimestamps: true,
+      })
+      expect(mp4Ok.ok, mp4Ok.ok ? '' : mp4Ok.message).toBe(true)
+
+      const chOk = await ffprobeChapters(outMp4)
+      expect(chOk.ok, chOk.ok ? '' : chOk.message).toBe(true)
+      if (chOk.ok) {
+        expect(chOk.chapters).toHaveLength(2)
+        expect(chOk.chapters[0].title).toBe('I. 第一乐章 · 快板')
+        expect(chOk.chapters[1].title).toBe('II. 第二乐章 = 行板')
+        expect(chOk.chapters[0].startSec).toBeCloseTo(0, 2)
+        expect(chOk.chapters[1].startSec).toBeCloseTo(2.0, 2)
+      }
+    },
+    30_000
+  )
+
+  it('builds staged EncoderSpec argv for all backends (including VAAPI pre-input device & hwupload) and resolves auto once', () => {
+    const linuxList = listCandidateEncodersForPlatform(
+      'libx264 h264_nvenc h264_qsv h264_vaapi libx265 hevc_nvenc h264_videotoolbox',
+      'linux'
+    )
+    expect(linuxList).toEqual([
+      'libx264',
+      'h264_nvenc',
+      'h264_qsv',
+      'h264_vaapi',
+      'libx265',
+      'hevc_nvenc',
+    ])
+
+    const vaapiProbe = buildEncoderProbeArgs('h264_vaapi', '1080p', 60)
+    const devIdx = vaapiProbe.indexOf('-vaapi_device')
+    const inputIdx = vaapiProbe.indexOf('-i')
+    expect(devIdx).toBeGreaterThan(-1)
+    expect(devIdx).toBeLessThan(inputIdx)
+    expect(vaapiProbe).toContain('scale=out_color_matrix=bt709:out_range=tv,format=nv12,hwupload')
+    expect(vaapiProbe).not.toContain('-pix_fmt')
+
+    const hevcPlan: FramePlan = {
+      startSec: 0,
+      endSec: 1,
+      fps: 30,
+      introFrames: 0,
+      scoreFrames: 30,
+      outroFrames: 0,
+      introFadeOutFrames: 0,
+      outroFadeInFrames: 0,
+      frameCount: 30,
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+      deviceScaleFactor: 1,
+      outputWidth: 1920,
+      outputHeight: 1080,
+      introAudioSamples: 0,
+      sourceAudioSamples: 48_000,
+      outputAudioSamples: 48_000,
+      outputDurationSec: 1,
+    }
+    const x265Chunk = buildFfmpegVideoOnlyChunkArgs({
+      plan: hevcPlan,
+      chunk: { index: 0, startFrame: 0, endFrame: 30, frameCount: 30, startSec: 0, durationSec: 1 },
+      encoder: 'libx265',
+      outputChunkTmpPath: '/tmp/c0.mp4.tmp',
+    })
+    expect(x265Chunk).toContain('-tag:v')
+    expect(x265Chunk).toContain('hvc1')
+    expect(x265Chunk).toContain('main')
+
+    expect(resolveConcreteEncoder('auto', ['libx264', 'h264_videotoolbox', 'hevc_videotoolbox'])).toBe(
+      'h264_videotoolbox'
+    )
+    expect(resolveConcreteEncoder('auto', ['libx264', 'libx265'])).toBe('libx264')
+    expect(() => resolveConcreteEncoder('hevc_nvenc', ['libx264'])).toThrow(/not available/i)
+  })
+
+  it.runIf(HAS_FFMPEG)(
+    'encodes and stream-copy concatenates 2 HEVC chunks with hvc1 tag and passes codec-aware ffprobe validation',
+    async () => {
+      const hevcCandidates: Array<'hevc_videotoolbox' | 'libx265'> =
+        process.platform === 'darwin' ? ['hevc_videotoolbox', 'libx265'] : ['libx265']
+
+      let tested = 0
+      for (const enc of hevcCandidates) {
+        const probe = await probeEncoderRuntime(enc, { resolution: '1080p', fps: 30 })
+        if (!probe.ok) continue
+        tested++
+
+        const spec = getEncoderSpec(enc)
+        const tmp = makeTempDir(`fermata-hevc-${enc}-`)
+        const cpStore = new CheckpointStore(path.join(tmp, 'checkpoints'))
+        const plan: FramePlan = {
+          startSec: 0,
+          endSec: 1.0,
+          fps: 30,
+          introFrames: 0,
+          scoreFrames: 30,
+          outroFrames: 0,
+          introFadeOutFrames: 0,
+          outroFadeInFrames: 0,
+          frameCount: 30,
+          viewportWidth: 1920,
+          viewportHeight: 1080,
+          deviceScaleFactor: 1,
+          outputWidth: 1920,
+          outputHeight: 1080,
+          introAudioSamples: 0,
+          sourceAudioSamples: 48_000,
+          outputAudioSamples: 48_000,
+          outputDurationSec: 1.0,
+        }
+        const chunks = partitionFramePlan(plan, {
+          singleChunkMaxSec: 0.2,
+          targetChunkSec: 0.5,
+          minFramesPerChunk: 10,
+        })
+        expect(chunks).toHaveLength(2)
+
+        const w = 1920
+        const h = 1080
+        const row = Buffer.alloc(1 + w * 3)
+        row.fill(240, 1)
+        const raw = Buffer.concat(Array.from({ length: h }, () => row))
+        const idat = zlib.deflateSync(raw, { level: 1 })
+        const crcTable = new Uint32Array(256)
+        for (let n = 0; n < 256; n++) {
+          let c = n
+          for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+          crcTable[n] = c >>> 0
+        }
+        const mkChunk = (type: string, data: Buffer) => {
+          const head = Buffer.concat([Buffer.from(type, 'ascii'), data])
+          let crc = 0xffffffff
+          for (let i = 0; i < head.length; i++) crc = crcTable[(crc ^ head[i]) & 0xff] ^ (crc >>> 8)
+          const len = Buffer.alloc(4)
+          len.writeUInt32BE(data.length, 0)
+          const tail = Buffer.alloc(4)
+          tail.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0)
+          return Buffer.concat([len, head, tail])
+        }
+        const ihdr = Buffer.alloc(13)
+        ihdr.writeUInt32BE(w, 0)
+        ihdr.writeUInt32BE(h, 4)
+        ihdr[8] = 8
+        ihdr[9] = 2
+        const png = Buffer.concat([
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          mkChunk('IHDR', ihdr),
+          mkChunk('IDAT', idat),
+          mkChunk('IEND', Buffer.alloc(0)),
+        ])
+
+        const jobId = `exp_hevc_${enc.slice(0, 6)}_01`
+        cpStore.prepareOrLoad({ jobId, renderFingerprint: `fp-${enc}`, plan, encoder: enc, chunks })
+        const ac = new AbortController()
+        const sigs: string[] = []
+        for (const c of chunks) {
+          const tmpPath = cpStore.chunkTempPath(jobId, c.index)
+          const pipe = startFfmpegChunkPipe({ plan, chunk: c, encoder: enc, outputChunkTmpPath: tmpPath })
+          for (let f = 0; f < c.frameCount; f++) await pipe.writeFrame(png, ac.signal)
+          await pipe.finish(ac.signal, 30_000)
+          const cProbe = await ffprobeVideoChunk(
+            tmpPath,
+            1920,
+            1080,
+            c.frameCount,
+            plan.fps,
+            spec.codec,
+            spec.mp4Tag
+          )
+          expect(cProbe.ok, cProbe.ok ? '' : `${enc}: ${cProbe.message}`).toBe(true)
+          if (cProbe.ok) sigs.push(cProbe.codecSignature)
+          cpStore.commitChunk({
+            jobId,
+            chunk: c,
+            tmpFilePath: tmpPath,
+            codecSignature: cProbe.ok ? cProbe.codecSignature : undefined,
+          })
+        }
+        expect(sigs[0]).toBe(sigs[1])
+
+        const outMp4 = path.join(tmp, `out-${enc}.mp4`)
+        const concatPath = cpStore.writeConcatList(jobId, chunks, plan.fps)
+        await muxChunksWithAudio({
+          plan,
+          concatListPath: concatPath,
+          audioPath: null,
+          outputPartPath: outMp4,
+          encoder: enc,
+          signal: ac.signal,
+        })
+
+        const outProbe = await ffprobeOutputMp4(outMp4, 1920, 1080, plan.outputDurationSec, {
+          expectedFrameCount: 30,
+          expectedFps: 30,
+          verifyTimestamps: true,
+          expectedCodec: spec.codec,
+          expectedTag: spec.mp4Tag,
+        })
+        expect(outProbe.ok, outProbe.ok ? '' : `${enc}: ${outProbe.message}`).toBe(true)
+      }
+      expect(tested).toBeGreaterThan(0)
+    },
+    45_000
+  )
+})

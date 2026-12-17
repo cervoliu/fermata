@@ -558,17 +558,58 @@ export class CheckpointStore {
 
     const resolvedFps = fps ?? this.manifests.get(jobId)?.fps ?? this.tryReadManifest(dir, jobId)?.fps
     const lines: string[] = ['ffconcat version 1.0']
+    let cumFrames = 0
+    let prevBoundarySec = 0
     for (const chunk of chunks) {
       const filename = chunkFilename(chunk.index)
       const stat = fs.statSync(path.join(dir, filename))
       if (!stat.isFile() || stat.size <= 0) throw new Error(`Invalid checkpoint chunk file: ${filename}`)
-      const durationSec = resolvedFps !== undefined ? chunk.frameCount / resolvedFps : chunk.durationSec
+      let durationSec: number
+      if (resolvedFps !== undefined) {
+        cumFrames += chunk.frameCount
+        const nextBoundarySec = Number((cumFrames / resolvedFps).toFixed(9))
+        durationSec = nextBoundarySec - prevBoundarySec
+        prevBoundarySec = nextBoundarySec
+      } else {
+        durationSec = chunk.durationSec
+      }
       if (!Number.isFinite(durationSec) || durationSec <= 0) {
         throw new Error(`Invalid duration for chunk ${chunk.index}: ${String(durationSec)}`)
       }
       lines.push(`file '${filename}'`, `duration ${durationSec.toFixed(9)}`)
     }
     return this.writeFileAtomic(dir, CONCAT_FILENAME, `${lines.join('\n')}\n`)
+  }
+
+  /**
+   * Return all committed chunk file paths in strict chunk-index order along with their codec signatures.
+   */
+  public listCommittedChunks(
+    jobId: string
+  ): Array<{ index: number; path: string; frameCount: number; codecSignature?: string }> {
+    const dir = this.jobDirPath(jobId)
+    const manifest = this.manifests.get(jobId) ?? this.tryReadManifest(dir, jobId)
+    if (!manifest) {
+      throw new Error(`Checkpoint manifest missing for job ${jobId}.`)
+    }
+    const ordered = Object.values(manifest.chunks).sort((a, b) => a.index - b.index)
+    if (ordered.length !== manifest.totalChunks) {
+      throw new Error(
+        `Incomplete chunk checkpoint for job ${jobId} (${ordered.length}/${manifest.totalChunks}).`
+      )
+    }
+    return ordered.map((rec) => {
+      const fullPath = path.join(dir, rec.filename)
+      if (!fs.existsSync(fullPath)) {
+        throw new Error(`Missing committed chunk file ${rec.filename} for job ${jobId}.`)
+      }
+      return {
+        index: rec.index,
+        path: fullPath,
+        frameCount: rec.frameCount,
+        codecSignature: rec.codecSignature,
+      }
+    })
   }
 
   public computeCheckpointBytes(jobId: string): number {

@@ -402,10 +402,59 @@ export interface FermataCaptureBridge {
   dispose(): void
 }
 
+export interface CliPrepInspectInput {
+  workBaseUrl: string
+  movementId: string
+  locale: LocaleCode
+}
+
+export interface CliPrepInspectResult {
+  workId: string
+  workTitle: string
+  movementId: string
+  movementTitle: string
+  studyXmlSha256: string
+  defaultDurationSec: number
+  defaultLabel: string
+  hasFullScore: boolean
+}
+
+export interface CliPrepBuildInput {
+  presetId: Exclude<ExportPresetId, 'workbench-current'>
+  locale: LocaleCode
+  editionOverride?: ScoreEdition
+  modeOverride?: ScoreScrollMode
+  scrollFramingOverride?: ScrollFramingMode
+  condensationOverride?: CondensationTransitionMode
+  editorial?: ExportEditorialSettings
+  recordingOverride?: {
+    id: string
+    label: string
+    durationSec: number
+    globalDelayMs: number
+    audioSha256: string
+    points: AlignmentPoint[]
+    syncState?: 'synced' | 'reviewed' | 'estimated'
+  }
+}
+
+export interface CliPrepBuildResult {
+  snapshot: RenderSessionSnapshot
+  displayXml: string
+  resolvedEdition: ScoreEdition
+  resolvedMode: ScoreScrollMode
+}
+
+export interface FermataCliPrepBridge {
+  inspectMovement(input: CliPrepInspectInput): Promise<CliPrepInspectResult>
+  buildSession(input: CliPrepBuildInput): Promise<CliPrepBuildResult>
+}
+
 declare global {
   interface Window {
     __renderAt?: (timeSec: number) => RenderFrame
     __fermataScoreReady?: boolean
     __fermataCapture?: FermataCaptureBridge
+    __fermataPrep?: FermataCliPrepBridge
   }
 }

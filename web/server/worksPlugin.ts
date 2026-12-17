@@ -70,6 +70,7 @@ export function resolveWorkDir(webRoot: string, workId: string): string | null {
   const external = resolveExternalWorksDir(webRoot)
   if (external) roots.push(external)
   roots.push(path.resolve(webRoot, 'public', 'works'))
+  roots.push(path.resolve(webRoot, 'dist', 'works'))
 
   for (const root of roots) {
     const candidate = path.resolve(root, workId)
@@ -82,6 +83,49 @@ export function resolveWorkDir(webRoot: string, workId: string): string | null {
   }
   return null
 }
+
+export function listWorksCatalog(webRoot: string): {
+  externalWorksDir: string | null
+  works: WorkCatalogEntry[]
+} {
+  const externalDir = resolveExternalWorksDir(webRoot)
+  const bundledRoots = [
+    path.resolve(webRoot, 'dist', 'works'),
+    path.resolve(webRoot, 'public', 'works'),
+  ]
+  const byId = new Map<string, WorkCatalogEntry>()
+  for (const root of bundledRoots) {
+    for (const item of scanWorksRoot(root, 'bundled')) {
+      byId.set(item.workId, item)
+    }
+  }
+  if (externalDir) {
+    for (const item of scanWorksRoot(externalDir, 'external')) {
+      byId.set(item.workId, item)
+    }
+  }
+  const works = Array.from(byId.values()).sort((a, b) => a.workId.localeCompare(b.workId))
+  return { externalWorksDir: externalDir, works }
+}
+
+export function resolveSafeWorkAssetFile(webRoot: string, relPath: string): string | null {
+  const externalDir = resolveExternalWorksDir(webRoot)
+  if (externalDir) {
+    const extHit = resolveSafeExternalWorkFile(externalDir, relPath)
+    if (extHit) return extHit
+  }
+  for (const bundledDir of [
+    path.resolve(webRoot, 'public', 'works'),
+    path.resolve(webRoot, 'dist', 'works'),
+  ]) {
+    if (!fs.existsSync(bundledDir)) continue
+    const hit = resolveSafeExternalWorkFile(bundledDir, relPath)
+    if (hit) return hit
+  }
+  return null
+}
+
+export const WORK_ASSET_MIME_TYPES = MIME_TYPES
 
 function scanWorksRoot(root: string, source: 'external' | 'bundled'): WorkCatalogEntry[] {
   if (!fs.existsSync(root)) return []

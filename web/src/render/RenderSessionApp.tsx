@@ -248,7 +248,10 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
 
   if (fatalError) {
     return (
-      <div className="fm-capture-surface flex h-screen w-screen items-center justify-center bg-[var(--fm-paper)] text-sm text-[#9e432e]">
+      <div
+        data-fermata-fatal={fatalError}
+        className="fm-capture-surface flex h-screen w-screen items-center justify-center bg-[var(--fm-paper)] text-sm text-[#9e432e]"
+      >
         {fatalError}
       </div>
     )
