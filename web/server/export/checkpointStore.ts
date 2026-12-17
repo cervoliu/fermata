@@ -57,6 +57,7 @@ export interface CommitChunkParams {
   chunk: FrameChunk
   tmpFilePath: string
   codecSignature?: string
+  precomputedSha256?: string
 }
 
 export function isValidChunkFilename(filename: unknown): filename is string {
@@ -93,6 +94,39 @@ function sha256FileSync(filePath: string): string {
     fs.closeSync(fd)
   }
   return hash.digest('hex')
+}
+
+export function sha256FileAsync(filePath: string, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  }
+  return new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash('sha256')
+    const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 })
+    let settled = false
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const fail = (err: unknown) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      stream.destroy()
+      reject(err)
+    }
+    const onAbort = () => fail(new DOMException('Aborted', 'AbortError'))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    stream.on('data', (chunk: string | Buffer) => {
+      hash.update(chunk)
+    })
+    stream.on('error', fail)
+    stream.on('end', () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(hash.digest('hex'))
+    })
+  })
 }
 
 function parseManifestHeader(raw: unknown, expectedJobId: string): CheckpointManifest | null {
@@ -333,12 +367,131 @@ export class CheckpointStore {
   }
 
   /**
+   * Asynchronous counterpart to `prepareOrLoad` that streams chunk SHA-256 validation off the
+   * event loop and checks `signal` between chunks so Vite stays responsive to polling and Cancel.
+   */
+  public async prepareOrLoadAsync(
+    params: PrepareCheckpointParams,
+    signal?: AbortSignal
+  ): Promise<ValidatedCheckpointState> {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    const { jobId, chunks } = params
+    const dir = this.jobDirPath(jobId)
+    if (!fs.existsSync(dir)) return this.resetJobCheckpoint(params)
+
+    let parsedRaw: unknown
+    try {
+      parsedRaw = JSON.parse(fs.readFileSync(path.join(dir, MANIFEST_FILENAME), 'utf-8'))
+    } catch (err) {
+      const reason =
+        (err as NodeJS.ErrnoException).code === 'ENOENT'
+          ? 'Missing checkpoint manifest'
+          : 'Corrupt checkpoint manifest JSON'
+      return this.resetJobCheckpoint(params, reason)
+    }
+
+    const parsedManifest = parseManifestHeader(parsedRaw, jobId)
+    if (!parsedManifest) return this.resetJobCheckpoint(params, 'Invalid checkpoint manifest schema')
+    const mismatch = manifestMismatchReason(parsedManifest, params)
+    if (mismatch) return this.resetJobCheckpoint(params, mismatch)
+
+    this.removeStrayTempFiles(dir)
+    const expectedByIndex = new Map<number, FrameChunk>(chunks.map((c) => [c.index, c]))
+    const completedChunks = new Map<number, CompletedChunkRecord>()
+    const validChunks: Record<string, CompletedChunkRecord> = {}
+    let dirty = false
+
+    for (const [key, raw] of Object.entries(parsedManifest.chunks as Record<string, unknown>)) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      if (!isRecordObj(raw)) {
+        dirty = true
+        continue
+      }
+      const idx = raw.index
+      if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx > MAX_CHUNK_INDEX || key !== String(idx)) {
+        dirty = true
+        continue
+      }
+      const expected = expectedByIndex.get(idx)
+      if (!expected) {
+        dirty = true
+        continue
+      }
+      const expectedFilename = chunkFilename(idx)
+      const expectedSha = typeof raw.sha256 === 'string' ? raw.sha256.toLowerCase() : ''
+      if (
+        raw.startFrame !== expected.startFrame ||
+        raw.endFrame !== expected.endFrame ||
+        raw.frameCount !== expected.frameCount ||
+        !isValidChunkFilename(raw.filename) ||
+        raw.filename !== expectedFilename ||
+        !isPositiveInt(raw.bytes) ||
+        !SHA256_HEX_RE.test(expectedSha) ||
+        typeof raw.completedAt !== 'string' || !raw.completedAt ||
+        (raw.codecSignature !== undefined && typeof raw.codecSignature !== 'string')
+      ) {
+        dirty = true
+        continue
+      }
+      const filePath = path.join(dir, expectedFilename)
+      let validOnDisk = false
+      try {
+        const stat = fs.statSync(filePath)
+        if (stat.isFile() && stat.size === raw.bytes) {
+          const actualSha = await sha256FileAsync(filePath, signal)
+          validOnDisk = actualSha === expectedSha
+        }
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          throw err
+        }
+        validOnDisk = false
+      }
+      if (!validOnDisk) {
+        dirty = true
+        continue
+      }
+      if (raw.sha256 !== expectedSha) dirty = true
+      const record: CompletedChunkRecord = {
+        index: idx,
+        filename: expectedFilename,
+        startFrame: expected.startFrame,
+        endFrame: expected.endFrame,
+        frameCount: expected.frameCount,
+        bytes: raw.bytes,
+        sha256: expectedSha,
+        ...(raw.codecSignature !== undefined ? { codecSignature: raw.codecSignature } : {}),
+        completedAt: raw.completedAt,
+      }
+      completedChunks.set(idx, record)
+      validChunks[String(idx)] = record
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
+    const cleanedManifest: CheckpointManifest = {
+      ...parsedManifest,
+      chunks: validChunks,
+      updatedAt: dirty ? new Date().toISOString() : parsedManifest.updatedAt,
+    }
+    if (dirty) this.writeManifestAtomic(dir, cleanedManifest)
+    this.manifests.set(jobId, cleanedManifest)
+    return { manifest: structuredClone(cleanedManifest), completedChunks }
+  }
+
+  /**
    * Commit a completed chunk temp file atomically into the job checkpoint directory and manifest.
    * Executes synchronously as a single event-loop critical section so concurrent worker completions
    * cannot interleave or lose manifest updates.
    */
   public commitChunk(params: CommitChunkParams): CompletedChunkRecord {
-    const { jobId, chunk, tmpFilePath, codecSignature } = params
+    const { jobId, chunk, tmpFilePath, codecSignature, precomputedSha256 } = params
     const dir = this.jobDirPath(jobId)
     if (
       !Number.isInteger(chunk.startFrame) || chunk.startFrame < 0 ||
@@ -363,7 +516,11 @@ export class CheckpointStore {
     if (!stat.isFile() || stat.size <= 0) throw new Error(`Chunk temp file is missing or empty: ${tmpFilePath}`)
 
     const filename = chunkFilename(chunk.index)
-    const sha256 = sha256FileSync(resolvedTmp)
+    const normalizedPrecomputed = precomputedSha256?.toLowerCase()
+    const sha256 =
+      normalizedPrecomputed && SHA256_HEX_RE.test(normalizedPrecomputed)
+        ? normalizedPrecomputed
+        : sha256FileSync(resolvedTmp)
     fs.renameSync(resolvedTmp, path.join(dir, filename))
 
     const completedAt = new Date().toISOString()

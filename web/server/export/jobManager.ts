@@ -51,11 +51,17 @@ interface InternalJobEntry {
 const PROGRESS_PERSIST_INTERVAL_MS = 1000
 
 function cloneJob(job: ExportJob): ExportJob {
+  const progress = job.progress ?? {
+    totalFrames: 0,
+    capturedFrames: 0,
+    submittedFrames: 0,
+    percentage: 0,
+  }
   return {
     ...job,
     progress: {
-      ...job.progress,
-      ...(job.progress.chunks ? { chunks: { ...job.progress.chunks } } : {}),
+      ...progress,
+      ...(progress.chunks ? { chunks: { ...progress.chunks } } : {}),
     },
   }
 }
@@ -107,7 +113,7 @@ export class ExportJobManager {
       this.jobStore = new JobStore(this.paths.jobsDir, this.paths.exportsDir)
       this.checkpoints = new CheckpointStore(this.paths.checkpointsDir)
 
-      const { records, expiredSessionIds } = this.jobStore.loadAndRecoverRecords()
+      const { records, expiredSessionIds, hadReadErrors } = this.jobStore.loadAndRecoverRecords()
       for (const expiredId of expiredSessionIds) {
         this.sessions.deleteInternal(expiredId)
       }
@@ -173,8 +179,11 @@ export class ExportJobManager {
         })
       }
 
-      this.sessions.pruneAbandoned(protectedSessionIds)
-      this.checkpoints.pruneOrphanedCheckpoints(protectedJobIds)
+      // Only prune unreferenced sessions/checkpoints when the job inventory was read completely
+      if (!hadReadErrors) {
+        this.sessions.pruneAbandoned(protectedSessionIds)
+        this.checkpoints.pruneOrphanedCheckpoints(protectedJobIds)
+      }
     } catch (err) {
       process.off('exit', this.onProcessExit)
       this.storeLock.release()
@@ -794,10 +803,11 @@ export class ExportJobManager {
             )
           }
         } else if (res.cancelled) {
-          entry.job.status = this.shuttingDown ? 'interrupted' : 'cancelled'
+          const interruptedByShutdown = this.shuttingDown && entry.job.status !== 'cancelling'
+          entry.job.status = interruptedByShutdown ? 'interrupted' : 'cancelled'
           entry.job.artifact = undefined
-          entry.job.progress.stageLabel = this.shuttingDown ? 'Interrupted' : 'Cancelled'
-          if (this.shuttingDown) {
+          entry.job.progress.stageLabel = interruptedByShutdown ? 'Interrupted' : 'Cancelled'
+          if (interruptedByShutdown) {
             keepSessionForResume = true
             entry.job.resumable = true
             entry.job.error = {

@@ -72,6 +72,7 @@ import {
   buildAdaptiveZoomPlan,
   buildVerticalFollowPlan,
   computeCanonicalFrameProjection,
+  computeCenteredOffsetY,
   computePlayheadXForScale,
   sampleAdaptiveZoomScale,
   VerticalFollowPlan,
@@ -500,8 +501,18 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       layout.hostH,
       Math.ceil(captureSpanWorldH * layout.scale + PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX)
     )
-    const spareH = Math.max(0, nextSvgH - contentH - PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BOTTOM_PAD_PX)
-    const nextOffsetY = PLAYHEAD_TOP_PAD_PX + spareH * 0.5 - condenseLayout.worldTopY * layout.scale
+    const nextOffsetY =
+      deterministic || isCaptureSurface
+        ? computeCenteredOffsetY(
+            condenseLayout,
+            layout.scale,
+            nextSvgH,
+            PLAYHEAD_TOP_PAD_PX,
+            PLAYHEAD_BOTTOM_PAD_PX
+          )
+        : PLAYHEAD_TOP_PAD_PX +
+          Math.max(0, nextSvgH - contentH - PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BOTTOM_PAD_PX) * 0.5 -
+          condenseLayout.worldTopY * layout.scale
 
     // Never suppress offsetY/viewBox/gutter updates via the 0.05px tolerance on deterministic capture
     // frames so chunk-boundary renders are 100% independent of prior frame history.
@@ -1152,8 +1163,17 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       isCaptureSurface && scrollFraming === 'vertical-follow'
         ? hostH
         : Math.max(hostH, Math.ceil(captureSpanWorldH * scale + verticalPadPx))
-    const spareH = Math.max(0, svgH - contentH - verticalPadPx)
-    const offsetY = PLAYHEAD_TOP_PAD_PX + spareH * 0.5 - scene.condenseLayout.worldTopY * scale
+    const offsetY = isCaptureSurface
+      ? computeCenteredOffsetY(
+          scene.condenseLayout,
+          scale,
+          svgH,
+          PLAYHEAD_TOP_PAD_PX,
+          PLAYHEAD_BOTTOM_PAD_PX
+        )
+      : PLAYHEAD_TOP_PAD_PX +
+        Math.max(0, svgH - contentH - verticalPadPx) * 0.5 -
+        scene.condenseLayout.worldTopY * scale
 
     // Keep sliding SVG strip safely <= 10,240 device px and bounded forward slack for <3ms re-centers;
     // on the deterministic capture surface, size the strip directly to the visible viewport width.

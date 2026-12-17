@@ -402,5 +402,24 @@ describe('M2.3 staffCondensation deterministic smooth condensation', () => {
       expect(Array.from(sampleDeterministicCondensation(overlapPlan, 2.5))).toEqual([1, 1, 1, 1])
       expect(computePeakCondensedWorldHForPlan(overlapPlan, 60)).toBeCloseTo(overlapPlan.origWorldBottomY - overlapPlan.origWorldTopY, 4)
     })
+
+    it('includes ink envelopes of every staff inside a rigid coupled block', () => {
+      const { staffGeoms, origWorldTopY, origWorldBottomY } = makeStaffGeoms([1000, 1000], 720, 0, 520)
+      const envelopes = [
+        { topPad: 520, bottomPad: 520 },
+        { topPad: 520, bottomPad: 520 },
+        { topPad: 3000, bottomPad: 520 },
+      ]
+      const layout = computeCompactedVerticalLayout(
+        staffGeoms,
+        origWorldTopY,
+        origWorldBottomY,
+        new Float32Array([0, 1, 1]),
+        envelopes,
+        [0, 1, 1]
+      )
+      // Staff 2 moves up by -1720 (to topY=1720), so its 3000-unit top headroom reaches -1280
+      expect(layout.inkWorldTopY).toBeLessThanOrEqual(-1280)
+    })
   })
 })

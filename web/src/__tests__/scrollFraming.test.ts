@@ -514,5 +514,38 @@ describe('M2.4 scrollFraming canonical frame projections & plans', () => {
       expect(twoLayout.worldTopY * twoProj.scale + twoProj.offsetY).toBeGreaterThanOrEqual(TOP_PAD)
       expect(twoLayout.worldBottomY * twoProj.scale + twoProj.offsetY).toBeLessThanOrEqual(HOST_H - BOTTOM_PAD)
     })
+
+    it('clamps deterministic fit-peak vertical placement so asymmetric ink bounds never clip', () => {
+      const layout = {
+        worldTopY: -760,
+        worldBottomY: 1920,
+        inkWorldTopY: -2000,
+        inkWorldBottomY: 1920,
+        compactedTopY: [0],
+        compactedBottomY: [720],
+        compactedCenterY: [360],
+        deltaY: [0],
+        weights: new Float32Array([1]),
+        topAnchorDeltaY: 0,
+        staffToBlockIdx: [0],
+      }
+      const proj = computeCanonicalFrameProjection({
+        mode: 'fit-peak',
+        layout,
+        worldX: 0,
+        timeSec: 0,
+        hostW: 1920,
+        hostH: 324,
+        gutterWidth: 80,
+        topPadPx: 33,
+        bottomPadPx: 16,
+        baseScale: 0.07,
+        basePlayheadX: 500,
+        deterministic: true,
+        isCaptureSurface: true,
+      })
+      expect(layout.inkWorldTopY * proj.scale + proj.offsetY).toBeGreaterThanOrEqual(33 - 1e-6)
+      expect(layout.inkWorldBottomY * proj.scale + proj.offsetY).toBeLessThanOrEqual(324 - 16 + 1e-6)
+    })
   })
 })

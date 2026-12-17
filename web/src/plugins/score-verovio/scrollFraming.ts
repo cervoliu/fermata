@@ -150,7 +150,7 @@ export function computeLayoutRequiredWorldH(layout: CompactedVerticalLayout): nu
   )
 }
 
-function computeCenteredOffsetY(
+export function computeCenteredOffsetY(
   layout: CompactedVerticalLayout,
   scale: number,
   svgH: number,
@@ -761,9 +761,12 @@ export function computeCanonicalFrameProjection(
     scrollTop = vf.scrollTop
   } else {
     const worldH = Math.max(1, layout.worldBottomY - layout.worldTopY)
-    const spanWorldH = input.deterministic || input.isCaptureSurface ? computeLayoutRequiredWorldH(layout) : worldH
+    const isDeterministicFit = Boolean(input.deterministic || input.isCaptureSurface)
+    const spanWorldH = isDeterministicFit ? computeLayoutRequiredWorldH(layout) : worldH
     svgH = Math.max(hostH, Math.ceil(spanWorldH * scale + verticalPadPx))
-    offsetY = topPadPx + Math.max(0, svgH - worldH * scale - verticalPadPx) * 0.5 - layout.worldTopY * scale
+    offsetY = isDeterministicFit
+      ? computeCenteredOffsetY(layout, scale, svgH, topPadPx, bottomPadPx)
+      : topPadPx + Math.max(0, svgH - worldH * scale - verticalPadPx) * 0.5 - layout.worldTopY * scale
   }
 
   const tx = playheadX - worldX * scale

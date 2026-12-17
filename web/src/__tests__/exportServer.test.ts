@@ -1655,4 +1655,80 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
       expect.unreachable('expected DISK_FULL failure')
     }
   })
+
+  it('validates checkpoints asynchronously with cancellation and hardens job recovery edge cases', async () => {
+    const dir = makeTempDir('fermata-cr-fixes-')
+    const cpStore = new CheckpointStore(path.join(dir, 'checkpoints'))
+    const plan: FramePlan = {
+      startSec: 0,
+      endSec: 12,
+      fps: 30,
+      frameCount: 360,
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+      deviceScaleFactor: 1,
+      outputWidth: 1920,
+      outputHeight: 1080,
+      sourceAudioSamples: 12 * 48_000,
+      outputAudioSamples: 12 * 48_000,
+      outputDurationSec: 12,
+    }
+    const chunks = partitionFramePlan(plan, { targetChunkSec: 6, minFramesPerChunk: 60, singleChunkMaxSec: 1 })
+    const jobId = 'exp_async_hash_1'
+    cpStore.prepareOrLoad({ jobId, renderFingerprint: 'fp-async', plan, encoder: 'libx264', chunks })
+    const tmp0 = cpStore.chunkTempPath(jobId, 0)
+    fs.writeFileSync(tmp0, Buffer.from('chunk-0-async-bytes'))
+    cpStore.commitChunk({ jobId, chunk: chunks[0], tmpFilePath: tmp0 })
+
+    const loaded = await new CheckpointStore(path.join(dir, 'checkpoints')).prepareOrLoadAsync({
+      jobId,
+      renderFingerprint: 'fp-async',
+      plan,
+      encoder: 'libx264',
+      chunks,
+    })
+    expect(loaded.completedChunks.has(0)).toBe(true)
+
+    const ac = new AbortController()
+    ac.abort()
+    await expect(
+      cpStore.prepareOrLoadAsync({ jobId, renderFingerprint: 'fp-async', plan, encoder: 'libx264', chunks }, ac.signal)
+    ).rejects.toThrow()
+
+    // JobStore normalizes missing progress, recovers cancelling -> cancelled, and flags read errors
+    const jobsDir = path.join(dir, 'jobs')
+    const exportsDir = path.join(dir, 'exports')
+    fs.mkdirSync(jobsDir, { recursive: true })
+    fs.mkdirSync(exportsDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_no_progress1.json'),
+      JSON.stringify({ id: 'exp_no_progress1', status: 'completed', createdAt: '2026-12-16T10:00:00.000Z' })
+    )
+    fs.writeFileSync(
+      path.join(jobsDir, 'exp_cancelling01.json'),
+      JSON.stringify({
+        recordVersion: 1,
+        phase: 'rendering',
+        sessionId: 'ses_cancel_123456',
+        filename: 'cancel.mp4',
+        job: {
+          id: 'exp_cancelling01',
+          status: 'cancelling',
+          createdAt: '2026-12-16T11:00:00.000Z',
+          progress: { totalFrames: 60, capturedFrames: 10, submittedFrames: 10, percentage: 16 },
+        },
+      })
+    )
+    fs.writeFileSync(path.join(jobsDir, 'exp_corrupt_0001.json'), '{not-json')
+
+    const store = new JobStore(jobsDir, exportsDir)
+    const { records, expiredSessionIds, hadReadErrors } = store.loadAndRecoverRecords()
+    expect(hadReadErrors).toBe(true)
+    const noProg = records.find((r) => r.job.id === 'exp_no_progress1')
+    expect(noProg?.job.progress.totalFrames).toBe(0)
+    const cancelling = records.find((r) => r.job.id === 'exp_cancelling01')
+    expect(cancelling?.job.status).toBe('cancelled')
+    expect(cancelling?.job.resumable).toBe(false)
+    expect(expiredSessionIds).toContain('ses_cancel_123456')
+  })
 })

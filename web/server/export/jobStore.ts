@@ -250,6 +250,31 @@ function isRecordObj(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
 }
 
+function normalizeProgress(raw: unknown): ExportJob['progress'] {
+  if (!isRecordObj(raw)) {
+    return { totalFrames: 0, capturedFrames: 0, submittedFrames: 0, percentage: 0 }
+  }
+  const num = (v: unknown, fallback = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback)
+  return {
+    ...(raw as unknown as ExportJob['progress']),
+    totalFrames: num(raw.totalFrames),
+    capturedFrames: num(raw.capturedFrames),
+    submittedFrames: num(raw.submittedFrames),
+    percentage: num(raw.percentage),
+    chunks:
+      isRecordObj(raw.chunks) &&
+      typeof raw.chunks.total === 'number' &&
+      typeof raw.chunks.completed === 'number' &&
+      typeof raw.chunks.activeWorkers === 'number'
+        ? {
+            total: raw.chunks.total,
+            completed: raw.chunks.completed,
+            activeWorkers: raw.chunks.activeWorkers,
+          }
+        : undefined,
+  }
+}
+
 function parsePersistedRecord(raw: unknown, expectedId: string): DurableJobRecord | null {
   if (!isRecordObj(raw)) return null
 
@@ -263,6 +288,7 @@ function parsePersistedRecord(raw: unknown, expectedId: string): DurableJobRecor
     ) {
       return null
     }
+    job.progress = normalizeProgress((raw.job as Record<string, unknown>).progress)
     const phaseRaw = raw.phase
     const phase: DurableJobPhase =
       phaseRaw === 'queued' ||
@@ -305,6 +331,7 @@ function parsePersistedRecord(raw: unknown, expectedId: string): DurableJobRecor
   ) {
     return null
   }
+  job.progress = normalizeProgress((raw as Record<string, unknown>).progress)
   return {
     recordVersion: 1,
     job,
@@ -351,15 +378,17 @@ export class JobStore {
   public loadAndRecoverRecords(nowMs = Date.now()): {
     records: DurableJobRecord[]
     expiredSessionIds: string[]
+    hadReadErrors: boolean
   } {
-    if (!fs.existsSync(this.jobsDir)) return { records: [], expiredSessionIds: [] }
+    if (!fs.existsSync(this.jobsDir)) return { records: [], expiredSessionIds: [], hadReadErrors: false }
     const recovered: DurableJobRecord[] = []
     const expiredSessionIds: string[] = []
+    let hadReadErrors = false
     let entries: fs.Dirent[]
     try {
       entries = fs.readdirSync(this.jobsDir, { withFileTypes: true })
     } catch {
-      return { records: [], expiredSessionIds: [] }
+      return { records: [], expiredSessionIds: [], hadReadErrors: true }
     }
 
     for (const ent of entries) {
@@ -377,7 +406,26 @@ export class JobStore {
         let dirty = false
         const { job } = record
 
-        if (isExportJobActive(job.status)) {
+        if (job.status === 'cancelling') {
+          // Preserve user cancellation intent across restarts so cancelled jobs never become resumable
+          job.status = 'cancelled'
+          job.artifact = undefined
+          job.queuePosition = undefined
+          job.resumable = false
+          job.checkpointBytes = undefined
+          job.finishedAt = new Date(nowMs).toISOString()
+          job.error = undefined
+          if (job.progress) {
+            job.progress = { ...job.progress, stageLabel: 'Cancelled' }
+          }
+          if (record.sessionId) {
+            expiredSessionIds.push(record.sessionId)
+            record.sessionId = undefined
+          }
+          record.phase = 'terminal'
+          removeStagingPartForJob(this.exportsDir, job.id)
+          dirty = true
+        } else if (isExportJobActive(job.status)) {
           // Reconcile verified MP4 published right before a crash or failed terminal metadata save
           const publishedPath = job.artifact
             ? resolveSafeArtifactPath(this.exportsDir, job.artifact.filename)
@@ -473,7 +521,8 @@ export class JobStore {
         }
         recovered.push(record)
       } catch {
-        // Skip corrupted job JSON
+        // Flag read error so startup GC does not treat an unreadable owner as an orphan
+        hadReadErrors = true
       }
     }
 
@@ -501,7 +550,7 @@ export class JobStore {
     const kept = [...resumableRecords, ...historyRecords].sort((a, b) =>
       b.job.createdAt.localeCompare(a.job.createdAt)
     )
-    return { records: kept, expiredSessionIds }
+    return { records: kept, expiredSessionIds, hadReadErrors }
   }
 
   public loadAndRecover(): ExportJob[] {

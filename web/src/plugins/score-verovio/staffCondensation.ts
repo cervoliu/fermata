@@ -346,10 +346,15 @@ export function computeCompactedVerticalLayout(
       }
     }
 
-    // Track actual rigid translated ink extents for every rendered block (matches visibility threshold 0.002)
+    // Track actual rigid translated ink extents across EVERY staff in the block (matches visibility threshold 0.002)
     if (blockW > 0.002) {
-      minInkTop = Math.min(minInkTop, blockOrigTop + blockDeltaY - padTop)
-      maxInkBot = Math.max(maxInkBot, blockOrigBot + blockDeltaY + padBot)
+      for (let s = start; s <= end; s++) {
+        const sg = staffGeoms[s]
+        const sPadTop = inkEnvelopes?.[s]?.topPad ?? 520
+        const sPadBot = inkEnvelopes?.[s]?.bottomPad ?? 520
+        minInkTop = Math.min(minInkTop, sg.topY + blockDeltaY - sPadTop)
+        maxInkBot = Math.max(maxInkBot, sg.bottomY + blockDeltaY + sPadBot)
+      }
     }
 
     // Inter-block gap: continuous blend from rawOrigGaps[end] (when next block is fully visible)

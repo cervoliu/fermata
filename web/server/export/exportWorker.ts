@@ -31,7 +31,7 @@ import {
   getFreeDiskBytes,
   type DiscoveredBrowser,
 } from './capabilities'
-import type { CheckpointStore } from './checkpointStore'
+import { sha256FileAsync, type CheckpointStore } from './checkpointStore'
 import {
   buildFfmpegVideoOnlyChunkArgs,
   getFfmpegVersion,
@@ -311,14 +311,17 @@ export async function runExportWorker(
 
     checkCancelled()
 
-    // 3. Prepare or load durable chunk checkpoint and verify codecSignature consistency
-    const checkpointState = checkpointStore.prepareOrLoad({
-      jobId,
-      renderFingerprint,
-      plan,
-      encoder,
-      chunks,
-    })
+    // 3. Prepare or load durable chunk checkpoint asynchronously off the event loop and verify codecSignature consistency
+    const checkpointState = await checkpointStore.prepareOrLoadAsync(
+      {
+        jobId,
+        renderFingerprint,
+        plan,
+        encoder,
+        chunks,
+      },
+      signal
+    )
     const completedChunks = new Map(checkpointState.completedChunks)
 
     let referenceCodecSignature: string | undefined
@@ -338,13 +341,16 @@ export async function runExportWorker(
 
     if (!codecSignaturesConsistent) {
       checkpointStore.deleteCheckpoint(jobId)
-      checkpointStore.prepareOrLoad({
-        jobId,
-        renderFingerprint,
-        plan,
-        encoder,
-        chunks,
-      })
+      await checkpointStore.prepareOrLoadAsync(
+        {
+          jobId,
+          renderFingerprint,
+          plan,
+          encoder,
+          chunks,
+        },
+        signal
+      )
       completedChunks.clear()
       referenceCodecSignature = undefined
     }
@@ -834,11 +840,15 @@ export async function runExportWorker(
 
             if (combinedSignal.aborted) return
 
+            const chunkSha256 = await sha256FileAsync(tmpPath, combinedSignal)
+            if (combinedSignal.aborted) return
+
             const committed = checkpointStore.commitChunk({
               jobId,
               chunk,
               tmpFilePath: tmpPath,
               codecSignature: chunkProbe.codecSignature,
+              precomputedSha256: chunkSha256,
             })
             activeTmpPath = null
             activePipe = null

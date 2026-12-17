@@ -400,7 +400,7 @@ export function computeWorkerBudget(resolution: '1080p' | '4k' = '1080p'): {
   const maxWorkers = Math.min(8, Math.max(1, cpus - 1))
   const cpuDefault = Math.min(4, Math.max(1, Math.floor((cpus - 1) / 2)))
   const perWorkerBytes =
-    resolution === '4k' ? 2.5 * 1024 * 1024 * 1024 : 1.5 * 1024 * 1024 * 1024
+    resolution === '4k' ? 4.0 * 1024 * 1024 * 1024 : 1.5 * 1024 * 1024 * 1024
   const ramCap = Math.max(1, Math.floor(os.totalmem() / perWorkerBytes))
   let defaultWorkers = Math.min(maxWorkers, cpuDefault, ramCap)
 
