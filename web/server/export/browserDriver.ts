@@ -39,6 +39,42 @@ export function parsePngDimensions(png: Buffer): { width: number; height: number
   }
 }
 
+export function isAllowedCaptureRequestUrl(reqUrl: string, allowedOrigin: string): boolean {
+  if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
+    return true
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(reqUrl)
+  } catch {
+    return false
+  }
+  return parsed.origin === allowedOrigin
+}
+
+export function shouldAttachWorkerToken(
+  reqUrl: string,
+  method: string,
+  allowedOrigin: string,
+  sessionId: string
+): boolean {
+  if (method.toUpperCase() !== 'GET') return false
+  let parsed: URL
+  try {
+    parsed = new URL(reqUrl)
+  } catch {
+    return false
+  }
+  if (parsed.origin !== allowedOrigin || parsed.search !== '' || parsed.hash !== '') {
+    return false
+  }
+  const encodedId = encodeURIComponent(sessionId)
+  return (
+    parsed.pathname === `/api/export/render/${encodedId}` ||
+    parsed.pathname === `/api/export/render/${encodedId}/score`
+  )
+}
+
 export async function launchCaptureBrowser(params: {
   browser: DiscoveredBrowser
   plan: FramePlan
@@ -92,47 +128,25 @@ export async function launchCaptureBrowser(params: {
       serviceWorkers: 'block',
     })
 
-    const ALLOWED_FONT_ORIGINS = new Set([
-      'https://fonts.googleapis.com',
-      'https://fonts.gstatic.com',
-    ])
-
-    // Strictly isolate network: allow exact local Vite origin + read-only GET to Google Fonts (for CJK Noto webfonts);
-    // attach worker token ONLY on /api/export/render/* requests to the exact local Vite origin.
+    // Strictly isolate network to exact local origin (no remote webfont races across parallel workers);
+    // attach worker token ONLY on the two exact GET hydration endpoints for this session.
     await context.route('**/*', async (route) => {
-      const reqUrl = route.request().url()
-      if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
-        await route.continue()
-        return
-      }
-      let parsed: URL
-      try {
-        parsed = new URL(reqUrl)
-      } catch {
+      const req = route.request()
+      const reqUrl = req.url()
+      if (!isAllowedCaptureRequestUrl(reqUrl, allowedOrigin)) {
         await route.abort('blockedbyclient')
         return
       }
-      if (parsed.origin === allowedOrigin) {
-        if (parsed.pathname.startsWith('/api/export/render/')) {
-          await route.continue({
-            headers: {
-              ...route.request().headers(),
-              'x-fermata-worker-token': params.workerToken,
-            },
-          })
-          return
-        }
-        await route.continue()
+      if (shouldAttachWorkerToken(reqUrl, req.method(), allowedOrigin, params.sessionId)) {
+        await route.continue({
+          headers: {
+            ...req.headers(),
+            'x-fermata-worker-token': params.workerToken,
+          },
+        })
         return
       }
-      if (
-        route.request().method() === 'GET' &&
-        ALLOWED_FONT_ORIGINS.has(parsed.origin)
-      ) {
-        await route.continue()
-        return
-      }
-      await route.abort('blockedbyclient')
+      await route.continue()
     })
 
     const page = await context.newPage()
@@ -306,31 +320,35 @@ export async function launchCaptureBrowser(params: {
       return withTimeoutAndAbort(runCapture(), timeoutMs, 'capturePng()', signal)
     }
 
-    let closed = false
-    const close = async (): Promise<void> => {
-      if (closed) return
-      closed = true
-      const closeOps = async () => {
-        try {
-          await cdpSession?.detach()
-        } catch {
-          // ignore
+    let closePromise: Promise<void> | null = null
+    const close = (): Promise<void> => {
+      if (!closePromise) {
+        const closeOps = async () => {
+          try {
+            await cdpSession?.detach()
+          } catch {
+            // ignore
+          }
+          try {
+            await context.close()
+          } catch {
+            // ignore
+          }
+          try {
+            await browser.close()
+          } catch {
+            // ignore
+          }
         }
-        try {
-          await context.close()
-        } catch {
-          // ignore
-        }
-        try {
-          await browser.close()
-        } catch {
-          // ignore
-        }
+        closePromise = new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 5000)
+          void closeOps().finally(() => {
+            clearTimeout(timer)
+            resolve()
+          })
+        })
       }
-      await Promise.race([
-        closeOps(),
-        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
-      ])
+      return closePromise
     }
 
     return { waitReady, renderFrame, capturePng, close }

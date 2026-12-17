@@ -4,7 +4,13 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import type { ExportEncoder, ExportHealth } from '../../src/export/contracts'
+import type {
+  ExportEncoder,
+  ExportFps,
+  ExportHealth,
+  ExportResolution,
+} from '../../src/export/contracts'
+import { buildFfmpegVideoOnlyChunkArgs } from './ffmpeg'
 import { resolveExportPathsAsync } from './outputStore'
 
 const execFileAsync = promisify(execFile)
@@ -211,6 +217,125 @@ export async function discoverBrowser(): Promise<DiscoveredBrowser> {
   return { available: false }
 }
 
+const ENCODER_PROBE_TIMEOUT_MS = 8_000
+const encoderProbeSuccessCache = new Set<string>()
+const inflightEncoderProbes = new Map<string, Promise<{ ok: boolean; reason?: string }>>()
+
+export function resetEncoderProbeCacheForTests(): void {
+  encoderProbeSuccessCache.clear()
+  inflightEncoderProbes.clear()
+}
+
+export function buildEncoderProbeArgs(
+  encoder: ExportEncoder,
+  resolution: ExportResolution = '1080p',
+  fps: ExportFps = 60
+): string[] {
+  const is4k = resolution === '4k'
+  const width = is4k ? 3840 : 1920
+  const height = is4k ? 2160 : 1080
+  const frameCount = 2
+  const durationSec = frameCount / fps
+  const audioSamples = Math.round(durationSec * 48_000)
+
+  // Share the exact production chunk encoder flags (cfr, timescale, gop, bf=0, profile=high,
+  // bt709 scale/tags, mp4 mux) from buildFfmpegVideoOnlyChunkArgs so probes catch any runtime
+  // mismatch before launching a render pool.
+  const prodArgs = buildFfmpegVideoOnlyChunkArgs({
+    plan: {
+      startSec: 0,
+      endSec: durationSec,
+      fps,
+      frameCount,
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+      deviceScaleFactor: is4k ? 2 : 1,
+      outputWidth: width,
+      outputHeight: height,
+      sourceAudioSamples: audioSamples,
+      outputAudioSamples: audioSamples,
+      outputDurationSec: durationSec,
+    },
+    chunk: {
+      index: 0,
+      startFrame: 0,
+      endFrame: frameCount,
+      frameCount,
+      startSec: 0,
+      durationSec,
+    },
+    encoder,
+    outputChunkTmpPath: 'pipe:1',
+  })
+  const anIdx = prodArgs.indexOf('-an')
+  const sharedEncodeArgs = anIdx >= 0 ? prodArgs.slice(anIdx, -1) : prodArgs.slice(0, -1)
+
+  return [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    `color=c=white:s=${width}x${height}:r=${fps}:d=0.1`,
+    ...sharedEncodeArgs,
+    '-movflags',
+    'frag_keyframe+empty_moov',
+    'pipe:1',
+  ]
+}
+
+export async function probeEncoderRuntime(
+  encoder: ExportEncoder,
+  opts?: { resolution?: ExportResolution; fps?: ExportFps }
+): Promise<{ ok: boolean; reason?: string }> {
+  const resolution: ExportResolution = opts?.resolution ?? '1080p'
+  const fps: ExportFps = opts?.fps ?? 60
+  const cacheKey = `${encoder}:${resolution}:${fps}`
+
+  if (encoderProbeSuccessCache.has(cacheKey)) {
+    return { ok: true }
+  }
+
+  let pending = inflightEncoderProbes.get(cacheKey)
+  if (!pending) {
+    const promise = execFileAsync('ffmpeg', buildEncoderProbeArgs(encoder, resolution, fps), {
+      timeout: ENCODER_PROBE_TIMEOUT_MS,
+      encoding: 'buffer',
+      maxBuffer: 4 * 1024 * 1024,
+    })
+      .then(({ stdout }) => {
+        if (!stdout || stdout.length === 0) {
+          return {
+            ok: false,
+            reason: `ffmpeg runtime probe for ${encoder} produced empty output`,
+          }
+        }
+        encoderProbeSuccessCache.add(cacheKey)
+        return { ok: true }
+      })
+      .catch((err: unknown) => {
+        const stderr =
+          err && typeof err === 'object' && 'stderr' in err && err.stderr != null
+            ? Buffer.isBuffer(err.stderr)
+              ? err.stderr.toString('utf-8').trim()
+              : String(err.stderr).trim()
+            : ''
+        const reason = stderr || (err instanceof Error ? err.message : String(err))
+        return { ok: false, reason }
+      })
+      .finally(() => {
+        if (inflightEncoderProbes.get(cacheKey) === promise) {
+          inflightEncoderProbes.delete(cacheKey)
+        }
+      })
+    pending = promise
+    inflightEncoderProbes.set(cacheKey, pending)
+  }
+  const result = await pending
+  return { ...result }
+}
+
 export async function probeFfmpegCapabilities(): Promise<{
   available: boolean
   ffprobeAvailable: boolean
@@ -228,9 +353,23 @@ export async function probeFfmpegCapabilities(): Promise<{
   if (ffmpegRes) {
     const out = String(ffmpegRes.stdout)
     available = true
-    if (/\blibx264\b/.test(out)) encoders.push('libx264')
+    const candidates: ExportEncoder[] = []
+    if (/\blibx264\b/.test(out)) candidates.push('libx264')
     if (process.platform === 'darwin' && /\bh264_videotoolbox\b/.test(out)) {
-      encoders.push('h264_videotoolbox')
+      candidates.push('h264_videotoolbox')
+    }
+    if (candidates.length > 0) {
+      const probed = await Promise.all(
+        candidates.map(async (encoder) => ({
+          encoder,
+          result: await probeEncoderRuntime(encoder),
+        }))
+      )
+      for (const { encoder, result } of probed) {
+        if (result.ok) {
+          encoders.push(encoder)
+        }
+      }
     }
   }
   ffprobeAvailable = ffprobeRes !== null
@@ -251,6 +390,29 @@ export function isNodeSupportedForExport(): { version: string; supported: boolea
   const version = process.versions.node
   const major = Number.parseInt(version.split('.')[0] ?? '0', 10)
   return { version, supported: Number.isFinite(major) && major >= 22 }
+}
+
+export function computeWorkerBudget(resolution: '1080p' | '4k' = '1080p'): {
+  defaultWorkers: number
+  maxWorkers: number
+} {
+  const cpus = Math.max(1, os.cpus().length)
+  const maxWorkers = Math.min(8, Math.max(1, cpus - 1))
+  const cpuDefault = Math.min(4, Math.max(1, Math.floor((cpus - 1) / 2)))
+  const perWorkerBytes =
+    resolution === '4k' ? 2.5 * 1024 * 1024 * 1024 : 1.5 * 1024 * 1024 * 1024
+  const ramCap = Math.max(1, Math.floor(os.totalmem() / perWorkerBytes))
+  let defaultWorkers = Math.min(maxWorkers, cpuDefault, ramCap)
+
+  const envRaw = process.env.FERMATA_EXPORT_WORKERS?.trim()
+  if (envRaw) {
+    const parsed = Number.parseInt(envRaw, 10)
+    if (Number.isInteger(parsed) && parsed >= 1) {
+      defaultWorkers = Math.min(maxWorkers, parsed)
+    }
+  }
+
+  return { defaultWorkers, maxWorkers }
 }
 
 export interface ProbeExportHealthResult {
@@ -335,6 +497,8 @@ async function runExportHealthProbe(
     ffmpeg.encoders.length > 0 &&
     writable
 
+  const workers = computeWorkerBudget('1080p')
+
   const health: ExportHealth = {
     available,
     node,
@@ -350,6 +514,7 @@ async function runExportHealthProbe(
       displayDirectory,
       freeBytes,
     },
+    workers,
     limits: { ...EXPORT_LIMITS },
     problems,
   }
@@ -386,6 +551,7 @@ export function probeExportHealth(
       browser: { ...res.health.browser },
       ffmpeg: { ...res.health.ffmpeg, encoders: [...res.health.ffmpeg.encoders] },
       output: { ...res.health.output },
+      ...(res.health.workers ? { workers: { ...res.health.workers } } : {}),
       limits: { ...res.health.limits },
       problems: res.health.problems.map((p) => ({ ...p })),
     },

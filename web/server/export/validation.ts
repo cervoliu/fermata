@@ -1,24 +1,34 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type {
-  ExportRequestV1,
-  RenderSessionSnapshotV1,
+  ExportRequest,
+  RenderSessionSnapshot,
 } from '../../src/export/contracts'
 import { isValidAlignmentPoints, isValidGlobalDelayMs, isValidSha256 } from '../alignCache'
 import { isValidSessionId } from './sessionStore'
 
 const execFileAsync = promisify(execFile)
 const DISALLOWED_FORMATS = new Set(['hls', 'applehttp', 'concat', 'm3u8', 'dash'])
+const VALID_CONDENSATION_TRANSITIONS = new Set(['smooth', 'snap'])
+const VALID_SCROLL_FRAMING_MODES = new Set(['fit-peak', 'adaptive-zoom', 'vertical-follow'])
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
 }
 
+function isIntInRange(v: unknown, min: number, max = Number.MAX_SAFE_INTEGER): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max
+}
+
+function isFiniteInRange(v: unknown, min: number, max = Infinity): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max
+}
+
 export function validateRenderSessionSnapshot(
   raw: unknown
-): { ok: true; snapshot: RenderSessionSnapshotV1 } | { ok: false; message: string } {
-  if (!isRecord(raw) || raw.schemaVersion !== 1) {
-    return { ok: false, message: 'Snapshot must be schemaVersion 1 object.' }
+): { ok: true; snapshot: RenderSessionSnapshot } | { ok: false; message: string } {
+  if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) {
+    return { ok: false, message: 'Snapshot must be schemaVersion 1 or 2 object.' }
   }
   if (typeof raw.locale !== 'string' || raw.locale.trim().length === 0 || raw.locale.length > 24) {
     return { ok: false, message: 'Invalid snapshot locale.' }
@@ -28,20 +38,10 @@ export function validateRenderSessionSnapshot(
   }
   const meter = raw.movement.meter
   if (
-    typeof meter.numerator !== 'number' ||
-    !Number.isInteger(meter.numerator) ||
-    meter.numerator < 1 ||
-    meter.numerator > 64 ||
-    typeof meter.denominator !== 'number' ||
-    !Number.isInteger(meter.denominator) ||
-    meter.denominator < 1 ||
-    meter.denominator > 64 ||
-    typeof meter.pickupBeats !== 'number' ||
-    !Number.isFinite(meter.pickupBeats) ||
-    meter.pickupBeats < 0 ||
-    typeof meter.totalMeasures !== 'number' ||
-    !Number.isInteger(meter.totalMeasures) ||
-    meter.totalMeasures < 1
+    !isIntInRange(meter.numerator, 1, 64) ||
+    !isIntInRange(meter.denominator, 1, 64) ||
+    !isFiniteInRange(meter.pickupBeats, 0) ||
+    !isIntInRange(meter.totalMeasures, 1)
   ) {
     return { ok: false, message: 'Invalid meter specification in snapshot.' }
   }
@@ -65,11 +65,7 @@ export function validateRenderSessionSnapshot(
   if (typeof raw.score.xmlSha256 !== 'string' || !isValidSha256(raw.score.xmlSha256)) {
     return { ok: false, message: 'Invalid score xmlSha256.' }
   }
-  if (
-    typeof raw.score.xmlBytes !== 'number' ||
-    !Number.isInteger(raw.score.xmlBytes) ||
-    raw.score.xmlBytes <= 0
-  ) {
+  if (!isIntInRange(raw.score.xmlBytes, 1)) {
     return { ok: false, message: 'Invalid score xmlBytes.' }
   }
   if (raw.score.normalizedForDisplay !== true) {
@@ -79,11 +75,7 @@ export function validateRenderSessionSnapshot(
   if (!isRecord(raw.recording)) {
     return { ok: false, message: 'Missing recording metadata in snapshot.' }
   }
-  if (
-    typeof raw.recording.durationSec !== 'number' ||
-    !Number.isFinite(raw.recording.durationSec) ||
-    raw.recording.durationSec <= 0
-  ) {
+  if (typeof raw.recording.durationSec !== 'number' || !Number.isFinite(raw.recording.durationSec) || raw.recording.durationSec <= 0) {
     return { ok: false, message: 'Invalid recording durationSec.' }
   }
   if (!isValidAlignmentPoints(raw.recording.alignment)) {
@@ -112,39 +104,39 @@ export function validateRenderSessionSnapshot(
   if (s.commentaryLevel !== 'beginner' && s.commentaryLevel !== 'advanced') {
     return { ok: false, message: 'Invalid settings.commentaryLevel.' }
   }
-  if (
-    typeof s.sidebarWidth !== 'number' ||
-    !Number.isFinite(s.sidebarWidth) ||
-    s.sidebarWidth < 200 ||
-    s.sidebarWidth > 700
-  ) {
+  if (!isFiniteInRange(s.sidebarWidth, 200, 700)) {
     return { ok: false, message: 'Invalid settings.sidebarWidth.' }
   }
-  if (
-    typeof s.beatmapHeight !== 'number' ||
-    !Number.isFinite(s.beatmapHeight) ||
-    s.beatmapHeight < 32 ||
-    s.beatmapHeight > 300
-  ) {
+  if (!isFiniteInRange(s.beatmapHeight, 32, 300)) {
     return { ok: false, message: 'Invalid settings.beatmapHeight.' }
   }
-  if (
-    typeof s.commentaryFontScale !== 'number' ||
-    !Number.isFinite(s.commentaryFontScale) ||
-    s.commentaryFontScale < 0.7 ||
-    s.commentaryFontScale > 2.0
-  ) {
+  if (!isFiniteInRange(s.commentaryFontScale, 0.7, 2.0)) {
     return { ok: false, message: 'Invalid settings.commentaryFontScale.' }
   }
+  if (raw.schemaVersion === 2) {
+    if (
+      s.condensationTransition !== undefined &&
+      (typeof s.condensationTransition !== 'string' ||
+        !VALID_CONDENSATION_TRANSITIONS.has(s.condensationTransition))
+    ) {
+      return { ok: false, message: 'Invalid settings.condensationTransition.' }
+    }
+    if (
+      s.scrollFraming !== undefined &&
+      (typeof s.scrollFraming !== 'string' || !VALID_SCROLL_FRAMING_MODES.has(s.scrollFraming))
+    ) {
+      return { ok: false, message: 'Invalid settings.scrollFraming.' }
+    }
+  }
 
-  return { ok: true, snapshot: raw as unknown as RenderSessionSnapshotV1 }
+  return { ok: true, snapshot: raw as unknown as RenderSessionSnapshot }
 }
 
 export function validateExportRequest(
   raw: unknown
-): { ok: true; request: ExportRequestV1 } | { ok: false; message: string } {
-  if (!isRecord(raw) || raw.schemaVersion !== 1) {
-    return { ok: false, message: 'ExportRequest must have schemaVersion: 1.' }
+): { ok: true; request: ExportRequest } | { ok: false; message: string } {
+  if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) {
+    return { ok: false, message: 'ExportRequest must have schemaVersion 1 or 2.' }
   }
   if (typeof raw.sessionId !== 'string' || !isValidSessionId(raw.sessionId)) {
     return { ok: false, message: 'Invalid sessionId.' }
@@ -168,35 +160,30 @@ export function validateExportRequest(
   if (raw.filenameLabel !== undefined && (typeof raw.filenameLabel !== 'string' || raw.filenameLabel.length > 120)) {
     return { ok: false, message: 'Invalid filenameLabel.' }
   }
+  if (raw.schemaVersion === 2 && raw.workers !== undefined && !isIntInRange(raw.workers, 1, 16)) {
+    return { ok: false, message: 'workers must be an integer between 1 and 16.' }
+  }
   if (!isRecord(raw.scope)) {
     return { ok: false, message: 'Missing export scope.' }
   }
   const kind = raw.scope.kind
-  if (kind === 'full') {
-    // valid
-  } else if (kind === 'measures') {
+  if (kind === 'measures') {
     if (
-      typeof raw.scope.firstMeasure !== 'number' ||
-      !Number.isInteger(raw.scope.firstMeasure) ||
-      typeof raw.scope.lastMeasure !== 'number' ||
-      !Number.isInteger(raw.scope.lastMeasure) ||
+      !isIntInRange(raw.scope.firstMeasure, -Number.MAX_SAFE_INTEGER) ||
+      !isIntInRange(raw.scope.lastMeasure, -Number.MAX_SAFE_INTEGER) ||
       raw.scope.firstMeasure > raw.scope.lastMeasure
     ) {
       return { ok: false, message: 'Invalid measure range scope.' }
     }
   } else if (kind === 'preview') {
-    if (
-      typeof raw.scope.startSec !== 'number' ||
-      !Number.isFinite(raw.scope.startSec) ||
-      raw.scope.startSec < 0
-    ) {
+    if (!isFiniteInRange(raw.scope.startSec, 0)) {
       return { ok: false, message: 'Invalid preview startSec.' }
     }
-  } else {
+  } else if (kind !== 'full') {
     return { ok: false, message: 'Unsupported scope kind.' }
   }
 
-  return { ok: true, request: raw as unknown as ExportRequestV1 }
+  return { ok: true, request: raw as unknown as ExportRequest }
 }
 
 export async function ffprobeAudioFile(
@@ -246,12 +233,16 @@ export async function ffprobeAudioFile(
   }
 }
 
-export async function ffprobeOutputMp4(
-  mp4Path: string,
+export async function ffprobeVideoChunk(
+  chunkPath: string,
   expectedWidth: number,
   expectedHeight: number,
-  expectedDurationSec: number
-): Promise<{ ok: true; durationSec: number } | { ok: false; message: string }> {
+  expectedFrameCount: number,
+  expectedFps: number
+): Promise<
+  | { ok: true; frameCount: number; durationSec: number; codecSignature: string }
+  | { ok: false; message: string }
+> {
   try {
     const { stdout } = await execFileAsync(
       'ffprobe',
@@ -260,11 +251,14 @@ export async function ffprobeOutputMp4(
         'error',
         '-protocol_whitelist',
         'file',
+        '-count_packets',
+        '-show_data_hash',
+        'sha256',
         '-show_entries',
-        'format=duration:stream=codec_type,codec_name,width,height,pix_fmt,sample_rate',
+        'format=duration:stream=codec_type,codec_name,profile,level,width,height,pix_fmt,time_base,start_time,nb_read_packets,extradata_hash',
         '-of',
         'json',
-        mp4Path,
+        chunkPath,
       ],
       { timeout: 20_000 }
     )
@@ -273,9 +267,127 @@ export async function ffprobeOutputMp4(
       streams?: Array<{
         codec_type?: string
         codec_name?: string
+        profile?: string
+        level?: number | string
         width?: number
         height?: number
         pix_fmt?: string
+        time_base?: string
+        start_time?: string
+        nb_read_packets?: string | number
+        extradata_hash?: string
+      }>
+    }
+    const video = parsed.streams?.find((s) => s.codec_type === 'video')
+    if (!video || video.codec_name !== 'h264') {
+      return { ok: false, message: 'Video chunk is missing an H.264 video stream.' }
+    }
+    if (video.width !== expectedWidth || video.height !== expectedHeight) {
+      return {
+        ok: false,
+        message: `Chunk dimensions ${video.width}x${video.height} do not match expected ${expectedWidth}x${expectedHeight}.`,
+      }
+    }
+    if (video.pix_fmt !== 'yuv420p') {
+      return {
+        ok: false,
+        message: `Chunk pixel format ${video.pix_fmt ?? 'unknown'} does not match expected yuv420p.`,
+      }
+    }
+    const frameCount = Number(video.nb_read_packets)
+    if (!Number.isInteger(frameCount) || frameCount !== expectedFrameCount) {
+      return {
+        ok: false,
+        message: `Chunk frame count ${video.nb_read_packets ?? 'unknown'} does not match expected ${expectedFrameCount}.`,
+      }
+    }
+    const startTime = Number.parseFloat(video.start_time ?? '')
+    if (Number.isFinite(startTime) && Math.abs(startTime) > 0.05) {
+      return {
+        ok: false,
+        message: `Chunk start_time ${startTime.toFixed(4)}s exceeds 0.05s tolerance.`,
+      }
+    }
+    const durationSec = Number.parseFloat(parsed.format?.duration ?? '')
+    if (!Number.isFinite(durationSec) || durationSec <= 0) {
+      return { ok: false, message: 'Video chunk has invalid duration.' }
+    }
+    if (Number.isFinite(expectedFps) && expectedFps > 0) {
+      const expectedDurationSec = expectedFrameCount / expectedFps
+      const tolSec = Math.max(2 / expectedFps, expectedDurationSec * 0.05)
+      if (Math.abs(durationSec - expectedDurationSec) > tolSec) {
+        return {
+          ok: false,
+          message: `Chunk duration ${durationSec.toFixed(3)}s diverged from expected ${expectedDurationSec.toFixed(3)}s.`,
+        }
+      }
+    }
+    const extradataHash =
+      typeof video.extradata_hash === 'string' ? video.extradata_hash.trim() : ''
+    if (extradataHash.length === 0) {
+      return {
+        ok: false,
+        message: 'Video chunk is missing H.264 extradata_hash (SPS/PPS signature).',
+      }
+    }
+    const codecSignature = [
+      video.codec_name ?? '',
+      video.profile ?? '',
+      video.level ?? '',
+      video.width ?? '',
+      video.height ?? '',
+      video.pix_fmt ?? '',
+      video.time_base ?? '',
+      extradataHash,
+    ].join('|')
+    return { ok: true, frameCount, durationSec, codecSignature }
+  } catch (err) {
+    return {
+      ok: false,
+      message: `Video chunk validation failed: ${err instanceof Error ? err.message : String(err)}`,
+    }
+  }
+}
+
+export interface FfprobeOutputMp4Options {
+  expectedFrameCount?: number
+  expectedFps?: number
+  verifyTimestamps?: boolean
+}
+
+export async function ffprobeOutputMp4(
+  mp4Path: string,
+  expectedWidth: number,
+  expectedHeight: number,
+  expectedDurationSec: number,
+  opts?: FfprobeOutputMp4Options
+): Promise<{ ok: true; durationSec: number } | { ok: false; message: string }> {
+  try {
+    const checkFrameCount = opts?.expectedFrameCount !== undefined
+    const probeArgs = ['-v', 'error', '-protocol_whitelist', 'file']
+    if (checkFrameCount) {
+      probeArgs.push('-count_packets')
+    }
+    probeArgs.push(
+      '-show_entries',
+      checkFrameCount
+        ? 'format=duration:stream=codec_type,codec_name,width,height,pix_fmt,sample_rate,nb_read_packets'
+        : 'format=duration:stream=codec_type,codec_name,width,height,pix_fmt,sample_rate',
+      '-of',
+      'json',
+      mp4Path
+    )
+
+    const { stdout } = await execFileAsync('ffprobe', probeArgs, { timeout: 20_000 })
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string }
+      streams?: Array<{
+        codec_type?: string
+        codec_name?: string
+        width?: number
+        height?: number
+        pix_fmt?: string
+        nb_read_packets?: string | number
       }>
     }
     const video = parsed.streams?.find((s) => s.codec_type === 'video')
@@ -289,6 +401,15 @@ export async function ffprobeOutputMp4(
         message: `Output dimensions ${video.width}x${video.height} do not match expected ${expectedWidth}x${expectedHeight}.`,
       }
     }
+    if (checkFrameCount) {
+      const actualFrameCount = Number(video.nb_read_packets)
+      if (!Number.isInteger(actualFrameCount) || actualFrameCount !== opts.expectedFrameCount) {
+        return {
+          ok: false,
+          message: `Output video frame count ${video.nb_read_packets ?? 'unknown'} does not match expected ${opts.expectedFrameCount}.`,
+        }
+      }
+    }
     if (!audio || audio.codec_name !== 'aac') {
       return { ok: false, message: 'Output MP4 is missing an AAC audio stream.' }
     }
@@ -299,6 +420,106 @@ export async function ffprobeOutputMp4(
         message: `Output duration ${actualDur}s diverged from expected ${expectedDurationSec.toFixed(2)}s.`,
       }
     }
+
+    if (opts?.verifyTimestamps && opts.expectedFps !== undefined) {
+      const fps = opts.expectedFps
+      if (!Number.isFinite(fps) || fps <= 0) {
+        return { ok: false, message: 'Invalid expectedFps for timestamp verification.' }
+      }
+      const { stdout: packetStdout } = await execFileAsync(
+        'ffprobe',
+        [
+          '-v',
+          'error',
+          '-protocol_whitelist',
+          'file',
+          '-select_streams',
+          'v:0',
+          '-show_entries',
+          'packet=dts,pts_time',
+          '-of',
+          'csv=p=0',
+          mp4Path,
+        ],
+        { timeout: 60_000, maxBuffer: 64 * 1024 * 1024 }
+      )
+      const lines = packetStdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+
+      if (lines.length === 0) {
+        return { ok: false, message: 'Output MP4 contains no video packets.' }
+      }
+      if (opts.expectedFrameCount !== undefined && lines.length !== opts.expectedFrameCount) {
+        return {
+          ok: false,
+          message: `Output MP4 video packet count ${lines.length} does not match expected ${opts.expectedFrameCount}.`,
+        }
+      }
+
+      // ffprobe emits packet fields in AVPacket struct order (pts_time before dts)
+      // regardless of the field order given to -show_entries packet=dts,pts_time.
+      const ptsTimes: number[] = []
+      let prevDts: number | null = null
+      for (let i = 0; i < lines.length; i++) {
+        const [ptsRaw = '', dtsRaw = ''] = lines[i].split(',')
+        const ptsTime = ptsRaw.trim() ? Number(ptsRaw.trim()) : Number.NaN
+        const dts = dtsRaw.trim() ? Number(dtsRaw.trim()) : Number.NaN
+        if (!Number.isFinite(ptsTime) || !Number.isFinite(dts)) {
+          return {
+            ok: false,
+            message: `Invalid video packet timestamp at index ${i}: "${lines[i]}".`,
+          }
+        }
+        if (prevDts !== null && dts <= prevDts) {
+          return {
+            ok: false,
+            message: `Non-monotonic video DTS at packet ${i}: ${dts} <= ${prevDts}.`,
+          }
+        }
+        prevDts = dts
+        ptsTimes.push(ptsTime)
+      }
+
+      ptsTimes.sort((a, b) => a - b)
+      const tolSec = 1.5 / fps
+      const minStepSec = 0.5 / fps
+      const maxStepSec = 1.5 / fps
+      if (Math.abs(ptsTimes[0]) > tolSec) {
+        return {
+          ok: false,
+          message: `Output MP4 first video PTS ${ptsTimes[0]}s exceeds tolerance ${tolSec.toFixed(6)}s from 0.`,
+        }
+      }
+      for (let k = 0; k < ptsTimes.length; k++) {
+        const pts = ptsTimes[k]
+        if (k > 0) {
+          const prevPts = ptsTimes[k - 1]
+          const delta = pts - prevPts
+          if (delta <= 0) {
+            return {
+              ok: false,
+              message: `Output MP4 video PTS is not strictly increasing at frame ${k}: ${pts.toFixed(6)}s <= ${prevPts.toFixed(6)}s.`,
+            }
+          }
+          if (delta < minStepSec || delta > maxStepSec) {
+            return {
+              ok: false,
+              message: `Output MP4 video PTS spacing at frame ${k} (${delta.toFixed(6)}s) is outside [${minStepSec.toFixed(6)}s, ${maxStepSec.toFixed(6)}s].`,
+            }
+          }
+        }
+        const expectedPts = k / fps
+        if (Math.abs(pts - expectedPts) > tolSec) {
+          return {
+            ok: false,
+            message: `Output MP4 video PTS drift at frame ${k}: got ${pts.toFixed(6)}s, expected ${expectedPts.toFixed(6)}s (tolerance ${tolSec.toFixed(6)}s).`,
+          }
+        }
+      }
+    }
+
     return { ok: true, durationSec: actualDur }
   } catch (err) {
     return {

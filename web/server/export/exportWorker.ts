@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type {
@@ -7,21 +8,59 @@ import type {
   ExportFailureCode,
   ExportProgress,
   FramePlan,
+  RenderSessionSnapshot,
 } from '../../src/export/contracts'
-import { frameTimestampSec } from '../../src/export/framePlan'
+import {
+  frameTimestampSec,
+  partitionFramePlan,
+  type FrameChunk,
+  type PartitionFramePlanOptions,
+} from '../../src/export/framePlan'
 import {
   mintWorkerCapability,
   revokeWorkerCapability,
   type LocalSecurityContext,
 } from '../localRequest'
-import { launchCaptureBrowser, parsePngDimensions, type CaptureBrowserSession } from './browserDriver'
-import { getFreeDiskBytes, type DiscoveredBrowser } from './capabilities'
-import { startFfmpegPipe, type FfmpegPipeHandle } from './ffmpeg'
-import { getStagingPartPath, publishMp4Atomically } from './outputStore'
+import {
+  launchCaptureBrowser,
+  parsePngDimensions,
+  type CaptureBrowserSession,
+} from './browserDriver'
+import {
+  computeWorkerBudget,
+  getFreeDiskBytes,
+  type DiscoveredBrowser,
+} from './capabilities'
+import type { CheckpointStore } from './checkpointStore'
+import {
+  buildFfmpegVideoOnlyChunkArgs,
+  getFfmpegVersion,
+  muxChunksWithAudio,
+  startFfmpegChunkPipe,
+  type FfmpegPipeHandle,
+} from './ffmpeg'
+import {
+  getStagingPartPath,
+  isValidExportFilename,
+  publishMp4Atomically,
+} from './outputStore'
 import type { SessionRecord } from './sessionStore'
-import { ffprobeAudioFile, ffprobeOutputMp4 } from './validation'
+import { ffprobeAudioFile, ffprobeOutputMp4, ffprobeVideoChunk } from './validation'
 
 const MIN_FREE_DISK_BYTES = 50 * 1024 * 1024 // 50 MiB
+const WORKER_STAGGER_MS = 300
+export const RENDERER_PIPELINE_VERSION = 'phase2-v2'
+
+export interface ComputeRenderFingerprintParams {
+  snapshot: RenderSessionSnapshot
+  plan: FramePlan
+  chunks: readonly FrameChunk[]
+  encoder: ExportEncoder
+  browserVersion?: string
+  ffmpegVersion: string
+  chunkArgsTemplate: readonly string[]
+  rendererPipelineVersion?: string
+}
 
 export interface RunExportWorkerParams {
   jobId: string
@@ -34,15 +73,89 @@ export interface RunExportWorkerParams {
   browser: DiscoveredBrowser
   security: LocalSecurityContext
   signal: AbortSignal
+  checkpointStore: CheckpointStore
+  requestedWorkers?: number
+  partitionOptions?: PartitionFramePlanOptions
   onStage: (status: 'preparing' | 'rendering' | 'finalizing', progress: ExportProgress) => void
   onProgress: (progress: ExportProgress) => void
   onBeforePublish?: (artifact: ExportArtifact) => void
+  onFingerprint?: (fingerprint: string) => void
+  onCheckpointUpdated?: (checkpointBytes: number) => void
+  onFrameCaptured?: (
+    frameIndex: number,
+    png: Buffer,
+    workerIndex?: number
+  ) => void | Promise<void>
 }
 
 export type ExportWorkerResult =
   | { ok: true; artifact: ExportArtifact; progress: ExportProgress }
   | { ok: false; cancelled: true }
   | { ok: false; cancelled: false; failure: ExportFailure }
+
+function canonicalizeValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item))
+  }
+  const obj = value as Record<string, unknown>
+  const sorted: Record<string, unknown> = {}
+  for (const key of Object.keys(obj).sort()) {
+    const val = obj[key]
+    if (val !== undefined) {
+      sorted[key] = canonicalizeValue(val)
+    }
+  }
+  return sorted
+}
+
+function hasValidCodecSignature(sig: string | undefined): sig is string {
+  if (typeof sig !== 'string' || sig.length === 0) return false
+  const parts = sig.split('|')
+  if (parts.length < 8) return false
+  const extradataHash = parts[parts.length - 1]?.trim() ?? ''
+  return extradataHash.length > 0
+}
+
+function isDiskFullError(err: unknown): boolean {
+  if (!err) return false
+  const code = (err as NodeJS.ErrnoException)?.code
+  if (code === 'ENOSPC' || code === 'EDQUOT') return true
+  const msg = err instanceof Error ? err.message : String(err)
+  return /\bENOSPC\b|no space left on device|disk full/i.test(msg)
+}
+
+export function computeRenderFingerprint(params: ComputeRenderFingerprintParams): string {
+  const payload = {
+    fingerprintVersion: 2,
+    rendererPipelineVersion: params.rendererPipelineVersion ?? RENDERER_PIPELINE_VERSION,
+    snapshot: {
+      schemaVersion: params.snapshot.schemaVersion,
+      locale: params.snapshot.locale,
+      movement: params.snapshot.movement,
+      score: params.snapshot.score,
+      recording: params.snapshot.recording,
+      settings: params.snapshot.settings,
+    },
+    plan: params.plan,
+    chunks: params.chunks.map((chunk) => ({
+      index: chunk.index,
+      startFrame: chunk.startFrame,
+      endFrame: chunk.endFrame,
+      frameCount: chunk.frameCount,
+    })),
+    encoder: params.encoder,
+    browserVersion: params.browserVersion ?? '',
+    ffmpegVersion: params.ffmpegVersion,
+    chunkArgsTemplate: [...params.chunkArgsTemplate],
+  }
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(canonicalizeValue(payload)))
+    .digest('hex')
+}
 
 function makeFailure(
   code: ExportFailureCode,
@@ -61,6 +174,31 @@ function safeUnlink(filePath: string): void {
   }
 }
 
+function cloneProgress(progress: ExportProgress): ExportProgress {
+  return {
+    ...progress,
+    ...(progress.chunks ? { chunks: { ...progress.chunks } } : {}),
+  }
+}
+
+function cancellableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export async function runExportWorker(
   params: RunExportWorkerParams
 ): Promise<ExportWorkerResult> {
@@ -75,9 +213,22 @@ export async function runExportWorker(
     browser,
     security,
     signal,
+    checkpointStore,
     onStage,
     onProgress,
   } = params
+
+  if (!isValidExportFilename(filename)) {
+    return {
+      ok: false,
+      cancelled: false,
+      failure: makeFailure(
+        'INTERNAL_ERROR',
+        `Invalid export filename: ${String(filename)}`,
+        false
+      ),
+    }
+  }
 
   const partPath = getStagingPartPath(exportsDir, jobId)
   const finalPath = path.join(exportsDir, filename)
@@ -90,21 +241,8 @@ export async function runExportWorker(
     submittedFrames: 0,
     encodedFrames: 0,
     percentage: 0,
-    stageLabel: 'Validating media & launching headless browser…',
+    stageLabel: 'Validating media & preparing render chunks…',
   }
-
-  let browserSession: CaptureBrowserSession | null = null
-  let ffmpegPipe: FfmpegPipeHandle | null = null
-  let ffmpegFinished = false
-  const workerToken = mintWorkerCapability(security, session.sessionId)
-
-  const onAbort = () => {
-    ffmpegPipe?.abort()
-    if (browserSession) {
-      void browserSession.close()
-    }
-  }
-  signal.addEventListener('abort', onAbort, { once: true })
 
   const checkCancelled = () => {
     if (signal.aborted) {
@@ -113,9 +251,40 @@ export async function runExportWorker(
   }
 
   try {
-    onStage('preparing', { ...progress })
+    onStage('preparing', cloneProgress(progress))
     checkCancelled()
 
+    // 1. Partition frame plan & compute deterministic render fingerprint
+    const chunks = partitionFramePlan(plan, params.partitionOptions)
+    const ffmpegVersion = await getFfmpegVersion()
+    const placeholderChunk: FrameChunk = {
+      index: 0,
+      startFrame: 0,
+      endFrame: 0,
+      frameCount: 0,
+      startSec: 0,
+      durationSec: 0,
+    }
+    const chunkArgsTemplate = buildFfmpegVideoOnlyChunkArgs({
+      plan,
+      chunk: placeholderChunk,
+      encoder,
+      outputChunkTmpPath: '__CHUNK__',
+    })
+    const renderFingerprint = computeRenderFingerprint({
+      snapshot: session.snapshot,
+      plan,
+      chunks,
+      encoder,
+      browserVersion: browser.version,
+      ffmpegVersion,
+      chunkArgsTemplate,
+    })
+    params.onFingerprint?.(renderFingerprint)
+
+    checkCancelled()
+
+    // 2. Validate disk space and audio stream before spawning workers or muxing
     const freeBytes = await getFreeDiskBytes(exportsDir)
     if (freeBytes !== undefined && freeBytes < MIN_FREE_DISK_BYTES) {
       return {
@@ -124,7 +293,7 @@ export async function runExportWorker(
         failure: makeFailure(
           'DISK_FULL',
           `Insufficient disk space in export directory (${Math.round(freeBytes / (1024 * 1024))} MiB free).`,
-          false
+          true
         ),
       }
     }
@@ -142,188 +311,638 @@ export async function runExportWorker(
 
     checkCancelled()
 
-    try {
-      browserSession = await launchCaptureBrowser({
-        browser,
-        plan,
-        serverOrigin,
-        sessionId: session.sessionId,
-        workerToken,
-        launchTimeoutMs: 25_000,
-      })
-    } catch (err) {
-      if (signal.aborted) return { ok: false, cancelled: true }
-      return {
-        ok: false,
-        cancelled: false,
-        failure: makeFailure(
-          'BROWSER_LAUNCH_FAILED',
-          err instanceof Error ? err.message : String(err),
-          true
-        ),
-      }
-    }
-
-    checkCancelled()
-    progress.stageLabel = 'Engraving score & waiting for capture readiness…'
-    onStage('preparing', { ...progress })
-
-    try {
-      const ready = await browserSession.waitReady(120_000, signal)
-      if (ready.stageWidth !== plan.viewportWidth || ready.stageHeight !== plan.viewportHeight) {
-        return {
-          ok: false,
-          cancelled: false,
-          failure: makeFailure(
-            'FRAME_MISMATCH',
-            `Capture stage dimensions ${ready.stageWidth}x${ready.stageHeight} did not match ${plan.viewportWidth}x${plan.viewportHeight}.`,
-            false
-          ),
-        }
-      }
-    } catch (err) {
-      if (signal.aborted) return { ok: false, cancelled: true }
-      return {
-        ok: false,
-        cancelled: false,
-        failure: makeFailure(
-          'SCORE_LOAD_FAILED',
-          err instanceof Error ? err.message : String(err),
-          true
-        ),
-      }
-    }
-
-    checkCancelled()
-
-    ffmpegPipe = startFfmpegPipe({
+    // 3. Prepare or load durable chunk checkpoint and verify codecSignature consistency
+    const checkpointState = checkpointStore.prepareOrLoad({
+      jobId,
+      renderFingerprint,
       plan,
       encoder,
-      audioPath,
-      outputPartPath: partPath,
-      onEncodedFrames: (n) => {
-        progress.encodedFrames = n
-      },
+      chunks,
     })
+    const completedChunks = new Map(checkpointState.completedChunks)
 
-    const renderStartMs = Date.now()
-    let smoothedFps = 0
-    let lastFrameMs = renderStartMs
-
-    progress.stageLabel = 'Rendering frames…'
-    onStage('rendering', { ...progress })
-
-    const frameTimeoutMs = session.snapshot.score.mode === 'paged' ? 60_000 : 15_000
-
-    for (let i = 0; i < plan.frameCount; i++) {
-      checkCancelled()
-      const sequence = i + 1
-      const timeSec = frameTimestampSec(plan, i)
-
-      let receipt
-      try {
-        receipt = await browserSession.renderFrame(sequence, timeSec, frameTimeoutMs, signal)
-      } catch (err) {
-        if (signal.aborted) return { ok: false, cancelled: true }
-        return {
-          ok: false,
-          cancelled: false,
-          failure: makeFailure(
-            'FRAME_TIMEOUT',
-            err instanceof Error ? err.message : String(err),
-            true,
-            { frameIndex: i }
-          ),
-        }
+    let referenceCodecSignature: string | undefined
+    let codecSignaturesConsistent = true
+    for (const rec of completedChunks.values()) {
+      if (!hasValidCodecSignature(rec.codecSignature)) {
+        codecSignaturesConsistent = false
+        break
       }
-
-      checkCancelled()
-      let png: Buffer
-      try {
-        png = await browserSession.capturePng(30_000, signal)
-      } catch (err) {
-        if (signal.aborted) return { ok: false, cancelled: true }
-        return {
-          ok: false,
-          cancelled: false,
-          failure: makeFailure(
-            'FRAME_TIMEOUT',
-            err instanceof Error ? err.message : String(err),
-            true,
-            { frameIndex: i, measure: receipt.measure, page: receipt.page }
-          ),
-        }
+      if (referenceCodecSignature === undefined) {
+        referenceCodecSignature = rec.codecSignature
+      } else if (rec.codecSignature !== referenceCodecSignature) {
+        codecSignaturesConsistent = false
+        break
       }
-
-      if (i === 0) {
-        const dims = parsePngDimensions(png)
-        if (!dims || dims.width !== plan.outputWidth || dims.height !== plan.outputHeight) {
-          return {
-            ok: false,
-            cancelled: false,
-            failure: makeFailure(
-              'FRAME_MISMATCH',
-              `Captured PNG dimensions ${dims ? `${dims.width}x${dims.height}` : 'invalid'} did not match expected ${plan.outputWidth}x${plan.outputHeight}.`,
-              false,
-              { frameIndex: 0 }
-            ),
-          }
-        }
-      }
-
-      progress.capturedFrames = i + 1
-      progress.currentMeasure = receipt.measure
-      progress.currentMediaTimeSec = Number(timeSec.toFixed(3))
-
-      try {
-        await ffmpegPipe.writeFrame(png, signal)
-      } catch (err) {
-        if (signal.aborted) return { ok: false, cancelled: true }
-        return {
-          ok: false,
-          cancelled: false,
-          failure: makeFailure(
-            'ENCODER_FAILED',
-            err instanceof Error ? err.message : String(err),
-            true,
-            { frameIndex: i, measure: receipt.measure, page: receipt.page }
-          ),
-        }
-      }
-
-      progress.submittedFrames = i + 1
-      const nowMs = Date.now()
-      const dtSec = Math.max(0.001, (nowMs - lastFrameMs) / 1000)
-      lastFrameMs = nowMs
-      const instFps = 1 / dtSec
-      smoothedFps = smoothedFps === 0 ? instFps : smoothedFps * 0.85 + instFps * 0.15
-      const remainingFrames = plan.frameCount - (i + 1)
-      progress.renderedFps = Number(smoothedFps.toFixed(1))
-      progress.etaSec = smoothedFps > 0 ? Math.max(0, Math.round(remainingFrames / smoothedFps)) : undefined
-      progress.percentage = Math.min(99, Math.round(((i + 1) / plan.frameCount) * 98))
-
-      onProgress({ ...progress })
     }
 
+    if (!codecSignaturesConsistent) {
+      checkpointStore.deleteCheckpoint(jobId)
+      checkpointStore.prepareOrLoad({
+        jobId,
+        renderFingerprint,
+        plan,
+        encoder,
+        chunks,
+      })
+      completedChunks.clear()
+      referenceCodecSignature = undefined
+    }
+
+    let completedFramesBase = 0
+    for (const rec of completedChunks.values()) {
+      completedFramesBase += rec.frameCount
+    }
+    const remainingChunks = chunks.filter((chunk) => !completedChunks.has(chunk.index))
+    params.onCheckpointUpdated?.(checkpointStore.computeCheckpointBytes(jobId))
+
+    progress.capturedFrames = Math.min(plan.frameCount, completedFramesBase)
+    progress.submittedFrames = Math.min(plan.frameCount, completedFramesBase)
+    progress.encodedFrames = Math.min(plan.frameCount, completedFramesBase)
+    progress.chunks = {
+      total: chunks.length,
+      completed: completedChunks.size,
+      activeWorkers: 0,
+    }
+    progress.percentage =
+      plan.frameCount > 0
+        ? Math.min(98, Math.round((completedFramesBase / plan.frameCount) * 98))
+        : 0
+
+    // 4 & 5. Render remaining chunks via persistent multi-worker Chromium pool.
+    // All-chunks-completed fast path skips browser launch entirely and jumps to finalizing/muxing.
+    if (remainingChunks.length > 0) {
+      const budget = computeWorkerBudget(plan.outputWidth >= 3840 ? '4k' : '1080p')
+      const requested =
+        params.requestedWorkers !== undefined && Number.isFinite(params.requestedWorkers)
+          ? Math.floor(params.requestedWorkers)
+          : budget.defaultWorkers
+      const workerCount = Math.max(
+        1,
+        Math.min(remainingChunks.length, budget.maxWorkers, requested)
+      )
+
+      const internalAc = new AbortController()
+      const combinedSignal = internalAc.signal
+      const staggerAc = new AbortController()
+      const onExternalAbort = () => {
+        internalAc.abort()
+      }
+      const onCombinedForStagger = () => {
+        staggerAc.abort()
+      }
+      if (signal.aborted) {
+        internalAc.abort()
+        staggerAc.abort()
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true })
+        combinedSignal.addEventListener('abort', onCombinedForStagger, { once: true })
+      }
+
+      let firstFailure: ExportFailure | null = null
+      const failPool = (failure: ExportFailure) => {
+        if (!firstFailure) {
+          firstFailure = failure
+        }
+        if (!internalAc.signal.aborted) {
+          internalAc.abort()
+        }
+      }
+
+      const initialCompletedFrames = completedFramesBase
+      let renderStartMs = Date.now()
+      let renderingStageEmitted = false
+      let activeWorkers = 0
+      let nextQueueIdx = 0
+
+      interface WorkerInflightCounters {
+        captured: number
+        submitted: number
+        encoded: number
+      }
+      const workerInflight: WorkerInflightCounters[] = Array.from({ length: workerCount }, () => ({
+        captured: 0,
+        submitted: 0,
+        encoded: 0,
+      }))
+
+      const syncAggregateProgress = () => {
+        let inflightCaptured = 0
+        let inflightSubmitted = 0
+        let inflightEncoded = 0
+        for (const w of workerInflight) {
+          inflightCaptured += w.captured
+          inflightSubmitted += w.submitted
+          inflightEncoded += w.encoded
+        }
+        const totalCaptured = Math.min(plan.frameCount, completedFramesBase + inflightCaptured)
+        const totalSubmitted = Math.min(plan.frameCount, completedFramesBase + inflightSubmitted)
+        const totalEncoded = Math.min(plan.frameCount, completedFramesBase + inflightEncoded)
+
+        progress.capturedFrames = totalCaptured
+        progress.submittedFrames = totalSubmitted
+        progress.encodedFrames = totalEncoded
+        progress.chunks = {
+          total: chunks.length,
+          completed: completedChunks.size,
+          activeWorkers,
+        }
+
+        const sessionSubmitted = Math.max(0, totalSubmitted - initialCompletedFrames)
+        if (renderingStageEmitted && sessionSubmitted > 0) {
+          const elapsedSec = Math.max(0.001, (Date.now() - renderStartMs) / 1000)
+          const aggFps = sessionSubmitted / elapsedSec
+          const remainingFrames = Math.max(0, plan.frameCount - totalSubmitted)
+          progress.renderedFps = Number(aggFps.toFixed(1))
+          progress.etaSec = aggFps > 0 ? Math.max(0, Math.round(remainingFrames / aggFps)) : undefined
+        }
+        progress.percentage =
+          plan.frameCount > 0
+            ? Math.min(98, Math.round((totalSubmitted / plan.frameCount) * 98))
+            : 0
+      }
+
+      progress.stageLabel =
+        workerCount > 1
+          ? `Launching ${workerCount} headless browsers & engraving score…`
+          : 'Engraving score & waiting for capture readiness…'
+      onStage('preparing', cloneProgress(progress))
+
+      const frameTimeoutMs = session.snapshot.score.mode === 'paged' ? 60_000 : 15_000
+
+      const runPoolWorker = async (workerIndex: number): Promise<void> => {
+        if (workerIndex > 0) {
+          try {
+            await cancellableSleep(workerIndex * WORKER_STAGGER_MS, staggerAc.signal)
+          } catch {
+            // Woken early by external abort, worker failure, or all remaining chunks already claimed
+          }
+        }
+        if (combinedSignal.aborted || nextQueueIdx >= remainingChunks.length) {
+          return
+        }
+
+        const workerToken = mintWorkerCapability(security, session.sessionId)
+        let browserSession: CaptureBrowserSession | null = null
+        let activePipe: FfmpegPipeHandle | null = null
+        let activePipeFinished = false
+        let activeTmpPath: string | null = null
+        let countedActive = false
+
+        const onCombinedAbort = () => {
+          activePipe?.abort()
+          if (browserSession) {
+            void browserSession.close()
+          }
+        }
+        combinedSignal.addEventListener('abort', onCombinedAbort, { once: true })
+
+        try {
+          if (combinedSignal.aborted) return
+
+          try {
+            browserSession = await launchCaptureBrowser({
+              browser,
+              plan,
+              serverOrigin,
+              sessionId: session.sessionId,
+              workerToken,
+              launchTimeoutMs: 25_000,
+            })
+          } catch (err) {
+            if (combinedSignal.aborted) return
+            failPool(
+              makeFailure(
+                'BROWSER_LAUNCH_FAILED',
+                err instanceof Error ? err.message : String(err),
+                true
+              )
+            )
+            return
+          }
+
+          if (combinedSignal.aborted) return
+
+          try {
+            const ready = await browserSession.waitReady(120_000, combinedSignal)
+            if (
+              ready.stageWidth !== plan.viewportWidth ||
+              ready.stageHeight !== plan.viewportHeight
+            ) {
+              failPool(
+                makeFailure(
+                  'FRAME_MISMATCH',
+                  `Capture stage dimensions ${ready.stageWidth}x${ready.stageHeight} did not match ${plan.viewportWidth}x${plan.viewportHeight}.`,
+                  false
+                )
+              )
+              return
+            }
+          } catch (err) {
+            if (combinedSignal.aborted) return
+            failPool(
+              makeFailure(
+                'SCORE_LOAD_FAILED',
+                err instanceof Error ? err.message : String(err),
+                true
+              )
+            )
+            return
+          }
+
+          activeWorkers += 1
+          countedActive = true
+          let localSeq = 0
+          let checkedPngDimensions = false
+
+          while (!combinedSignal.aborted) {
+            const queueIdx = nextQueueIdx++
+            if (nextQueueIdx >= remainingChunks.length && !staggerAc.signal.aborted) {
+              staggerAc.abort()
+            }
+            if (queueIdx >= remainingChunks.length) break
+            const chunk = remainingChunks[queueIdx]
+
+            if (!renderingStageEmitted) {
+              renderingStageEmitted = true
+              renderStartMs = Date.now()
+              progress.stageLabel =
+                workerCount > 1
+                  ? `Rendering ${chunks.length} chunks (${workerCount} workers)…`
+                  : 'Rendering frames…'
+              syncAggregateProgress()
+              onStage('rendering', cloneProgress(progress))
+            }
+
+            const tmpPath = checkpointStore.chunkTempPath(jobId, chunk.index)
+            safeUnlink(tmpPath)
+            activeTmpPath = tmpPath
+            activePipeFinished = false
+            workerInflight[workerIndex] = { captured: 0, submitted: 0, encoded: 0 }
+
+            const chunkPipe = startFfmpegChunkPipe({
+              plan,
+              chunk,
+              encoder,
+              outputChunkTmpPath: tmpPath,
+              onEncodedFrames: (n) => {
+                workerInflight[workerIndex].encoded = Math.min(chunk.frameCount, n)
+              },
+            })
+            activePipe = chunkPipe
+
+            let pendingWrite: {
+              frameIndex: number
+              measure?: number
+              page?: number
+              promise: Promise<void>
+              error?: unknown
+            } | null = null
+
+            const reportWriteFailure = (
+              record: { frameIndex: number; measure?: number; page?: number },
+              err: unknown
+            ) => {
+              if (
+                combinedSignal.aborted ||
+                (err instanceof DOMException && err.name === 'AbortError')
+              ) {
+                return
+              }
+              const errCode: ExportFailureCode = isDiskFullError(err)
+                ? 'DISK_FULL'
+                : 'ENCODER_FAILED'
+              failPool(
+                makeFailure(
+                  errCode,
+                  err instanceof Error ? err.message : String(err),
+                  true,
+                  {
+                    frameIndex: record.frameIndex,
+                    measure: record.measure,
+                    page: record.page,
+                  }
+                )
+              )
+            }
+
+            const awaitPendingWrite = async (): Promise<boolean> => {
+              if (!pendingWrite) return true
+              const record = pendingWrite
+              pendingWrite = null
+              await record.promise
+              if (record.error !== undefined) {
+                reportWriteFailure(record, record.error)
+                return false
+              }
+              if (combinedSignal.aborted) {
+                return false
+              }
+              workerInflight[workerIndex].submitted += 1
+              syncAggregateProgress()
+              onProgress(cloneProgress(progress))
+              return true
+            }
+
+            try {
+              for (let frameIdx = chunk.startFrame; frameIdx < chunk.endFrame; frameIdx++) {
+                if (combinedSignal.aborted) return
+
+                // Fail fast if the prior overlapped pipe write already errored before starting
+                // another Chromium render + PNG capture cycle.
+                if (pendingWrite?.error !== undefined) {
+                  await awaitPendingWrite()
+                  return
+                }
+
+                const timeSec = frameTimestampSec(plan, frameIdx)
+
+                let receipt
+                try {
+                  receipt = await browserSession.renderFrame(
+                    ++localSeq,
+                    timeSec,
+                    frameTimeoutMs,
+                    combinedSignal
+                  )
+                } catch (err) {
+                  if (combinedSignal.aborted) return
+                  failPool(
+                    makeFailure(
+                      'FRAME_TIMEOUT',
+                      err instanceof Error ? err.message : String(err),
+                      true,
+                      { frameIndex: frameIdx }
+                    )
+                  )
+                  return
+                }
+
+                if (combinedSignal.aborted) return
+
+                // Fail fast before capturePng if FFmpeg errored while Chromium rendered.
+                if (pendingWrite?.error !== undefined) {
+                  await awaitPendingWrite()
+                  return
+                }
+
+                let png: Buffer
+                try {
+                  png = await browserSession.capturePng(30_000, combinedSignal)
+                } catch (err) {
+                  if (combinedSignal.aborted) return
+                  failPool(
+                    makeFailure(
+                      'FRAME_TIMEOUT',
+                      err instanceof Error ? err.message : String(err),
+                      true,
+                      { frameIndex: frameIdx, measure: receipt.measure, page: receipt.page }
+                    )
+                  )
+                  return
+                }
+
+                if (!checkedPngDimensions) {
+                  checkedPngDimensions = true
+                  const dims = parsePngDimensions(png)
+                  if (!dims || dims.width !== plan.outputWidth || dims.height !== plan.outputHeight) {
+                    failPool(
+                      makeFailure(
+                        'FRAME_MISMATCH',
+                        `Captured PNG dimensions ${dims ? `${dims.width}x${dims.height}` : 'invalid'} did not match expected ${plan.outputWidth}x${plan.outputHeight}.`,
+                        false,
+                        { frameIndex: frameIdx }
+                      )
+                    )
+                    return
+                  }
+                }
+
+                if (pendingWrite?.error !== undefined) {
+                  await awaitPendingWrite()
+                  return
+                }
+
+                if (params.onFrameCaptured) {
+                  await params.onFrameCaptured(frameIdx, png, workerIndex)
+                }
+
+                if (combinedSignal.aborted) return
+
+                workerInflight[workerIndex].captured += 1
+                progress.currentMeasure = receipt.measure
+                progress.currentMediaTimeSec = Number(timeSec.toFixed(3))
+
+                // Bounded 1-in-flight pipe write: strictly settle frame i-1 before writing frame i.
+                if (!(await awaitPendingWrite())) return
+
+                const writeRecord: {
+                  frameIndex: number
+                  measure?: number
+                  page?: number
+                  promise: Promise<void>
+                  error?: unknown
+                } = {
+                  frameIndex: frameIdx,
+                  measure: receipt.measure,
+                  page: receipt.page,
+                  promise: Promise.resolve(),
+                }
+                const p = chunkPipe.writeFrame(png, combinedSignal)
+                writeRecord.promise = p.catch((err: unknown) => {
+                  const writeErr = err ?? new Error('ffmpeg pipe write failed')
+                  writeRecord.error = writeErr
+                  reportWriteFailure(writeRecord, writeErr)
+                })
+                pendingWrite = writeRecord
+              }
+
+              if (combinedSignal.aborted) return
+
+              // Strictly drain the final in-flight write before closing ffmpeg stdin in finish().
+              if (!(await awaitPendingWrite())) return
+
+              if (combinedSignal.aborted) return
+
+              try {
+                await chunkPipe.finish(combinedSignal, 120_000)
+                activePipeFinished = true
+                activePipe = null
+              } catch (err) {
+                if (combinedSignal.aborted) return
+                const errCode: ExportFailureCode = isDiskFullError(err)
+                  ? 'DISK_FULL'
+                  : 'ENCODER_FAILED'
+                failPool(
+                  makeFailure(
+                    errCode,
+                    err instanceof Error ? err.message : String(err),
+                    true,
+                    { frameIndex: chunk.endFrame - 1 }
+                  )
+                )
+                return
+              }
+            } finally {
+              if (!activePipeFinished) {
+                await chunkPipe.abortAndWait(5000)
+                activePipeFinished = true
+                activePipe = null
+              }
+              if (pendingWrite) {
+                await pendingWrite.promise.catch(() => {})
+                pendingWrite = null
+              }
+            }
+
+            if (combinedSignal.aborted) return
+
+            const chunkProbe = await ffprobeVideoChunk(
+              tmpPath,
+              plan.outputWidth,
+              plan.outputHeight,
+              chunk.frameCount,
+              plan.fps
+            )
+            if (!chunkProbe.ok) {
+              safeUnlink(tmpPath)
+              failPool(
+                makeFailure(
+                  'OUTPUT_VALIDATION_FAILED',
+                  `Chunk ${chunk.index} validation failed: ${chunkProbe.message}`,
+                  true,
+                  { frameIndex: chunk.startFrame }
+                )
+              )
+              return
+            }
+
+            if (referenceCodecSignature === undefined) {
+              referenceCodecSignature = chunkProbe.codecSignature
+            } else if (chunkProbe.codecSignature !== referenceCodecSignature) {
+              safeUnlink(tmpPath)
+              failPool(
+                makeFailure(
+                  'ENCODER_FAILED',
+                  `Chunk ${chunk.index} codec signature "${chunkProbe.codecSignature}" diverged from reference "${referenceCodecSignature}".`,
+                  true,
+                  { frameIndex: chunk.startFrame }
+                )
+              )
+              return
+            }
+
+            if (combinedSignal.aborted) return
+
+            const committed = checkpointStore.commitChunk({
+              jobId,
+              chunk,
+              tmpFilePath: tmpPath,
+              codecSignature: chunkProbe.codecSignature,
+            })
+            activeTmpPath = null
+            activePipe = null
+
+            completedChunks.set(chunk.index, committed)
+            completedFramesBase += chunk.frameCount
+            workerInflight[workerIndex] = { captured: 0, submitted: 0, encoded: 0 }
+            syncAggregateProgress()
+            onProgress(cloneProgress(progress))
+            params.onCheckpointUpdated?.(checkpointStore.computeCheckpointBytes(jobId))
+          }
+        } catch (err) {
+          if (combinedSignal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+            return
+          }
+          const errCode: ExportFailureCode = isDiskFullError(err) ? 'DISK_FULL' : 'INTERNAL_ERROR'
+          failPool(
+            makeFailure(
+              errCode,
+              err instanceof Error ? err.message : String(err),
+              true
+            )
+          )
+        } finally {
+          combinedSignal.removeEventListener('abort', onCombinedAbort)
+          if (countedActive) {
+            activeWorkers = Math.max(0, activeWorkers - 1)
+          }
+          workerInflight[workerIndex] = { captured: 0, submitted: 0, encoded: 0 }
+          if (activePipe && !activePipeFinished) {
+            await activePipe.abortAndWait(5000)
+          }
+          if (activeTmpPath) {
+            safeUnlink(activeTmpPath)
+          }
+          if (browserSession) {
+            await browserSession.close().catch(() => {})
+          }
+          revokeWorkerCapability(security, workerToken)
+        }
+      }
+
+      try {
+        const workerPromises = Array.from({ length: workerCount }, (_, idx) => runPoolWorker(idx))
+        await Promise.allSettled(workerPromises)
+      } finally {
+        signal.removeEventListener('abort', onExternalAbort)
+        combinedSignal.removeEventListener('abort', onCombinedForStagger)
+      }
+
+      if (signal.aborted) {
+        return { ok: false, cancelled: true }
+      }
+      if (firstFailure) {
+        return { ok: false, cancelled: false, failure: firstFailure }
+      }
+      if (completedChunks.size !== chunks.length) {
+        return {
+          ok: false,
+          cancelled: false,
+          failure: makeFailure(
+            'INTERNAL_ERROR',
+            `Incomplete chunk set after worker pool exit (${completedChunks.size}/${chunks.length} chunks completed).`,
+            true
+          ),
+        }
+      }
+    }
+
+    // 6. Finalizing & single-pass concat + canonical audio mux
     checkCancelled()
+    progress.capturedFrames = plan.frameCount
+    progress.submittedFrames = plan.frameCount
+    progress.encodedFrames = plan.frameCount
+    progress.chunks = {
+      total: chunks.length,
+      completed: chunks.length,
+      activeWorkers: 0,
+    }
     progress.stageLabel = 'Finalizing MP4 & muxing audio…'
     progress.percentage = 99
-    onStage('finalizing', { ...progress })
+    onStage('finalizing', cloneProgress(progress))
 
-    // Close browser early to free RAM while FFmpeg flushes MP4 moov atom (+faststart)
-    await browserSession.close()
-    browserSession = null
+    const concatListPath = checkpointStore.writeConcatList(jobId, chunks, plan.fps)
+    safeUnlink(partPath)
 
     try {
-      await ffmpegPipe.finish(signal, 120_000)
-      ffmpegFinished = true
+      await muxChunksWithAudio({
+        plan,
+        concatListPath,
+        audioPath,
+        outputPartPath: partPath,
+        signal,
+      })
     } catch (err) {
-      if (signal.aborted) return { ok: false, cancelled: true }
+      if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return { ok: false, cancelled: true }
+      }
+      const errCode: ExportFailureCode = isDiskFullError(err) ? 'DISK_FULL' : 'ENCODER_FAILED'
       return {
         ok: false,
         cancelled: false,
         failure: makeFailure(
-          'ENCODER_FAILED',
+          errCode,
           err instanceof Error ? err.message : String(err),
           true
         ),
@@ -336,7 +955,12 @@ export async function runExportWorker(
       partPath,
       plan.outputWidth,
       plan.outputHeight,
-      plan.outputDurationSec
+      plan.outputDurationSec,
+      {
+        expectedFrameCount: plan.frameCount,
+        expectedFps: plan.fps,
+        verifyTimestamps: true,
+      }
     )
     if (!validation.ok) {
       safeUnlink(partPath)
@@ -367,31 +991,24 @@ export async function runExportWorker(
 
     return {
       ok: true,
-      progress: { ...progress },
+      progress: cloneProgress(progress),
       artifact,
     }
   } catch (err) {
     if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       return { ok: false, cancelled: true }
     }
+    const errCode: ExportFailureCode = isDiskFullError(err) ? 'DISK_FULL' : 'INTERNAL_ERROR'
     return {
       ok: false,
       cancelled: false,
       failure: makeFailure(
-        'INTERNAL_ERROR',
+        errCode,
         err instanceof Error ? err.message : String(err),
         true
       ),
     }
   } finally {
-    signal.removeEventListener('abort', onAbort)
-    revokeWorkerCapability(security, workerToken)
-    if (ffmpegPipe && !ffmpegFinished) {
-      await ffmpegPipe.abortAndWait(5000)
-    }
-    if (browserSession) {
-      await browserSession.close().catch(() => {})
-    }
     if (!fs.existsSync(finalPath)) {
       safeUnlink(partPath)
     }

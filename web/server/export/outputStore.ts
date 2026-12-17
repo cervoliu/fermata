@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import type { ExportFps, ExportResolution, ExportScope } from '../../src/export/contracts'
+import { expandHome, readEnvLocalValue, readEnvLocalValueAsync } from '../envLocal'
 import { resolveExternalWorksDir } from '../worksPlugin'
 
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
@@ -14,48 +14,7 @@ export interface ExportPaths {
   stateDir: string
   jobsDir: string
   sessionsDir: string
-}
-
-function expandHome(raw: string): string {
-  const trimmed = raw.trim().replace(/^["']|["']$/g, '')
-  if (trimmed === '~') return os.homedir()
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(os.homedir(), trimmed.slice(2))
-  }
-  return trimmed
-}
-
-function parseEnvLocalValue(content: string, key: string): string | null {
-  for (const line of content.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const eq = trimmed.indexOf('=')
-    if (eq <= 0) continue
-    if (trimmed.slice(0, eq).trim() === key) {
-      return trimmed.slice(eq + 1).trim()
-    }
-  }
-  return null
-}
-
-function readEnvLocalValue(webRoot: string, key: string): string | null {
-  const envPath = path.join(webRoot, '.env.local')
-  if (!fs.existsSync(envPath)) return null
-  try {
-    return parseEnvLocalValue(fs.readFileSync(envPath, 'utf-8'), key)
-  } catch {
-    return null
-  }
-}
-
-async function readEnvLocalValueAsync(webRoot: string, key: string): Promise<string | null> {
-  const envPath = path.join(webRoot, '.env.local')
-  try {
-    const content = await fsp.readFile(envPath, 'utf-8')
-    return parseEnvLocalValue(content, key)
-  } catch {
-    return null
-  }
+  checkpointsDir: string
 }
 
 /**
@@ -106,6 +65,7 @@ function validateAndBuildExportPaths(params: {
   exportsDir: string
   publicDir: string
   webSrcDir: string
+  webDistDir: string
   realExternalWorks: string | null
   stateDir: string
   realRepoRoot: string
@@ -115,6 +75,7 @@ function validateAndBuildExportPaths(params: {
     exportsDir,
     publicDir,
     webSrcDir,
+    webDistDir,
     realExternalWorks,
     stateDir,
     realRepoRoot,
@@ -125,6 +86,9 @@ function validateAndBuildExportPaths(params: {
   }
   if (isSameOrInside(exportsDir, webSrcDir) || isSameOrInside(webSrcDir, exportsDir)) {
     throw new Error('FERMATA_EXPORTS_DIR must not overlap web/src.')
+  }
+  if (isSameOrInside(exportsDir, webDistDir) || isSameOrInside(webDistDir, exportsDir)) {
+    throw new Error('FERMATA_EXPORTS_DIR must not overlap web/dist.')
   }
   if (
     realExternalWorks &&
@@ -143,6 +107,7 @@ function validateAndBuildExportPaths(params: {
     stateDir,
     jobsDir: path.join(stateDir, 'jobs'),
     sessionsDir: path.join(stateDir, 'sessions'),
+    checkpointsDir: path.join(stateDir, 'checkpoints'),
   }
 }
 
@@ -159,6 +124,7 @@ export function resolveExportPaths(webRoot: string): ExportPaths {
     exportsDir,
     publicDir: canonicalizePath(path.resolve(webRoot, 'public')),
     webSrcDir: canonicalizePath(path.resolve(webRoot, 'src')),
+    webDistDir: canonicalizePath(path.resolve(webRoot, 'dist')),
     realExternalWorks: externalWorks ? canonicalizePath(externalWorks) : null,
     stateDir: canonicalizePath(path.resolve(repoRoot, '.fermata-export-state')),
     realRepoRoot: canonicalizePath(repoRoot),
@@ -188,13 +154,14 @@ export async function resolveExportPathsAsync(webRoot: string): Promise<ExportPa
     process.env.FERMATA_EXPORTS_DIR ?? (await readEnvLocalValueAsync(webRoot, 'FERMATA_EXPORTS_DIR'))
   const externalWorks = await resolveExternalWorksDirAsync(webRoot)
 
-  const [exportsDir, publicDir, webSrcDir, realExternalWorks, stateDir, realRepoRoot] =
+  const [exportsDir, publicDir, webSrcDir, webDistDir, realExternalWorks, stateDir, realRepoRoot] =
     await Promise.all([
       canonicalizePathAsync(
         rawOverride ? expandHome(rawOverride) : path.resolve(repoRoot, 'recordings', 'exports')
       ),
       canonicalizePathAsync(path.resolve(webRoot, 'public')),
       canonicalizePathAsync(path.resolve(webRoot, 'src')),
+      canonicalizePathAsync(path.resolve(webRoot, 'dist')),
       externalWorks ? canonicalizePathAsync(externalWorks) : Promise.resolve(null),
       canonicalizePathAsync(path.resolve(repoRoot, '.fermata-export-state')),
       canonicalizePathAsync(repoRoot),
@@ -205,6 +172,7 @@ export async function resolveExportPathsAsync(webRoot: string): Promise<ExportPa
     exportsDir,
     publicDir,
     webSrcDir,
+    webDistDir,
     realExternalWorks,
     stateDir,
     realRepoRoot,
@@ -215,6 +183,7 @@ export function ensureExportDirs(paths: ExportPaths): void {
   fs.mkdirSync(paths.exportsDir, { recursive: true })
   fs.mkdirSync(paths.jobsDir, { recursive: true })
   fs.mkdirSync(paths.sessionsDir, { recursive: true })
+  fs.mkdirSync(paths.checkpointsDir, { recursive: true })
 }
 
 export function sanitizeSlugSegment(raw: string, fallback: string, maxLen = 48): string {
@@ -281,17 +250,37 @@ export function removeStagingPartForJob(exportsDir: string, jobId: string): void
   }
 }
 
+export function isValidExportFilename(filename: unknown): filename is string {
+  return (
+    typeof filename === 'string' &&
+    filename.length > 0 &&
+    filename !== '.' &&
+    filename !== '..' &&
+    !/[/\\\u0000-\u001f\u007f]/.test(filename) &&
+    filename.toLowerCase().endsWith('.mp4')
+  )
+}
+
 export function publishMp4Atomically(partPath: string, finalPath: string): void {
-  if (fs.existsSync(finalPath)) {
-    throw new Error(`Refusing to overwrite existing export artifact: ${path.basename(finalPath)}`)
+  const resolvedPart = path.resolve(partPath)
+  const resolvedFinal = path.resolve(finalPath)
+  const finalName = path.basename(resolvedFinal)
+  if (!isValidExportFilename(finalName)) {
+    throw new Error(`Invalid export artifact filename: ${finalName}`)
+  }
+  if (path.dirname(resolvedFinal) !== path.dirname(resolvedPart)) {
+    throw new Error('Refusing to publish export artifact outside staging directory.')
+  }
+  if (fs.existsSync(resolvedFinal)) {
+    throw new Error(`Refusing to overwrite existing export artifact: ${finalName}`)
   }
   try {
-    fs.linkSync(partPath, finalPath)
-    fs.unlinkSync(partPath)
+    fs.linkSync(resolvedPart, resolvedFinal)
+    fs.unlinkSync(resolvedPart)
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code
     if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOSYS') {
-      fs.renameSync(partPath, finalPath)
+      fs.renameSync(resolvedPart, resolvedFinal)
       return
     }
     throw err
@@ -299,10 +288,9 @@ export function publishMp4Atomically(partPath: string, finalPath: string): void 
 }
 
 export function resolveSafeArtifactPath(exportsDir: string, filename: string): string | null {
-  if (!filename || filename.includes('/') || filename.includes('\\') || filename === '.' || filename === '..') {
+  if (!isValidExportFilename(filename)) {
     return null
   }
-  if (!filename.toLowerCase().endsWith('.mp4')) return null
   const candidate = path.resolve(exportsDir, filename)
   try {
     const realRoot = fs.realpathSync(exportsDir)

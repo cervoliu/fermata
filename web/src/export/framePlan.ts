@@ -25,11 +25,108 @@ export type FramePlanResult =
   | { ok: true; plan: FramePlan }
   | { ok: false; code: 'INVALID_RANGE' | 'INVALID_ALIGNMENT'; message: string }
 
+export interface FrameChunk {
+  index: number
+  startFrame: number
+  endFrame: number
+  frameCount: number
+  startSec: number
+  durationSec: number
+}
+
+export interface PartitionFramePlanOptions {
+  targetChunkSec?: number
+  minFramesPerChunk?: number
+  singleChunkMaxSec?: number
+}
+
+export interface CanonicalAudioBounds {
+  sampleRate: number
+  startSample: number
+  endSample: number
+  sourceSamples: number
+  outputSamples: number
+}
+
 /**
  * Deterministic frame timestamp without cumulative floating-point drift.
  */
 export function frameTimestampSec(plan: Pick<FramePlan, 'startSec' | 'fps'>, frameIndex: number): number {
   return plan.startSec + frameIndex / plan.fps
+}
+
+/**
+ * Canonical 48 kHz sample bounds computed directly on the resampled timeline so
+ * non-48 kHz inputs (e.g. 44.1 kHz MP3/FLAC) never suffer pre-resample -ss/-t truncation.
+ */
+export function computeCanonicalAudioBounds(
+  plan: Pick<FramePlan, 'startSec' | 'sourceAudioSamples' | 'outputAudioSamples'>
+): CanonicalAudioBounds {
+  const startSample = Math.max(0, Math.round(plan.startSec * EXPORT_AUDIO_SAMPLE_RATE))
+  const sourceSamples = Math.max(1, Math.round(plan.sourceAudioSamples))
+  const outputSamples = Math.max(sourceSamples, Math.round(plan.outputAudioSamples))
+  return {
+    sampleRate: EXPORT_AUDIO_SAMPLE_RATE,
+    startSample,
+    endSample: startSample + sourceSamples,
+    sourceSamples,
+    outputSamples,
+  }
+}
+
+/**
+ * Partition an immutable FramePlan into contiguous, non-overlapping frame chunks.
+ * Clips <= singleChunkMaxSec (default 15s) stay single-chunk to avoid unnecessary overhead.
+ */
+export function partitionFramePlan(
+  plan: Pick<FramePlan, 'startSec' | 'fps' | 'frameCount' | 'outputDurationSec'>,
+  opts: PartitionFramePlanOptions = {}
+): FrameChunk[] {
+  const targetChunkSec = opts.targetChunkSec ?? 10
+  const minFramesPerChunk = Math.max(1, Math.round(opts.minFramesPerChunk ?? 180))
+  const singleChunkMaxSec = opts.singleChunkMaxSec ?? 15
+
+  if (
+    plan.frameCount <= 0 ||
+    plan.outputDurationSec <= singleChunkMaxSec + 1e-6 ||
+    plan.frameCount < minFramesPerChunk * 2
+  ) {
+    return [
+      {
+        index: 0,
+        startFrame: 0,
+        endFrame: plan.frameCount,
+        frameCount: plan.frameCount,
+        startSec: frameTimestampSec(plan, 0),
+        durationSec: plan.frameCount / plan.fps,
+      },
+    ]
+  }
+
+  const targetFrames = Math.max(minFramesPerChunk, Math.round(targetChunkSec * plan.fps))
+  const chunks: FrameChunk[] = []
+  let cursor = 0
+  while (cursor < plan.frameCount) {
+    const remaining = plan.frameCount - cursor
+    let take = Math.min(targetFrames, remaining)
+    // Merge an undersized trailing sliver into the current chunk so every chunk is substantial
+    if (remaining > take && remaining - take < minFramesPerChunk) {
+      take = remaining
+    }
+    const startFrame = cursor
+    const endFrame = cursor + take
+    chunks.push({
+      index: chunks.length,
+      startFrame,
+      endFrame,
+      frameCount: take,
+      startSec: frameTimestampSec(plan, startFrame),
+      durationSec: take / plan.fps,
+    })
+    cursor = endFrame
+  }
+
+  return chunks
 }
 
 /**
