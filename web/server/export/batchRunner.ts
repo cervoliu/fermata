@@ -214,31 +214,47 @@ function validateManifestScope(raw: unknown, label: string): ExportScope {
   throw new Error(`Invalid ${label}: unsupported scope kind "${String(s.kind)}".`)
 }
 
-export function loadBatchManifest(manifestPath: string): BatchManifestFile {
+export interface LoadBatchManifestOverrides {
+  resolution?: boolean
+  fps?: boolean
+  encoder?: boolean
+  scope?: boolean
+}
+
+export function loadBatchManifest(
+  manifestPath: string,
+  cliOverrides?: LoadBatchManifestOverrides
+): BatchManifestFile {
   const resolved = path.resolve(manifestPath)
   const baseDir = path.dirname(resolved)
   const raw = JSON.parse(fs.readFileSync(resolved, 'utf-8')) as BatchManifestFile
   if (!raw || !Array.isArray(raw.items) || raw.items.length === 0) {
     throw new Error(`Batch manifest "${resolved}" must contain a non-empty items array.`)
   }
-  if (raw.resolution !== undefined && raw.resolution !== '1080p' && raw.resolution !== '4k') {
+  if (
+    !cliOverrides?.resolution &&
+    raw.resolution !== undefined &&
+    raw.resolution !== '1080p' &&
+    raw.resolution !== '4k'
+  ) {
     throw new Error(
       `Invalid manifest resolution "${String(raw.resolution)}" in "${resolved}". Expected "1080p" or "4k".`
     )
   }
-  if (raw.fps !== undefined && raw.fps !== 30 && raw.fps !== 60) {
+  if (!cliOverrides?.fps && raw.fps !== undefined && raw.fps !== 30 && raw.fps !== 60) {
     throw new Error(
       `Invalid manifest fps "${String(raw.fps)}" in "${resolved}". Expected 30 or 60.`
     )
   }
   if (
+    !cliOverrides?.encoder &&
     raw.encoder !== undefined &&
     raw.encoder !== 'auto' &&
     !isKnownExportEncoder(raw.encoder)
   ) {
     throw new Error(`Invalid manifest encoder "${String(raw.encoder)}" in "${resolved}".`)
   }
-  if (raw.scope !== undefined) {
+  if (!cliOverrides?.scope && raw.scope !== undefined) {
     validateManifestScope(raw.scope, `manifest scope in "${resolved}"`)
   }
   const resolveRel = (p: string | undefined) => (p ? path.resolve(baseDir, p) : undefined)

@@ -377,7 +377,12 @@ export async function runCliMain(argv: string[]): Promise<number> {
 
     if (command === 'batch') {
       if (values.manifest) {
-        const mf = loadBatchManifest(values.manifest)
+        const mf = loadBatchManifest(values.manifest, {
+          resolution: Boolean(values.resolution),
+          fps: Boolean(values.fps),
+          encoder: Boolean(values.encoder),
+          scope: Boolean(values.scope),
+        })
         const resolvedOut = resolveOutputSettingsWithRecipe({
           cliResolution: values.resolution,
           cliFps: values.fps,

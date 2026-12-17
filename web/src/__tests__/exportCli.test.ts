@@ -951,6 +951,19 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
     expect(() =>
       resolveOutputSettingsWithRecipe({ recipe: { fps: 24 as unknown as 30 } })
     ).toThrow(/Invalid --fps/i)
+    // Explicit CLI override supersedes an invalid top-level manifest field and validates the effective setting
+    const mfWithOverride = loadBatchManifest(badManifest, { fps: true })
+    expect(
+      resolveOutputSettingsWithRecipe({
+        cliFps: '30',
+        recipe: {
+          resolution: mfWithOverride.resolution,
+          fps: mfWithOverride.fps,
+          scope: mfWithOverride.scope,
+          encoder: mfWithOverride.encoder,
+        },
+      }).fps
+    ).toBe(30)
 
     // Selected external work root must never fall through to a bundled work sharing the same ID
     const webRoot = path.join(tmp, 'web')
