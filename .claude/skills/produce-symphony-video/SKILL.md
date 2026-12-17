@@ -1,0 +1,190 @@
+---
+name: produce-symphony-video
+description: End-to-end production workflow for turning a complete symphony (or multi-movement classical work) into synchronized score-following commentary videos in fermata — from repertoire selection, score/audio acquisition, Study Score reduction, audio-score alignment, and score-grounded guide authoring to 15s preview verification, background MP4 export, and optional multi-movement concatenation. Use when the user asks to produce a full symphony/work video from scratch, onboard a new work bundle into FERMATA_WORKS_DIR, or run the complete workflow from picking a piece to exporting MP4s (制作交响曲视频、新开一部作品、从选曲到导出视频、全流程出片).
+---
+
+# Produce Symphony Video (`produce-symphony-video`)
+
+端到端编排一部完整交响曲（或多乐章古典作品）在 `fermata` 中的生产闭环：**选曲立项 → 找谱与标准化 → 找无损录音与分轨 → 搭建作品包 → 缩编 Study Score → 音谱对齐与校核 → 编写总谱驱动导赏 → 15 秒预览定妆 → 后台全乐章导出与成片合成**。
+
+本 skill 作为总控工作流，各专项环节直接复用项目内既有 skill，不重复造轮子：
+- 找谱：调用 `find-classical-score`
+- 找无损音频：调用 `find-classical-audio`
+- 写曲式/动机/导赏：调用 `author-movement-guide`
+
+---
+
+## Stage 0：选曲立项与规格锁定
+
+开始前与用户确认 4 项基本约束（能从上下文推断的直接给出默认建议）：
+1. **曲目与范围**：作曲家、作品号、覆盖全部乐章还是先做试点乐章（整部交响曲建议**先完整跑通 1 个代表乐章出 15s 预览**，验证无误再批量铺开其余乐章）。
+2. **呈现形态**：连续卷轴（`scroll`）还是翻页（`page`）、默认展示完整总谱还是 4–6 行 Study Score、是否包含双语导赏（`en` + `zh-CN`）及声乐歌词（`vocal-lyrics`）。
+3. **发布目标与版权边界**：本地研究对比，还是公开视频平台发布（影响录音授权选择与成片规格，如 `1080p`/`4K`、`60 fps`）。
+4. **作品存储根目录**：确认 `FERMATA_WORKS_DIR`（shell 环境或 `web/.env.local`）及目标 `<work-id>`（kebab-case，如 `mahler-symphony-2`）。
+
+---
+
+## Stage 1：获取与核验权威总谱（按乐章）
+
+按乐章调用 **`find-classical-score`** 获取机器可读总谱（`.mxl` / `.musicxml` / `.mscz` / `**kern` / MEI）并锁定 IMSLP 权威 PDF 参照版。
+
+**入库前硬核对（每个乐章必做）：**
+1. 若来源为 `.mscz` / `.mid`，通过 MuseScore CLI 转为 `.mxl`：
+   ```bash
+   mscore -o <work>_<mvt>.mxl <input>.mscz
+   ```
+2. **原地规范化 `<part-list>`**：检查 `.mxl` 内 `<part-name>`、`<part-abbreviation>` 和 `<instrument-name>`，修正 MIDI 导入常见的串位或重复大写标签，避免后续 Verovio、BeatMap 与缩编脚本误判声部族。
+3. **对照 IMSLP 权威 PDF 核对**：
+   - 是否存在弱起小节（uncounted anacrusis 统一编号为 `m = 0`）；
+   - 拍号变化、调号变化与总小节数；
+   - **反复记号**（后续必须与所选录音的实际反复一致）。
+
+---
+
+## Stage 2：获取无损音频与乐章分轨
+
+调用 **`find-classical-audio`** 准备合法、无 DRM 的 **16-bit / 44.1 kHz FLAC 或 WAV**（商业无损或公版录音，存放于本地 gitignored 目录如 `recordings/local/`，绝不提交进仓库）。
+
+**入库前硬核对：**
+1. **一乐章一轨**：若获取的是整部交响曲单文件（含 CUE/章节），先无损切分为逐乐章独立音频文件；
+2. **核对反复一致性**：确认目标录音在呈示部、谐谑曲等处的反复处理与 Stage 1 总谱一致；若不一致，明确记录需要在对齐阶段启用 `--expand-repeats` 或调整总谱反复；
+3. 如做多版本对比，建议至少配 1 版音质干净、节奏稳健的现代参考录音作为主对齐基准。
+
+---
+
+## Stage 3：搭建作品包骨架（`FERMATA_WORKS_DIR/<work-id>/`）
+
+在 `FERMATA_WORKS_DIR` 下建立标准目录结构：
+
+```text
+<work-id>/
+  work.json                        # 作品清单、locales、各乐章元数据与相对路径
+  i18n/zh-CN.json                  # 可选：作品级中文标题/作曲家覆盖（纯文本）
+  movements/
+    mvt1/
+      score/
+        full.mxl                   # Stage 1 规范化后的权威完整总谱
+        study.musicxml             # Stage 4 生成的 4–6 行缩编谱
+        study.reduction-map.json   # Stage 4 生成的声部与前置裁切映射
+      guide/
+        form.json                  # Stage 6 曲式分段
+        motifs.json                # Stage 6 动机标注（Schema v2）
+        commentary.json            # Stage 6 分级导赏
+        lyrics.json                # 可选：声乐/合唱乐章歌词
+      i18n/zh-CN.json              # 可选：乐章级中文纯文本覆盖
+      alignments/
+        <recording-id>.json        # Stage 5 生成的 480 TPQ 对齐曲线
+    mvt2/ ...
+```
+
+在 `work.json` 中为每个乐章填齐 `id`、`index`、`title`、`tempoMarking`、`keySignature`、`timeSignature`、`meter`（精确含 `pickupBeats`、`totalMeasures`、拍号变化）、`enabledPlugins` 以及 `paths`（`score`、`featureScore`、`fullDisplayScore`、`reductionMap`、`form`、`motifs`、`commentary`、`alignment`，可选 `beatmap`/`lyrics`）。
+
+---
+
+## Stage 4：生成 Study Score 缩编谱（逐乐章）
+
+对每个乐章的 `score/full.mxl` 运行缩编脚本，生成 4–6 行实音 Study Score 及伴生 `study.reduction-map.json`：
+
+```bash
+uv --directory pipeline run --frozen python reduce_study_score.py \
+  -i <mvt_dir>/score/full.mxl \
+  -o <mvt_dir>/score/study.musicxml
+```
+
+按需配合常用参数：
+- `--max-staves 5`：控制缩编谱行数（默认 5 行）；
+- `--key-fifths` / `--key-timeline 'm:fifths,...'`：MIDI/社区谱调号丢失时注入权威实音调号时间线；
+- `--keep-empty-leadin`：默认会自动裁掉 MIDI 开头全休止引导小节并记录在 `reduction-map.json`，确需保留时传入。
+
+**核验点**：确认 `study.musicxml` 与 `study.reduction-map.json` 同时生成，且总小节数和弱起 `m = 0` 与 `work.json` 的 `meter` 完全一致。
+
+---
+
+## Stage 5：音谱对齐与同步质量核验（逐乐章）
+
+优先用离线 SyncToolbox 50 Hz `MrMsDTW` 生成规范 480 TPQ 对齐曲线，同时传入完整总谱作为更丰富的声学特征源：
+
+```bash
+uv --directory pipeline run --frozen python align_audio.py \
+  -s <mvt_dir>/score/study.musicxml \
+  --feature-score <mvt_dir>/score/full.mxl \
+  --reduction-map <mvt_dir>/score/study.reduction-map.json \
+  -a <path/to/mvt_audio.flac> \
+  -o <mvt_dir>/alignments/<recording-id>.json \
+  --recording-id <recording-id> \
+  --label "<Conductor / Orchestra (Year)>"
+```
+
+**质量门禁与精修：**
+1. **双录音闭环交叉验证**（有 2 版及以上录音时强烈推荐）：
+   ```bash
+   uv --directory pipeline run --frozen python align_audio.py \
+     --cross-check <audio_a> <align_a.json> <audio_b> <align_b.json> --strict-qa
+   ```
+   关注 `medianLoopErrMs`、`within100msPct` 与 `worstBars`，定位漂移小节。
+2. **局部漂移修复**：对长休止后重进、大幅度 rubato、华彩或弱起段落，可通过 `--start-sec` / `--end-sec` 或 `--anchors <anchors.json>`（`[[tick, absSec], ...]`）施加硬锚点重跑。
+3. **人耳抽检**：在工作台加载音频，重点听 **开头弱起、全休止重进、速度突变、高潮全奏与尾声渐慢**；若有整体恒定偏移，在 **Calibrator 抽屉**微调 `globalDelayMs` 并确认状态达到已验证（避免导出面板报未验证同步警告）。
+
+---
+
+## Stage 6：编写总谱驱动的导赏包（逐乐章）
+
+对每个乐章调用 **`author-movement-guide`**，严格按以下闭环执行：
+1. **提取客观总谱事实**（严禁凭记忆猜小节号或声部进入点）：
+   ```bash
+   uv --directory pipeline run --frozen python inspect_score_facts.py \
+     <mvt_dir>/score/full.mxl \
+     --reduction-map <mvt_dir>/score/study.reduction-map.json
+   ```
+2. 编写规范英文 `guide/form.json`、`guide/motifs.json`（Schema v2 语义寻址）、`guide/commentary.json`（`beginner` + `advanced` 双轨）及可选 `guide/lyrics.json`。
+3. 若 `work.json` 声明了 `"zh-CN"`，同步补齐 `<work_dir>/i18n/zh-CN.json` 与 `<mvt_dir>/i18n/zh-CN.json`（严格纯文本白名单，无结构字段、无孤立键）。
+4. **硬门禁校验（必过，退出码为 0）**：
+   ```bash
+   uv --directory pipeline run --frozen python xcheck_cards.py <mvt_dir>
+   ```
+
+---
+
+## Stage 7：工作台定妆与 15 秒预览验证
+
+启动本地工作台（严格端口 `5173`）：
+
+```bash
+cd web && npm run dev
+```
+
+1. **锁定成片视觉呈现**（导出快照会原样冻结当前 UI 状态）：
+   - 视图模式：`连续卷轴`（推荐配合 60 fps）或 `翻页`；
+   - 谱面版本：`完整总谱`（可开动态声部浓缩）或 `缩编谱`；
+   - 辅助面板：导赏侧栏（开关、入门/进阶、宽度）、BeatMap（开关、高度、着色模式）、歌词栏、界面语言。
+2. **先导「15 秒预览」做视觉与同步验收**：
+   - 将播放头移至**编制变化剧烈或全奏峰值段落**，导出面板选择 `15 秒预览`；
+   - 实看生成的 MP4，确认：
+     - **取景方式**选型是否得当（大编制总谱重点对比 `全景定焦` / `动态缩放` / `纵向跟随`）；
+     - 导赏排版、字号、高亮配色与乐谱清晰度是否满足目标屏幕（桌面/手机）；
+     - 音画同步严丝合缝，且成片时长与预览时长一致。
+
+---
+
+## Stage 8：全乐章后台导出与整曲合成
+
+确认 15 秒预览满意后，按乐章批量正式出片：
+1. **逐乐章全片导出**：
+   - 导出范围切回 `全乐章`；
+   - 推荐默认参数：`1080p`（或发布精修用 `4K`）+ `60 fps`（连续卷轴）/ `30 fps`（翻页）+ `libx264`（CRF 16，画质与压缩率最稳）+ 并发数 `自动`（内存吃紧时降至 `1` 或 `2`）；
+   - 长乐章自动按 ~10s 分片并行渲染并落盘检查点，支持中断后**断点续传**；成片默认输出到 `recordings/exports/`（或 `FERMATA_EXPORTS_DIR`）。
+2. **按需无损拼合成整部交响曲长片**：
+   - 只要各乐章使用完全一致的导出参数（同分辨率、同帧率、同编码器），可在检查所有乐章成片均通过后用 FFmpeg concat 无损秒拼：
+     ```bash
+     printf "file '%s'\n" mvt1.mp4 mvt2.mp4 mvt3.mp4 mvt4.mp4 > concat.txt
+     ffmpeg -f concat -safe 0 -i concat.txt -c copy -movflags +faststart symphony_full.mp4
+     ```
+   - 如需在乐章之间留 2–3 秒黑场/标题卡，先生成同规格（同分辨率/帧率/48 kHz 立体声静音）的短过渡片再一起 concat。
+
+---
+
+## 执行建议与防坑清单
+
+- **整部交响曲采用“单乐章端到端打样 → 全乐章批量铺开”**：先走完 1 个乐章的 Stage 1–7 并验收 15 秒预览，再复用相同视觉预设批量跑完其余乐章，避免返工。
+- **不要跳过 `inspect_score_facts.py` 与 `xcheck_cards.py`**：乐章一多最容易在小节号、弱起 `m = 0` 和 i18n 键名上出隐蔽错位。
+- **严禁提交商业音频、导出的视频或本地缓存**：`recordings/local/`、`recordings/exports/`、`.fermata-export-state/`、`pipeline/cache/`、`pipeline/workspace/` 均为本地运行态数据。
