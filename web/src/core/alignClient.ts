@@ -321,6 +321,7 @@ export async function resolveWorkAudioAlignment(params: {
   musicXml?: string
   audioSha256?: string
   label: string
+  replaceExisting?: boolean
   repeatMode?: 'auto' | 'take' | 'skip'
   signal?: AbortSignal
   onStage?: (stage: string) => void
@@ -350,6 +351,7 @@ export async function resolveWorkAudioAlignment(params: {
         movementId: params.workAudioRef.movementId,
         fileName: params.workAudioRef.fileName,
         scoreSource: params.scoreSource,
+        ...(params.replaceExisting ? { replaceExisting: true } : {}),
         ...(scoreSha256 ? { scoreSha: scoreSha256 } : {}),
         label: params.label,
         ...(params.repeatMode ? { repeatMode: params.repeatMode } : {}),

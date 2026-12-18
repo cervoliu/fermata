@@ -43,7 +43,7 @@ export type WorkAlignmentResult =
       baseSha256: string
       warning?: string
     }
-  | { state: 'conflict'; reason: string }
+  | { state: 'conflict'; reason: string; replaceable?: boolean }
 
 interface WorkRecordingContext {
   workDir: string
@@ -373,11 +373,14 @@ export async function loadEffectiveWorkAlignment(
   const baseExists = fs.existsSync(ctx.basePath)
   const overrideExists = fs.existsSync(ctx.overridePath)
 
+  const isWritableExternal = Boolean(resolveWritableExternalWorkDir(webRoot, ref.workId))
+
   if (!baseExists) {
     if (overrideExists) {
       return {
         state: 'conflict',
         reason: `Orphaned calibration override "${path.basename(ctx.overridePath)}" exists without base alignment "${path.basename(ctx.basePath)}".`,
+        replaceable: isWritableExternal,
       }
     }
     return { state: 'missing' }
@@ -385,14 +388,22 @@ export async function loadEffectiveWorkAlignment(
 
   const baseBuf = readSafeRegularFileBuffer(ctx.basePath, ctx.alignDir)
   if (!baseBuf) {
-    return { state: 'conflict', reason: 'Alignment base file is unreadable or a symlink.' }
+    return {
+      state: 'conflict',
+      reason: 'Alignment base file is unreadable or a symlink.',
+      replaceable: false,
+    }
   }
   const baseSha256 = sha256Buffer(baseBuf)
   let baseParsed: unknown
   try {
     baseParsed = JSON.parse(baseBuf.toString('utf-8'))
   } catch {
-    return { state: 'conflict', reason: 'Alignment base file is malformed JSON.' }
+    return {
+      state: 'conflict',
+      reason: 'Alignment base file is malformed JSON.',
+      replaceable: isWritableExternal,
+    }
   }
   const validated = validateWorkAlignmentBase(
     baseParsed,
@@ -401,7 +412,11 @@ export async function loadEffectiveWorkAlignment(
     ctx.meter
   )
   if (!validated.ok) {
-    return { state: 'conflict', reason: validated.reason }
+    return {
+      state: 'conflict',
+      reason: validated.reason,
+      replaceable: isWritableExternal,
+    }
   }
 
   if (!overrideExists) {
@@ -487,7 +502,8 @@ export async function loadEffectiveWorkAlignment(
 export async function createWorkAlignmentBase(
   webRoot: string,
   ref: WorkAudioRef,
-  payload: AlignmentPayload
+  payload: AlignmentPayload,
+  opts?: { replaceExisting?: boolean }
 ): Promise<WorkAlignmentResult> {
   const resolved = await resolveWorkRecordingContext(webRoot, ref, { requireExternalWrite: true })
   if (!resolved.ok) {
@@ -518,6 +534,12 @@ export async function createWorkAlignmentBase(
     if (!realAlign.startsWith(ctx.realMvtDir + path.sep)) {
       return { state: 'conflict', reason: 'Movement alignments directory escapes movement root.' }
     }
+    if (opts?.replaceExisting && fs.existsSync(ctx.basePath)) {
+      const existingStat = fs.lstatSync(ctx.basePath)
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        return { state: 'conflict', reason: 'Existing alignment base is not a regular file.' }
+      }
+    }
   } catch (err) {
     return {
       state: 'conflict',
@@ -534,12 +556,24 @@ export async function createWorkAlignmentBase(
       encoding: 'utf-8',
       flag: 'wx',
     })
-    try {
-      // Atomic no-overwrite create-if-absent: if another writer beat us, EEXIST preserves their file
-      fs.linkSync(tmpPath, ctx.basePath)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw err
+    if (opts?.replaceExisting) {
+      // Explicit user-confirmed re-alignment: atomically replace stale base and remove stale override
+      fs.renameSync(tmpPath, ctx.basePath)
+      try {
+        fs.unlinkSync(ctx.overridePath)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err
+        }
+      }
+    } else {
+      try {
+        // Default atomic no-overwrite create-if-absent: EEXIST preserves any existing base
+        fs.linkSync(tmpPath, ctx.basePath)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw err
+        }
       }
     }
   } catch (err) {
@@ -750,6 +784,7 @@ export async function discoverMovementRecordings(
           audioSha256: sha256,
           sizeBytes: size,
           warning: effective.reason,
+          ...(effective.replaceable ? { canRealign: true } : {}),
         })
       } else {
         recordings.push({

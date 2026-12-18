@@ -393,7 +393,8 @@ export const App: React.FC = () => {
     meter: MeterSpec,
     label: string,
     expectedScoreGen: number,
-    bundleIds?: { workId: string; movementId: string }
+    bundleIds?: { workId: string; movementId: string },
+    opts?: { replaceExisting?: boolean }
   ) => {
     const prevAc = alignAbortRef.current.get(recordingId)
     if (prevAc) prevAc.abort()
@@ -438,6 +439,7 @@ export const App: React.FC = () => {
               musicXml: isCanonicalWorkAlign ? undefined : musicXml,
               audioSha256: source.audioSha256,
               label,
+              replaceExisting: isCanonicalWorkAlign ? Boolean(opts?.replaceExisting) : false,
               signal: ac.signal,
               onStage,
             })
@@ -534,6 +536,8 @@ export const App: React.FC = () => {
                     inputBinding: result.alignment?.inputBinding,
                     alignmentTarget: result.alignmentTarget,
                     hasOverride,
+                    warning: undefined,
+                    canRealign: undefined,
                     scoreSha256: result.scoreSha256,
                     audioSha256: result.audioSha256 ?? rec.audioSha256,
                     syncState: nextState,
@@ -607,6 +611,26 @@ export const App: React.FC = () => {
       }
     }
 
+    if (rec.warning && rec.canRealign) {
+      return {
+        id,
+        label: rec.label,
+        fileName: rec.fileName,
+        objectUrl: rec.audioUrl,
+        workAudioRef: ref,
+        warning: rec.warning,
+        canRealign: true,
+        audioSha256: rec.audioSha256,
+        durationSec: loaded.defaultAlignment.durationSec,
+        alignment: loaded.defaultAlignment.points,
+        ...(loaded.defaultAlignment.segments ? { segments: loaded.defaultAlignment.segments } : {}),
+        globalDelayMs: 0,
+        isDemoClock: false,
+        syncState: 'failed',
+        syncError: rec.warning,
+      }
+    }
+
     return {
       id,
       label: rec.label,
@@ -669,6 +693,7 @@ export const App: React.FC = () => {
         const initialSlot =
           workSlots.find((s) => s.alignmentTarget?.kind === 'work') ??
           workSlots.find((s) => !s.warning) ??
+          workSlots.find((s) => s.canRealign) ??
           demoSlot
 
         const ctrl = new PlaybackController(loaded.meter, initialSlot)
@@ -1572,7 +1597,8 @@ export const App: React.FC = () => {
           currentBundle.meter,
           rec.label,
           scoreGenRef.current,
-          bundleIds
+          bundleIds,
+          rec.canRealign ? { replaceExisting: true } : undefined
         )
       },
 

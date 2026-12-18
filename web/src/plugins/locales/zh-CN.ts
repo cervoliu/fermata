@@ -120,6 +120,8 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'sync.estimated': '粗略估算',
   'sync.failed': '对齐失败',
   'sync.retry': '重试',
+  'sync.stale': '对齐已过期',
+  'sync.realign': '重新对齐',
 
   'export.button': '导出视频',
   'export.buttonTitle': '后台渲染并导出 16:9 成片视频（MP4）',

@@ -33,6 +33,7 @@ import {
   isSafeWorkId,
   resolveCanonicalMovementStudyScore,
   resolveSafeWorkAudioFile,
+  resolveWritableExternalWorkDir,
   sha256WorkFileCached,
 } from './workPaths'
 
@@ -51,7 +52,7 @@ const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i
 
 type AlignmentDestination =
   | { kind: 'cache'; cacheKey: string }
-  | { kind: 'work'; ref: WorkAudioRef }
+  | { kind: 'work'; ref: WorkAudioRef; replaceExisting?: boolean }
 
 interface AlignJob {
   jobId: string
@@ -371,7 +372,9 @@ export function fermataAlignPlugin(): Plugin {
                   const produced = JSON.parse(
                     fs.readFileSync(tmpOutPath, 'utf-8')
                   ) as AlignmentPayload
-                  const published = await createWorkAlignmentBase(webRoot, workDest.ref, produced)
+                  const published = await createWorkAlignmentBase(webRoot, workDest.ref, produced, {
+                    replaceExisting: Boolean(workDest.replaceExisting),
+                  })
                   if (published.state === 'ready') {
                     finalizeOnce({
                       status: 'done',
@@ -694,6 +697,7 @@ export function fermataAlignPlugin(): Plugin {
             const movementId = typeof body?.movementId === 'string' ? body.movementId : ''
             const fileName = typeof body?.fileName === 'string' ? body.fileName : ''
             const scoreSource = body?.scoreSource === 'imported' ? 'imported' : 'canonical'
+            const replaceExisting = body?.replaceExisting === true
             const repeatMode = parseRepeatModeParam(
               typeof body?.repeatMode === 'string' ? body.repeatMode : null
             )
@@ -726,7 +730,7 @@ export function fermataAlignPlugin(): Plugin {
 
             if (scoreSource === 'canonical') {
               const existing = await loadEffectiveWorkAlignment(webRoot, ref)
-              if (existing.state === 'ready') {
+              if (existing.state === 'ready' && !replaceExisting) {
                 sendJson(res, 200, {
                   status: 'done',
                   audioSha256: audioSha,
@@ -736,8 +740,14 @@ export function fermataAlignPlugin(): Plugin {
                 })
                 return
               }
-              if (existing.state === 'conflict') {
+              if (existing.state === 'conflict' && (!replaceExisting || !existing.replaceable)) {
                 sendJson(res, 409, { error: existing.reason })
+                return
+              }
+              if (!resolveWritableExternalWorkDir(webRoot, workId)) {
+                sendJson(res, 409, {
+                  error: 'Work directory is not a writable external FERMATA_WORKS_DIR work.',
+                })
                 return
               }
 
@@ -746,6 +756,9 @@ export function fermataAlignPlugin(): Plugin {
               if (activeId) {
                 const activeJob = jobsById.get(activeId)
                 if (activeJob) {
+                  if (replaceExisting && activeJob.destination.kind === 'work') {
+                    activeJob.destination.replaceExisting = true
+                  }
                   sendJson(res, 202, {
                     jobId: activeJob.jobId,
                     audioSha256: audioSha,
@@ -801,7 +814,7 @@ export function fermataAlignPlugin(): Plugin {
               const job: AlignJob = {
                 jobId,
                 dedupKey,
-                destination: { kind: 'work', ref },
+                destination: { kind: 'work', ref, ...(replaceExisting ? { replaceExisting: true } : {}) },
                 recordingIdArg: stem,
                 scorePath: scoreSnapshotPath,
                 cleanupScore: true,
