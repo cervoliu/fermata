@@ -1,5 +1,5 @@
 import { MeterSpec } from '../../core/types'
-import { barBeatToTick, totalMovementTicks } from '../../core/tickMapper'
+import { barBeatToTick, hasPickupMeasure, totalMovementTicks } from '../../core/tickMapper'
 
 export interface MeasureHeader {
   id: string
@@ -56,7 +56,7 @@ export function buildCanonicalMeasureMapping(
   headers: readonly MeasureHeader[],
   meter: MeterSpec
 ): CanonicalMeasureMapping {
-  const hasPickup = meter.pickupBeats > 0
+  const hasPickup = hasPickupMeasure(meter)
   const bySeq: CanonicalMeasureMapping['bySeq'] = []
   const idToCanonicalM = new Map<string, number>()
 

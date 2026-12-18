@@ -3,7 +3,10 @@ import { PluginProps } from '../../core/types'
 import { useFermata } from '../../core/context'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
-import { totalMovementTicks } from '../../core/tickMapper'
+import {
+  buildPerformanceTimeline,
+  projectBeatmapToPerformance,
+} from '../../core/performanceTimeline'
 
 export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const { controller, actions } = useFermata()
@@ -17,7 +20,16 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
     dpr: 1,
   })
 
-  const safeTotalTicks = Math.max(1, totalMovementTicks(bundle.meter))
+  const activeRec = ui.recordings.find((r) => r.id === ui.activeRecordingId)
+  const timeline = useMemo(
+    () => buildPerformanceTimeline(bundle.meter, activeRec?.segments),
+    [bundle.meter, activeRec?.segments]
+  )
+  const projectedEvents = useMemo(
+    () => projectBeatmapToPerformance(bundle.beatmapEvents, timeline, bundle.meter),
+    [bundle.beatmapEvents, timeline, bundle.meter]
+  )
+  const safeTotalTicks = Math.max(1, timeline.totalPerfTicks)
   const motifColorMap = useMemo(
     () => new Map(bundle.motifs.map((m) => [m.id, m.color])),
     [bundle.motifs]
@@ -87,7 +99,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
         ctx.stroke()
       }
 
-      for (const ev of bundle.beatmapEvents) {
+      for (const ev of projectedEvents) {
         const famIdx = familyIdxMap.get(ev.familyId)
         if (famIdx === undefined) continue
 
@@ -130,7 +142,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
       }
 
       ctx.restore()
-      updatePlayhead(controller.getFrame().tick)
+      updatePlayhead(controller.getFrame().perfTick)
       captureCoordinator?.reportViewReady('beatmap')
     }
 
@@ -140,7 +152,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
       drawStaticLayer()
     })
     ro.observe(canvas)
-    const unsub = controller.subscribe((frame) => updatePlayhead(frame.tick))
+    const unsub = controller.subscribe((frame) => updatePlayhead(frame.perfTick))
 
     return () => {
       unsub()
@@ -148,6 +160,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
     }
   }, [
     bundle,
+    projectedEvents,
     captureCoordinator,
     controller,
     effectiveColorBy,
@@ -165,7 +178,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
     const rect = e.currentTarget.getBoundingClientRect()
     if (rect.width <= 0) return
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    actions.seekTick(Math.round(ratio * safeTotalTicks))
+    actions.seekPerfTick(Math.round(ratio * safeTotalTicks))
   }
 
   return (

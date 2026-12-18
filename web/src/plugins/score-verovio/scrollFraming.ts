@@ -2,9 +2,14 @@ import type {
   AlignmentPoint,
   CommentaryEntry,
   CommentaryLevel,
+  MeterSpec,
   MotifDef,
 } from '../../core/types'
 import { timeToTick } from '../../core/tickMapper'
+import {
+  perfTickToScorePosition,
+  type PerformanceTimeline,
+} from '../../core/performanceTimeline'
 import type { CondensationTransitionMode, ScrollFramingMode } from '../../export/contracts'
 import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
@@ -77,6 +82,8 @@ interface BaseFramingPlanInput {
   readonly fitPeakScale: number
   readonly adaptiveCondense: boolean
   readonly condensationTransition: CondensationTransitionMode
+  readonly meter?: MeterSpec
+  readonly timeline?: PerformanceTimeline
 }
 
 export interface BuildAdaptiveZoomPlanInput extends BaseFramingPlanInput {
@@ -280,6 +287,8 @@ function buildSmoothPlanForScale(
     origWorldTopY: input.origWorldTopY,
     origWorldBottomY: input.origWorldBottomY,
     inkEnvelopes: input.inkEnvelopes,
+    meter: input.meter,
+    timeline: input.timeline,
   })
 }
 
@@ -373,12 +382,17 @@ export function buildAdaptiveZoomPlan(input: BuildAdaptiveZoomPlanInput): Adapti
   const scratchWeights = new Float32Array(input.staffGeoms.length)
   const layoutCache = createLayoutCache(input)
 
+  const toScoreTick = (perfTick: number): number =>
+    input.meter && input.timeline && !input.timeline.isIdentity
+      ? perfTickToScorePosition(perfTick, input.meter, input.timeline).scoreTick
+      : perfTick
+
   const evalRequiredH = (t: number, snapScale: number, condPlan: DeterministicCondensationPlan | null): number => {
     const weights = condPlan
       ? sampleDeterministicCondensation(condPlan, t)
       : sampleSnapWeights(
           input,
-          input.worldXAtTick(timeToTick(Math.max(0, t + delaySec), alignPoints)),
+          input.worldXAtTick(toScoreTick(timeToTick(Math.max(0, t + delaySec), alignPoints))),
           playheadX,
           snapScale,
           scratchWeights
@@ -590,7 +604,11 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
 
   for (let i = 0; i < n; i++) {
     const t = timesSec[i]
-    const tick = timeToTick(Math.max(0, t + delaySec), alignPoints)
+    const rawPerfTick = timeToTick(Math.max(0, t + delaySec), alignPoints)
+    const tick =
+      input.meter && input.timeline && !input.timeline.isIdentity
+        ? perfTickToScorePosition(rawPerfTick, input.meter, input.timeline).scoreTick
+        : rawPerfTick
     const wx = input.worldXAtTick(tick)
     const weights = !canCondense
       ? allOneWeights

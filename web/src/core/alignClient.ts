@@ -1,4 +1,4 @@
-import type { AlignmentFile, AlignmentPoint } from './types'
+import type { AlignmentFile, AlignmentPoint, MeasureSegment } from './types'
 
 export interface AlignHealthResult {
   available: boolean
@@ -160,6 +160,7 @@ export async function resolveAlignment(params: {
   label: string
   workId?: string
   movementId?: string
+  repeatMode?: 'auto' | 'take' | 'skip'
   signal?: AbortSignal
   onStage?: (stage: string) => void
 }): Promise<ResolveAlignmentResult> {
@@ -190,6 +191,9 @@ export async function resolveAlignment(params: {
   if (params.workId && params.movementId) {
     cacheQuery.set('workId', params.workId)
     cacheQuery.set('movementId', params.movementId)
+  }
+  if (params.repeatMode) {
+    cacheQuery.set('repeatMode', params.repeatMode)
   }
   const cacheUrl = `/api/align/cache?${cacheQuery.toString()}`
   const cacheRes = await fetch(cacheUrl, { cache: 'no-store', signal: params.signal })
@@ -243,6 +247,9 @@ export async function resolveAlignment(params: {
     jobQuery.set('workId', params.workId)
     jobQuery.set('movementId', params.movementId)
   }
+  if (params.repeatMode) {
+    jobQuery.set('repeatMode', params.repeatMode)
+  }
   const jobRes = await fetch(`/api/align/jobs?${jobQuery.toString()}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/octet-stream' },
@@ -293,7 +300,8 @@ export async function resolveAlignment(params: {
 export async function saveAlignmentOverride(
   cacheKey: string,
   points: AlignmentPoint[],
-  globalDelayMs: number
+  globalDelayMs: number,
+  segments?: readonly MeasureSegment[] | null
 ): Promise<boolean> {
   const health = await checkAlignService()
   if (!health.available) return false
@@ -301,7 +309,12 @@ export async function saveAlignmentOverride(
     const res = await fetch('/api/align/override', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cacheKey, points, globalDelayMs }),
+      body: JSON.stringify({
+        cacheKey,
+        points,
+        globalDelayMs,
+        ...(segments !== undefined ? { segments } : {}),
+      }),
     })
     return res.ok
   } catch {

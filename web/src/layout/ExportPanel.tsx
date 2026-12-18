@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Download, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react'
 import { useFermata } from '../core/context'
-import { formatTime } from '../core/tickMapper'
+import { formatTime, minMeasureOf } from '../core/tickMapper'
 import {
   isExportJobActive,
   type ExportEditorialSettings,
@@ -60,7 +60,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const titleId = useId()
 
-  const minMeasure = bundle.meter.pickupBeats > 0 ? 0 : 1
+  const minMeasure = minMeasureOf(bundle.meter)
   const maxMeasure = bundle.meter.totalMeasures
 
   const [resolution, setResolution] = useState<ExportResolution>('1080p')
@@ -195,6 +195,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     return computeFramePlan({
       meter: bundle.meter,
       alignment: activeRecording.alignment,
+      segments: activeRecording.segments,
       durationSec: activeRecording.durationSec,
       globalDelayMs: activeRecording.globalDelayMs,
       resolution,

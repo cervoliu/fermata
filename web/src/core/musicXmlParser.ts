@@ -1,10 +1,14 @@
 import {
   BeatMapEvent,
   BeatMapFamily,
+  IrregularBar,
+  MeterChange,
   MeterSpec,
   OrchestralFamilyId,
+  TICKS_PER_QUARTER,
 } from './types'
 import { barBeatToTick, measureEndTick } from './tickMapper'
+import { VALID_METER_DENOMINATORS } from './invariants'
 
 export interface ParsedMusicXmlInfo {
   title: string
@@ -157,44 +161,111 @@ export function classifyPartFamily(
   return { id: 'ensemble', label: name.trim() || 'Ensemble', color: '#6b7280' }
 }
 
+interface BigRat {
+  num: bigint
+  den: bigint
+}
+
+function gcdBigInt(a: bigint, b: bigint): bigint {
+  let x = a < 0n ? -a : a
+  let y = b < 0n ? -b : b
+  while (y !== 0n) {
+    const t = x % y
+    x = y
+    y = t
+  }
+  return x === 0n ? 1n : x
+}
+
+function addRat(a: BigRat, b: BigRat): BigRat {
+  const num = a.num * b.den + b.num * a.den
+  const den = a.den * b.den
+  const g = gcdBigInt(num, den)
+  return { num: num / g, den: den / g }
+}
+
+function subRatClampZero(a: BigRat, b: BigRat): BigRat {
+  const num = a.num * b.den - b.num * a.den
+  if (num <= 0n) return { num: 0n, den: 1n }
+  const den = a.den * b.den
+  const g = gcdBigInt(num, den)
+  return { num: num / g, den: den / g }
+}
+
+function maxRat(a: BigRat, b: BigRat): BigRat {
+  return a.num * b.den >= b.num * a.den ? a : b
+}
+
+function ratQuartersToTicksHalfUp(q: BigRat): number {
+  if (q.num <= 0n) return 0
+  const scaledNum = q.num * BigInt(TICKS_PER_QUARTER)
+  return Number((2n * scaledNum + q.den) / (2n * q.den))
+}
+
+function parseBeatsNumerator(raw: string | null | undefined): number | null {
+  const txt = (raw ?? '').trim()
+  if (!txt) return null
+  const parts = txt.split('+').map((p) => p.trim())
+  if (parts.length === 0 || parts.some((p) => !/^\d+$/.test(p))) return null
+  const sum = parts.reduce((acc, p) => acc + Number.parseInt(p, 10), 0)
+  return Number.isInteger(sum) && sum >= 1 && sum <= 64 ? sum : null
+}
+
 /**
- * Compute the true chronological span of a MusicXML <measure> in divisions,
- * accurately tracking <backup> and <forward> across polyphonic voices.
+ * Compute exact rational chronological span of a MusicXML <measure> in quarter notes,
+ * tracking <backup>, <forward>, <chord>, and mid-measure <divisions> updates in document order.
  */
-function measureSpanInDivisions(mEl: Element): number {
-  let cursor = 0
-  let maxCursor = 0
-  let lastNoteDur = 0
+function measureSpanInQuarters(
+  mEl: Element,
+  initialDivisions: number
+): { span: BigRat; divisions: number; timeSig: { numerator: number; denominator: number } | null } {
+  let cursor: BigRat = { num: 0n, den: 1n }
+  let maxCursor: BigRat = { num: 0n, den: 1n }
+  let lastNoteStart: BigRat = { num: 0n, den: 1n }
+  let divisions = Math.max(1, initialDivisions)
+  let timeSig: { numerator: number; denominator: number } | null = null
+
   for (const child of Array.from(mEl.children)) {
     const tag = child.tagName
-    if (tag === 'note') {
+    if (tag === 'attributes') {
+      const divTxt = child.querySelector(':scope > divisions')?.textContent?.trim() ?? ''
+      if (/^\d+$/.test(divTxt)) {
+        divisions = Math.max(1, Number.parseInt(divTxt, 10))
+      }
+      const tEl = child.querySelector(':scope > time')
+      if (tEl) {
+        const sn = parseBeatsNumerator(tEl.querySelector(':scope > beats')?.textContent)
+        const sd = Number.parseInt(tEl.querySelector(':scope > beat-type')?.textContent ?? '', 10)
+        if (sn !== null && Number.isInteger(sd) && VALID_METER_DENOMINATORS.has(sd)) {
+          timeSig = { numerator: sn, denominator: sd }
+        }
+      }
+    } else if (tag === 'note') {
       if (child.querySelector('grace')) continue
       const d = Number.parseInt(child.querySelector('duration')?.textContent ?? '0', 10)
-      const dur = Number.isFinite(d) && d > 0 ? d : 0
+      const dur = Number.isFinite(d) && d > 0 ? BigInt(d) : 0n
+      const durQ: BigRat = { num: dur, den: BigInt(divisions) }
       if (child.querySelector('chord')) {
-        // Chord note shares onset with preceding note
-        maxCursor = Math.max(maxCursor, cursor - lastNoteDur + dur)
+        maxCursor = maxRat(maxCursor, addRat(lastNoteStart, durQ))
       } else {
-        cursor += dur
-        lastNoteDur = dur
-        maxCursor = Math.max(maxCursor, cursor)
+        lastNoteStart = cursor
+        cursor = addRat(cursor, durQ)
+        maxCursor = maxRat(maxCursor, cursor)
       }
     } else if (tag === 'forward') {
       const d = Number.parseInt(child.querySelector('duration')?.textContent ?? '0', 10)
       if (Number.isFinite(d) && d > 0) {
-        cursor += d
-        lastNoteDur = 0
-        maxCursor = Math.max(maxCursor, cursor)
+        cursor = addRat(cursor, { num: BigInt(d), den: BigInt(divisions) })
+        maxCursor = maxRat(maxCursor, cursor)
       }
     } else if (tag === 'backup') {
       const d = Number.parseInt(child.querySelector('duration')?.textContent ?? '0', 10)
       if (Number.isFinite(d) && d > 0) {
-        cursor = Math.max(0, cursor - d)
-        lastNoteDur = 0
+        cursor = subRatClampZero(cursor, { num: BigInt(d), den: BigInt(divisions) })
       }
     }
   }
-  return maxCursor
+  return { span: maxCursor, divisions, timeSig }
 }
 
 /**
@@ -244,23 +315,13 @@ export function parseMusicXmlMetadata(
     throw new Error('No <measure> elements found in MusicXML.')
   }
 
-  // Extract initial divisions, time signature, and key signature (with mode)
-  const firstTime = firstPart.querySelector('attributes > time')
-  const numerator = Math.max(
-    1,
-    Number.parseInt(firstTime?.querySelector('beats')?.textContent ?? '4', 10) || 4
-  )
-  const denominator = Math.max(
-    1,
-    Number.parseInt(firstTime?.querySelector('beat-type')?.textContent ?? '4', 10) || 4
-  )
-  const firstDivisions = Math.max(
-    1,
-    Number.parseInt(
-      firstPart.querySelector('attributes > divisions')?.textContent ?? '1',
-      10
-    ) || 1
-  )
+  // Single-pass exact rational Measure Grid extraction (decoupling 480-TPQ bar ticks from meter display)
+  const m0 = firstMeasures[0]
+  const m0Res = measureSpanInQuarters(m0, 1)
+  const numerator = m0Res.timeSig?.numerator ?? 4
+  const denominator = m0Res.timeSig?.denominator ?? 4
+  let divisions = m0Res.divisions
+
   const firstKey = firstPart.querySelector('attributes > key')
   const rawFifths = Number.parseInt(
     firstKey?.querySelector('fifths')?.textContent ?? '0',
@@ -271,26 +332,64 @@ export function parseMusicXmlMetadata(
   const keyMode: 'major' | 'minor' = rawMode === 'minor' ? 'minor' : 'major'
   const keySignature = formatKeySignature(keyFifths, keyMode, 'en')
 
-  // Detect opening pickup (anacrusis) using voice-accurate duration span
-  const m0 = firstMeasures[0]
+  const openTpb = Math.round((TICKS_PER_QUARTER * 4) / denominator)
+  const openNominalTicks = numerator * openTpb
   const m0NumAttr = m0.getAttribute('number')?.trim() ?? ''
   const isImplicit = m0.getAttribute('implicit') === 'yes' || m0NumAttr === '0'
-  const fullBarDivisions = firstDivisions * numerator * (4 / denominator)
-  const m0Duration = measureSpanInDivisions(m0)
+  const m0Ticks = ratQuartersToTicksHalfUp(m0Res.span)
 
-  const hasPickup = isImplicit || (m0Duration > 0 && m0Duration < fullBarDivisions * 0.92)
-  const divPerBeat = firstDivisions * (4 / denominator)
-  const pickupBeats = hasPickup
-    ? Math.max(1, Math.min(numerator - 1, Math.round(m0Duration / Math.max(1, divPerBeat)) || 1))
-    : 0
+  const hasPickup =
+    firstMeasures.length > 1 &&
+    (isImplicit || (m0Ticks > 0 && m0Ticks < openNominalTicks))
   const totalMeasures = Math.max(1, firstMeasures.length - (hasPickup ? 1 : 0))
+
+  const changes: MeterChange[] = []
+  const irregularBars: IrregularBar[] = []
+  let activeNum = numerator
+  let activeDen = denominator
+  const orderedSigs: string[] = [`${numerator}/${denominator}`]
+
+  if (hasPickup) {
+    irregularBars.push({ m: 0, ticks: m0Ticks > 0 ? m0Ticks : openTpb })
+  } else if (m0Ticks > 0 && m0Ticks !== openNominalTicks) {
+    irregularBars.push({ m: 1, ticks: m0Ticks })
+  }
+
+  for (let seqIdx = 1; seqIdx < firstMeasures.length; seqIdx++) {
+    const mEl = firstMeasures[seqIdx]
+    const canonicalM = hasPickup ? seqIdx : seqIdx + 1
+    if (canonicalM > totalMeasures) break
+
+    const mRes = measureSpanInQuarters(mEl, divisions)
+    divisions = mRes.divisions
+    if (
+      mRes.timeSig &&
+      (mRes.timeSig.numerator !== activeNum || mRes.timeSig.denominator !== activeDen)
+    ) {
+      activeNum = mRes.timeSig.numerator
+      activeDen = mRes.timeSig.denominator
+      changes.push({ m: canonicalM, numerator: activeNum, denominator: activeDen })
+      const sigStr = `${activeNum}/${activeDen}`
+      if (!orderedSigs.includes(sigStr)) orderedSigs.push(sigStr)
+    }
+
+    const actualTicks = ratQuartersToTicksHalfUp(mRes.span)
+    if (actualTicks > 0) {
+      const nominalTicks = activeNum * Math.round((TICKS_PER_QUARTER * 4) / activeDen)
+      if (actualTicks !== nominalTicks) {
+        irregularBars.push({ m: canonicalM, ticks: actualTicks })
+      }
+    }
+  }
 
   const meter: MeterSpec = {
     numerator,
     denominator,
-    pickupBeats,
     totalMeasures,
+    ...(changes.length > 0 ? { changes } : {}),
+    ...(irregularBars.length > 0 ? { irregularBars } : {}),
   }
+  const timeSignatureDisplay = orderedSigs.join(' · ')
 
   // Decide BeatMap lanes: keep individual parts for small ensembles (<=5 parts), group by family for orchestras
   const useIndividualParts = scoreParts.length > 0 && scoreParts.length <= 5
@@ -432,7 +531,7 @@ export function parseMusicXmlMetadata(
   return {
     title: workTitle,
     composer,
-    timeSignature: `${numerator}/${denominator}`,
+    timeSignature: timeSignatureDisplay,
     keySignature,
     keyFifths,
     keyMode,

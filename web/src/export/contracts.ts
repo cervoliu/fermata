@@ -1,6 +1,7 @@
 import type {
   AlignmentPoint,
   AppUIState,
+  MeasureSegment,
   MovementBundle,
   RecordingSlot,
   RenderFrame,
@@ -97,6 +98,7 @@ export interface FrozenRecording {
   label: string
   durationSec: number
   alignment: AlignmentPoint[]
+  segments?: MeasureSegment[]
   globalDelayMs: number
   audio: FrozenAudio
   syncState?: RecordingSlot['syncState']
@@ -434,6 +436,7 @@ export interface CliPrepBuildInput {
     globalDelayMs: number
     audioSha256: string
     points: AlignmentPoint[]
+    segments?: MeasureSegment[]
     syncState?: 'synced' | 'reviewed' | 'estimated'
   }
 }

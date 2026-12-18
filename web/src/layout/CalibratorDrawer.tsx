@@ -2,7 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Download, Upload, X } from 'lucide-react'
 import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
-import { formatTime } from '../core/tickMapper'
+import { formatTime, measureTicks } from '../core/tickMapper'
+import {
+  buildPerformanceTimeline,
+  formatPassBadge,
+  projectFormToPerformance,
+} from '../core/performanceTimeline'
 
 const CalibratorPinButton: React.FC<{
   targetMeasure: number
@@ -27,38 +32,80 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
 }) => {
   const { bundle, ui, actions } = useFermata()
   const { t } = useLocale()
-  const liveMeasure = usePlaybackSelector((f) => f.m)
+  const livePos = usePlaybackSelector(
+    (f) => ({ m: f.m, segmentIndex: f.segmentIndex }),
+    (a, b) => a.m === b.m && a.segmentIndex === b.segmentIndex
+  )
   const pinInputRef = useRef<HTMLInputElement | null>(null)
-  const [manualMeasure, setManualMeasure] = useState<number>(liveMeasure)
+  const [manualMeasure, setManualMeasure] = useState<number>(livePos.m)
+  const [manualSegmentIndex, setManualSegmentIndex] = useState<number>(livePos.segmentIndex)
   const [manualLock, setManualLock] = useState(false)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const activeRecording = actions.getActiveRecording()
 
   const maxMeasure = bundle.meter.totalMeasures
-  const targetMeasure = manualLock ? manualMeasure : liveMeasure
-  const targetMeasureRef = useRef(targetMeasure)
-  targetMeasureRef.current = targetMeasure
+  const targetMeasure = manualLock ? manualMeasure : livePos.m
+  const targetSegmentIndex = manualLock ? manualSegmentIndex : livePos.segmentIndex
+  const targetRef = useRef({ m: targetMeasure, segmentIndex: targetSegmentIndex })
+  targetRef.current = { m: targetMeasure, segmentIndex: targetSegmentIndex }
+
+  const timeline = useMemo(
+    () => buildPerformanceTimeline(bundle.meter, activeRecording?.segments),
+    [bundle.meter, activeRecording?.segments]
+  )
 
   const landmarks = useMemo(() => {
-    const list: Array<{ m: number; label: string }> = []
+    const projected = projectFormToPerformance(bundle.form, timeline, bundle.meter)
+    const list: Array<{
+      key: string
+      m: number
+      segmentIndex: number
+      perfTick: number
+      label: string
+    }> = []
     const seen = new Set<number>()
-    for (const sec of bundle.form) {
-      if (!seen.has(sec.mStart)) {
-        seen.add(sec.mStart)
-        list.push({ m: sec.mStart, label: `${sec.shortLabel} m.${sec.mStart}` })
+    for (const sec of projected) {
+      if (!seen.has(sec.tickStart)) {
+        seen.add(sec.tickStart)
+        list.push({
+          key: `${sec.id}-${sec.tickStart}`,
+          m: sec.mStart,
+          segmentIndex: sec.segmentIndex,
+          perfTick: sec.tickStart,
+          label: `${sec.shortLabel} m.${sec.mStart}`,
+        })
       }
+      const passSuffix = formatPassBadge(sec.passIndex)
       for (const sub of sec.subs) {
-        if (!seen.has(sub.mStart)) {
-          seen.add(sub.mStart)
-          list.push({ m: sub.mStart, label: `${sub.label} m.${sub.mStart}` })
+        if (!seen.has(sub.tickStart)) {
+          seen.add(sub.tickStart)
+          list.push({
+            key: `${sub.id}-${sub.tickStart}`,
+            m: sub.mStart,
+            segmentIndex: sub.segmentIndex,
+            perfTick: sub.tickStart,
+            label: `${sub.label}${passSuffix ? ` ${passSuffix}` : ''} m.${sub.mStart}`,
+          })
         }
       }
     }
-    if (!seen.has(maxMeasure)) {
-      list.push({ m: maxMeasure, label: t('calibrator.coda', { m: maxMeasure }) })
+    const lastSeg = timeline.segments[timeline.segments.length - 1]
+    const lastM = lastSeg?.endM ?? maxMeasure
+    const lastBarStart = Math.max(
+      0,
+      (lastSeg?.perfTickEnd ?? timeline.totalPerfTicks) - measureTicks(lastM, bundle.meter)
+    )
+    if (!seen.has(lastBarStart)) {
+      list.push({
+        key: `end-${lastM}-${lastBarStart}`,
+        m: lastM,
+        segmentIndex: lastSeg?.index ?? 0,
+        perfTick: lastBarStart,
+        label: t('calibrator.coda', { m: lastM }),
+      })
     }
     return list
-  }, [bundle.form, maxMeasure, t])
+  }, [bundle.form, bundle.meter, timeline, maxMeasure, t])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -76,7 +123,7 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
       }
       if (e.key === 't' || e.key === 'T') {
         e.preventDefault()
-        actions.tapSyncCurrentMeasure(targetMeasureRef.current)
+        actions.tapSyncCurrentMeasure(targetRef.current.m, targetRef.current.segmentIndex)
         setManualLock(false)
       }
     }
@@ -194,6 +241,7 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
               if (!Number.isFinite(parsed)) return
               setManualLock(true)
               setManualMeasure(Math.max(0, Math.min(maxMeasure, parsed)))
+              setManualSegmentIndex(livePos.segmentIndex)
             }}
             className="font-mono-tabular w-16 rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2 py-0.5 text-[12px] text-[var(--fm-ink)]"
           />
@@ -202,7 +250,7 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
         <CalibratorPinButton
           targetMeasure={targetMeasure}
           onPin={() => {
-            actions.tapSyncCurrentMeasure(targetMeasure)
+            actions.tapSyncCurrentMeasure(targetMeasure, targetSegmentIndex)
             setManualLock(false)
           }}
         />
@@ -215,7 +263,7 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
             <button
               key={delta}
               type="button"
-              onClick={() => actions.nudgeMeasurePin(targetMeasure, delta)}
+              onClick={() => actions.nudgeMeasurePin(targetMeasure, delta, targetSegmentIndex)}
               className="font-mono-tabular cursor-pointer rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-1.5 py-0.5 text-[11px] text-[var(--fm-ink-secondary)] hover:border-[var(--fm-accent)]"
             >
               {delta > 0 ? `+${delta}ms` : `${delta}ms`}
@@ -226,16 +274,17 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
 
       <div className="flex flex-wrap gap-1.5">
         {landmarks.map((lm) => {
-          const existing = pins.find((p) => p.m === lm.m)
-          const selected = targetMeasure === lm.m
+          const existing = pins.find((p) => Math.abs(p.tick - lm.perfTick) <= 10)
+          const selected = targetMeasure === lm.m && targetSegmentIndex === lm.segmentIndex
           return (
             <button
-              key={lm.m}
+              key={lm.key}
               type="button"
               onClick={() => {
                 setManualLock(true)
                 setManualMeasure(lm.m)
-                actions.seekMeasure(lm.m)
+                setManualSegmentIndex(lm.segmentIndex)
+                actions.seekPerfTick(lm.perfTick)
               }}
               className={`max-w-[200px] cursor-pointer truncate rounded border px-2 py-0.5 text-[11px] transition-colors ${
                 selected

@@ -213,7 +213,7 @@ export const EN_MESSAGES = {
   'import.pickupClause': ', with pickup',
   'import.overviewAdvancedTitle': 'Deterministic MusicXML Parse Complete',
   'import.overviewAdvancedBody':
-    'Meter {timeSig} ({barTicks} ticks/bar), pickup {pickupBeats} beat(s), {totalTicks} ticks total, and {events} extracted BeatMap activity events.',
+    'Meter {timeSig} ({barTicks} ticks/bar), pickup {pickupTicks} ticks, {totalTicks} ticks total, and {events} extracted BeatMap activity events.',
   'import.startPin': 'Start',
   'import.endPin': 'End',
 

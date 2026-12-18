@@ -63,14 +63,14 @@ const REPO_ROOT = path.resolve(__dirname, '../../..')
 const SYNTHETIC_METER: MeterSpec = {
   numerator: 3,
   denominator: 8,
-  pickupBeats: 1,
   totalMeasures: 8,
+  irregularBars: [{ m: 0, ticks: 240 }],
 }
 const PICKUP_3_8_METER: MeterSpec = {
   numerator: 3,
   denominator: 8,
-  pickupBeats: 1,
   totalMeasures: 299,
+  irregularBars: [{ m: 0, ticks: 240 }],
 }
 
 function buildSyntheticStudyScoreXml(): string {
@@ -171,7 +171,7 @@ describe('MusicXML deterministic parser invariants', () => {
     </score-partwise>`
 
     const parsed = parseMusicXmlMetadata(xml, 'test.xml')
-    expect(parsed.meter.pickupBeats).toBe(1)
+    expect(parsed.meter.irregularBars).toEqual([{ m: 0, ticks: 480 }])
     expect(parsed.meter.totalMeasures).toBe(1)
     // Must stay C major (not leak bar 1's minor mode into bar 0's fifths=0 -> A minor!)
     expect(parsed.keyFifths).toBe(0)
@@ -387,7 +387,7 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
   })
 
   it('builds canonical knots with silent/rest-only bars, single terminal anchor, and musical click resolution', () => {
-    const meter: MeterSpec = { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 3 }
+    const meter: MeterSpec = { numerator: 3, denominator: 8, totalMeasures: 3, irregularBars: [{ m: 0, ticks: 240 }] }
     const measures: MeasureGeom[] = [
       { mNum: 0, printedLabel: '0', svgId: 'm0', left: 0, contentLeft: 40, right: 100, inkLeft: -20, inkRight: 160 },
       { mNum: 1, printedLabel: '1', svgId: 'm1', left: 100, contentLeft: 100, right: 200, inkLeft: 80, inkRight: 280 },
@@ -532,7 +532,7 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
         { id: 'b', n: '102' },
         { id: 'c', n: '103' },
       ],
-      { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 3 }
+      { numerator: 4, denominator: 4, totalMeasures: 3 }
     )
     expect(arbitrary.bySeq.map((x) => x.mNum)).toEqual([1, 2, 3])
     expect(arbitrary.bySeq.map((x) => x.printedLabel)).toEqual(['101', '102', '103'])
@@ -641,7 +641,7 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
     const timelines = extractSignatureTimelinesFromMusicXml(
       midBarXml,
       sg,
-      { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 2 },
+      { numerator: 4, denominator: 4, totalMeasures: 2 },
       null
     )!
     expect(timelines).toHaveLength(1)

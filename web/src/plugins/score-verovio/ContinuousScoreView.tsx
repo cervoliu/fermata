@@ -5,7 +5,8 @@ import type { ScrollFramingMode } from '../../export/contracts'
 import { useCaptureCoordinator, useCaptureSettings } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { localizeStaffLabel } from '../../core/instrumentAssets'
-import { tickToBarBeat, ticksPerMeasure } from '../../core/tickMapper'
+import { hasPickupMeasure, measureTicks, tickToBarBeat } from '../../core/tickMapper'
+import { formatPassBadge } from '../../core/performanceTimeline'
 import {
   buildPartStaffMap,
   extractStaffGroups,
@@ -222,7 +223,7 @@ interface WorldScene {
   colorMap: Map<string, string>
   activeNoteIds: Set<string>
   lastStateIdx: number
-  lastBadgeMeasure: number | null
+  lastBadgeText: string | null
   lastWorldX: number
   layout: ViewportLayout
 }
@@ -701,7 +702,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       deterministic: boolean,
       forceCull = false,
       explicitMeasure?: number,
-      timeSec?: number
+      timeSec?: number,
+      passIndex = 1,
+      isTerminal = false
     ) => {
       const scene = sceneRef.current
       if (!scene) return
@@ -920,7 +923,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
 
       // 3. Diffed 60-120fps active-note and shared-chord-stem highlighting
-      const stateIdx = findLastIndexAtOrBefore(timemap.soundingStates, tick)
+      const stateIdx = isTerminal ? -2 : findLastIndexAtOrBefore(timemap.soundingStates, tick)
       if (forceHighlightRefresh || stateIdx !== scene.lastStateIdx) {
         scene.lastStateIdx = stateIdx
         const nextNotes = stateIdx >= 0 ? timemap.soundingStates[stateIdx].notesOn : []
@@ -940,9 +943,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const badgeEl = playheadBadgeRef.current
       if (badgeEl) {
         const nextM = explicitMeasure ?? tickToBarBeat(tick, bundle.meter).m
-        if (scene.lastBadgeMeasure !== nextM) {
-          scene.lastBadgeMeasure = nextM
-          badgeEl.textContent = String(nextM)
+        const passSuffix = formatPassBadge(passIndex)
+        const nextText = passSuffix ? `${nextM} · ${passSuffix}` : String(nextM)
+        if (scene.lastBadgeText !== nextText) {
+          scene.lastBadgeText = nextText
+          badgeEl.textContent = nextText
         }
       }
     },
@@ -968,22 +973,24 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     ) => {
       const scene = sceneRef.current
       if (!scene) return
-      const worldX = scene.worldCamera.xAtTick(frame.tick)
+      const worldX = scene.worldCamera.xAtTick(frame.scoreTick)
       renderVisualState(
         worldX,
-        frame.tick,
+        frame.scoreTick,
         forceHighlightRefresh,
         controller.isDeterministic(),
         forceCull,
         frame.m,
-        frame.timeSec
+        frame.timeSec,
+        frame.passIndex,
+        Boolean(frame.isTerminal)
       )
       if (activeRef.current && captureCoordinator && geometryRevisionRef.current > 0) {
         captureCoordinator.reportScoreAck({
           sequence: captureCoordinator.getCurrentSequence(),
           generation: engraveGenRef.current,
           mode: 'scroll',
-          tick: frame.tick,
+          tick: frame.perfTick,
           measure: frame.m,
           geometryRevision: geometryRevisionRef.current,
         })
@@ -1058,6 +1065,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           origWorldTopY: scene.origWorldTopY,
           origWorldBottomY: scene.origWorldBottomY,
           inkEnvelopes: scene.inkEnvelopes,
+          meter: bundle.meter,
+          timeline: controller.getTimeline(),
         })
       }
 
@@ -1105,6 +1114,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         fitPeakScale: scale,
         adaptiveCondense: adaptiveCondenseRef.current,
         condensationTransition,
+        meter: bundle.meter,
+        timeline: controller.getTimeline(),
       }
       if (scrollFraming === 'adaptive-zoom') {
         const azPlan = buildAdaptiveZoomPlan({
@@ -1537,7 +1548,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const measureByNum = new Map<number, MeasureGeom>()
     const canonicalNums: number[] = []
 
-    const hasPickup = bundle.meter.pickupBeats > 0
+    const hasPickup = hasPickupMeasure(bundle.meter)
     const INK_OVERSCAN = 1200
 
     // Single pass to index notes, chords, rests, and per-measure staff bounds before binding control events
@@ -1774,7 +1785,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     // closely under the rock-solid fixed playhead (zero horizontal playhead jitter).
     const worldCamera = createSmoothScrollCamera(
       exactCamera,
-      0.35 * ticksPerMeasure(bundle.meter)
+      0.35 * measureTicks(1, bundle.meter)
     )
 
     // Compute world vertical bounds (from system ink + comfortable staff padding)
@@ -1886,7 +1897,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       colorMap: new Map(),
       activeNoteIds: new Set(),
       lastStateIdx: -1,
-      lastBadgeMeasure: null,
+      lastBadgeText: null,
       lastWorldX: Number.NaN,
       layout: {
         hostW: 0,
@@ -2104,14 +2115,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (cur.layout.windowInitialized && cur.layout.scale > 0) {
         return clampWorldX(cur, (cur.layout.playheadX - cur.layout.lastTx) / cur.layout.scale)
       }
-      return cur.worldCamera.xAtTick(controller.getFrame().tick)
+      return cur.worldCamera.xAtTick(controller.getFrame().scoreTick)
     }
 
     const commitAudioSeek = (cur: WorldScene, worldX: number, bias: 'earliest' | 'latest') => {
       const targetTick = cur.worldCamera.tickAtX(worldX, bias)
       gestureControlRef.current.isInternalSeek = true
       try {
-        actions.seekTick(targetTick)
+        actions.seekScoreTick(targetTick)
       } finally {
         gestureControlRef.current.isInternalSeek = false
       }

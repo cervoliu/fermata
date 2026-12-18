@@ -1,85 +1,244 @@
 import { AlignmentPoint, MeterSpec, TICKS_PER_QUARTER } from './types'
 
-/**
- * Exact integer ticks per beat (1 eighth in 3/8 = 240, 1 quarter in 4/4 = 480).
- */
-export function ticksPerBeat(meter: MeterSpec): number {
-  return Math.round((TICKS_PER_QUARTER * 4) / meter.denominator)
+export interface CompiledMeasureGrid {
+  readonly minM: 0 | 1
+  readonly maxM: number
+  readonly startTicks: Float64Array
+  readonly durTicks: Float64Array
+  readonly numerators: Int32Array
+  readonly denominators: Int32Array
+  readonly ticksPerBeat: Int32Array
+  readonly totalTicks: number
+}
+
+const compiledGridCache = new WeakMap<MeterSpec, CompiledMeasureGrid>()
+
+function getCompiledMeasureGrid(meter: MeterSpec): CompiledMeasureGrid {
+  const cached = compiledGridCache.get(meter)
+  if (cached) return cached
+
+  const irregMap = new Map<number, number>()
+  for (const entry of meter.irregularBars ?? []) {
+    if (entry.m >= 0 && entry.m <= meter.totalMeasures && entry.ticks >= 1) {
+      irregMap.set(entry.m, entry.ticks)
+    }
+  }
+  const minM: 0 | 1 = irregMap.has(0) ? 0 : 1
+  const maxM = Math.max(1, meter.totalMeasures)
+  const count = maxM - minM + 1
+
+  const changeMap = new Map<number, { numerator: number; denominator: number }>()
+  for (const ch of meter.changes ?? []) {
+    if (ch.m >= (minM === 0 ? 1 : 2) && ch.m <= maxM) {
+      changeMap.set(ch.m, { numerator: ch.numerator, denominator: ch.denominator })
+    }
+  }
+
+  const startTicks = new Float64Array(count + 1)
+  const durTicks = new Float64Array(count)
+  const numerators = new Int32Array(count)
+  const denominators = new Int32Array(count)
+  const tpbs = new Int32Array(count)
+
+  let curNum = meter.numerator
+  let curDen = meter.denominator
+  let cursor = 0
+  startTicks[0] = 0
+
+  for (let i = 0; i < count; i++) {
+    const m = minM + i
+    const ch = changeMap.get(m)
+    if (ch) {
+      curNum = ch.numerator
+      curDen = ch.denominator
+    }
+    const tpb = Math.round((TICKS_PER_QUARTER * 4) / curDen)
+    const dur = irregMap.get(m) ?? curNum * tpb
+    durTicks[i] = dur
+    numerators[i] = curNum
+    denominators[i] = curDen
+    tpbs[i] = tpb
+    cursor += dur
+    startTicks[i + 1] = cursor
+  }
+
+  const grid: CompiledMeasureGrid = {
+    minM,
+    maxM,
+    startTicks,
+    durTicks,
+    numerators,
+    denominators,
+    ticksPerBeat: tpbs,
+    totalTicks: cursor,
+  }
+  compiledGridCache.set(meter, grid)
+  return grid
+}
+
+function gridIndexForMeasure(grid: CompiledMeasureGrid, m: number): number {
+  if (m <= grid.minM) return 0
+  if (m >= grid.maxM) return grid.maxM - grid.minM
+  return m - grid.minM
+}
+
+function gridIndexForTick(grid: CompiledMeasureGrid, tick: number): number {
+  const count = grid.durTicks.length
+  if (count <= 1) return 0
+  let lo = 0
+  let hi = count - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (tick < grid.startTicks[mid]) {
+      hi = mid - 1
+    } else if (tick >= grid.startTicks[mid + 1]) {
+      lo = mid + 1
+    } else {
+      return mid
+    }
+  }
+  return count - 1
 }
 
 /**
- * Exact integer ticks per full measure (e.g. 3/8 = 720 ticks).
+ * Deterministic canonical cache/equality key for a MeterSpec (including `changes` and `irregularBars`).
  */
-export function ticksPerMeasure(meter: MeterSpec): number {
-  return ticksPerBeat(meter) * meter.numerator
+export function meterSpecKey(meter: MeterSpec): string {
+  const base = `${meter.numerator}/${meter.denominator}|${meter.totalMeasures}`
+  const changesKey =
+    meter.changes && meter.changes.length > 0
+      ? `|c:${meter.changes.map((c) => `${c.m}:${c.numerator}/${c.denominator}`).join(',')}`
+      : ''
+  const irregKey =
+    meter.irregularBars && meter.irregularBars.length > 0
+      ? `|i:${meter.irregularBars.map((b) => `${b.m}:${b.ticks}`).join(',')}`
+      : ''
+  return `${base}${changesKey}${irregKey}`
 }
 
 /**
- * Exact integer ticks in the uncounted opening pickup (m = 0).
+ * True iff the movement includes an uncounted opening pickup (m = 0 in `irregularBars`).
+ */
+export function hasPickupMeasure(meter: MeterSpec): boolean {
+  return getCompiledMeasureGrid(meter).minM === 0
+}
+
+/**
+ * Minimum canonical Urtext measure number (`0` with pickup, else `1`).
+ */
+export function minMeasureOf(meter: MeterSpec): 0 | 1 {
+  return getCompiledMeasureGrid(meter).minM
+}
+
+/**
+ * Active (numerator, denominator) at canonical Urtext measure `m`.
+ */
+export function meterAtMeasure(
+  m: number,
+  meter: MeterSpec
+): { numerator: number; denominator: number } {
+  const grid = getCompiledMeasureGrid(meter)
+  const idx = gridIndexForMeasure(grid, m)
+  return { numerator: grid.numerators[idx], denominator: grid.denominators[idx] }
+}
+
+/**
+ * Exact integer ticks per beat at canonical measure `m` (default `m = 1`).
+ */
+export function ticksPerBeat(meter: MeterSpec, m = 1): number {
+  const grid = getCompiledMeasureGrid(meter)
+  return grid.ticksPerBeat[gridIndexForMeasure(grid, m)]
+}
+
+/**
+ * Exact integer ticks in the uncounted opening pickup (m = 0), or 0 if none.
  */
 export function pickupTicks(meter: MeterSpec): number {
-  return ticksPerBeat(meter) * meter.pickupBeats
+  const grid = getCompiledMeasureGrid(meter)
+  return grid.minM === 0 ? grid.durTicks[0] : 0
+}
+
+/**
+ * Exact integer ticks of canonical Urtext measure `m`.
+ */
+export function measureTicks(m: number, meter: MeterSpec): number {
+  const grid = getCompiledMeasureGrid(meter)
+  if (m < grid.minM) return 0
+  if (m <= grid.maxM) return grid.durTicks[m - grid.minM]
+  const last = grid.durTicks.length - 1
+  return grid.numerators[last] * grid.ticksPerBeat[last]
 }
 
 /**
  * Convert human-readable (measure, 1-indexed beat) to canonical integer tick.
- * m = 0 represents the uncounted anacrusis / pickup measure.
+ * m = 0 represents the uncounted anacrusis / pickup measure when present.
  */
 export function barBeatToTick(m: number, beat: number, meter: MeterSpec): number {
-  const tpb = ticksPerBeat(meter)
-  const pTicks = pickupTicks(meter)
-  if (m <= 0) {
-    return Math.max(0, Math.round((beat - 1) * tpb))
+  const grid = getCompiledMeasureGrid(meter)
+  if (m < grid.minM) {
+    return Math.max(0, Math.round((beat - 1) * grid.ticksPerBeat[0]))
   }
-  return pTicks + (m - 1) * ticksPerMeasure(meter) + Math.round((beat - 1) * tpb)
+  if (m <= grid.maxM) {
+    const idx = m - grid.minM
+    return grid.startTicks[idx] + Math.round((beat - 1) * grid.ticksPerBeat[idx])
+  }
+  const last = grid.durTicks.length - 1
+  const lastTpb = grid.ticksPerBeat[last]
+  const lastNominal = grid.numerators[last] * lastTpb
+  return grid.totalTicks + (m - grid.maxM - 1) * lastNominal + Math.round((beat - 1) * lastTpb)
 }
 
 /**
- * End tick (exclusive) of measure `m`.
+ * End tick (exclusive) of canonical Urtext measure `m`.
  */
 export function measureEndTick(m: number, meter: MeterSpec): number {
-  if (m <= 0) return pickupTicks(meter)
-  return pickupTicks(meter) + m * ticksPerMeasure(meter)
+  const grid = getCompiledMeasureGrid(meter)
+  if (m < grid.minM) return 0
+  if (m <= grid.maxM) return grid.startTicks[m - grid.minM + 1]
+  const last = grid.durTicks.length - 1
+  const lastNominal = grid.numerators[last] * grid.ticksPerBeat[last]
+  return grid.totalTicks + (m - grid.maxM) * lastNominal
 }
 
 /**
- * Total ticks across the movement (m = 0..totalMeasures).
+ * Exact integer ticks spanned by an inclusive canonical Urtext measure range `[mStart, mEnd]`.
+ */
+export function measureRangeTicks(mStart: number, mEnd: number, meter: MeterSpec): number {
+  if (mEnd < mStart) return 0
+  return measureEndTick(mEnd, meter) - barBeatToTick(mStart, 1, meter)
+}
+
+/**
+ * Total ticks across the movement (minM..totalMeasures).
  */
 export function totalMovementTicks(meter: MeterSpec): number {
-  return measureEndTick(meter.totalMeasures, meter)
+  return getCompiledMeasureGrid(meter).totalTicks
 }
 
 /**
- * Convert canonical integer tick back to { m, beat, beatProgress }.
+ * Convert canonical integer (or continuous float) tick back to { m, beat, beatProgress }.
  */
 export function tickToBarBeat(
   tick: number,
   meter: MeterSpec
 ): { m: number; beat: number; beatProgress: number } {
-  const maxTick = totalMovementTicks(meter)
+  const grid = getCompiledMeasureGrid(meter)
+  const maxTick = grid.totalTicks
   const clamped = Math.max(0, Math.min(maxTick, tick))
-  const tpb = ticksPerBeat(meter)
-  const pTicks = pickupTicks(meter)
+  const lastIdx = grid.durTicks.length - 1
 
   if (clamped >= maxTick && maxTick > 0) {
-    return { m: meter.totalMeasures, beat: meter.numerator, beatProgress: 1 }
+    const lastMaxBeat = Math.max(1, Math.ceil(grid.durTicks[lastIdx] / grid.ticksPerBeat[lastIdx]))
+    return { m: grid.maxM, beat: lastMaxBeat, beatProgress: 1 }
   }
 
-  if (pTicks > 0 && clamped < pTicks) {
-    const beatFloat = clamped / tpb
-    const beat = Math.floor(beatFloat) + 1
-    return { m: 0, beat, beatProgress: beatFloat - Math.floor(beatFloat) }
-  }
-
-  const afterPickup = clamped - pTicks
-  const tpm = ticksPerMeasure(meter)
-  const m = Math.min(meter.totalMeasures, Math.floor(afterPickup / tpm) + 1)
-  const inBar = afterPickup - (m - 1) * tpm
-  if (inBar >= tpm) {
-    return { m: meter.totalMeasures, beat: meter.numerator, beatProgress: 1 }
-  }
-  const beatFloat = Math.max(0, inBar / tpb)
-  const beat = Math.min(meter.numerator, Math.floor(beatFloat) + 1)
+  const idx = gridIndexForTick(grid, clamped)
+  const m = grid.minM + idx
+  const inBar = Math.max(0, clamped - grid.startTicks[idx])
+  const tpb = grid.ticksPerBeat[idx]
+  const beatFloat = inBar / tpb
+  const maxBeat = Math.max(1, Math.ceil(grid.durTicks[idx] / tpb))
+  const beat = Math.min(maxBeat, Math.floor(beatFloat) + 1)
   const beatProgress = Math.max(0, Math.min(1, beatFloat - Math.floor(beatFloat)))
   return { m, beat, beatProgress }
 }
@@ -253,10 +412,11 @@ export function tickToTime(tick: number, points: AlignmentPoint[]): number {
 export function upsertAlignmentPin(
   points: AlignmentPoint[],
   pin: AlignmentPoint,
-  maxDurationSec?: number
+  maxDurationSec?: number,
+  snapToleranceTicks = 10
 ): AlignmentPoint[] {
-  const next = points.filter((p) => Math.abs(p.tick - pin.tick) > 10)
-  next.push({ ...pin, timeSec: pin.timeSec, isPin: true })
+  const next = points.filter((p) => Math.abs(p.tick - pin.tick) > snapToleranceTicks)
+  next.push({ ...pin, timeSec: pin.timeSec, isPin: pin.isPin ?? true })
   next.sort((a, b) => a.tick - b.tick)
 
   const idx = next.findIndex((p) => p.tick === pin.tick)

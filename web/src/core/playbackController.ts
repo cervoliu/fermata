@@ -1,5 +1,11 @@
-import { AlignmentPoint, MeterSpec, RecordingSlot, RenderFrame } from './types'
-import { tickToBarBeat, tickToTime, timeToTick } from './tickMapper'
+import { AlignmentPoint, MeasureSegment, MeterSpec, RecordingSlot, RenderFrame } from './types'
+import { barBeatToTick, tickToTime, timeToTick } from './tickMapper'
+import {
+  buildPerformanceTimeline,
+  PerformanceTimeline,
+  perfTickToScorePosition,
+  scoreTickToPerfTick,
+} from './performanceTimeline'
 
 export type FrameListener = (frame: RenderFrame) => void
 
@@ -18,6 +24,7 @@ export class PlaybackController {
   private audio: HTMLAudioElement
   private meter: MeterSpec
   private recording: RecordingSlot
+  private timeline: PerformanceTimeline
   private listeners = new Set<FrameListener>()
   private rafId: number | null = null
 
@@ -50,6 +57,7 @@ export class PlaybackController {
   constructor(meter: MeterSpec, initialRecording: RecordingSlot) {
     this.meter = meter
     this.recording = initialRecording
+    this.timeline = buildPerformanceTimeline(meter, initialRecording.segments)
     this.audio = new Audio()
     this.audio.preload = 'auto'
 
@@ -109,6 +117,10 @@ export class PlaybackController {
     return this.currentFrame
   }
 
+  public getTimeline(): PerformanceTimeline {
+    return this.timeline
+  }
+
   public subscribe(listener: FrameListener): () => void {
     this.listeners.add(listener)
     listener(this.currentFrame)
@@ -117,18 +129,22 @@ export class PlaybackController {
     }
   }
 
-  public setRecording(slot: RecordingSlot, preserveTick = true): void {
-    const prevTick = this.currentFrame.tick
+  public setRecording(slot: RecordingSlot, preservePosition = true): void {
+    const prevScoreTick = this.currentFrame.scoreTick
+    const prevPassIndex = this.currentFrame.passIndex
     const wasPlaying = this.isPlaying
     this.stopSilent()
     this.loadGen++
     this.deterministicTimeOverride = null
 
     this.recording = slot
-    const delaySec = (slot.globalDelayMs || 0) / 1000
-    const targetTime = preserveTick
-      ? Math.max(0, Math.min(slot.durationSec, tickToTime(prevTick, slot.alignment) - delaySec))
+    this.timeline = buildPerformanceTimeline(this.meter, slot.segments)
+    const targetPerfTick = preservePosition
+      ? scoreTickToPerfTick(prevScoreTick, this.meter, this.timeline, {
+          preferredPassIndex: prevPassIndex,
+        })
       : 0
+    const targetTime = preservePosition ? this.resolveSeekTimeForPerfTick(targetPerfTick, slot) : 0
 
     if (!slot.isDemoClock && slot.objectUrl) {
       this.audio.defaultPlaybackRate = this.playbackRate
@@ -154,17 +170,38 @@ export class PlaybackController {
     }
   }
 
-  public setMeter(meter: MeterSpec): void {
+  public setMeter(meter: MeterSpec, clearSegments = false): void {
     this.meter = meter
+    if (clearSegments) {
+      if (this.recording.segments !== undefined) {
+        this.recording = { ...this.recording, segments: undefined }
+      }
+      this.timeline = buildPerformanceTimeline(meter)
+    } else {
+      try {
+        this.timeline = buildPerformanceTimeline(meter, this.recording.segments)
+      } catch {
+        this.recording = { ...this.recording, segments: undefined }
+        this.timeline = buildPerformanceTimeline(meter)
+      }
+    }
     this.emitFrame(this.getRawTimeSec())
   }
 
-  public updateAlignment(points: AlignmentPoint[], globalDelayMs?: number): void {
+  public updateAlignment(
+    points: AlignmentPoint[],
+    globalDelayMs?: number,
+    segments?: MeasureSegment[] | null
+  ): void {
+    const nextSegments =
+      segments === null ? undefined : segments !== undefined ? segments : this.recording.segments
     this.recording = {
       ...this.recording,
       alignment: points,
+      segments: nextSegments,
       globalDelayMs: globalDelayMs ?? this.recording.globalDelayMs,
     }
+    this.timeline = buildPerformanceTimeline(this.meter, nextSegments)
     this.emitFrame(this.getRawTimeSec())
   }
 
@@ -231,10 +268,35 @@ export class PlaybackController {
     this.emitFrame(clamped)
   }
 
-  public seekTick(tick: number): void {
-    const delaySec = (this.recording.globalDelayMs || 0) / 1000
-    const t = tickToTime(tick, this.recording.alignment) - delaySec
-    this.seekTime(t)
+  private resolveSeekTimeForPerfTick(perfTick: number, slot: RecordingSlot = this.recording): number {
+    const delaySec = (slot.globalDelayMs || 0) / 1000
+    const maxDur = slot === this.recording ? this.getDurationSec() : slot.durationSec
+    let t = Math.max(0, Math.min(maxDur, tickToTime(perfTick, slot.alignment) - delaySec))
+    // Guard IEEE-754 inverse roundtrip landing 1-2 ULPs before a segment boundary (previous pass)
+    if (t < maxDur && timeToTick(Math.max(0, t + delaySec), slot.alignment) < perfTick) {
+      let step = 1e-6
+      while (t < maxDur && step <= 1e-3 && timeToTick(Math.max(0, t + delaySec), slot.alignment) < perfTick) {
+        t = Math.min(maxDur, t + step)
+        step *= 4
+      }
+    }
+    return t
+  }
+
+  public seekPerfTick(perfTick: number): void {
+    this.seekTime(this.resolveSeekTimeForPerfTick(perfTick))
+  }
+
+  public seekScoreTick(scoreTick: number, preferredSegmentIndex?: number): void {
+    const prefSeg = preferredSegmentIndex ?? this.currentFrame.segmentIndex
+    const perfTick = scoreTickToPerfTick(scoreTick, this.meter, this.timeline, {
+      preferredSegmentIndex: prefSeg,
+    })
+    this.seekPerfTick(perfTick)
+  }
+
+  public seekMeasure(m: number, preferredSegmentIndex?: number): void {
+    this.seekScoreTick(barBeatToTick(m, 1, this.meter), preferredSegmentIndex)
   }
 
   /**
@@ -374,15 +436,19 @@ export class PlaybackController {
 
   private computeFrame(rawTimeSec: number): RenderFrame {
     const visualTime = Math.max(0, rawTimeSec + (this.recording.globalDelayMs || 0) / 1000)
-    const tick = timeToTick(visualTime, this.recording.alignment)
-    const { m, beat, beatProgress } = tickToBarBeat(tick, this.meter)
+    const perfTick = timeToTick(visualTime, this.recording.alignment)
+    const pos = perfTickToScorePosition(perfTick, this.meter, this.timeline)
     return {
       timeSec: rawTimeSec,
       durationSec: this.getDurationSec(),
-      tick,
-      m,
-      beat,
-      beatProgress,
+      perfTick: pos.perfTick,
+      scoreTick: pos.scoreTick,
+      m: pos.m,
+      beat: pos.beat,
+      beatProgress: pos.beatProgress,
+      segmentIndex: pos.segmentIndex,
+      passIndex: pos.passIndex,
+      isTerminal: pos.isTerminal,
       isPlaying: this.isPlaying,
       recordingId: this.recording.id,
     }

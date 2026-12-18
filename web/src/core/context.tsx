@@ -36,15 +36,16 @@ export interface FermataActions {
   toggleCalibrator: () => void
   toggleLyrics: () => void
   reportScoreShellBridge: (bridge: ScoreShellBridge | null) => void
-  seekTick: (tick: number) => void
+  seekPerfTick: (perfTick: number) => void
+  seekScoreTick: (scoreTick: number, preferredSegmentIndex?: number) => void
   seekMeasure: (m: number) => void
   seekTime: (timeSec: number) => void
   togglePlay: () => void
   selectRecording: (recordingId: string) => void
   addLocalRecording: (file: File) => Promise<void>
   importMusicXml: (file: File) => Promise<void>
-  tapSyncCurrentMeasure: (targetMeasure: number) => void
-  nudgeMeasurePin: (m: number, deltaMs: number) => void
+  tapSyncCurrentMeasure: (targetMeasure: number, preferredSegmentIndex?: number) => void
+  nudgeMeasurePin: (m: number, deltaMs: number, preferredSegmentIndex?: number) => void
   setGlobalDelayMs: (delayMs: number) => void
   importPinsJson: (file: File) => Promise<void>
   exportPinsJson: () => void
@@ -117,6 +118,7 @@ export function useMeasureFrame(): RenderFrame {
 
   useEffect(() => {
     let lastM = -1
+    let lastPass = -1
     let lastPlaying = frame.isPlaying
     let lastRec = frame.recordingId
     let lastSec = -1
@@ -124,11 +126,13 @@ export function useMeasureFrame(): RenderFrame {
       const secInt = Math.floor(next.timeSec)
       if (
         next.m !== lastM ||
+        next.passIndex !== lastPass ||
         next.isPlaying !== lastPlaying ||
         next.recordingId !== lastRec ||
         secInt !== lastSec
       ) {
         lastM = next.m
+        lastPass = next.passIndex
         lastPlaying = next.isPlaying
         lastRec = next.recordingId
         lastSec = secInt

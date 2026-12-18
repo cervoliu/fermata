@@ -6,6 +6,7 @@ import {
   CommentaryEntry,
   FormSection,
   LyricLine,
+  MeasureSegment,
   MeterSpec,
   MotifDef,
   MotifRole,
@@ -16,7 +17,8 @@ import {
   WorkManifest,
 } from './types'
 import { barBeatToTick, measureEndTick, upsertAlignmentPin } from './tickMapper'
-import { assertAlignmentPointsValid } from './invariants'
+import { buildPerformanceTimeline, scoreTickToPerfTick } from './performanceTimeline'
+import { assertAlignmentPointsValid, assertMeterSpecValid } from './invariants'
 import {
   extractMusicXmlFromMxlBuffer,
   normalizeFullScoreMusicXml,
@@ -122,32 +124,43 @@ export function normalizeAlignmentPoints(
   rawPoints: AlignmentPoint[],
   meter: MeterSpec,
   maxDurationSec?: number,
-  markAsPin?: boolean
+  markAsPin?: boolean,
+  segments?: readonly MeasureSegment[]
 ): AlignmentPoint[] {
-  const movementEndTick = measureEndTick(meter.totalMeasures, meter)
+  const timeline = buildPerformanceTimeline(meter, segments)
+  const movementEndTick = timeline.totalPerfTicks
+  const lastSegEnd = timeline.segments[timeline.segments.length - 1].endM
   let acc: AlignmentPoint[] = []
   for (const p of rawPoints) {
     if (!Number.isFinite(p.m) || !Number.isFinite(p.timeSec)) continue
     const beat = Number.isFinite(p.beat) ? p.beat : 1
+    const isTerminalSentinel =
+      p.m > meter.totalMeasures ||
+      (p.m === lastSegEnd + 1 &&
+        beat === 1 &&
+        !timeline.segments.some((s) => s.startM <= p.m && p.m <= s.endM))
     const resolvedTick =
       Number.isFinite(p.tick) && p.tick >= 0 && p.tick <= movementEndTick
         ? Math.round(p.tick)
-        : p.m > meter.totalMeasures
+        : isTerminalSentinel
           ? movementEndTick
-          : barBeatToTick(p.m, beat, meter)
+          : scoreTickToPerfTick(barBeatToTick(p.m, beat, meter), meter, timeline, {
+              preferredPassIndex: p.pass,
+            })
     acc = upsertAlignmentPin(
       acc,
       {
         ...p,
         beat,
         tick: resolvedTick,
-        isPin: markAsPin !== undefined ? markAsPin : p.isPin,
+        isPin: markAsPin !== undefined ? markAsPin : Boolean(p.isPin),
       },
-      maxDurationSec
+      maxDurationSec,
+      0
     )
   }
   if (acc.length >= 2) {
-    assertAlignmentPointsValid(acc, meter, 'normalizeAlignmentPoints')
+    assertAlignmentPointsValid(acc, meter, 'normalizeAlignmentPoints', segments)
   }
   return acc
 }
@@ -372,6 +385,7 @@ export async function loadMovementBundle(
         : `No movement found in ${workBaseUrl}/work.json`
     )
   }
+  assertMeterSpecValid(mvt.meter, `${mvt.id}.meter`)
 
   const mvtBase = `${workBaseUrl}/movements/${mvt.id}`
   const [musicXml, formRaw, motifsRaw, commentaryRaw, alignmentRaw, beatmapRaw, lyricsRaw] =
@@ -411,7 +425,9 @@ export async function loadMovementBundle(
   const normalizedPoints = normalizeAlignmentPoints(
     alignmentRaw.points,
     mvt.meter,
-    alignmentRaw.durationSec
+    alignmentRaw.durationSec,
+    undefined,
+    alignmentRaw.segments
   )
 
   return {

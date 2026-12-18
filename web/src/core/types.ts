@@ -101,19 +101,40 @@ export type PluginSlot =
   | 'side-right'
   | 'bottom-timeline'
 
+export interface MeterChange {
+  /** Canonical Urtext measure where the new meter takes effect (1 <= m <= totalMeasures; m = 1 only with pickup m = 0). */
+  m: number
+  numerator: number
+  denominator: number
+}
+
+export interface IrregularBar {
+  /** Canonical Urtext measure (m = 0 for uncounted pickup; 1 <= m <= totalMeasures for non-nominal bars). */
+  m: number
+  /** Exact positive integer 480-TPQ duration of this measure. */
+  ticks: number
+}
+
 export interface MeterSpec {
   numerator: number
   denominator: number
-  /** Uncounted opening pickup (m = 0) in denominator beat units, e.g. 1 eighth in 3/8 */
-  pickupBeats: number
   totalMeasures: number
+  /** Optional strictly increasing meter changes (omitted for single-meter movements). */
+  changes?: readonly MeterChange[]
+  /** Optional strictly increasing non-nominal bar durations (pickup m = 0, short closing bars, split bars, cadenzas). */
+  irregularBars?: readonly IrregularBar[]
 }
+
+export type MeasureSegment = readonly [startM: number, endM: number]
+
+export type RepeatMode = 'auto' | 'take' | 'skip' | 'custom'
 
 export interface AlignmentPoint {
   tick: number
   m: number
   beat: number
   timeSec: number
+  pass?: number
   isPin?: boolean
   note?: string
   confidence?: number
@@ -130,6 +151,7 @@ export interface AlignmentInputBinding {
   thresholdRec?: number
   alignWindowSec?: [number, number]
   leadTrimMethod?: string
+  repeatMode?: RepeatMode
   status?: 'estimated' | 'reviewed' | 'manual'
   pipelineVersion?: string
 }
@@ -141,6 +163,7 @@ export interface AlignmentFile {
   conductor?: string
   durationSec: number
   globalDelayMs?: number
+  segments?: MeasureSegment[]
   inputBinding?: AlignmentInputBinding
   qa?: Record<string, unknown>
   points: AlignmentPoint[]
@@ -301,6 +324,7 @@ export interface RecordingSlot {
   sourceFile?: File
   durationSec: number
   alignment: AlignmentPoint[]
+  segments?: MeasureSegment[]
   globalDelayMs: number
   isDemoClock: boolean
   inputBinding?: AlignmentInputBinding
@@ -346,10 +370,17 @@ export interface MovementBundle {
 export interface RenderFrame {
   timeSec: number
   durationSec: number
-  tick: number
+  /** Monotonic 480 TPQ performance tick in [0, timeline.totalPerfTicks] */
+  perfTick: number
+  /** Urtext score tick in [0, totalScoreTicks] for Verovio / timemap / gutter */
+  scoreTick: number
   m: number
   beat: number
   beatProgress: number
+  segmentIndex: number
+  passIndex: number
+  /** True when playback has reached or passed the terminal performance tick (clears active highlights). */
+  isTerminal?: boolean
   isPlaying: boolean
   recordingId: string
 }

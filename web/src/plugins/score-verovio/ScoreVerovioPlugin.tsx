@@ -258,10 +258,10 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   const handleMotifSeek = (motifId: string) => {
     const motif = bundle.motifs.find((item) => item.id === motifId)
     if (!motif || motif.occurrences.length === 0) return
-    const curTick = controller.getFrame().tick
+    const curTick = controller.getFrame().scoreTick
     const nextOcc =
       motif.occurrences.find((o) => o.tickStart > curTick + 10) ?? motif.occurrences[0]
-    actions.seekTick(nextOcc.tickStart)
+    actions.seekScoreTick(nextOcc.tickStart)
   }
 
   // H-02: Only evict the shared Full resource when the CURRENTLY ACTIVE slot reports an initial

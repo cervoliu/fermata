@@ -1,5 +1,5 @@
 import { MeterSpec, TICKS_PER_QUARTER } from '../../core/types'
-import { barBeatToTick, measureEndTick } from '../../core/tickMapper'
+import { barBeatToTick, hasPickupMeasure, measureEndTick } from '../../core/tickMapper'
 import {
   INSTRUMENT_ICON_SVG,
   InstrumentIconId,
@@ -440,7 +440,7 @@ export function extractSignatureTimelinesFromMusicXml(
 
     const numStaves = staffGeoms.length
     const timelines: StaffSignatureEvent[][] = Array.from({ length: numStaves }, () => [])
-    const hasPickup = meter.pickupBeats > 0
+    const hasPickup = hasPickupMeasure(meter)
 
     const sharpHref = findDefGlyphHref(defsEl, 'E262')
     const flatHref = findDefGlyphHref(defsEl, 'E260')

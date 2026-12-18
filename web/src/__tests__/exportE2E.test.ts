@@ -199,7 +199,7 @@ function makeSnapshotV2(opts: {
     movement: {
       work: { workId: 'e2e-fixture', title: 'E2E Duo', composer: 'Fermata Test' },
       movementId: 'm1', title: 'I. Deterministico', tempoMarking: 'Moderato', keySignature: 'C major', timeSignature: '4/4',
-      meter: { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures },
+      meter: { numerator: 4, denominator: 4, totalMeasures },
       enabledPlugins: ['score-verovio', 'form-timeline'], scoreMeasureOffset: 0,
       partLabels: opts.partLabels ?? { P1: 'Violin', P2: 'Violoncello' },
       form: [

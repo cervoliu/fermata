@@ -3,7 +3,7 @@ import { PluginProps, RenderFrame } from '../../core/types'
 import { useFermata } from '../../core/context'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
-import { barBeatToTick, measureEndTick } from '../../core/tickMapper'
+import { barBeatToTick, hasPickupMeasure, measureEndTick } from '../../core/tickMapper'
 import {
   buildPartStaffMap,
   findLastIndexAtOrBefore,
@@ -145,7 +145,9 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       }
 
       const { soundingStates } = timemapTablesRef.current
-      const stateIdx = findLastIndexAtOrBefore(soundingStates, frame.tick)
+      const stateIdx = frame.isTerminal
+        ? -2
+        : findLastIndexAtOrBefore(soundingStates, frame.scoreTick)
       if (forceHighlightRefresh || stateIdx !== lastStateIdxRef.current) {
         lastStateIdxRef.current = stateIdx
         const nextIds = stateIdx >= 0 ? soundingStates[stateIdx].notesOn : []
@@ -171,14 +173,14 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       let heightPx = mGeom.heightPx
 
       if (sysAnchors.length > 0) {
-        const aIdx = findLastIndexAtOrBefore(sysAnchors, frame.tick)
+        const aIdx = findLastIndexAtOrBefore(sysAnchors, frame.scoreTick)
         if (aIdx >= 0) {
           const a0 = sysAnchors[aIdx]
           const a1 = sysAnchors[aIdx + 1]
           topPx = a0.topPx
           heightPx = a0.heightPx
           if (a1 && a1.tick > a0.tick) {
-            const ratio = Math.max(0, Math.min(1, (frame.tick - a0.tick) / (a1.tick - a0.tick)))
+            const ratio = Math.max(0, Math.min(1, (frame.scoreTick - a0.tick) / (a1.tick - a0.tick)))
             xPx = a0.xPx + (a1.xPx - a0.xPx) * ratio
           } else {
             xPx = a0.xPx
@@ -190,7 +192,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         const startTick = barBeatToTick(frame.m, 1, bundle.meter)
         const endTick = measureEndTick(frame.m, bundle.meter)
         const span = Math.max(1, endTick - startTick)
-        const barProgress = Math.max(0, Math.min(1, (frame.tick - startTick) / span))
+        const barProgress = Math.max(0, Math.min(1, (frame.scoreTick - startTick) / span))
         xPx = mGeom.contentLeftPx + Math.max(4, mGeom.rightPx - mGeom.contentLeftPx) * barProgress
       }
 
@@ -240,7 +242,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         sequence: captureCoordinator.getCurrentSequence(),
         generation: engraveGenRef.current,
         mode: 'paged',
-        tick: frame.tick,
+        tick: frame.perfTick,
         measure: frame.m,
         page: mounted.page,
         geometryRevision: geometryRevisionRef.current,
@@ -280,7 +282,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       const systemOrder: string[] = []
       const systemLastMeasure = new Map<string, CachedMeasureGeom>()
 
-      const hasPickup = bundle.meter.pickupBeats > 0
+      const hasPickup = hasPickupMeasure(bundle.meter)
       const startSeq = pageMeasureStartIndexRef.current.get(mountedPage) ?? 0
       const idToM = measureIdToMRef.current
 
@@ -637,7 +639,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       }
     }
 
-    const hasPickup = bundle.meter.pickupBeats > 0
+    const hasPickup = hasPickupMeasure(bundle.meter)
     const startSeq = pageMeasureStartIndexRef.current.get(renderedPage.page) ?? 0
     const idToM = measureIdToMRef.current
 
@@ -787,7 +789,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
     renderedPage,
     error,
     bundle.motifs,
-    bundle.meter.pickupBeats,
+    bundle.meter,
     partStaffMap,
     expectedStaffCount,
     ui.showMotifOverlay,
