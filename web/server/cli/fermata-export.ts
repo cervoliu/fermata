@@ -90,18 +90,19 @@ function parseEditorialFlags(
 function formatHelp(): string {
   return [
     'Usage:',
-    '  fermata-export inspect [--work <workId>] [--json]',
-    '  fermata-export render --work <workId> --movement <mvtId> [--recording <stem|auto>] [options]',
+    '  fermata-export inspect [--work <workId>]',
+    '  fermata-export render --work <workId> --movement <mvtId> [--recording <stem|auto> | --silent] [options]',
     '  fermata-export render --bundle <dir> [options]',
     '  fermata-export batch --manifest <batch.json> [options]',
-    '  fermata-export batch --work <workId> --movements <all|m1,m2> [--recording <stem|auto> | --audio-dir <dir>] [--concat <full.mp4>]',
+    '  fermata-export batch --work <workId> --movements <all|m1,m2> [--recording <stem|auto> | --audio-dir <dir> | --silent] [--concat <full.mp4>]',
     '  fermata-export resume --run <runId> [--state-dir <dir>]',
     '',
     'Options:',
     '  --work <id>            Work ID from bundled or FERMATA_WORKS_DIR catalog',
     '  --movement <id>        Exact movement ID inside work.json',
     '  --movements <list>     Comma-separated movement IDs or "all" (batch mode)',
-    '  --recording <stem|auto> Select recording from movements/<mvt>/audio/ ("auto" requires exactly 1 aligned recording)',
+    '  --recording <stem|auto> Select recording from movements/<mvt>/audio/ (default: "auto", requiring exactly 1 aligned recording)',
+    '  --silent               Explicitly export using the silent demo clock instead of a real recording',
     '  --manifest <file>      Batch manifest JSON file (batch mode)',
     '  --audio-dir <dir>      Legacy external directory of <movementId>.{flac,wav,mp3,m4a} files (batch shorthand)',
     '  --concat <file.mp4>    Synthesize chaptered full-work MP4 with continuous AAC audio',
@@ -238,6 +239,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
       movement: { type: 'string' },
       movements: { type: 'string' },
       recording: { type: 'string' },
+      silent: { type: 'boolean', default: false },
       manifest: { type: 'string' },
       'audio-dir': { type: 'string' },
       concat: { type: 'string' },
@@ -382,6 +384,9 @@ export async function runCliMain(argv: string[]): Promise<number> {
       if (!values.bundle && (!values.work || !values.movement)) {
         throw new Error('render requires --bundle <dir> or both --work <id> and --movement <id>.')
       }
+      if (values.silent && (values.recording || values.audio)) {
+        throw new Error('render cannot combine --silent with --recording or --audio.')
+      }
       if (values.recording && values.audio) {
         throw new Error('render cannot combine --recording with --audio.')
       }
@@ -401,6 +406,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
         saveBundleDir: values['save-bundle'],
         audioPath: values.audio,
         recording: values.recording,
+        silent: values.silent || undefined,
         alignmentPath: values.alignment,
         recordingLabel: values.label,
         filenameLabel: resolvedOut.filenameLabel,
@@ -475,6 +481,9 @@ export async function runCliMain(argv: string[]): Promise<number> {
       if (!values.work || !values.movements) {
         throw new Error('batch requires either --manifest <batch.json> or --work <id> --movements <all|m1,m2>.')
       }
+      if (values.silent && (values.recording || values['audio-dir'])) {
+        throw new Error('batch cannot combine --silent with --recording or --audio-dir.')
+      }
       if (values.recording && values['audio-dir']) {
         throw new Error('batch cannot combine --recording with --audio-dir.')
       }
@@ -493,6 +502,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
       const items = expanded.items.map((it) => ({
         ...it,
         ...(values.recording ? { recording: values.recording } : {}),
+        ...(values.silent ? { silent: true } : {}),
         editionOverride,
         modeOverride,
         scrollFramingOverride,

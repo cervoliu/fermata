@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { SessionStore } from '../../server/export/sessionStore'
+import { loadBatchManifest } from '../../server/export/batchRunner'
+import { runCliMain } from '../../server/cli/fermata-export'
 import {
   createWorkAlignmentBase,
   discoverMovementRecordings,
@@ -526,6 +528,32 @@ describe('work-bundle audio single-owner alignment, security boundaries, Range &
         recording: 'bernstein',
       })
     ).rejects.toThrow(/not found.*abbado-bpo.*karajan-1964/i)
+
+    // CLI rejects combining --silent with --recording/--audio/--audio-dir, and manifest inherits silent/recording cleanly
+    await expect(
+      runCliMain(['render', '--work', 'brahms-sym3', '--movement', 'm1', '--silent', '--recording', 'abbado-bpo'])
+    ).rejects.toThrow(/cannot combine --silent/i)
+    await expect(
+      runCliMain(['batch', '--work', 'brahms-sym3', '--movements', 'all', '--silent', '--audio-dir', tmpRoot])
+    ).rejects.toThrow(/cannot combine --silent/i)
+
+    const manifestPath = path.join(tmpRoot, 'batch.json')
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        silent: true,
+        items: [
+          { workId: 'brahms-sym3', movementId: 'm1' },
+          { workId: 'brahms-sym3', movementId: 'm2', recording: 'abbado-bpo' },
+        ],
+      }),
+      'utf-8'
+    )
+    const mf = loadBatchManifest(manifestPath)
+    expect(mf.items[0].silent).toBe(true)
+    expect(mf.items[0].recording).toBeUndefined()
+    expect(mf.items[1].silent).toBeUndefined()
+    expect(mf.items[1].recording).toBe('abbado-bpo')
   })
 
   it('serves audio files with HTTP 200, 206 Range slices, HEAD, and 416 out-of-range', async () => {

@@ -854,7 +854,7 @@ export async function resolveWorkRecordingAudioPath(params: {
       selected = ready[0]
     } else if (ready.length === 0) {
       throw new Error(
-        `No ready aligned recording found for "${params.workId}/${params.movementId}" (--recording auto). Available: ${describeAll()}.`
+        `No ready aligned recording found for "${params.workId}/${params.movementId}" (--recording auto). Available: ${describeAll()}. Pass --recording <stem> after aligning, --audio <file>, or --silent to explicitly export a silent demo clock.`
       )
     } else {
       const readyStems = ready.map((r) => getAudioFileStem(r.fileName)).join(', ')

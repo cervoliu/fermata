@@ -56,6 +56,7 @@ export interface BatchItemSpec {
   saveBundleDir?: string
   audioPath?: string
   recording?: string
+  silent?: boolean
   alignmentPath?: string
   recordingLabel?: string
   chapterTitle?: string
@@ -86,6 +87,7 @@ export interface BatchManifestFile {
   locale?: LocaleCode
   presetId?: Exclude<ExportPresetId, 'workbench-current'>
   recording?: string
+  silent?: boolean
   editorial?: ExportEditorialSettings
   scope?: ExportScope
   continueOnError?: boolean
@@ -270,7 +272,8 @@ export function loadBatchManifest(
       }
       return {
         ...item,
-        recording: item.recording ?? (!item.audioPath ? raw.recording : undefined),
+        recording: item.recording ?? (!item.audioPath && !item.silent ? raw.recording : undefined),
+        silent: item.silent ?? (!item.audioPath && !item.recording ? raw.silent : undefined),
         bundleDir: resolveRel(item.bundleDir),
         saveBundleDir: resolveRel(item.saveBundleDir),
         audioPath: resolveRel(item.audioPath),
@@ -524,22 +527,28 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             : undefined
 
           let resolvedAudioPath = spec.audioPath ? path.resolve(spec.audioPath) : undefined
-          if (spec.recording) {
-            if (resolvedAudioPath) {
-              throw new Error(
-                `Item "${itemId}" cannot specify both audioPath and recording ("${spec.recording}").`
-              )
-            }
+          if (spec.silent && (resolvedAudioPath || spec.recording)) {
+            throw new Error(
+              `Item "${itemId}" cannot combine silent=true with audioPath or recording.`
+            )
+          }
+          if (spec.recording && resolvedAudioPath) {
+            throw new Error(
+              `Item "${itemId}" cannot specify both audioPath and recording ("${spec.recording}").`
+            )
+          }
+          if (!resolvedBundleDir && !spec.silent && !resolvedAudioPath) {
+            const recordingSpec = spec.recording ?? 'auto'
             if (!spec.workId || !spec.movementId) {
               throw new Error(
-                `Item "${itemId}" uses recording "${spec.recording}", which requires both workId and movementId.`
+                `Item "${itemId}" requires both workId and movementId to resolve recording "${recordingSpec}".`
               )
             }
             const resolvedRec = await resolveWorkRecordingAudioPath({
               webRoot: params.webRoot,
               workId: spec.workId,
               movementId: spec.movementId,
-              recording: spec.recording,
+              recording: recordingSpec,
             })
             resolvedAudioPath = resolvedRec.audioPath
           }
