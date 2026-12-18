@@ -8,6 +8,7 @@ import {
   formatPassBadge,
   projectFormToPerformance,
 } from '../core/performanceTimeline'
+import { AlignProgress } from './AlignProgress'
 
 const CalibratorPinButton: React.FC<{
   targetMeasure: number
@@ -244,6 +245,17 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
           </button>
         </div>
       </div>
+
+      {activeRecording?.syncState === 'aligning' && (
+        <div className="mb-2.5">
+          <AlignProgress
+            recording={activeRecording}
+            variant="banner"
+            message={t('calibrator.aligningHint')}
+            onCancel={() => void actions.cancelAlignment(activeRecording.id)}
+          />
+        </div>
+      )}
 
       <div className="mb-2.5 flex flex-wrap items-center gap-2">
         <label className="flex items-center gap-1.5 text-[11px] text-[var(--fm-ink-secondary)]">

@@ -1,4 +1,3 @@
-import { spawn, type ChildProcess } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -23,10 +22,15 @@ import {
   scoreBlobPath,
   writeOverride,
   writeScoreBlob,
-  type AlignmentPayload,
   type RepeatMode,
 } from './alignCache'
-import { createWorkAlignmentBase, loadEffectiveWorkAlignment } from './workAlignment'
+import {
+  createAlignJobManager,
+  sanitizeClientToken,
+  type KillProcessFn,
+  type SpawnProcessFn,
+} from './alignJobManager'
+import { loadEffectiveWorkAlignment } from './workAlignment'
 import {
   getAudioFileStem,
   isSafeWorkAudioFileName,
@@ -44,38 +48,8 @@ function parseRepeatModeParam(raw: string | null): RepeatMode {
 
 const MAX_SCORE_BYTES = 32 * 1024 * 1024 // 32 MiB
 const MAX_AUDIO_BYTES = 512 * 1024 * 1024 // 512 MiB
-const MAX_QUEUED_JOBS = 8
-const JOB_TIMEOUT_MS = 5 * 60 * 1000 // 5 minutes
-const COMPLETED_JOB_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i
-
-type AlignmentDestination =
-  | { kind: 'cache'; cacheKey: string }
-  | { kind: 'work'; ref: WorkAudioRef; replaceExisting?: boolean }
-
-interface AlignJob {
-  jobId: string
-  dedupKey: string
-  destination: AlignmentDestination
-  recordingIdArg: string
-  scorePath: string
-  cleanupScore?: boolean
-  featureScorePath?: string
-  reductionMapPath?: string
-  audioPath: string
-  cleanupAudio: boolean
-  label: string
-  repeatMode: RepeatMode
-  status: 'queued' | 'running' | 'done' | 'failed'
-  stage?: string
-  alignment?: AlignmentPayload
-  hasOverride?: boolean
-  baseSha256?: string
-  error?: string
-  createdAt: number
-  finishedAt?: number
-}
 
 function sanitizeLabel(raw: string): string {
   // Strip null bytes and ASCII control characters; cap length
@@ -141,6 +115,7 @@ function streamBodyToFileAndHash(
     const hash = crypto.createHash('sha256')
     const out = fs.createWriteStream(destPath)
     let bytes = 0
+    let ended = false
     let failed = false
 
     const fail = (err: Error) => {
@@ -167,7 +142,14 @@ function streamBodyToFileAndHash(
     })
 
     req.on('end', () => {
+      ended = true
       if (!failed) out.end()
+    })
+    req.on('aborted', () => fail(new Error('Upload aborted by client')))
+    req.on('close', () => {
+      if (!ended && !req.complete) {
+        fail(new Error('Upload aborted by client'))
+      }
     })
     req.on('error', (err) => fail(err))
     out.on('error', (err) => fail(err))
@@ -205,7 +187,21 @@ function safeUnlink(filePath: string): void {
   }
 }
 
-export function fermataAlignPlugin(): Plugin {
+function decodePathParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return null
+  }
+}
+
+export interface FermataAlignPluginOptions {
+  spawnProcess?: SpawnProcessFn
+  killProcess?: KillProcessFn
+  sigkillGraceMs?: number
+}
+
+export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): Plugin {
   return {
     name: 'fermata-local-align',
     configureServer(server) {
@@ -221,247 +217,18 @@ export function fermataAlignPlugin(): Plugin {
       )
       fs.mkdirSync(instanceTmpDir, { recursive: true })
 
-      const jobsById = new Map<string, AlignJob>()
-      const activeJobByKey = new Map<string, string>()
-      const queue: AlignJob[] = []
-      let currentChild: ChildProcess | null = null
-      let running = false
-      let shuttingDown = false
-
-      const pruneOldJobs = () => {
-        const now = Date.now()
-        for (const [id, job] of jobsById) {
-          if (job.finishedAt && now - job.finishedAt > COMPLETED_JOB_TTL_MS) {
-            jobsById.delete(id)
-          }
-        }
-      }
-
-      const pumpQueue = () => {
-        if (running || shuttingDown) return
-        pruneOldJobs()
-        const job = queue.shift()
-        if (!job) return
-        running = true
-        job.status = 'running'
-        job.stage = 'Starting SyncToolbox MrMsDTW…'
-
-        const tmpOutPath = path.join(instanceTmpDir, `${job.jobId}.alignment.json`)
-        const logPath = path.join(cachePaths.jobsDir, `${job.jobId}.log`)
-
-        const args = [
-          '--directory',
-          pipelineDir,
-          'run',
-          '--frozen',
-          'python',
-          'align_audio.py',
-          '--score',
-          job.scorePath,
-          '--audio',
-          job.audioPath,
-          '--output',
-          tmpOutPath,
-          `--recording-id=${job.recordingIdArg}`,
-          `--label=${job.label}`,
-          '--log-file',
-          logPath,
-        ]
-        if (job.featureScorePath) {
-          args.push('--feature-score', job.featureScorePath)
-        }
-        if (job.reductionMapPath) {
-          args.push('--reduction-map', job.reductionMapPath)
-        }
-        args.push('--repeats', job.repeatMode)
-
-        let finalized = false
-        let timeoutHandle: NodeJS.Timeout | null = null
-
-        const finalizeOnce = (outcome: {
-          status: 'done' | 'failed'
-          alignment?: AlignmentPayload
-          hasOverride?: boolean
-          baseSha256?: string
-          error?: string
-        }) => {
-          if (finalized) return
-          finalized = true
-          if (timeoutHandle) {
-            clearTimeout(timeoutHandle)
-            timeoutHandle = null
-          }
-          if (job.cleanupAudio) {
-            safeUnlink(job.audioPath)
-          }
-          if (job.cleanupScore) {
-            safeUnlink(job.scorePath)
-          }
-          safeUnlink(tmpOutPath)
-          job.status = outcome.status
-          job.stage = outcome.status === 'done' ? 'Synced' : undefined
-          job.alignment = outcome.alignment
-          job.hasOverride = outcome.hasOverride
-          job.baseSha256 = outcome.baseSha256
-          job.error = outcome.error
-          job.finishedAt = Date.now()
-          if (activeJobByKey.get(job.dedupKey) === job.jobId) {
-            activeJobByKey.delete(job.dedupKey)
-          }
-          currentChild = null
-          running = false
-          if (!shuttingDown) {
-            pumpQueue()
-          }
-        }
-
-        let child: ChildProcess
-        try {
-          child = spawn('uv', args, {
-            cwd: pipelineDir,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          })
-        } catch (err) {
-          finalizeOnce({
-            status: 'failed',
-            error: `Failed to spawn uv/align_audio.py: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          })
-          return
-        }
-
-        currentChild = child
-        timeoutHandle = setTimeout(() => {
-          if (!child.killed) {
-            child.kill('SIGTERM')
-          }
-          finalizeOnce({
-            status: 'failed',
-            error: 'Alignment timed out after 5 minutes',
-          })
-        }, JOB_TIMEOUT_MS)
-
-        let stderrTail = ''
-        child.stderr?.on('data', (buf: Buffer) => {
-          const text = buf.toString('utf-8')
-          stderrTail = (stderrTail + text).slice(-4000)
-          const lines = text
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter(Boolean)
-          if (lines.length > 0 && !finalized) {
-            job.stage = lines[lines.length - 1].slice(0, 140)
-          }
-        })
-
-        child.on('error', (err) => {
-          finalizeOnce({
-            status: 'failed',
-            error: `Failed to spawn uv/align_audio.py: ${err.message}`,
-          })
-        })
-
-        child.on('close', (code) => {
-          if (finalized) return
-          if (code === 0 && fs.existsSync(tmpOutPath)) {
-            if (job.destination.kind === 'work') {
-              const workDest = job.destination
-              void (async () => {
-                try {
-                  const produced = JSON.parse(
-                    fs.readFileSync(tmpOutPath, 'utf-8')
-                  ) as AlignmentPayload
-                  const published = await createWorkAlignmentBase(webRoot, workDest.ref, produced, {
-                    replaceExisting: Boolean(workDest.replaceExisting),
-                  })
-                  if (published.state === 'ready') {
-                    finalizeOnce({
-                      status: 'done',
-                      alignment: published.alignment,
-                      hasOverride: published.hasOverride,
-                      baseSha256: published.baseSha256,
-                    })
-                    return
-                  }
-                  finalizeOnce({
-                    status: 'failed',
-                    error:
-                      published.state === 'conflict'
-                        ? published.reason
-                        : 'Work alignment missing after publication',
-                  })
-                } catch (err) {
-                  finalizeOnce({
-                    status: 'failed',
-                    error: err instanceof Error ? err.message : String(err),
-                  })
-                }
-              })()
-              return
-            }
-
-            try {
-              const finalPath = alignmentFilePath(cachePaths, job.destination.cacheKey)
-              fs.renameSync(tmpOutPath, finalPath)
-              const cached = readCachedAlignment(cachePaths, job.destination.cacheKey)
-              if (cached.hit) {
-                finalizeOnce({
-                  status: 'done',
-                  alignment: cached.alignment,
-                  hasOverride: cached.hasOverride,
-                })
-                return
-              }
-              finalizeOnce({
-                status: 'failed',
-                error: 'Alignment file missing after write',
-              })
-            } catch (err) {
-              finalizeOnce({
-                status: 'failed',
-                error: err instanceof Error ? err.message : String(err),
-              })
-            }
-          } else {
-            const lastLines = stderrTail
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .filter(Boolean)
-              .slice(-4)
-              .join(' | ')
-            finalizeOnce({
-              status: 'failed',
-              error: lastLines || `align_audio.py exited with code ${code}`,
-            })
-          }
-        })
-      }
+      const jobManager = createAlignJobManager({
+        webRoot,
+        pipelineDir,
+        cachePaths,
+        instanceTmpDir,
+        spawnProcess: pluginOptions?.spawnProcess,
+        killProcess: pluginOptions?.killProcess,
+        sigkillGraceMs: pluginOptions?.sigkillGraceMs,
+      })
 
       server.httpServer?.once('close', () => {
-        shuttingDown = true
-        while (queue.length > 0) {
-          const queued = queue.shift()!
-          if (queued.cleanupAudio) {
-            safeUnlink(queued.audioPath)
-          }
-          if (queued.cleanupScore) {
-            safeUnlink(queued.scorePath)
-          }
-          if (activeJobByKey.get(queued.dedupKey) === queued.jobId) {
-            activeJobByKey.delete(queued.dedupKey)
-          }
-          queued.status = 'failed'
-          queued.error = 'Server shutting down'
-        }
-        if (currentChild && !currentChild.killed) {
-          currentChild.kill('SIGTERM')
-        }
-        try {
-          fs.rmSync(instanceTmpDir, { recursive: true, force: true })
-        } catch {
-          // ignore
-        }
+        jobManager.shutdown()
       })
 
       server.middlewares.use((req, res, next) => {
@@ -509,7 +276,7 @@ export function fermataAlignPlugin(): Plugin {
               sendJson(res, 200, cached)
               return
             }
-            const existingJobId = activeJobByKey.get(`cache:${cacheKey}`)
+            const existingJobId = jobManager.getActiveJobId(`cache:${cacheKey}`)
             sendJson(res, 200, {
               hit: false,
               cacheKey,
@@ -538,6 +305,10 @@ export function fermataAlignPlugin(): Plugin {
               sendJson(res, 415, { error: 'Expected Content-Type: application/octet-stream' })
               return
             }
+            let clientDisconnected = false
+            res.on('close', () => {
+              if (!res.writableEnded) clientDisconnected = true
+            })
             const scoreSha = (url.searchParams.get('scoreSha') ?? '').toLowerCase()
             const audioSha = (url.searchParams.get('audioSha') ?? '').toLowerCase()
             const workId = url.searchParams.get('workId')
@@ -545,6 +316,8 @@ export function fermataAlignPlugin(): Plugin {
             const fileName = url.searchParams.get('fileName') ?? 'recording.audio'
             const label = sanitizeLabel(url.searchParams.get('label') ?? fileName)
             const repeatMode = parseRepeatModeParam(url.searchParams.get('repeatMode'))
+            const clientId = sanitizeClientToken(url.searchParams.get('clientId'))
+            const requestId = sanitizeClientToken(url.searchParams.get('requestId'))
 
             if (!isValidSha256(scoreSha) || !isValidSha256(audioSha)) {
               sendJson(res, 400, { error: 'Invalid scoreSha or audioSha' })
@@ -577,23 +350,28 @@ export function fermataAlignPlugin(): Plugin {
               return
             }
 
-            const dedupKey = `cache:${cacheKey}`
-            const existingBefore = activeJobByKey.get(dedupKey)
-            if (existingBefore) {
-              const existing = jobsById.get(existingBefore)
-              if (existing) {
-                req.resume()
-                sendJson(res, 202, {
-                  jobId: existing.jobId,
-                  cacheKey,
-                  status: existing.status,
-                  stage: existing.stage,
-                })
-                return
+            if (clientDisconnected || jobManager.isRequestCancelled(requestId)) {
+              req.resume()
+              if (!res.writableEnded && !res.destroyed) {
+                sendJson(res, 200, { status: 'cancelled', cacheKey, progress: 0 })
               }
+              return
             }
 
-            if (queue.length >= MAX_QUEUED_JOBS) {
+            const dedupKey = `cache:${cacheKey}`
+            const existingBefore = jobManager.getActiveJob(dedupKey)
+            if (existingBefore) {
+              jobManager.attachSubscriber(existingBefore, clientId, requestId)
+              req.resume()
+              sendJson(res, 202, {
+                jobId: existingBefore.jobId,
+                cacheKey,
+                ...jobManager.serializeProgress(existingBefore),
+              })
+              return
+            }
+
+            if (jobManager.isQueueFull()) {
               sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
               return
             }
@@ -607,6 +385,13 @@ export function fermataAlignPlugin(): Plugin {
               audioPath,
               MAX_AUDIO_BYTES
             )
+            if (clientDisconnected || res.destroyed || jobManager.isRequestCancelled(requestId)) {
+              safeUnlink(audioPath)
+              if (!res.writableEnded && !res.destroyed) {
+                sendJson(res, 200, { status: 'cancelled', cacheKey, progress: 0 })
+              }
+              return
+            }
             if (bytes === 0) {
               safeUnlink(audioPath)
               sendJson(res, 400, { error: 'Empty audio body' })
@@ -633,22 +418,19 @@ export function fermataAlignPlugin(): Plugin {
               return
             }
 
-            const existingAfter = activeJobByKey.get(dedupKey)
+            const existingAfter = jobManager.getActiveJob(dedupKey)
             if (existingAfter) {
-              const existing = jobsById.get(existingAfter)
-              if (existing) {
-                safeUnlink(audioPath)
-                sendJson(res, 202, {
-                  jobId: existing.jobId,
-                  cacheKey,
-                  status: existing.status,
-                  stage: existing.stage,
-                })
-                return
-              }
+              safeUnlink(audioPath)
+              jobManager.attachSubscriber(existingAfter, clientId, requestId)
+              sendJson(res, 202, {
+                jobId: existingAfter.jobId,
+                cacheKey,
+                ...jobManager.serializeProgress(existingAfter),
+              })
+              return
             }
 
-            const job: AlignJob = {
+            const job = jobManager.enqueue({
               jobId,
               dedupKey,
               destination: { kind: 'cache', cacheKey },
@@ -660,20 +442,19 @@ export function fermataAlignPlugin(): Plugin {
               cleanupAudio: true,
               label,
               repeatMode,
-              status: 'queued',
-              stage: 'Queued for alignment…',
-              createdAt: Date.now(),
+              clientId,
+              requestId,
+            })
+            if (!job) {
+              safeUnlink(audioPath)
+              sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
+              return
             }
-            jobsById.set(jobId, job)
-            activeJobByKey.set(dedupKey, jobId)
-            queue.push(job)
-            pumpQueue()
 
-            sendJson(res, 202, {
+            sendJson(res, job.status === 'cancelled' ? 200 : 202, {
               jobId,
               cacheKey,
-              status: job.status,
-              stage: job.stage,
+              ...jobManager.serializeProgress(job),
             })
             return
           }
@@ -683,6 +464,10 @@ export function fermataAlignPlugin(): Plugin {
               sendJson(res, 415, { error: 'Expected Content-Type: application/json' })
               return
             }
+            let clientDisconnected = false
+            res.on('close', () => {
+              if (!res.writableEnded) clientDisconnected = true
+            })
             const rawBody = await readTextBody(req, 16 * 1024)
             let parsed: unknown
             try {
@@ -701,6 +486,8 @@ export function fermataAlignPlugin(): Plugin {
             const repeatMode = parseRepeatModeParam(
               typeof body?.repeatMode === 'string' ? body.repeatMode : null
             )
+            const clientId = sanitizeClientToken(body?.clientId)
+            const requestId = sanitizeClientToken(body?.requestId)
 
             if (
               !isSafeWorkId(workId) ||
@@ -718,6 +505,12 @@ export function fermataAlignPlugin(): Plugin {
               return
             }
             const { sha256: audioSha, size } = await sha256WorkFileCached(safeAudioPath)
+            if (clientDisconnected || res.destroyed || jobManager.isRequestCancelled(requestId)) {
+              if (!res.writableEnded && !res.destroyed) {
+                sendJson(res, 200, { status: 'cancelled', audioSha256: audioSha, progress: 0 })
+              }
+              return
+            }
             if (size <= 0 || size > MAX_AUDIO_BYTES) {
               sendJson(res, 400, { error: 'Work audio file is empty or exceeds size limit' })
               return
@@ -752,21 +545,18 @@ export function fermataAlignPlugin(): Plugin {
               }
 
               const dedupKey = `work:${workId}/${movementId}/${stem.toLowerCase()}`
-              const activeId = activeJobByKey.get(dedupKey)
-              if (activeId) {
-                const activeJob = jobsById.get(activeId)
-                if (activeJob) {
-                  if (replaceExisting && activeJob.destination.kind === 'work') {
-                    activeJob.destination.replaceExisting = true
-                  }
-                  sendJson(res, 202, {
-                    jobId: activeJob.jobId,
-                    audioSha256: audioSha,
-                    status: activeJob.status,
-                    stage: activeJob.stage,
-                  })
-                  return
+              const activeJob = jobManager.getActiveJob(dedupKey)
+              if (activeJob) {
+                if (replaceExisting && activeJob.destination.kind === 'work') {
+                  activeJob.destination.replaceExisting = true
                 }
+                jobManager.attachSubscriber(activeJob, clientId, requestId)
+                sendJson(res, 202, {
+                  jobId: activeJob.jobId,
+                  audioSha256: audioSha,
+                  ...jobManager.serializeProgress(activeJob),
+                })
+                return
               }
 
               const studyScore = await resolveCanonicalMovementStudyScore(
@@ -778,7 +568,7 @@ export function fermataAlignPlugin(): Plugin {
                 sendJson(res, 404, { error: 'Canonical movement study score not found' })
                 return
               }
-              if (queue.length >= MAX_QUEUED_JOBS) {
+              if (jobManager.isQueueFull()) {
                 sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
                 return
               }
@@ -811,7 +601,15 @@ export function fermataAlignPlugin(): Plugin {
                 })
                 return
               }
-              const job: AlignJob = {
+              if (clientDisconnected || res.destroyed || jobManager.isRequestCancelled(requestId)) {
+                safeUnlink(audioSnapshotPath)
+                safeUnlink(scoreSnapshotPath)
+                if (!res.writableEnded && !res.destroyed) {
+                  sendJson(res, 200, { status: 'cancelled', audioSha256: audioSha, progress: 0 })
+                }
+                return
+              }
+              const job = jobManager.enqueue({
                 jobId,
                 dedupKey,
                 destination: { kind: 'work', ref, ...(replaceExisting ? { replaceExisting: true } : {}) },
@@ -824,20 +622,20 @@ export function fermataAlignPlugin(): Plugin {
                 cleanupAudio: true,
                 label,
                 repeatMode,
-                status: 'queued',
-                stage: 'Queued for alignment…',
-                createdAt: Date.now(),
+                clientId,
+                requestId,
+              })
+              if (!job) {
+                safeUnlink(audioSnapshotPath)
+                safeUnlink(scoreSnapshotPath)
+                sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
+                return
               }
-              jobsById.set(jobId, job)
-              activeJobByKey.set(dedupKey, jobId)
-              queue.push(job)
-              pumpQueue()
 
-              sendJson(res, 202, {
+              sendJson(res, job.status === 'cancelled' ? 200 : 202, {
                 jobId,
                 audioSha256: audioSha,
-                status: job.status,
-                stage: job.stage,
+                ...jobManager.serializeProgress(job),
               })
               return
             }
@@ -866,19 +664,16 @@ export function fermataAlignPlugin(): Plugin {
               return
             }
             const dedupKey = `cache:${cacheKey}`
-            const existingBefore = activeJobByKey.get(dedupKey)
+            const existingBefore = jobManager.getActiveJob(dedupKey)
             if (existingBefore) {
-              const existing = jobsById.get(existingBefore)
-              if (existing) {
-                sendJson(res, 202, {
-                  jobId: existing.jobId,
-                  cacheKey,
-                  audioSha256: audioSha,
-                  status: existing.status,
-                  stage: existing.stage,
-                })
-                return
-              }
+              jobManager.attachSubscriber(existingBefore, clientId, requestId)
+              sendJson(res, 202, {
+                jobId: existingBefore.jobId,
+                cacheKey,
+                audioSha256: audioSha,
+                ...jobManager.serializeProgress(existingBefore),
+              })
+              return
             }
             const scorePath = scoreBlobPath(cachePaths, scoreSha)
             if (!fs.existsSync(scorePath)) {
@@ -888,7 +683,7 @@ export function fermataAlignPlugin(): Plugin {
               })
               return
             }
-            if (queue.length >= MAX_QUEUED_JOBS) {
+            if (jobManager.isQueueFull()) {
               sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
               return
             }
@@ -912,7 +707,14 @@ export function fermataAlignPlugin(): Plugin {
               })
               return
             }
-            const job: AlignJob = {
+            if (clientDisconnected || res.destroyed || jobManager.isRequestCancelled(requestId)) {
+              safeUnlink(audioSnapshotPath)
+              if (!res.writableEnded && !res.destroyed) {
+                sendJson(res, 200, { status: 'cancelled', cacheKey, audioSha256: audioSha, progress: 0 })
+              }
+              return
+            }
+            const job = jobManager.enqueue({
               jobId,
               dedupKey,
               destination: { kind: 'cache', cacheKey },
@@ -922,42 +724,74 @@ export function fermataAlignPlugin(): Plugin {
               cleanupAudio: true,
               label,
               repeatMode,
-              status: 'queued',
-              stage: 'Queued for alignment…',
-              createdAt: Date.now(),
+              clientId,
+              requestId,
+            })
+            if (!job) {
+              safeUnlink(audioSnapshotPath)
+              sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
+              return
             }
-            jobsById.set(jobId, job)
-            activeJobByKey.set(dedupKey, jobId)
-            queue.push(job)
-            pumpQueue()
 
-            sendJson(res, 202, {
+            sendJson(res, job.status === 'cancelled' ? 200 : 202, {
               jobId,
               cacheKey,
               audioSha256: audioSha,
-              status: job.status,
-              stage: job.stage,
+              ...jobManager.serializeProgress(job),
             })
             return
           }
 
-          if (method === 'GET' && pathname.startsWith('/api/align/jobs/')) {
-            const jobId = pathname.slice('/api/align/jobs/'.length)
-            const job = jobsById.get(jobId)
+          const cancelReqMatch = pathname.match(/^\/api\/align\/requests\/([^/]+)\/cancel$/)
+          if (method === 'POST' && cancelReqMatch) {
+            const requestId = decodePathParam(cancelReqMatch[1])
+            const clientId = sanitizeClientToken(url.searchParams.get('clientId'))
+            if (!requestId) {
+              sendJson(res, 400, { error: 'Invalid requestId' })
+              return
+            }
+            sendJson(res, 200, jobManager.cancelByRequestId(requestId, { clientId }))
+            return
+          }
+
+          const cancelMatch = pathname.match(/^\/api\/align\/jobs\/([^/]+)\/cancel$/)
+          if (method === 'POST' && cancelMatch) {
+            const jobId = decodePathParam(cancelMatch[1])
+            const clientId = sanitizeClientToken(url.searchParams.get('clientId'))
+            const cancelled = jobId ? jobManager.cancelJob(jobId, { clientId }) : null
+            if (!cancelled) {
+              sendJson(res, 404, { error: 'Job not found' })
+              return
+            }
+            sendJson(res, 200, cancelled)
+            return
+          }
+
+          const jobMatch = pathname.match(/^\/api\/align\/jobs\/([^/]+)$/)
+          if (method === 'DELETE' && jobMatch) {
+            const jobId = decodePathParam(jobMatch[1])
+            const clientId = sanitizeClientToken(url.searchParams.get('clientId'))
+            const cancelled = jobId ? jobManager.cancelJob(jobId, { clientId }) : null
+            if (!cancelled) {
+              sendJson(res, 404, { error: 'Job not found' })
+              return
+            }
+            sendJson(res, 200, cancelled)
+            return
+          }
+
+          if (method === 'GET' && jobMatch) {
+            const jobId = decodePathParam(jobMatch[1])
+            const job = jobId ? jobManager.getJob(jobId) : undefined
             if (!job) {
               sendJson(res, 404, { error: 'Job not found' })
               return
             }
-            sendJson(res, 200, {
-              jobId: job.jobId,
-              ...(job.destination.kind === 'cache' ? { cacheKey: job.destination.cacheKey } : {}),
-              ...(job.baseSha256 ? { baseSha256: job.baseSha256 } : {}),
-              status: job.status,
-              stage: job.stage,
-              alignment: job.alignment,
-              hasOverride: job.hasOverride,
-              error: job.error,
-            })
+            const clientId = sanitizeClientToken(url.searchParams.get('clientId'))
+            if (clientId) {
+              jobManager.attachSubscriber(job, clientId)
+            }
+            sendJson(res, 200, jobManager.serializeJob(job))
             return
           }
 

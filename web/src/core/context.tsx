@@ -52,6 +52,7 @@ export interface FermataActions {
   importPinsJson: (file: File) => Promise<void>
   exportPinsJson: () => void
   retryAlignment: (recordingId: string) => void
+  cancelAlignment: (recordingId: string) => Promise<void>
   resetAlignmentToAuto: (recordingId: string) => Promise<void>
   selectWorkMovement: (baseUrl: string, movementId: string) => void
   getActiveAlignment: () => AlignmentPoint[]

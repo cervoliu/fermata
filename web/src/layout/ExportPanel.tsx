@@ -20,6 +20,7 @@ import {
 } from '../export/presets'
 import type { UseExportJobsState } from '../export/useExportJobs'
 import { useLocale } from '../i18n/context'
+import { AlignProgress } from './AlignProgress'
 import { SegmentedRadio } from './SegmentedRadio'
 
 interface ExportPanelProps {
@@ -630,10 +631,13 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
           )}
 
           {/* Contextual warnings */}
-          {isAligning && (
-            <div className="rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2.5 py-1.5 text-[11px] text-[var(--fm-accent)]">
-              {t('export.warnAligning')}
-            </div>
+          {isAligning && activeRecording && (
+            <AlignProgress
+              recording={activeRecording}
+              variant="banner"
+              message={t('export.warnAligning')}
+              onCancel={() => void actions.cancelAlignment(activeRecording.id)}
+            />
           )}
 
           {isUnverified && (
