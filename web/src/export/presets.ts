@@ -149,11 +149,9 @@ export function resolveEditorialSettings(params: {
     outroCard = {
       durationSec,
       fadeInSec,
-      heading: cleanText(editorial.outroCard.heading, `${bundle.work.title} · ${bundle.title}`),
-      creditLine: cleanText(
-        editorial.outroCard.creditLine,
-        `${recordingLabel} · Engraved with Verovio · Fermata`
-      ),
+      workTitle: cleanText(editorial.outroCard.workTitle, bundle.work.title),
+      movementTitle: cleanText(editorial.outroCard.movementTitle, bundle.title),
+      recordingCredit: cleanText(editorial.outroCard.recordingCredit, recordingLabel),
     }
   }
 

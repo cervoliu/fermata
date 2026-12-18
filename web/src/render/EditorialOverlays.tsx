@@ -51,6 +51,11 @@ export const EditorialOverlays: React.FC<EditorialOverlaysProps> = ({
     ? shouldShowTempoMarking(titleCard.movementTitle, titleCard.tempoMarking)
     : false
   const creditParts = titleCard ? splitRecordingCredit(titleCard.recordingCredit) : []
+  const outroCreditParts = outroCard ? splitRecordingCredit(outroCard.recordingCredit) : []
+  const hasOutroDetails = Boolean(
+    outroCard &&
+      (outroCard.workTitle || outroCard.movementTitle || outroCreditParts.length > 0)
+  )
 
   return (
     <>
@@ -125,21 +130,39 @@ export const EditorialOverlays: React.FC<EditorialOverlaysProps> = ({
         <div
           data-fermata-outro-card
           style={{ opacity: clampedOpacity }}
-          className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center bg-[var(--fm-paper)] px-24 text-center text-[var(--fm-ink)]"
+          className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center bg-[var(--fm-paper)] px-[120px] text-center text-[var(--fm-ink)]"
         >
-          <FermataMark className="mb-7 h-[34px] w-auto text-[var(--fm-ink-secondary)]" />
+          <div className="flex flex-col items-center gap-[14px]">
+            <FermataMark className="h-[62px] w-auto text-[var(--fm-ink)]" />
+            <span className="font-serif-editorial indent-[0.3em] text-[30px] leading-none font-medium tracking-[0.3em] text-[var(--fm-ink)]">
+              fermata
+            </span>
+          </div>
 
-          {outroCard.heading && (
-            <div className="max-w-[1200px] font-serif-editorial text-[40px] font-medium leading-[1.2] text-[var(--fm-ink)]">
-              {outroCard.heading}
+          {hasOutroDetails && (
+            <div className="mt-[48px] mb-[42px] h-px w-[120px] bg-[var(--fm-hairline-strong)]" />
+          )}
+
+          {outroCard.workTitle && (
+            <div className="max-w-[1320px] font-serif-editorial text-[38px] leading-[1.25] font-medium tracking-[0.02em] text-[var(--fm-ink)]">
+              {outroCard.workTitle}
             </div>
           )}
 
-          <div className="my-8 h-px w-[180px] bg-[var(--fm-hairline-strong)]" />
+          {outroCard.movementTitle && (
+            <div className="mt-[10px] max-w-[1280px] font-serif-editorial text-[26px] font-normal tracking-[0.03em] text-[var(--fm-ink-secondary)]">
+              {outroCard.movementTitle}
+            </div>
+          )}
 
-          {outroCard.creditLine && (
-            <div className="max-w-[1100px] font-mono-tabular text-[15px] tracking-[0.04em] text-[var(--fm-ink-muted)]">
-              {outroCard.creditLine}
+          {outroCreditParts.length > 0 && (
+            <div className="mt-[28px] flex flex-wrap items-center justify-center gap-x-[14px] gap-y-1 font-serif-editorial text-[22px] font-normal tracking-[0.06em] text-[var(--fm-ink-muted)]">
+              {outroCreditParts.map((part, idx) => (
+                <React.Fragment key={`${part}-${idx}`}>
+                  {idx > 0 && <span aria-hidden="true">·</span>}
+                  <span>{part}</span>
+                </React.Fragment>
+              ))}
             </div>
           )}
         </div>

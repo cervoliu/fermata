@@ -777,10 +777,14 @@ describe('export/snapshot & CaptureCoordinator', () => {
     const editorial = resolveEditorialSettings({
       bundle,
       recordingLabel: 'Claudio Abbado / Berliner Philharmoniker',
-      editorial: { titleCard: { durationSec: 3 } },
+      editorial: { titleCard: { durationSec: 3 }, outroCard: { durationSec: 2.5 } },
     })
     expect(editorial?.titleCard).toBeDefined()
     expect('editionLabel' in (editorial?.titleCard ?? {})).toBe(false)
+    expect(editorial?.outroCard).toBeDefined()
+    expect(editorial?.outroCard?.workTitle).toBe('F 大调第三交响曲，Op. 90')
+    expect(editorial?.outroCard?.movementTitle).toBe('I. Allegro con brio')
+    expect(editorial?.outroCard?.recordingCredit).toBe('Claudio Abbado / Berliner Philharmoniker')
 
     const container = document.createElement('div')
     document.body.appendChild(container)
@@ -825,6 +829,27 @@ describe('export/snapshot & CaptureCoordinator', () => {
       expect(updated).toContain('In gemessenem Schritt')
       expect(updated).toContain('克劳迪奥·阿巴多')
       expect(updated).toContain('柏林爱乐乐团')
+
+      // Outro card renders matching colophon + 3-tier work/movement/credit without Verovio or slashes
+      await act(async () => {
+        root.render(
+          <EditorialOverlays
+            phase="outro"
+            overlayOpacity={1}
+            outroCard={editorial?.outroCard}
+          />
+        )
+      })
+      const outro = container.querySelector('[data-fermata-outro-card]')
+      expect(outro).not.toBeNull()
+      const outroText = outro?.textContent ?? ''
+      expect(outroText).toContain('fermata')
+      expect(outroText).toContain('F 大调第三交响曲，Op. 90')
+      expect(outroText).toContain('I. Allegro con brio')
+      expect(outroText).toContain('Claudio Abbado')
+      expect(outroText).toContain('Berliner Philharmoniker')
+      expect(outroText).not.toContain('Verovio')
+      expect(outroText).not.toContain('/')
     } finally {
       await act(async () => {
         root.unmount()

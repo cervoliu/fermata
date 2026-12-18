@@ -185,7 +185,7 @@ export function validateRenderSessionSnapshot(
       ) {
         return { ok: false, message: 'Invalid editorial.outroCard.fadeInSec.' }
       }
-      for (const field of ['heading', 'creditLine'] as const) {
+      for (const field of ['workTitle', 'movementTitle', 'recordingCredit'] as const) {
         if (ed.outroCard[field] !== undefined && typeof ed.outroCard[field] !== 'string') {
           return { ok: false, message: `Invalid editorial.outroCard.${field} (must be string).` }
         }

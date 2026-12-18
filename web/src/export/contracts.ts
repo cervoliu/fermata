@@ -40,8 +40,9 @@ export interface TitleCardSpec {
 export interface OutroCardSpec {
   durationSec: number
   fadeInSec?: number
-  heading?: string
-  creditLine?: string
+  workTitle?: string
+  movementTitle?: string
+  recordingCredit?: string
 }
 
 export interface AttributionSpec {
