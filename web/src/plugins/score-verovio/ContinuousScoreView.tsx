@@ -373,13 +373,11 @@ interface WorldScene {
   bakedStrip: BakedStripState
 }
 
-const PLAYHEAD_BADGE_TOP_PX = 5
-const PLAYHEAD_BADGE_HEIGHT_PX = 20
-const PLAYHEAD_INK_CLEARANCE_PX = 8
-const PLAYHEAD_TOP_PAD_PX = PLAYHEAD_BADGE_TOP_PX + PLAYHEAD_BADGE_HEIGHT_PX + PLAYHEAD_INK_CLEARANCE_PX // 33
-const PLAYHEAD_BOTTOM_PAD_PX = 16
-const PLAYHEAD_LINE_TOP_PX = PLAYHEAD_BADGE_TOP_PX + PLAYHEAD_BADGE_HEIGHT_PX // 25
-const PLAYHEAD_BOTTOM_INSET_PX = 10
+const PLAYHEAD_BADGE_TOP_PX = 2
+const PLAYHEAD_TOP_PAD_PX = 8
+const PLAYHEAD_BOTTOM_PAD_PX = 12
+const PLAYHEAD_LINE_TOP_PX = 0
+const PLAYHEAD_BOTTOM_INSET_PX = 0
 
 function syncFixedPlayheadEl(
   playheadLineEl: HTMLDivElement,
@@ -2999,6 +2997,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div
+        aria-hidden="true"
+        className={`fm-playhead-ruler ${loading || displayError ? 'hidden' : ''}`}
+      >
+        <div
+          ref={playheadBadgeRef}
+          data-playhead-measure-badge
+          style={{
+            minWidth: `max(32px, calc(${badgeDigits}ch + 12px))`,
+            visibility: 'hidden',
+          }}
+          className="fm-playhead-badge"
+        />
+      </div>
+      <div
         ref={hostRef}
         title={!isBroadcast ? t('score.scrubHint') : undefined}
         className="fermata-verovio-host relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
@@ -3018,16 +3030,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           className={loading || displayError ? 'hidden' : 'block w-full'}
         />
       </div>
-      <div
-        ref={playheadBadgeRef}
-        data-playhead-measure-badge
-        aria-hidden="true"
-        style={{
-          minWidth: `max(32px, calc(${badgeDigits}ch + 12px))`,
-          visibility: 'hidden',
-        }}
-        className={`fm-playhead-badge ${loading || displayError ? 'hidden' : ''}`}
-      />
     </div>
   )
 })
