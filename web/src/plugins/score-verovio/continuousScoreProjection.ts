@@ -507,10 +507,22 @@ function unfold(xml: string, meter: MeterSpec, occurrences: ScoreOccurrence[], b
     }
     return measures
   })
-  for (const o of occurrences) {
-    const printedLabel = sources[0][o.urtextM - first].getAttribute('number')
-    if (printedLabel !== null) occurrences[o.seq] = { ...o, printedLabel }
-  }
+  // Verovio's MusicXML importer indexes parent measures by `measure@number` when attaching
+  // cross-bar control events (e.g. `<tie>`). Give repeated occurrences unique `measure@number`
+  // values (`"3 (2)"`) while keeping canonical Urtext `printedLabel` on `ScoreOccurrence`.
+  const usedMeasureNumbers = new Set<string>()
+  const xmlMeasureNumbers = occurrences.map(o => {
+    const rawAttr = sources[0][o.urtextM - first].getAttribute('number')
+    const base = rawAttr?.trim() || String(o.urtextM)
+    if (rawAttr !== null) occurrences[o.seq] = { ...o, printedLabel: rawAttr }
+    let candidate = o.passIndex > 1 ? `${base} (${o.passIndex})` : base
+    let suffix = 2
+    while (usedMeasureNumbers.has(candidate)) {
+      candidate = `${base} (${o.passIndex}.${suffix++})`
+    }
+    usedMeasureNumbers.add(candidate)
+    return candidate
+  })
 
   const encoder = new TextEncoder()
   const serializer = new XMLSerializer()
@@ -557,6 +569,7 @@ function unfold(xml: string, meter: MeterSpec, occurrences: ScoreOccurrence[], b
     const keep = repairSpans(bars, occurrences, first)
     return occurrences.map(o => {
       const measure = bars[o.urtextM - first].measure.cloneNode(true) as Element
+      measure.setAttribute('number', xmlMeasureNumbers[o.seq])
       inject(measure, deltas[o.seq])
       clean(measure, keep[o.seq], !!heavy && o.seq === occurrences.length - 1)
       parts[i].append(measure)

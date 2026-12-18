@@ -165,7 +165,7 @@ describe('MusicXML splices', () => {
     expect(doc.querySelector('part')?.id).toBe('P1')
     const bars = doc.querySelectorAll('measure')
     for (const i of [0, 2]) {
-      expect(bars[i].getAttribute('number')).toBe('1a')
+      expect(bars[i].getAttribute('number')).toBe(i === 0 ? '1a' : '1a (2)')
       expect(bars[i].querySelector('instrument')?.id).toBe('I1')
       expect(bars[i].querySelector('beam')?.id).toBe('beam__occ' + i)
       const d = bars[i].querySelector('direction')!
@@ -260,7 +260,12 @@ describe('Verovio WASM continuous engraving', () => {
     for (const tag of ['tie', 'tied']) {
       expect(Array.from(doc.querySelectorAll(tag), e => e.getAttribute('type'))).toEqual(['start', 'stop', 'start', 'stop'])
     }
-    engrave(p)
+    const { svg } = engrave(p)
+    // Verovio must parent each pass's <g class="tie"> inside its OWN <g class="measure">
+    // (duplicate measure@number would cause Verovio to dump Pass 2's tie into Pass 1's measure).
+    const svgDoc = new DOMParser().parseFromString(svg, 'image/svg+xml')
+    const tieCounts = Array.from(svgDoc.querySelectorAll('g.measure'), m => m.querySelectorAll('g.tie').length)
+    expect(tieCounts).toEqual([0, 1, 0, 0, 1, 0])
   })
 })
 
