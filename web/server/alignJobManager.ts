@@ -39,6 +39,7 @@ export interface AlignJob {
   status: AlignJobStatus
   cancelRequested?: boolean
   subscribers: Set<string>
+  detachedSubscribers: Set<string>
   stage?: string
   stageId?: AlignStageId
   progress: number
@@ -589,7 +590,11 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
 
   const attachSubscriber = (job: AlignJob, clientId?: string, requestId?: string): void => {
     const cleanClient = sanitizeClientToken(clientId)
-    if (cleanClient && (job.status === 'queued' || job.status === 'running')) {
+    if (
+      cleanClient &&
+      !job.detachedSubscribers.has(cleanClient) &&
+      (job.status === 'queued' || job.status === 'running')
+    ) {
       job.subscribers.add(cleanClient)
     }
     const cleanReq = sanitizeClientToken(requestId)
@@ -614,6 +619,7 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
         status: 'cancelled',
         cancelRequested: true,
         subscribers: new Set<string>(),
+        detachedSubscribers: new Set<string>(),
         stageId: 'queued',
         progress: 0,
         createdAt: Date.now(),
@@ -636,6 +642,7 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
       ...spec,
       status: 'queued',
       subscribers,
+      detachedSubscribers: new Set<string>(),
       stageId: 'queued',
       stage: defaultAlignStageLabel('queued'),
       progress: 0,
@@ -665,6 +672,7 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
       job.subscribers.size > 0
     ) {
       job.subscribers.delete(cleanClient)
+      job.detachedSubscribers.add(cleanClient)
       if (job.subscribers.size > 0) {
         // Other consumers still rely on this deduplicated job: detach only this consumer
         return {

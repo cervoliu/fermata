@@ -1026,6 +1026,13 @@ export const App: React.FC = () => {
         ac.abort()
       }
       alignAbortRef.current.clear()
+      for (const meta of alignRunMetaRef.current.values()) {
+        if (meta.jobId) {
+          void cancelAlignmentJob(meta.jobId, { clientId: meta.clientId })
+        } else {
+          void cancelAlignmentRequest(meta.requestId, { clientId: meta.clientId })
+        }
+      }
       alignRunMetaRef.current.clear()
       editRevRef.current.clear()
       controllerRef.current?.dispose()
@@ -1856,12 +1863,19 @@ export const App: React.FC = () => {
           ? await cancelAlignmentJob(meta.jobId, { clientId: meta.clientId })
           : await cancelAlignmentRequest(meta.requestId, { clientId: meta.clientId })
 
-        // If the job was already in its brief atomic disk-commit phase, reconcile the final status
+        // If the job was already in its atomic disk-commit phase, keep polling until terminal
         if (outcome.ok && outcome.status === 'running' && (outcome.jobId || meta.jobId)) {
           const pollId = outcome.jobId ?? meta.jobId!
-          for (let i = 0; i < 10; i++) {
-            await new Promise((r) => window.setTimeout(r, 100))
-            if (!mountedRef.current || scoreGenRef.current !== meta.expectedScoreGen) return
+          const deadline = Date.now() + 60_000
+          while (Date.now() < deadline) {
+            await new Promise((r) => window.setTimeout(r, 250))
+            if (
+              !mountedRef.current ||
+              scoreGenRef.current !== meta.expectedScoreGen ||
+              alignAbortRef.current.has(recordingId)
+            ) {
+              return
+            }
             const latest = await fetchAlignmentJobStatus(pollId)
             if (!latest.ok || latest.status !== 'running') {
               outcome = latest

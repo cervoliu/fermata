@@ -1,5 +1,7 @@
+import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -7,6 +9,7 @@ import type { ChildProcess } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { alignmentFilePath, ensureCacheDirs, getCachePaths } from '../../server/alignCache'
 import { createAlignJobManager } from '../../server/alignJobManager'
+import { fermataAlignPlugin } from '../../server/alignPlugin'
 
 class FakeChildProcess extends EventEmitter {
   pid: number
@@ -403,6 +406,10 @@ describe('alignJobManager cancellation', () => {
     expect(h.manager.getJob('job_shared')?.status).toBe('running')
     expect(h.killedSignals).toHaveLength(0)
 
+    // Late status poll from the already-detached consumer must NOT resurrect its subscription
+    h.manager.attachSubscriber(job, 'cli_tab_1')
+    expect(job.subscribers.has('cli_tab_1')).toBe(false)
+
     // Last consumer cancels -> terminates underlying job
     const lastCancel = h.manager.cancelJob('job_shared', { clientId: 'cli_tab_2' })
     expect(lastCancel?.status).toBe('cancelled')
@@ -441,5 +448,104 @@ describe('alignJobManager cancellation', () => {
     expect(h.spawned).toHaveLength(0)
     expect(fs.existsSync(audio)).toBe(false)
     expect(fs.existsSync(score)).toBe(false)
+  })
+})
+
+describe('alignPlugin HTTP middleware end-to-end submission & cancellation', () => {
+  it('enqueues a completed audio upload body (does not confuse post-EOF req.destroyed with disconnect) and cancels via HTTP', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fermata-align-http-'))
+    tempDirs.push(root)
+    const webRoot = path.join(root, 'web')
+    fs.mkdirSync(webRoot, { recursive: true })
+
+    const spawned: FakeChildProcess[] = []
+    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = []
+    let nextPid = 52000
+
+    const plugin = fermataAlignPlugin({
+      spawnProcess: () => {
+        const child = new FakeChildProcess(nextPid++)
+        spawned.push(child)
+        return child as unknown as ChildProcess
+      },
+      killProcess: (pid, signal) => {
+        killed.push({ pid, signal })
+      },
+      sigkillGraceMs: 50,
+    })
+
+    let middleware!: (
+      req: http.IncomingMessage,
+      res: http.ServerResponse,
+      next: () => void
+    ) => void
+    const httpServer = http.createServer((req, res) => {
+      middleware(req, res, () => {
+        res.statusCode = 404
+        res.end('not found')
+      })
+    })
+    const configure = plugin.configureServer
+    if (typeof configure === 'function') {
+      configure({
+        config: { root: webRoot },
+        httpServer,
+        middlewares: {
+          use: (fn: typeof middleware) => {
+            middleware = fn
+          },
+        },
+      } as never)
+    }
+
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
+    const addr = httpServer.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+    const baseUrl = `http://127.0.0.1:${port}`
+
+    try {
+      const scoreXml = '<score-partwise version="3.1"/>'
+      const scoreRes = await fetch(`${baseUrl}/api/align/score`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/xml' },
+        body: scoreXml,
+      })
+      expect(scoreRes.status).toBe(200)
+      const { scoreSha256 } = (await scoreRes.json()) as { scoreSha256: string }
+
+      const audioBuf = Buffer.from('fake-flac-bytes-for-http-test')
+      const audioSha256 = crypto.createHash('sha256').update(audioBuf).digest('hex')
+
+      const submitRes = await fetch(
+        `${baseUrl}/api/align/jobs?scoreSha=${scoreSha256}&audioSha=${audioSha256}&fileName=m1.flac&label=M1&clientId=cli_http_1&requestId=req_http_1`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: audioBuf,
+        }
+      )
+      expect(submitRes.status).toBe(202)
+      const submitted = (await submitRes.json()) as { jobId: string; status: string }
+      expect(submitted.status).toBe('running')
+      expect(submitted.jobId).toMatch(/^job_/)
+      expect(spawned).toHaveLength(1)
+
+      const cancelRes = await fetch(
+        `${baseUrl}/api/align/jobs/${encodeURIComponent(submitted.jobId)}/cancel?clientId=cli_http_1`,
+        { method: 'POST' }
+      )
+      expect(cancelRes.status).toBe(200)
+      const cancelled = (await cancelRes.json()) as { status: string }
+      expect(cancelled.status).toBe('cancelled')
+
+      const getRes = await fetch(`${baseUrl}/api/align/jobs/${encodeURIComponent(submitted.jobId)}`)
+      expect(getRes.status).toBe(200)
+      const polled = (await getRes.json()) as { status: string }
+      expect(polled.status).toBe('cancelled')
+
+      spawned[0].finish(null, 'SIGTERM')
+    } finally {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+    }
   })
 })

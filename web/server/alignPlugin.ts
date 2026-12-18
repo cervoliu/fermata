@@ -24,7 +24,12 @@ import {
   writeScoreBlob,
   type RepeatMode,
 } from './alignCache'
-import { createAlignJobManager, sanitizeClientToken } from './alignJobManager'
+import {
+  createAlignJobManager,
+  sanitizeClientToken,
+  type KillProcessFn,
+  type SpawnProcessFn,
+} from './alignJobManager'
 import { loadEffectiveWorkAlignment } from './workAlignment'
 import {
   getAudioFileStem,
@@ -110,6 +115,7 @@ function streamBodyToFileAndHash(
     const hash = crypto.createHash('sha256')
     const out = fs.createWriteStream(destPath)
     let bytes = 0
+    let ended = false
     let failed = false
 
     const fail = (err: Error) => {
@@ -136,11 +142,12 @@ function streamBodyToFileAndHash(
     })
 
     req.on('end', () => {
+      ended = true
       if (!failed) out.end()
     })
     req.on('aborted', () => fail(new Error('Upload aborted by client')))
     req.on('close', () => {
-      if (!req.complete) {
+      if (!ended && !req.complete) {
         fail(new Error('Upload aborted by client'))
       }
     })
@@ -188,7 +195,13 @@ function decodePathParam(raw: string): string | null {
   }
 }
 
-export function fermataAlignPlugin(): Plugin {
+export interface FermataAlignPluginOptions {
+  spawnProcess?: SpawnProcessFn
+  killProcess?: KillProcessFn
+  sigkillGraceMs?: number
+}
+
+export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): Plugin {
   return {
     name: 'fermata-local-align',
     configureServer(server) {
@@ -209,6 +222,9 @@ export function fermataAlignPlugin(): Plugin {
         pipelineDir,
         cachePaths,
         instanceTmpDir,
+        spawnProcess: pluginOptions?.spawnProcess,
+        killProcess: pluginOptions?.killProcess,
+        sigkillGraceMs: pluginOptions?.sigkillGraceMs,
       })
 
       server.httpServer?.once('close', () => {
@@ -369,7 +385,7 @@ export function fermataAlignPlugin(): Plugin {
               audioPath,
               MAX_AUDIO_BYTES
             )
-            if (clientDisconnected || req.destroyed || res.destroyed || jobManager.isRequestCancelled(requestId)) {
+            if (clientDisconnected || res.destroyed || jobManager.isRequestCancelled(requestId)) {
               safeUnlink(audioPath)
               if (!res.writableEnded && !res.destroyed) {
                 sendJson(res, 200, { status: 'cancelled', cacheKey, progress: 0 })
@@ -489,7 +505,7 @@ export function fermataAlignPlugin(): Plugin {
               return
             }
             const { sha256: audioSha, size } = await sha256WorkFileCached(safeAudioPath)
-            if (clientDisconnected || req.destroyed || res.destroyed || jobManager.isRequestCancelled(requestId)) {
+            if (clientDisconnected || res.destroyed || jobManager.isRequestCancelled(requestId)) {
               if (!res.writableEnded && !res.destroyed) {
                 sendJson(res, 200, { status: 'cancelled', audioSha256: audioSha, progress: 0 })
               }
@@ -585,7 +601,7 @@ export function fermataAlignPlugin(): Plugin {
                 })
                 return
               }
-              if (clientDisconnected || req.destroyed || res.destroyed || jobManager.isRequestCancelled(requestId)) {
+              if (clientDisconnected || res.destroyed || jobManager.isRequestCancelled(requestId)) {
                 safeUnlink(audioSnapshotPath)
                 safeUnlink(scoreSnapshotPath)
                 if (!res.writableEnded && !res.destroyed) {
@@ -691,7 +707,7 @@ export function fermataAlignPlugin(): Plugin {
               })
               return
             }
-            if (clientDisconnected || req.destroyed || res.destroyed || jobManager.isRequestCancelled(requestId)) {
+            if (clientDisconnected || res.destroyed || jobManager.isRequestCancelled(requestId)) {
               safeUnlink(audioSnapshotPath)
               if (!res.writableEnded && !res.destroyed) {
                 sendJson(res, 200, { status: 'cancelled', cacheKey, audioSha256: audioSha, progress: 0 })
