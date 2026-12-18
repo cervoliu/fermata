@@ -317,12 +317,45 @@ export type AlignmentSyncState =
   | 'reviewed'
   | 'failed'
 
+export interface WorkAudioRef {
+  workId: string
+  movementId: string
+  fileName: string
+}
+
+export type AlignmentTarget =
+  | {
+      kind: 'work'
+      ref: WorkAudioRef
+      baseSha256: string
+    }
+  | {
+      kind: 'cache'
+      cacheKey: string
+    }
+
+export interface DiscoveredWorkRecording {
+  fileName: string
+  label: string
+  audioUrl: string
+  audioSha256: string
+  sizeBytes: number
+  alignment?: AlignmentFile
+  hasOverride?: boolean
+  baseSha256?: string
+  warning?: string
+}
+
 export interface RecordingSlot {
   id: string
   label: string
   fileName?: string
   objectUrl?: string
   sourceFile?: File
+  workAudioRef?: WorkAudioRef
+  alignmentTarget?: AlignmentTarget
+  hasOverride?: boolean
+  warning?: string
   durationSec: number
   alignment: AlignmentPoint[]
   segments?: MeasureSegment[]
@@ -331,7 +364,6 @@ export interface RecordingSlot {
   inputBinding?: AlignmentInputBinding
   scoreSha256?: string
   audioSha256?: string
-  cacheKey?: string
   syncState?: AlignmentSyncState
   syncStage?: string
   syncError?: string

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import type { Plugin } from 'vite'
+import type { WorkAudioRef } from '../src/core/types'
 import {
   PIPELINE_VERSION,
   alignmentFilePath,
@@ -25,6 +26,15 @@ import {
   type AlignmentPayload,
   type RepeatMode,
 } from './alignCache'
+import { createWorkAlignmentBase, loadEffectiveWorkAlignment } from './workAlignment'
+import {
+  getAudioFileStem,
+  isSafeWorkAudioFileName,
+  isSafeWorkId,
+  resolveCanonicalMovementStudyScore,
+  resolveSafeWorkAudioFile,
+  sha256WorkFileCached,
+} from './workPaths'
 
 function parseRepeatModeParam(raw: string | null): RepeatMode {
   if (raw === 'take' || raw === 'skip' || raw === 'auto') return raw
@@ -39,19 +49,28 @@ const COMPLETED_JOB_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i
 
+type AlignmentDestination =
+  | { kind: 'cache'; cacheKey: string }
+  | { kind: 'work'; ref: WorkAudioRef }
+
 interface AlignJob {
   jobId: string
-  cacheKey: string
+  dedupKey: string
+  destination: AlignmentDestination
+  recordingIdArg: string
   scorePath: string
+  cleanupScore?: boolean
   featureScorePath?: string
   reductionMapPath?: string
   audioPath: string
+  cleanupAudio: boolean
   label: string
   repeatMode: RepeatMode
   status: 'queued' | 'running' | 'done' | 'failed'
   stage?: string
   alignment?: AlignmentPayload
   hasOverride?: boolean
+  baseSha256?: string
   error?: string
   createdAt: number
   finishedAt?: number
@@ -159,6 +178,24 @@ function streamBodyToFileAndHash(
   })
 }
 
+function copyFileWithCow(src: string, dest: string): void {
+  try {
+    fs.copyFileSync(src, dest, fs.constants.COPYFILE_FICLONE)
+  } catch {
+    fs.copyFileSync(src, dest)
+  }
+}
+
+function sha256FileAsync(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256')
+    const stream = fs.createReadStream(filePath)
+    stream.on('data', (chunk: Buffer) => hash.update(chunk))
+    stream.on('error', reject)
+    stream.on('end', () => resolve(hash.digest('hex')))
+  })
+}
+
 function safeUnlink(filePath: string): void {
   try {
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
@@ -184,7 +221,7 @@ export function fermataAlignPlugin(): Plugin {
       fs.mkdirSync(instanceTmpDir, { recursive: true })
 
       const jobsById = new Map<string, AlignJob>()
-      const activeJobByCacheKey = new Map<string, string>()
+      const activeJobByKey = new Map<string, string>()
       const queue: AlignJob[] = []
       let currentChild: ChildProcess | null = null
       let running = false
@@ -224,7 +261,7 @@ export function fermataAlignPlugin(): Plugin {
           job.audioPath,
           '--output',
           tmpOutPath,
-          `--recording-id=rec-${job.cacheKey.slice(0, 12)}`,
+          `--recording-id=${job.recordingIdArg}`,
           `--label=${job.label}`,
           '--log-file',
           logPath,
@@ -244,6 +281,7 @@ export function fermataAlignPlugin(): Plugin {
           status: 'done' | 'failed'
           alignment?: AlignmentPayload
           hasOverride?: boolean
+          baseSha256?: string
           error?: string
         }) => {
           if (finalized) return
@@ -252,18 +290,22 @@ export function fermataAlignPlugin(): Plugin {
             clearTimeout(timeoutHandle)
             timeoutHandle = null
           }
-          safeUnlink(job.audioPath)
-          if (outcome.status === 'failed') {
-            safeUnlink(tmpOutPath)
+          if (job.cleanupAudio) {
+            safeUnlink(job.audioPath)
           }
+          if (job.cleanupScore) {
+            safeUnlink(job.scorePath)
+          }
+          safeUnlink(tmpOutPath)
           job.status = outcome.status
           job.stage = outcome.status === 'done' ? 'Synced' : undefined
           job.alignment = outcome.alignment
           job.hasOverride = outcome.hasOverride
+          job.baseSha256 = outcome.baseSha256
           job.error = outcome.error
           job.finishedAt = Date.now()
-          if (activeJobByCacheKey.get(job.cacheKey) === job.jobId) {
-            activeJobByCacheKey.delete(job.cacheKey)
+          if (activeJobByKey.get(job.dedupKey) === job.jobId) {
+            activeJobByKey.delete(job.dedupKey)
           }
           currentChild = null
           running = false
@@ -322,10 +364,44 @@ export function fermataAlignPlugin(): Plugin {
         child.on('close', (code) => {
           if (finalized) return
           if (code === 0 && fs.existsSync(tmpOutPath)) {
+            if (job.destination.kind === 'work') {
+              const workDest = job.destination
+              void (async () => {
+                try {
+                  const produced = JSON.parse(
+                    fs.readFileSync(tmpOutPath, 'utf-8')
+                  ) as AlignmentPayload
+                  const published = await createWorkAlignmentBase(webRoot, workDest.ref, produced)
+                  if (published.state === 'ready') {
+                    finalizeOnce({
+                      status: 'done',
+                      alignment: published.alignment,
+                      hasOverride: published.hasOverride,
+                      baseSha256: published.baseSha256,
+                    })
+                    return
+                  }
+                  finalizeOnce({
+                    status: 'failed',
+                    error:
+                      published.state === 'conflict'
+                        ? published.reason
+                        : 'Work alignment missing after publication',
+                  })
+                } catch (err) {
+                  finalizeOnce({
+                    status: 'failed',
+                    error: err instanceof Error ? err.message : String(err),
+                  })
+                }
+              })()
+              return
+            }
+
             try {
-              const finalPath = alignmentFilePath(cachePaths, job.cacheKey)
+              const finalPath = alignmentFilePath(cachePaths, job.destination.cacheKey)
               fs.renameSync(tmpOutPath, finalPath)
-              const cached = readCachedAlignment(cachePaths, job.cacheKey)
+              const cached = readCachedAlignment(cachePaths, job.destination.cacheKey)
               if (cached.hit) {
                 finalizeOnce({
                   status: 'done',
@@ -363,9 +439,14 @@ export function fermataAlignPlugin(): Plugin {
         shuttingDown = true
         while (queue.length > 0) {
           const queued = queue.shift()!
-          safeUnlink(queued.audioPath)
-          if (activeJobByCacheKey.get(queued.cacheKey) === queued.jobId) {
-            activeJobByCacheKey.delete(queued.cacheKey)
+          if (queued.cleanupAudio) {
+            safeUnlink(queued.audioPath)
+          }
+          if (queued.cleanupScore) {
+            safeUnlink(queued.scorePath)
+          }
+          if (activeJobByKey.get(queued.dedupKey) === queued.jobId) {
+            activeJobByKey.delete(queued.dedupKey)
           }
           queued.status = 'failed'
           queued.error = 'Server shutting down'
@@ -425,7 +506,7 @@ export function fermataAlignPlugin(): Plugin {
               sendJson(res, 200, cached)
               return
             }
-            const existingJobId = activeJobByCacheKey.get(cacheKey)
+            const existingJobId = activeJobByKey.get(`cache:${cacheKey}`)
             sendJson(res, 200, {
               hit: false,
               cacheKey,
@@ -493,7 +574,8 @@ export function fermataAlignPlugin(): Plugin {
               return
             }
 
-            const existingBefore = activeJobByCacheKey.get(cacheKey)
+            const dedupKey = `cache:${cacheKey}`
+            const existingBefore = activeJobByKey.get(dedupKey)
             if (existingBefore) {
               const existing = jobsById.get(existingBefore)
               if (existing) {
@@ -548,7 +630,7 @@ export function fermataAlignPlugin(): Plugin {
               return
             }
 
-            const existingAfter = activeJobByCacheKey.get(cacheKey)
+            const existingAfter = activeJobByKey.get(dedupKey)
             if (existingAfter) {
               const existing = jobsById.get(existingAfter)
               if (existing) {
@@ -565,11 +647,14 @@ export function fermataAlignPlugin(): Plugin {
 
             const job: AlignJob = {
               jobId,
-              cacheKey,
+              dedupKey,
+              destination: { kind: 'cache', cacheKey },
+              recordingIdArg: `rec-${cacheKey.slice(0, 12)}`,
               scorePath,
               featureScorePath: featureScore?.filePath,
               reductionMapPath: featureScore?.reductionMapPath,
               audioPath,
+              cleanupAudio: true,
               label,
               repeatMode,
               status: 'queued',
@@ -577,13 +662,266 @@ export function fermataAlignPlugin(): Plugin {
               createdAt: Date.now(),
             }
             jobsById.set(jobId, job)
-            activeJobByCacheKey.set(cacheKey, jobId)
+            activeJobByKey.set(dedupKey, jobId)
             queue.push(job)
             pumpQueue()
 
             sendJson(res, 202, {
               jobId,
               cacheKey,
+              status: job.status,
+              stage: job.stage,
+            })
+            return
+          }
+
+          if (method === 'POST' && pathname === '/api/align/jobs/work-audio') {
+            if (!hasContentType(req, 'application/json')) {
+              sendJson(res, 415, { error: 'Expected Content-Type: application/json' })
+              return
+            }
+            const rawBody = await readTextBody(req, 16 * 1024)
+            let parsed: unknown
+            try {
+              parsed = JSON.parse(rawBody)
+            } catch {
+              sendJson(res, 400, { error: 'Malformed JSON body' })
+              return
+            }
+            const body =
+              parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+            const workId = typeof body?.workId === 'string' ? body.workId : ''
+            const movementId = typeof body?.movementId === 'string' ? body.movementId : ''
+            const fileName = typeof body?.fileName === 'string' ? body.fileName : ''
+            const scoreSource = body?.scoreSource === 'imported' ? 'imported' : 'canonical'
+            const repeatMode = parseRepeatModeParam(
+              typeof body?.repeatMode === 'string' ? body.repeatMode : null
+            )
+
+            if (
+              !isSafeWorkId(workId) ||
+              !isSafeWorkId(movementId) ||
+              !isSafeWorkAudioFileName(fileName)
+            ) {
+              sendJson(res, 400, { error: 'Invalid work audio reference' })
+              return
+            }
+
+            const ref: WorkAudioRef = { workId, movementId, fileName }
+            const safeAudioPath = resolveSafeWorkAudioFile(webRoot, workId, movementId, fileName)
+            if (!safeAudioPath) {
+              sendJson(res, 404, { error: 'Work audio file not found' })
+              return
+            }
+            const { sha256: audioSha, size } = await sha256WorkFileCached(safeAudioPath)
+            if (size <= 0 || size > MAX_AUDIO_BYTES) {
+              sendJson(res, 400, { error: 'Work audio file is empty or exceeds size limit' })
+              return
+            }
+
+            const stem = getAudioFileStem(fileName)
+            const label = sanitizeLabel(
+              typeof body?.label === 'string' && body.label.trim() ? body.label : stem
+            )
+
+            if (scoreSource === 'canonical') {
+              const existing = await loadEffectiveWorkAlignment(webRoot, ref)
+              if (existing.state === 'ready') {
+                sendJson(res, 200, {
+                  status: 'done',
+                  audioSha256: audioSha,
+                  alignment: existing.alignment,
+                  hasOverride: existing.hasOverride,
+                  baseSha256: existing.baseSha256,
+                })
+                return
+              }
+              if (existing.state === 'conflict') {
+                sendJson(res, 409, { error: existing.reason })
+                return
+              }
+
+              const dedupKey = `work:${workId}/${movementId}/${stem.toLowerCase()}`
+              const activeId = activeJobByKey.get(dedupKey)
+              if (activeId) {
+                const activeJob = jobsById.get(activeId)
+                if (activeJob) {
+                  sendJson(res, 202, {
+                    jobId: activeJob.jobId,
+                    audioSha256: audioSha,
+                    status: activeJob.status,
+                    stage: activeJob.stage,
+                  })
+                  return
+                }
+              }
+
+              const studyScore = await resolveCanonicalMovementStudyScore(
+                webRoot,
+                workId,
+                movementId
+              )
+              if (!studyScore) {
+                sendJson(res, 404, { error: 'Canonical movement study score not found' })
+                return
+              }
+              if (queue.length >= MAX_QUEUED_JOBS) {
+                sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
+                return
+              }
+
+              const featureScore = resolveFeatureScore(webRoot, workId, movementId)
+              const jobId = `job_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`
+              const snapExt = sanitizeAudioExt(fileName)
+              const audioSnapshotPath = path.join(instanceTmpDir, `${jobId}${snapExt}`)
+              const scoreSnapshotPath = path.join(instanceTmpDir, `${jobId}.study.musicxml`)
+              try {
+                copyFileWithCow(safeAudioPath, audioSnapshotPath)
+                copyFileWithCow(studyScore.filePath, scoreSnapshotPath)
+                const [snapAudioSha, snapScoreSha] = await Promise.all([
+                  sha256FileAsync(audioSnapshotPath),
+                  sha256FileAsync(scoreSnapshotPath),
+                ])
+                if (snapAudioSha !== audioSha || snapScoreSha !== studyScore.sha256) {
+                  safeUnlink(audioSnapshotPath)
+                  safeUnlink(scoreSnapshotPath)
+                  sendJson(res, 409, {
+                    error: 'Work audio or score changed on disk while snapshotting alignment inputs; retry.',
+                  })
+                  return
+                }
+              } catch (err) {
+                safeUnlink(audioSnapshotPath)
+                safeUnlink(scoreSnapshotPath)
+                sendJson(res, 500, {
+                  error: `Failed to snapshot work inputs: ${err instanceof Error ? err.message : String(err)}`,
+                })
+                return
+              }
+              const job: AlignJob = {
+                jobId,
+                dedupKey,
+                destination: { kind: 'work', ref },
+                recordingIdArg: stem,
+                scorePath: scoreSnapshotPath,
+                cleanupScore: true,
+                featureScorePath: featureScore?.filePath,
+                reductionMapPath: featureScore?.reductionMapPath,
+                audioPath: audioSnapshotPath,
+                cleanupAudio: true,
+                label,
+                repeatMode,
+                status: 'queued',
+                stage: 'Queued for alignment…',
+                createdAt: Date.now(),
+              }
+              jobsById.set(jobId, job)
+              activeJobByKey.set(dedupKey, jobId)
+              queue.push(job)
+              pumpQueue()
+
+              sendJson(res, 202, {
+                jobId,
+                audioSha256: audioSha,
+                status: job.status,
+                stage: job.stage,
+              })
+              return
+            }
+
+            // Imported MusicXML paired with work audio -> cache-owned strictly, never writes to work dir
+            const scoreSha =
+              typeof body?.scoreSha === 'string' ? body.scoreSha.toLowerCase() : ''
+            if (!isValidSha256(scoreSha)) {
+              sendJson(res, 400, { error: 'Invalid scoreSha for imported score alignment' })
+              return
+            }
+            const cacheKey = computeCacheKey({
+              scoreSha256: scoreSha,
+              audioSha256: audioSha,
+              repeatMode,
+            })
+            const cachedBefore = readCachedAlignment(cachePaths, cacheKey)
+            if (cachedBefore.hit) {
+              sendJson(res, 200, {
+                status: 'done',
+                cacheKey,
+                audioSha256: audioSha,
+                alignment: cachedBefore.alignment,
+                hasOverride: cachedBefore.hasOverride,
+              })
+              return
+            }
+            const dedupKey = `cache:${cacheKey}`
+            const existingBefore = activeJobByKey.get(dedupKey)
+            if (existingBefore) {
+              const existing = jobsById.get(existingBefore)
+              if (existing) {
+                sendJson(res, 202, {
+                  jobId: existing.jobId,
+                  cacheKey,
+                  audioSha256: audioSha,
+                  status: existing.status,
+                  stage: existing.stage,
+                })
+                return
+              }
+            }
+            const scorePath = scoreBlobPath(cachePaths, scoreSha)
+            if (!fs.existsSync(scorePath)) {
+              sendJson(res, 409, {
+                code: 'SCORE_REQUIRED',
+                error: 'Score blob not found; upload /api/align/score first',
+              })
+              return
+            }
+            if (queue.length >= MAX_QUEUED_JOBS) {
+              sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
+              return
+            }
+            const jobId = `job_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`
+            const snapExt = sanitizeAudioExt(fileName)
+            const audioSnapshotPath = path.join(instanceTmpDir, `${jobId}${snapExt}`)
+            try {
+              copyFileWithCow(safeAudioPath, audioSnapshotPath)
+              const snapAudioSha = await sha256FileAsync(audioSnapshotPath)
+              if (snapAudioSha !== audioSha) {
+                safeUnlink(audioSnapshotPath)
+                sendJson(res, 409, {
+                  error: 'Work audio changed on disk while snapshotting alignment input; retry.',
+                })
+                return
+              }
+            } catch (err) {
+              safeUnlink(audioSnapshotPath)
+              sendJson(res, 500, {
+                error: `Failed to snapshot work audio: ${err instanceof Error ? err.message : String(err)}`,
+              })
+              return
+            }
+            const job: AlignJob = {
+              jobId,
+              dedupKey,
+              destination: { kind: 'cache', cacheKey },
+              recordingIdArg: `rec-${cacheKey.slice(0, 12)}`,
+              scorePath,
+              audioPath: audioSnapshotPath,
+              cleanupAudio: true,
+              label,
+              repeatMode,
+              status: 'queued',
+              stage: 'Queued for alignment…',
+              createdAt: Date.now(),
+            }
+            jobsById.set(jobId, job)
+            activeJobByKey.set(dedupKey, jobId)
+            queue.push(job)
+            pumpQueue()
+
+            sendJson(res, 202, {
+              jobId,
+              cacheKey,
+              audioSha256: audioSha,
               status: job.status,
               stage: job.stage,
             })
@@ -599,7 +937,8 @@ export function fermataAlignPlugin(): Plugin {
             }
             sendJson(res, 200, {
               jobId: job.jobId,
-              cacheKey: job.cacheKey,
+              ...(job.destination.kind === 'cache' ? { cacheKey: job.destination.cacheKey } : {}),
+              ...(job.baseSha256 ? { baseSha256: job.baseSha256 } : {}),
               status: job.status,
               stage: job.stage,
               alignment: job.alignment,
