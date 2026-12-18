@@ -510,6 +510,64 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     expect(dirZero.querySelector('offset')?.getAttribute('sound')).toBe('yes')
   })
 
+  it('strips colored and hidden third-party analytical <lyric> annotations while preserving vocal lyrics', () => {
+    const rawXml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Flute 1</part-name></score-part>
+    <score-part id="P2"><part-name>Soprano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note>
+        <pitch><step>F</step><octave>5</octave></pitch>
+        <duration>2</duration><voice>1</voice><type>half</type>
+        <lyric number="1" color="#FF0000"><syllabic>single</syllabic><text>a</text></lyric>
+      </note>
+      <note>
+        <pitch><step>A</step><alter>-1</alter><octave>5</octave></pitch>
+        <duration>1</duration><voice>1</voice><type>quarter</type>
+        <lyric number="1"><syllabic>single</syllabic><text color="#0000FF">b</text></lyric>
+      </note>
+      <note>
+        <pitch><step>F</step><octave>5</octave></pitch>
+        <duration>1</duration><voice>1</voice><type>quarter</type>
+        <lyric number="1" print-object="no"><syllabic>single</syllabic><text>c</text></lyric>
+      </note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch>
+        <duration>2</duration><voice>1</voice><type>half</type>
+        <lyric number="1"><syllabic>single</syllabic><text>Freu-</text></lyric>
+      </note>
+      <note>
+        <pitch><step>D</step><octave>5</octave></pitch>
+        <duration>2</duration><voice>1</voice><type>half</type>
+        <lyric number="1" color="#000000"><syllabic>single</syllabic><text>de</text></lyric>
+      </note>
+    </measure>
+  </part>
+</score-partwise>`
+
+    const norm = normalizeFullScoreMusicXml(rawXml, {
+      numerator: 4,
+      denominator: 4,
+      totalMeasures: 1,
+    })
+    const doc = new DOMParser().parseFromString(norm, 'application/xml')
+    const fluteLyrics = doc.querySelectorAll('part[id="P1"] lyric')
+    const sopranoLyrics = Array.from(doc.querySelectorAll('part[id="P2"] lyric text')).map(
+      (el) => el.textContent
+    )
+    expect(fluteLyrics.length).toBe(0)
+    expect(sopranoLyrics).toEqual(['Freu-', 'de'])
+  })
+
   it('M-R6, L-R1 & L-01: prefers literal rootfile, rejects ambiguous aliases, and rejects duplicate containers', () => {
     const exactZip = zipSync({
       'META-INF/container.xml': strToU8(

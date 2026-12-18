@@ -945,6 +945,35 @@ function sanitizeOpeningDirections(measureEl: Element, migratedTempoDir: Element
   }
 }
 
+const DEFAULT_INK_COLORS = new Set(['#000', '#000000', '#ff000000', 'black'])
+
+function isNonDefaultColor(raw: string | null): boolean {
+  if (!raw) return false
+  const normalized = raw.trim().toLowerCase()
+  if (!normalized) return false
+  return !DEFAULT_INK_COLORS.has(normalized)
+}
+
+/**
+ * Strip third-party analytical/editorial `<lyric>` overlays embedded in corpus scores
+ * (e.g. OpenScore / MuseScore thematic motif markers encoded as `<lyric color="#FF0000">a</lyric>`
+ * or hidden `<lyric print-object="no">`), while preserving standard vocal lyrics.
+ */
+function stripAnalyticalLyrics(doc: Document): void {
+  for (const lyricEl of Array.from(doc.querySelectorAll('part > measure > note > lyric'))) {
+    const isHidden = lyricEl.getAttribute('print-object')?.trim().toLowerCase() === 'no'
+    const hasColoredLyric = isNonDefaultColor(lyricEl.getAttribute('color'))
+    const hasColoredText =
+      !hasColoredLyric &&
+      Array.from(lyricEl.children).some(
+        (ch) => ch.tagName === 'text' && isNonDefaultColor(ch.getAttribute('color'))
+      )
+    if (isHidden || hasColoredLyric || hasColoredText) {
+      lyricEl.parentNode?.removeChild(lyricEl)
+    }
+  }
+}
+
 /**
  * Strictly normalize a raw full orchestral MusicXML (`paths.featureScore`) so its measure grid,
  * opening pickup duration, attributes, and directions align deterministically with the movement's
@@ -968,6 +997,8 @@ export function normalizeFullScoreMusicXml(
   if (parts.length === 0) {
     throw new Error('Full score MusicXML contains no <part> elements.')
   }
+
+  stripAnalyticalLyrics(doc)
 
   const pTicks = pickupTicks(meter)
   const hasPickup = pTicks > 0
