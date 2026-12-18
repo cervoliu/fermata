@@ -22,10 +22,11 @@ description: Agent-in-the-loop audio-to-score alignment, acoustic QA triage, and
 2. **反复结构与录音时长匹配**：
    - 若总谱含反复记号，预估 `take` / `skip` 两种演奏总拍数与录音实际时长；默认 `--repeats auto` 自动比对余弦得分，若已知版本反复选择（或存在非常规跳段），直接显式传 `--repeats take|skip` 或 `--segments '1-72,1-70,73-226'`。
 3. **动态范围与速度弹性画像**：
-   - 预先标记高风险段落：**极弱长段（*ppp* / *pppp* / *morendo* / *ersterbend*，常低于全曲峰值 50–65 dB）**、大幅度 rubato / 自由延长记号（fermata）、全休止（General Pause）后重进、以及跨小节静态持续音/震音双音。
+   - 预先标记高风险段落：**极弱长段（*ppp* / *pppp* / *morendo* / *ersterbend*，常低于全曲峰值 50–72 dB）**、大幅度 rubato / 自由延长记号（fermata）、全休止（General Pause）后重进、以及跨小节静态持续音/震音双音。
+   - `align_audio.py`（v2.3.0+）已在特征提取前内置 **55 Hz 四阶零相位高通滤波（`sosfiltfilt`）+ 2.5 s 滑动窗限幅 RMS 自动增益（AGC，上限 `+36 dB`）** 及 **自适应小节内曲率采样（`--subbar-epsilon-ms`，默认 `100 ms`，基于符号起音 tick 的垂直时间误差 Douglas-Peucker + 全局 PCHIP 校验）**，可自动保持 *ppp* 尾声 Chroma 信噪比并保留慢板 rubato 小节内弯曲。
 4. **音频头尾静音与现场底噪**：
    - 开头有咳嗽/翻谱/掌声毛刺时，检查 RMS 剖面并记录首个真实发声时间（必要时传入 `--start-sec`）；
-   - 现场录音乐章结束后常带 **20–60 秒无声静场或 < 120 Hz 空调/音乐厅次声低频轰鸣**，可能诱使全频带尾音检测把 `endSec` 拉进曲后静场——遇到慢乐章渐逝尾声，务必用高频音乐频段（`>= 120 Hz` 高通 RMS + 终和弦基频衰减）确定真实离弦点（`--end-sec`）。
+   - 现场录音乐章结束后常带 **20–60 秒无声静场或 < 55 Hz 空调/音乐厅次声低频轰鸣**。`detect_musical_window` 默认已在 55 Hz 高通音频上执行 0.5 s 持续活跃尾音检测以剥离低频轰鸣；若遇到极长渐逝尾声或曲后掌声干扰，再用高频音乐频段（`>= 120 Hz` 高通 RMS + 终和弦基频衰减）复核真实离弦点并按需显式传入 `--end-sec`。
 
 ---
 
@@ -46,22 +47,25 @@ uv --directory pipeline run --frozen python align_audio.py \
 
 ### 硬禁令：绝不可仅凭 `highConfidenceRatio > 95%` 放行！
 
-SyncToolbox `audio_to_pitch_features` → `quantize_chroma` 按**全曲全局最大值**量化特征。当慢乐章 *ppp* 段落（`-55..-70 dB`）落入全局量化底噪之下时，局部代价矩阵变平，MrMsDTW 会沿主对角线按全局平均速度（`sec_per_ql`）死板匀速平推，使周围所有小节看似 `confidence = 1.0`，同时把累积的时间差全部倾倒在 1–2 个灾难性卡死小节上（如 35 s / 104 s 的单小节停滞）。
+虽然 `align_audio.py` 已内置 55 Hz HPF + 限幅 AGC（可将 `-60..-72 dB` 弱奏抬升回 SyncToolbox `quantize_chroma(norm_thresh=0.001)` 有效区），但在极端 >2.0x 局部延长音（超出 SyncToolbox `(1,2)/(2,1)` 步长斜率上限）、超长全休止或极低信噪比房间底噪段，DTW 仍可能把累积时间差倾倒到个别小节或把小节内急剧 ritardando 压平。
 
-**每版初跑后必须完成 4 项 QA 排查：**
+**每版初跑后必须完成 5 项 QA 排查：**
 
-1. **指标与陷阱体检**：
-   - 检查 `qa.anomalies`、`qa.longWaitBarCount` / `longWaitBars`、`qa.silenceBarCount` / `silenceBars`；
-   - 扫描全部 `points` 的最低 `confidence`，排查任何 `confidence == 0` 卡死小节，以及大段连续小节时长高度雷同（贴近全局平均 `bar_ql * sec_per_ql`）的假性匀速区；
+1. **指标与特征存活体检**：
+   - 检查 `qa.anomalies`、`qa.longWaitBarCount` / `longWaitBars`、`qa.silenceBarCount` / `silenceBars`、`qa.subbarPointCount`；
+   - 检查 `inputBinding.leadTrimEvidence.audioPreprocess` 中的 `nonzeroChromaRatio`（健康应接近 `>= 95%`）与 `gainCapFraction`；
+   - 扫描全部 `points` 的最低 `confidence`，排查任何 `confidence == 0` 卡死小节，以及大段连续小节时长高度雷同的假性匀速区；
    - 检查 `qa.tuningWarning`（`|tuningOffsetCents| > 45`）与 `qa.repeatWarning`（`margin < 0.03`）。
-2. **头尾绑定证据体检**：
-   - 检查 `inputBinding.leadTrimEvidence`：`startSec`、`endSec`、`firstSoundingTick`、`leadRestClampedToZero`、`openingTempoBpm`；
-   - 对照前 4 小节音频的局部 CQT Chroma，确认 `m.1` 首个发声音符及 `m.2–m.4` 每次明显和声切换误差 `< 0.5 s`。
+2. **头尾绑定与小节内 Rubato 精度体检**：
+   - 检查 `inputBinding.leadTrimEvidence`：`startSec`、`endSec`、`firstSoundingTick`、`leadRestClampedToZero`、`openingTempoBpm`、`subbarPointCount`；
+   - 对慢速（`> 4 s/bar`）开头/独奏/齐奏 rubato 乐段（如马勒第九第四乐章 `m.1–2` 弦乐齐奏回音装饰音），**优先用 `librosa.pyin`（单音基频 `f0`，±2 音分，~23 ms 帧精度）** 替代粗糙的 12-bin CQT 核验小节内逐音起音时刻与 `tickToTime` 曲线，确认小节线及关键装饰音/和声切换误差 `< 0.3–0.5 s`（多声部织体仍用局部 CQT Chroma）。
 3. **非循环 RMS 地标交叉核对（必做）**：
    - 从总谱挑选 **5–8 个强弱突变无可争议的地标小节**（如 *ff* 高潮爆发、*subito pp* 骤降、长休止后全奏重进），提取对齐时间点前后 ±2 s 的真实音频 RMS 曲线跳变边缘，核对对齐误差（目标 **`< 0.7 s`**）。
-4. **分诊决策**：
+4. **连续滚屏播放头—音符视觉同步抽检**：
+   - 对含**长持续音紧邻密集短音装饰音/回音（如 32 分音符群 + 重降/还原记号）**的慢板小节，确认 `ContinuousScoreView` 的约束平滑相机将蓝色竖直播放头紧贴当前高亮音符符头（不再超前或滞后 1–2 个符头），且无小节内明显拖滞。
+5. **分诊决策**：
    - 若以上全部清零且地标误差 `< 0.7 s`，直接进入 Step 4；
-   - 只要存在任意卡死小节、静音小节、开头/尾声漂移或地标误差 `>= 0.7 s`，必须进入 Step 3 局部精修循环。
+   - 只要存在任意卡死小节、静音小节、开头/尾声漂移、超 2.0x fermata 压缩或地标误差 `>= 0.7 s`，必须进入 Step 3 局部精修循环。
 
 ---
 
@@ -69,23 +73,25 @@ SyncToolbox `audio_to_pitch_features` → `quantize_chroma` 按**全曲全局最
 
 针对不同失效根因，以确定性信号分析提取精确小节锚点 `[[tick, absSec], ...]`，通过 `--anchors <anchors.json>`（配合 `--start-sec` / `--end-sec`）重跑 `align_audio.py`，直至所有缺陷清零：
 
-### A. 极弱 *ppp* / *pppp* 段落与尾声：局部高通 + 滑动窗 AGC 子段 DTW
+### A. 极弱 *ppp* / *pppp* 段落与尾声：复查内置 HPF+AGC，必要时做子段 DTW
 
-当弱奏段在全局特征中失信噪比时，不要手猜时间戳——直接截取该段落（从前方已验证的高置信度锚点小节起到真实音乐结束点），做局部动态归一化后再跑子段 `MrMsDTW`：
+`align_audio.py` 已对全曲自动应用 55 Hz HPF + 2.5 s 限幅 AGC（`+36 dB`），绝大多数 `-55..-72 dB` 尾声（如马勒第九第四乐章 `m.159–185`）无需手写子段脚本即可一次通过。仅当 `gainCapFraction` 偏高、房间底噪淹没极稀疏单音，或存在超过 `2.0x` 的局部延长音导致尾声某段漂移时，才截取该子段跑局部 `MrMsDTW` 提取锚点：
 
-1. **高通去次声**：对子段音频做 ~`55 Hz` 4 阶零相位高通滤波（`scipy.signal.butter` + `sosfiltfilt`），剥离音乐厅 HVAC / 地板低频轰鸣，避免底噪主导增益包络；
-2. **滑动窗 RMS 自动增益（AGC）**：用 ~`6 s` 平滑窗计算局部 RMS 包络，将 `-60 dB` 弱奏弦乐平滑抬升至满幅附近（最大增益设上限如 `<= 40x` / `+32 dB`，避免纯静音底噪被无限放大）；
-3. **子段 SyncToolbox `MrMsDTW`**：沿用主对齐测得的 `tuning_offset`，对归一化后的子段音频与对应小节区间的符号音符跑 `compute_audio_sync_features` + `run_mrmsdtw`；
-4. **逐小节 Chroma 余弦复核**：打印子段内每小节的对齐时间、小节时长、局部 BPM 与均值 Chroma 余弦相似度（健康区通常 `cos >= 0.80–0.98`）；对极稀疏单音/半小节休止处，辅以 `0.5–1.0 s` 局部 CQT Chroma 核实精确换音时刻。
+1. **高通去次声**：沿用 55 Hz（或针对极强厅堂低频时用 80–120 Hz）4 阶零相位高通滤波（`scipy.signal.butter` + `sosfiltfilt`）；
+2. **滑动窗 RMS 自动增益（AGC）**：用 `2.5–6 s` 平滑窗计算局部 RMS 包络，将弱奏弦乐平滑抬升至目标 RMS（增益上限 `<= 63x` / `+36 dB`）；
+3. **子段 SyncToolbox `MrMsDTW`**：沿用主对齐测得的 `tuning_offset`，对子段音频与对应小节区间的符号音符跑 `compute_audio_sync_features` + `run_mrmsdtw`；
+4. **逐小节余弦与基频复核**：打印子段内每小节的对齐时间、小节时长、局部 BPM 与均值 Chroma 余弦相似度（健康区通常 `cos >= 0.80–0.98`）；对极稀疏单音/齐奏换音，用 `librosa.pyin` 精确定位起音时刻，多声部和声则辅以局部 CQT Chroma。
 
 ### B. 慢乐章渐逝尾声（*ersterbend* / *morendo*）与曲后静场
 
-- 用 `>= 120 Hz` 高通 RMS 叠加终和弦基频能量逐秒追踪衰减曲线，找出弓子离弦的真实物理时刻（如 RMS 骤降并跌入高通底噪平台处），显式传入 `--end-sec`；
+- 若内置 55 Hz HPF 持续尾音检测仍将 `endSec` 拉进曲后静场或被远处噪声触发，用 `>= 120 Hz` 高通 RMS 叠加终和弦基频能量逐秒追踪衰减曲线，找出弓子离弦的真实物理时刻并显式传入 `--end-sec`；
 - 切勿让末小节被拖入 30–60 s 的曲后静场，否则不仅产生虚假超长小节，还会触发 `silenceBars` 告警。
 
-### C. 开头 Rubato、静默重进与跨小节静态和声
+### C. 开头 Rubato、独奏/齐奏装饰音、静默重进与跨小节静态和声
 
-- 对大幅 rubato / fermata 过渡（如进入主和弦前的延留音）或两小节同和弦静态持续音导致的单条小节线偏移，打印目标区 `0.5–1.0 s` 局部 CQT Chroma + RMS 剖面，定位确切和声/织体切换时刻并写入锚点。
+- **独奏或齐奏（unison/octave）rubato / 装饰音段（首选 `librosa.pyin`）**：粗粒度 12-bin CQT 在慢速揉弦、半音回音（如 `B𝄫4–A♭4–G♮4–A♭4`）与厅堂混响下易发生邻音串扰；请使用 `librosa.pyin(y_seg, fmin=..., fmax=..., sr=sr, frame_length=2048, hop_length=512)` 提取单音基频 `f0`（±2 音分、~23 ms 分辨率），直接以半音/音分阶跃边沿定位精确换音时刻。
+- **多声部和声/静默重进**：打印目标区 `0.5–1.0 s` 局部 CQT Chroma + RMS 剖面，定位确切和声/织体切换时刻并写入锚点。
+- **小节内曲率采样粒度**：`align_audio.py` 默认 `--subbar-epsilon-ms 100` 自动保留偏差 > 100 ms 的小节内符号起音点；对含极端 >2.0x fermata 的小节，可将 `pyin` 测得的精确小节内锚点写入 `--anchors`（或在需要更紧凑/更密输出时显式调节 `--subbar-epsilon-ms`）。
 
 ### D. `--anchors` 编写与 SyncToolbox 斜率硬约束
 
@@ -124,11 +130,13 @@ uv --directory pipeline run --frozen python align_audio.py \
    ```
    要求 `medianLoopErrMs <= 250ms`、`coveragePct >= 98%`，并对 `worstBars` 逐条复查。
 2. **中段零回归核验**：确认施加 `--anchors` 后，原本准确的中段 RMS 地标漂移 `< 0.2 s`（总误差仍 `< 0.7 s`）。
-3. **契约与全包校验**：
+3. **小节内与视觉播放头同步复核**：
+   - 检查 `qa.subbarPointCount` 合理（线性段落紧凑，慢板 rubato 段落自动保留关键子拍点），并抽查 1–2 处慢板装饰音/回音小节在工作台连续滚屏下**高亮音符符头与蓝色竖直播放头是否重合**；
+4. **契约与全包校验**：
    ```bash
    uv --directory pipeline run --frozen python xcheck_cards.py <mvt_dir>
    ```
    确保 `alignment.schema.json`、严格单调 tick/时间戳及 `movementEndTick` 全部通过（退出码 0）。
-4. **交接主观抽检清单给用户**：
-   - 在回复中明确列出已通过的客观指标（`highConfidenceRatio`、`anomalyCount`、`longWaitBarCount`、开头/中段 RMS 地标误差、尾声处理），并点名 **2–4 处仍带强指挥主观弹性（如极长 fermata、呼吸气口、*ersterbend* 尾音）的小节**，提示用户可在工作台 **Calibrator 抽屉**中人耳抽听微调——微调会自动独立落盘为 `alignments/<recording-id>.override.json`，不破坏不可变对齐底稿。
+5. **交接主观抽检清单给用户**：
+   - 在回复中明确列出已通过的客观指标（`highConfidenceRatio`、`anomalyCount`、`longWaitBarCount`、`subbarPointCount`、`nonzeroChromaRatio`、开头 `pyin`/小节内误差、中段 RMS 地标误差、尾声处理），并点名 **2–4 处仍带强指挥主观弹性（如极长 fermata、呼吸气口、*ersterbend* 尾音）的小节**，提示用户可在工作台 **Calibrator 抽屉**中人耳抽听微调——微调会自动独立落盘为 `alignments/<recording-id>.override.json`，不破坏不可变对齐底稿。
    - **数据边界**：`FERMATA_WORKS_DIR` 内的商业音频与对齐成品属于外部工作目录，绝不提交进 `fermata` 代码仓库。
