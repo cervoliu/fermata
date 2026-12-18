@@ -1,3 +1,4 @@
+import type { WorkAudioRef } from '../core/types'
 import {
   EXPORT_SCHEMA_VERSION,
   type ExportEncoder,
@@ -155,6 +156,7 @@ export interface SubmitExportParams {
   snapshot: RenderSessionSnapshot
   displayXml: string
   audioFile?: File
+  workAudioRef?: WorkAudioRef
   resolution: ExportResolution
   fps: ExportFps
   encoder: ExportEncoder
@@ -206,23 +208,42 @@ export async function submitExportJob(params: SubmitExportParams): Promise<Expor
     )
     token = scoreAttempt.token
 
-    if (params.audioFile && params.snapshot.recording.audio.kind === 'uploaded') {
-      params.onUploadStage?.('audio')
-      const audioAttempt = await fetchMutatingWithCsrfRetry(
-        (csrf) =>
-          fetch(`/api/export/sessions/${encodeURIComponent(sessionId!)}/audio`, {
-            method: 'PUT',
-            credentials: 'same-origin',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'X-Fermata-Csrf': csrf,
-            },
-            body: params.audioFile,
-            signal: params.signal,
-          }),
-        (status) => `Failed to upload audio (${status})`
-      )
-      token = audioAttempt.token
+    if (params.snapshot.recording.audio.kind === 'uploaded') {
+      if (params.workAudioRef) {
+        params.onUploadStage?.('audio')
+        const refAttempt = await fetchMutatingWithCsrfRetry(
+          (csrf) =>
+            fetch(`/api/export/sessions/${encodeURIComponent(sessionId!)}/audio-ref`, {
+              method: 'PUT',
+              credentials: 'same-origin',
+              headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'X-Fermata-Csrf': csrf,
+              },
+              body: JSON.stringify(params.workAudioRef),
+              signal: params.signal,
+            }),
+          (status) => `Failed to attach local work audio (${status})`
+        )
+        token = refAttempt.token
+      } else if (params.audioFile) {
+        params.onUploadStage?.('audio')
+        const audioAttempt = await fetchMutatingWithCsrfRetry(
+          (csrf) =>
+            fetch(`/api/export/sessions/${encodeURIComponent(sessionId!)}/audio`, {
+              method: 'PUT',
+              credentials: 'same-origin',
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'X-Fermata-Csrf': csrf,
+              },
+              body: params.audioFile,
+              signal: params.signal,
+            }),
+          (status) => `Failed to upload audio (${status})`
+        )
+        token = audioAttempt.token
+      }
     }
 
     params.onUploadStage?.('starting')

@@ -213,7 +213,11 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   const isUnverified =
     !activeRecording?.isDemoClock &&
     (activeRecording?.syncState === 'estimated' || activeRecording?.syncState === 'failed')
-  const isSilent = Boolean(!activeRecording || activeRecording.isDemoClock || !activeRecording.sourceFile)
+  const isSilent = Boolean(
+    !activeRecording ||
+      activeRecording.isDemoClock ||
+      (!activeRecording.sourceFile && !activeRecording.workAudioRef)
+  )
   const availableEncoders = health?.ffmpeg.encoders ?? []
   const encoderLabel = (enc: ExportEncoder): string => {
     switch (enc) {
@@ -236,11 +240,18 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     }
   }
 
+  const missingWorkBase = Boolean(
+    activeRecording &&
+      !activeRecording.isDemoClock &&
+      activeRecording.workAudioRef &&
+      !activeRecording.alignmentTarget
+  )
   const canSubmit =
     Boolean(health?.available) &&
     Boolean(activeRecording) &&
     !submitting &&
     !isAligning &&
+    !missingWorkBase &&
     (!isUnverified || confirmUnverified) &&
     Boolean(planEstimate?.ok)
 
