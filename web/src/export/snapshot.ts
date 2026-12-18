@@ -54,8 +54,13 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
     meter: {
       numerator: bundle.meter.numerator,
       denominator: bundle.meter.denominator,
-      pickupBeats: bundle.meter.pickupBeats,
       totalMeasures: bundle.meter.totalMeasures,
+      ...(bundle.meter.changes && bundle.meter.changes.length > 0
+        ? { changes: bundle.meter.changes.map((c) => ({ m: c.m, numerator: c.numerator, denominator: c.denominator })) }
+        : {}),
+      ...(bundle.meter.irregularBars && bundle.meter.irregularBars.length > 0
+        ? { irregularBars: bundle.meter.irregularBars.map((b) => ({ m: b.m, ticks: b.ticks })) }
+        : {}),
     },
     enabledPlugins: [...bundle.enabledPlugins],
     scoreMeasureOffset: bundle.scoreMeasureOffset,
@@ -142,6 +147,7 @@ export interface PreparedRecording {
   label: string
   durationSec: number
   alignment: AlignmentPoint[]
+  segments?: readonly import('../core/types').MeasureSegment[]
   globalDelayMs: number
   audio: FrozenAudio
   syncState?: RecordingSlot['syncState']
@@ -167,6 +173,9 @@ export async function prepareRecordingFromSlot(
       label: activeRecording.label,
       durationSec: activeRecording.durationSec,
       alignment: activeRecording.alignment,
+      ...(activeRecording.segments && activeRecording.segments.length > 0
+        ? { segments: activeRecording.segments }
+        : {}),
       globalDelayMs: activeRecording.globalDelayMs,
       audio,
       syncState: activeRecording.syncState,
@@ -242,10 +251,14 @@ export async function buildRenderSessionSnapshotFromPrepared(
       m: p.m,
       beat: p.beat,
       timeSec: p.timeSec,
+      ...(p.pass !== undefined ? { pass: p.pass } : {}),
       ...(p.isPin !== undefined ? { isPin: p.isPin } : {}),
       ...(p.note !== undefined ? { note: p.note } : {}),
       ...(p.confidence !== undefined ? { confidence: p.confidence } : {}),
     })),
+    ...(recording.segments && recording.segments.length > 0
+      ? { segments: recording.segments.map(([a, b]) => [a, b] as const) }
+      : {}),
     globalDelayMs: recording.globalDelayMs,
     audio:
       recording.audio.kind === 'uploaded'

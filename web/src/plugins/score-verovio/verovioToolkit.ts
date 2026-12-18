@@ -1,5 +1,6 @@
 import type { VerovioTimemapEntry } from 'verovio/esm'
 import type { MeterSpec } from '../../core/types'
+import { hasPickupMeasure, meterSpecKey } from '../../core/tickMapper'
 import {
   buildCanonicalMeasureMapping,
   CanonicalMeasureMapping,
@@ -197,7 +198,7 @@ export function runContinuousEngraving(
     throw new Error('SCORE_RENDER_FAILED')
   }
   const headers = extractSvgMeasureHeaders(svg)
-  const expectedMeasures = meter.totalMeasures + (meter.pickupBeats > 0 ? 1 : 0)
+  const expectedMeasures = meter.totalMeasures + (hasPickupMeasure(meter) ? 1 : 0)
   if (headers.length === 0 || (expectedMeasures > 0 && headers.length !== expectedMeasures)) {
     throw new Error(
       `Engraved measure count (${headers.length}) does not match canonical movement (${expectedMeasures}).`
@@ -243,7 +244,7 @@ export function runPagedEngraving(
     headers.push({ id: entry.measureOn, n: '', page: rawPage })
   }
 
-  const expectedMeasures = meter.totalMeasures + (meter.pickupBeats > 0 ? 1 : 0)
+  const expectedMeasures = meter.totalMeasures + (hasPickupMeasure(meter) ? 1 : 0)
   if (headers.length === 0 || (expectedMeasures > 0 && headers.length !== expectedMeasures)) {
     throw new Error(
       `Engraved measure count (${headers.length}) does not match canonical movement (${expectedMeasures}).`
@@ -307,10 +308,6 @@ const workerPending = new Map<
 const inflightContinuous = new Map<string, Map<string, Promise<ContinuousEngraveResult>>>()
 const inflightPaged = new Map<string, Map<string, Promise<PagedEngraveResult>>>()
 const inflightPages = new Map<string, Promise<string>>()
-
-function meterKey(meter: MeterSpec): string {
-  return `${meter.numerator}/${meter.denominator}|${meter.pickupBeats}|${meter.totalMeasures}`
-}
 
 function getNestedInflight<T>(
   outer: Map<string, Map<string, Promise<T>>>,
@@ -453,7 +450,7 @@ export function engraveContinuousScore(
   musicXml: string,
   meter: MeterSpec
 ): Promise<ContinuousEngraveResult> {
-  const paramKey = meterKey(meter)
+  const paramKey = meterSpecKey(meter)
   const existing = getNestedInflight(inflightContinuous, paramKey, musicXml)
   if (existing) return existing
 
@@ -494,7 +491,7 @@ export function engravePagedScore(
   meter: MeterSpec,
   activeM: number
 ): Promise<PagedEngraveResult> {
-  const paramKey = `${meterKey(meter)}|${activeM}`
+  const paramKey = `${meterSpecKey(meter)}|${activeM}`
   const existing = getNestedInflight(inflightPaged, paramKey, musicXml)
   if (existing) return existing
 

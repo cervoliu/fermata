@@ -14,6 +14,7 @@ import {
   isValidAlignmentPoints,
   isValidCacheKey,
   isValidGlobalDelayMs,
+  isValidOverrideSegments,
   isValidSha256,
   readCachedAlignment,
   resolveFeatureScore,
@@ -22,7 +23,13 @@ import {
   writeOverride,
   writeScoreBlob,
   type AlignmentPayload,
+  type RepeatMode,
 } from './alignCache'
+
+function parseRepeatModeParam(raw: string | null): RepeatMode {
+  if (raw === 'take' || raw === 'skip' || raw === 'auto') return raw
+  return 'auto'
+}
 
 const MAX_SCORE_BYTES = 32 * 1024 * 1024 // 32 MiB
 const MAX_AUDIO_BYTES = 512 * 1024 * 1024 // 512 MiB
@@ -40,7 +47,7 @@ interface AlignJob {
   reductionMapPath?: string
   audioPath: string
   label: string
-  expandRepeats: boolean
+  repeatMode: RepeatMode
   status: 'queued' | 'running' | 'done' | 'failed'
   stage?: string
   alignment?: AlignmentPayload
@@ -228,9 +235,7 @@ export function fermataAlignPlugin(): Plugin {
         if (job.reductionMapPath) {
           args.push('--reduction-map', job.reductionMapPath)
         }
-        if (job.expandRepeats) {
-          args.push('--expand-repeats')
-        }
+        args.push('--repeats', job.repeatMode)
 
         let finalized = false
         let timeoutHandle: NodeJS.Timeout | null = null
@@ -403,7 +408,7 @@ export function fermataAlignPlugin(): Plugin {
             const audioSha = url.searchParams.get('audioSha') ?? ''
             const workId = url.searchParams.get('workId')
             const movementId = url.searchParams.get('movementId')
-            const expandRepeats = url.searchParams.get('expandRepeats') === '1'
+            const repeatMode = parseRepeatModeParam(url.searchParams.get('repeatMode'))
             if (!isValidSha256(scoreSha) || !isValidSha256(audioSha)) {
               sendJson(res, 400, { error: 'Invalid scoreSha or audioSha' })
               return
@@ -413,7 +418,7 @@ export function fermataAlignPlugin(): Plugin {
               scoreSha256: scoreSha,
               featureScoreSha256: featureScore?.sha256,
               audioSha256: audioSha,
-              expandRepeats,
+              repeatMode,
             })
             const cached = readCachedAlignment(cachePaths, cacheKey)
             if (cached.hit) {
@@ -455,7 +460,7 @@ export function fermataAlignPlugin(): Plugin {
             const movementId = url.searchParams.get('movementId')
             const fileName = url.searchParams.get('fileName') ?? 'recording.audio'
             const label = sanitizeLabel(url.searchParams.get('label') ?? fileName)
-            const expandRepeats = url.searchParams.get('expandRepeats') === '1'
+            const repeatMode = parseRepeatModeParam(url.searchParams.get('repeatMode'))
 
             if (!isValidSha256(scoreSha) || !isValidSha256(audioSha)) {
               sendJson(res, 400, { error: 'Invalid scoreSha or audioSha' })
@@ -473,7 +478,7 @@ export function fermataAlignPlugin(): Plugin {
               scoreSha256: scoreSha,
               featureScoreSha256: featureScore?.sha256,
               audioSha256: audioSha,
-              expandRepeats,
+              repeatMode,
             })
 
             const cachedBefore = readCachedAlignment(cachePaths, cacheKey)
@@ -566,7 +571,7 @@ export function fermataAlignPlugin(): Plugin {
               reductionMapPath: featureScore?.reductionMapPath,
               audioPath,
               label,
-              expandRepeats,
+              repeatMode,
               status: 'queued',
               stage: 'Queued for alignment…',
               createdAt: Date.now(),
@@ -613,6 +618,7 @@ export function fermataAlignPlugin(): Plugin {
             let body: {
               cacheKey?: string
               globalDelayMs?: unknown
+              segments?: unknown
               points?: unknown
             }
             try {
@@ -623,10 +629,13 @@ export function fermataAlignPlugin(): Plugin {
             }
             const delayMs = body.globalDelayMs ?? 0
             if (
+              !body ||
+              typeof body !== 'object' ||
               !body.cacheKey ||
               !isValidCacheKey(body.cacheKey) ||
               !isValidAlignmentPoints(body.points) ||
-              !isValidGlobalDelayMs(delayMs)
+              !isValidGlobalDelayMs(delayMs) ||
+              !isValidOverrideSegments(body.segments)
             ) {
               sendJson(res, 400, { error: 'Invalid override payload' })
               return
@@ -639,6 +648,7 @@ export function fermataAlignPlugin(): Plugin {
               schemaVersion: 2,
               updatedAt: new Date().toISOString(),
               globalDelayMs: delayMs,
+              ...(body.segments !== undefined ? { segments: body.segments } : {}),
               points: body.points,
             })
             sendJson(res, 200, { ok: true, cacheKey: body.cacheKey })

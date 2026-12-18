@@ -90,15 +90,41 @@
         "coda"
       ]
     },
-    "MeterSpec": {
+    "MeterChange": {
       "type": "object",
-      "required": ["numerator", "denominator", "pickupBeats", "totalMeasures"],
+      "required": ["m", "numerator", "denominator"],
       "additionalProperties": false,
       "properties": {
-        "numerator": { "type": "integer", "minimum": 1 },
+        "m": { "type": "integer", "minimum": 1 },
+        "numerator": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "denominator": { "type": "integer", "enum": [1, 2, 4, 8, 16, 32] }
+      }
+    },
+    "IrregularBar": {
+      "type": "object",
+      "required": ["m", "ticks"],
+      "additionalProperties": false,
+      "properties": {
+        "m": { "type": "integer", "minimum": 0 },
+        "ticks": { "type": "integer", "minimum": 1, "maximum": 1000000 }
+      }
+    },
+    "MeterSpec": {
+      "type": "object",
+      "required": ["numerator", "denominator", "totalMeasures"],
+      "additionalProperties": false,
+      "properties": {
+        "numerator": { "type": "integer", "minimum": 1, "maximum": 64 },
         "denominator": { "type": "integer", "enum": [1, 2, 4, 8, 16, 32] },
-        "pickupBeats": { "type": "integer", "minimum": 0 },
-        "totalMeasures": { "type": "integer", "minimum": 1 }
+        "totalMeasures": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "changes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MeterChange" }
+        },
+        "irregularBars": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IrregularBar" }
+        }
       }
     },
     "Articulation": {

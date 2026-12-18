@@ -219,7 +219,7 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'import.pickupClause': '，含弱起',
   'import.overviewAdvancedTitle': '外部 MusicXML 确定性解析完成',
   'import.overviewAdvancedBody':
-    '拍号 {timeSig}（每小节 {barTicks} ticks），弱起 {pickupBeats} 拍，总计 {totalTicks} ticks，提取 {events} 条声部呼吸事件。',
+    '拍号 {timeSig}（每小节 {barTicks} ticks），弱起 {pickupTicks} ticks，总计 {totalTicks} ticks，提取 {events} 条声部呼吸事件。',
   'import.startPin': '起始',
   'import.endPin': '终结',
 

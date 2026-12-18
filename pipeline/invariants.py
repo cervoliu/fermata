@@ -119,9 +119,19 @@ def assert_bar_duration_conservation(
 def assert_alignment_invariants(
     payload: Mapping[str, Any],
     expected_total_ticks: int | None = None,
+    min_m: int | None = None,
+    max_m: int | None = None,
 ) -> None:
     """Validate JSON Schema + strict tick/timestamp monotonicity & bounds on an alignment payload."""
     assert_valid_schema(payload, "alignment.schema.json", context=str(payload.get("recordingId", "alignment")))
+
+    segments = payload.get("segments")
+    if segments is not None:
+        from repeat_structure import validate_segments
+
+        seg_issues = validate_segments(segments, min_m=min_m, max_m=max_m, context="Alignment segments")
+        if seg_issues:
+            raise InvariantError("; ".join(seg_issues))
 
     dur = float(payload["durationSec"])
     points = payload["points"]

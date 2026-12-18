@@ -6,7 +6,7 @@ import {
   SemanticTarget,
   TICKS_PER_QUARTER,
 } from '../../core/types'
-import { barBeatToTick, measureEndTick } from '../../core/tickMapper'
+import { barBeatToTick, hasPickupMeasure, measureEndTick } from '../../core/tickMapper'
 import { assertTimemapTicksValid } from '../../core/invariants'
 import { classifyPartFamily } from '../../core/musicXmlParser'
 
@@ -230,7 +230,7 @@ export function buildTimemapTables(
     return { soundingStates: [], onsetAnchors: [] }
   }
 
-  const hasPickup = meter.pickupBeats > 0
+  const hasPickup = hasPickupMeasure(meter)
   let curM = hasPickup ? 0 : 1
   let measureStartQstamp = typeof rawEntries[0]?.qstamp === 'number' ? rawEntries[0].qstamp : 0
   let seenMeasureCount = 0

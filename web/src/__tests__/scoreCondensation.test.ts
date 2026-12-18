@@ -49,8 +49,8 @@ import { resolveStaffLabels, type StaffGeom } from '../plugins/score-verovio/sta
 const SYNTHETIC_FULL_METER: MeterSpec = {
   numerator: 3,
   denominator: 8,
-  pickupBeats: 1,
   totalMeasures: 24,
+  irregularBars: [{ m: 0, ticks: 240 }],
 }
 
 const SYNTHETIC_RMAP_RAW = {
@@ -221,7 +221,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     expect(() =>
       normalizeFullScoreMusicXml(
         xml,
-        { numerator: 3, denominator: 8, pickupBeats: 0, totalMeasures: 1 },
+        { numerator: 3, denominator: 8, totalMeasures: 1 },
         { trimmedLeadInBars: 1, hasPickup: false, pickupTrimQl: 0, pickupPadLeftQl: 0 }
       )
     ).toThrow(/sounding notes/i)
@@ -246,7 +246,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
       </score-partwise>`
     const norm = normalizeFullScoreMusicXml(
       xml,
-      { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 1 },
+      { numerator: 3, denominator: 8, totalMeasures: 1, irregularBars: [{ m: 0, ticks: 240 }] },
       { trimmedLeadInBars: 0, hasPickup: true, pickupTrimQl: 1.0, pickupPadLeftQl: 1.0 }
     )
     const doc = new DOMParser().parseFromString(norm, 'application/xml')
@@ -284,7 +284,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     expect(() =>
       normalizeFullScoreMusicXml(
         lowResBad,
-        { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 1 },
+        { numerator: 3, denominator: 8, totalMeasures: 1, irregularBars: [{ m: 0, ticks: 240 }] },
         { trimmedLeadInBars: 0, hasPickup: true, pickupTrimQl: 1.0, pickupPadLeftQl: 1.0 }
       )
     ).toThrow()
@@ -303,7 +303,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     expect(() =>
       normalizeFullScoreMusicXml(
         untrimmedFull,
-        { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 1 }
+        { numerator: 3, denominator: 8, totalMeasures: 1, irregularBars: [{ m: 0, ticks: 240 }] }
       )
     ).toThrow()
   })
@@ -325,7 +325,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
       </score-partwise>`
     const norm = normalizeFullScoreMusicXml(
       graceChordXml,
-      { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 1 },
+      { numerator: 3, denominator: 8, totalMeasures: 1, irregularBars: [{ m: 0, ticks: 240 }] },
       { trimmedLeadInBars: 0, hasPickup: true, pickupTrimQl: 1.0, pickupPadLeftQl: 1.0 }
     )
     const doc = new DOMParser().parseFromString(norm, 'application/xml')
@@ -352,8 +352,8 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
       normalizeFullScoreMusicXml(fullBarAtDiv1, {
         numerator: 4,
         denominator: 8,
-        pickupBeats: 1,
         totalMeasures: 1,
+        irregularBars: [{ m: 0, ticks: 240 }],
       })
     ).toThrow()
 
@@ -372,8 +372,8 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
       normalizeFullScoreMusicXml(fractionalDur, {
         numerator: 3,
         denominator: 8,
-        pickupBeats: 1,
         totalMeasures: 1,
+        irregularBars: [{ m: 0, ticks: 240 }],
       })
     ).toThrow(/non-integer/i)
   })
@@ -401,7 +401,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
       </score-partwise>`
     const norm = normalizeFullScoreMusicXml(
       xml,
-      { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 1 },
+      { numerator: 3, denominator: 8, totalMeasures: 1, irregularBars: [{ m: 0, ticks: 240 }] },
       { trimmedLeadInBars: 0, hasPickup: true, pickupTrimQl: 1.0, pickupPadLeftQl: 1.0 }
     )
     const doc = new DOMParser().parseFromString(norm, 'application/xml')
@@ -449,7 +449,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
       </score-partwise>`
     const normTwo = normalizeFullScoreMusicXml(
       twoVoiceXml,
-      { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 1 },
+      { numerator: 3, denominator: 8, totalMeasures: 1, irregularBars: [{ m: 0, ticks: 240 }] },
       { trimmedLeadInBars: 0, hasPickup: true, pickupTrimQl: 1.0, pickupPadLeftQl: 1.0 }
     )
     const docTwo = new DOMParser().parseFromString(normTwo, 'application/xml')
@@ -482,7 +482,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
       </score-partwise>`
     const normNoOrig = normalizeFullScoreMusicXml(
       noOrigOffsetXml,
-      { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 1 },
+      { numerator: 3, denominator: 8, totalMeasures: 1, irregularBars: [{ m: 0, ticks: 240 }] },
       { trimmedLeadInBars: 0, hasPickup: true, pickupTrimQl: 1.0, pickupPadLeftQl: 1.0 }
     )
     const docNoOrig = new DOMParser().parseFromString(normNoOrig, 'application/xml')
@@ -499,7 +499,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     )
     const normZero = normalizeFullScoreMusicXml(
       explicitZeroXml,
-      { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 1 },
+      { numerator: 3, denominator: 8, totalMeasures: 1, irregularBars: [{ m: 0, ticks: 240 }] },
       { trimmedLeadInBars: 0, hasPickup: true, pickupTrimQl: 1.0, pickupPadLeftQl: 1.0 }
     )
     const docZero = new DOMParser().parseFromString(normZero, 'application/xml')
@@ -579,7 +579,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
         <part-list><score-part id="P1"><part-name>Flute</part-name></score-part></part-list>
         <part id="P1">${measuresXml}</part>
       </score-partwise>`
-    const meter: MeterSpec = { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 20 }
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 20 }
 
     const [{ default: createVerovioModule }, { VerovioToolkit }] = await Promise.all([
       import('verovio/wasm'),
@@ -616,7 +616,7 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     expect(xmlC.slice(0, 64)).toBe(xmlD.slice(0, 64))
     expect(xmlC.slice(-64)).toBe(xmlD.slice(-64))
 
-    const meter: MeterSpec = { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 4 }
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 4 }
     const pContC = engraveContinuousScore(xmlC, meter)
     const pContD = engraveContinuousScore(xmlD, meter)
     expect(pContC).not.toBe(pContD)

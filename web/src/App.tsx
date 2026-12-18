@@ -5,12 +5,17 @@ import {
   AlignmentSyncState,
   AppUIState,
   BeatMapColorBy,
+  MeasureSegment,
   MeterSpec,
   MovementBundle,
   RecordingSlot,
   ScoreShellBridge,
   WorkCatalogEntry,
 } from './core/types'
+import {
+  perfTickToScorePosition,
+  scoreTickToPerfTick,
+} from './core/performanceTimeline'
 import { extractMusicXmlFromMxlBuffer } from './core/fullScoreNormalizer'
 import {
   resetAlignmentOverride,
@@ -27,6 +32,12 @@ import { PlaybackController } from './core/playbackController'
 import { FermataActions, FermataContext } from './core/context'
 import {
   barBeatToTick,
+  hasPickupMeasure,
+  measureTicks,
+  meterAtMeasure,
+  meterSpecKey,
+  minMeasureOf,
+  pickupTicks,
   rescaleAlignmentToDuration,
   tickToTime,
   totalMovementTicks,
@@ -265,6 +276,7 @@ export const App: React.FC = () => {
           label: loaded.defaultAlignment.label,
           durationSec: loaded.defaultAlignment.durationSec,
           alignment: loaded.defaultAlignment.points,
+          ...(loaded.defaultAlignment.segments ? { segments: loaded.defaultAlignment.segments } : {}),
           globalDelayMs: loaded.defaultAlignment.globalDelayMs ?? 0,
           isDemoClock: true,
           inputBinding: loaded.defaultAlignment.inputBinding,
@@ -361,11 +373,11 @@ export const App: React.FC = () => {
       baseBundle.keyFifths !== undefined
         ? formatKeySignature(baseBundle.keyFifths, baseBundle.keyMode ?? 'major', locale)
         : baseBundle.keySignature
-    const firstM = baseBundle.meter.pickupBeats > 0 ? 0 : 1
+    const firstM = minMeasureOf(baseBundle.meter)
     const lastM = baseBundle.meter.totalMeasures
     const endTick = totalMovementTicks(baseBundle.meter)
-    const barTicks =
-      barBeatToTick(2, 1, baseBundle.meter) - barBeatToTick(1, 1, baseBundle.meter)
+    const barTicks = measureTicks(1, baseBundle.meter)
+    const pTicks = pickupTicks(baseBundle.meter)
 
     return {
       ...baseBundle,
@@ -403,7 +415,7 @@ export const App: React.FC = () => {
             title: t('import.overviewBeginnerTitle', { title: baseBundle.work.title }),
             body: t('import.overviewBeginnerBody', {
               timeSig: baseBundle.timeSignature,
-              pickup: baseBundle.meter.pickupBeats > 0 ? t('import.pickupClause') : '',
+              pickup: hasPickupMeasure(baseBundle.meter) ? t('import.pickupClause') : '',
               bars: lastM,
               lanes: baseBundle.beatmapFamilies.length,
             }),
@@ -413,7 +425,7 @@ export const App: React.FC = () => {
             body: t('import.overviewAdvancedBody', {
               timeSig: baseBundle.timeSignature,
               barTicks,
-              pickupBeats: baseBundle.meter.pickupBeats,
+              pickupTicks: pTicks,
               totalTicks: endTick,
               events: baseBundle.beatmapEvents.length,
             }),
@@ -446,7 +458,8 @@ export const App: React.FC = () => {
       cacheKey: string,
       expectedScoreGen: number,
       points: AlignmentPoint[],
-      globalDelayMs: number
+      globalDelayMs: number,
+      segments?: readonly MeasureSegment[] | null
     ) => {
       const prevTimer = overrideTimerRef.current.get(cacheKey)
       if (prevTimer !== undefined) {
@@ -457,7 +470,7 @@ export const App: React.FC = () => {
         if (!mountedRef.current || scoreGenRef.current !== expectedScoreGen) return
         void enqueueOverrideOp(cacheKey, async () => {
           if (!mountedRef.current || scoreGenRef.current !== expectedScoreGen) return
-          const ok = await saveAlignmentOverride(cacheKey, points, globalDelayMs)
+          const ok = await saveAlignmentOverride(cacheKey, points, globalDelayMs, segments)
           if (!ok && mountedRef.current) {
             setNotice('Could not persist calibration override locally (still active in this session).')
             patchRecording(recordingId, { syncError: 'Override save failed' })
@@ -553,7 +566,8 @@ export const App: React.FC = () => {
                 result.cacheKey,
                 expectedScoreGen,
                 currentRec.alignment,
-                currentRec.globalDelayMs
+                currentRec.globalDelayMs,
+                currentRec.segments ?? null
               )
             }
             return
@@ -563,7 +577,8 @@ export const App: React.FC = () => {
             result.alignment.points,
             meter,
             currentRec.durationSec,
-            undefined
+            undefined,
+            result.alignment.segments
           )
           if (normalized.length < 2) {
             patchRecording(recordingId, {
@@ -575,12 +590,13 @@ export const App: React.FC = () => {
           }
 
           const nextDelay = result.alignment.globalDelayMs ?? 0
+          const nextSegments = result.alignment.segments
           const nextState: AlignmentSyncState = result.hasOverride
             ? 'reviewed'
             : 'synced'
 
           if (uiRef.current?.activeRecordingId === recordingId) {
-            ctrl.updateAlignment(normalized, nextDelay)
+            ctrl.updateAlignment(normalized, nextDelay, nextSegments ?? null)
           }
 
           setUi((prev) => {
@@ -594,6 +610,7 @@ export const App: React.FC = () => {
                   ? {
                       ...rec,
                       alignment: normalized,
+                      segments: nextSegments,
                       globalDelayMs: nextDelay,
                       inputBinding: result.alignment?.inputBinding,
                       cacheKey: result.cacheKey,
@@ -628,7 +645,8 @@ export const App: React.FC = () => {
       updater: (pts: AlignmentPoint[], rec: RecordingSlot) => AlignmentPoint[],
       overrideDelayMs?: number,
       nextBinding?: AlignmentInputBinding,
-      persistAsOverride = false
+      persistAsOverride = false,
+      nextSegments?: MeasureSegment[] | null
     ) => {
       const currentUi = uiRef.current
       if (!currentUi) return
@@ -639,7 +657,13 @@ export const App: React.FC = () => {
 
       const nextPts = updater(activeRec.alignment, activeRec)
       const nextDelay = overrideDelayMs ?? activeRec.globalDelayMs
-      ctrl.updateAlignment(nextPts, nextDelay)
+      const resolvedSegments =
+        nextSegments === null
+          ? undefined
+          : nextSegments !== undefined
+            ? nextSegments
+            : activeRec.segments
+      ctrl.updateAlignment(nextPts, nextDelay, resolvedSegments ?? null)
 
       const nextRev = (editRevRef.current.get(activeRec.id) ?? 0) + 1
       editRevRef.current.set(activeRec.id, nextRev)
@@ -650,7 +674,8 @@ export const App: React.FC = () => {
           activeRec.cacheKey,
           scoreGenRef.current,
           nextPts,
-          nextDelay
+          nextDelay,
+          resolvedSegments ?? null
         )
       }
 
@@ -664,6 +689,7 @@ export const App: React.FC = () => {
               ? {
                   ...rec,
                   alignment: nextPts,
+                  segments: resolvedSegments,
                   globalDelayMs: nextDelay,
                   inputBinding: nextBinding ?? rec.inputBinding,
                   syncState:
@@ -675,6 +701,26 @@ export const App: React.FC = () => {
           ),
         }
       })
+    }
+
+    const resolveTargetPinTick = (
+      targetMeasure: number,
+      preferredSegmentIndex?: number
+    ): { tick: number; pass?: number } | null => {
+      const timeline = ctrl.getTimeline()
+      if (!timeline.segments.some((s) => s.startM <= targetMeasure && targetMeasure <= s.endM)) {
+        return null
+      }
+      const tick = scoreTickToPerfTick(
+        barBeatToTick(targetMeasure, 1, baseBundle.meter),
+        baseBundle.meter,
+        timeline,
+        { preferredSegmentIndex: preferredSegmentIndex ?? ctrl.getFrame().segmentIndex }
+      )
+      const pass = timeline.isIdentity
+        ? undefined
+        : perfTickToScorePosition(tick, baseBundle.meter, timeline).passIndex
+      return { tick, pass }
     }
 
     return {
@@ -761,8 +807,10 @@ export const App: React.FC = () => {
       toggleLyrics: () =>
         setUi((p) => (p ? { ...p, lyricsOpen: !p.lyricsOpen } : p)),
       reportScoreShellBridge: (bridge) => setScoreBridge(bridge),
-      seekTick: (tick) => ctrl.seekTick(tick),
-      seekMeasure: (m) => ctrl.seekTick(barBeatToTick(m, 1, baseBundle.meter)),
+      seekPerfTick: (perfTick) => ctrl.seekPerfTick(perfTick),
+      seekScoreTick: (scoreTick, preferredSegmentIndex) =>
+        ctrl.seekScoreTick(scoreTick, preferredSegmentIndex),
+      seekMeasure: (m) => ctrl.seekMeasure(m),
       seekTime: (sec) => ctrl.seekTime(sec),
       togglePlay: () => ctrl.togglePlay(),
 
@@ -822,6 +870,9 @@ export const App: React.FC = () => {
           sourceFile: file,
           durationSec,
           alignment: scaled,
+          ...(currentBundle.defaultAlignment.segments
+            ? { segments: currentBundle.defaultAlignment.segments }
+            : {}),
           globalDelayMs: 0,
           isDemoClock: false,
           syncState: 'estimated',
@@ -860,13 +911,10 @@ export const App: React.FC = () => {
           if (!mountedRef.current) return
           const latestBundle = baseBundleRef.current ?? baseBundle
           const parsed = parseMusicXmlMetadata(xmlText, file.name)
-          // Require matching time signature, pickup beats, and canonical measure count to retain work guide
+          // Require matching time signature timeline, pickup beats, and canonical measure count to retain work guide
           const isSameWorkStructure =
             !latestBundle.isExternalImport &&
-            parsed.meter.numerator === latestBundle.meter.numerator &&
-            parsed.meter.denominator === latestBundle.meter.denominator &&
-            parsed.meter.pickupBeats === latestBundle.meter.pickupBeats &&
-            parsed.meter.totalMeasures === latestBundle.meter.totalMeasures
+            meterSpecKey(parsed.meter) === meterSpecKey(latestBundle.meter)
 
           // Bump score generation and cancel any pending override timers for the previous score
           scoreGenRef.current += 1
@@ -877,7 +925,7 @@ export const App: React.FC = () => {
           overrideTimerRef.current.clear()
 
           setNotice(null)
-          ctrl.setMeter(parsed.meter)
+          ctrl.setMeter(parsed.meter, !isSameWorkStructure)
 
           if (isSameWorkStructure) {
             const updatedBundle: MovementBundle = {
@@ -940,7 +988,7 @@ export const App: React.FC = () => {
           }
 
           // Arbitrary external piece (zero-AI mode): isolate from previous work overlays
-          const firstM = parsed.meter.pickupBeats > 0 ? 0 : 1
+          const firstM = minMeasureOf(parsed.meter)
           const lastM = parsed.meter.totalMeasures
           const endTick = totalMovementTicks(parsed.meter)
 
@@ -956,7 +1004,7 @@ export const App: React.FC = () => {
             {
               tick: endTick,
               m: lastM,
-              beat: parsed.meter.numerator,
+              beat: meterAtMeasure(lastM, parsed.meter).numerator,
               timeSec: Number(Math.max(1, durationSec).toFixed(3)),
               isPin: true,
               note: tRef.current('import.endPin'),
@@ -967,6 +1015,7 @@ export const App: React.FC = () => {
           const nextRecs = (currentUi?.recordings ?? []).map((rec) => ({
             ...rec,
             alignment: makeLinearAlignment(rec.durationSec),
+            segments: undefined,
             inputBinding: undefined,
             cacheKey: undefined,
             scoreSha256: undefined,
@@ -978,7 +1027,7 @@ export const App: React.FC = () => {
             (r) => r.id === currentUi?.activeRecordingId
           )
           if (activeNext) {
-            ctrl.updateAlignment(activeNext.alignment, activeNext.globalDelayMs)
+            ctrl.updateAlignment(activeNext.alignment, activeNext.globalDelayMs, null)
             ctrl.seekTime(0)
           }
 
@@ -1046,6 +1095,7 @@ export const App: React.FC = () => {
             commentary: [],
             defaultAlignment: {
               ...latestBundle.defaultAlignment,
+              segments: undefined,
               points: makeLinearAlignment(latestBundle.defaultAlignment.durationSec),
             },
           }
@@ -1070,9 +1120,11 @@ export const App: React.FC = () => {
         }
       },
 
-      tapSyncCurrentMeasure: (targetMeasure) => {
+      tapSyncCurrentMeasure: (targetMeasure, preferredSegmentIndex) => {
         const curTime = Number(ctrl.getRawMediaTimeSec().toFixed(3))
-        const tick = barBeatToTick(targetMeasure, 1, baseBundle.meter)
+        const resolved = resolveTargetPinTick(targetMeasure, preferredSegmentIndex)
+        if (!resolved) return
+        const { tick, pass } = resolved
         applyAlignmentUpdate(
           (pts, rec) =>
             upsertAlignmentPin(
@@ -1082,6 +1134,7 @@ export const App: React.FC = () => {
                 m: targetMeasure,
                 beat: 1,
                 timeSec: curTime,
+                ...(pass !== undefined ? { pass } : {}),
                 isPin: true,
                 note: 'Tap-to-Sync',
               },
@@ -1093,8 +1146,10 @@ export const App: React.FC = () => {
         )
       },
 
-      nudgeMeasurePin: (m, deltaMs) => {
-        const tick = barBeatToTick(m, 1, baseBundle.meter)
+      nudgeMeasurePin: (m, deltaMs, preferredSegmentIndex) => {
+        const resolved = resolveTargetPinTick(m, preferredSegmentIndex)
+        if (!resolved) return
+        const { tick, pass } = resolved
         applyAlignmentUpdate(
           (pts, rec) => {
             const existing = pts.find((p) => Math.abs(p.tick - tick) <= 10)
@@ -1106,6 +1161,7 @@ export const App: React.FC = () => {
                 m,
                 beat: 1,
                 timeSec: Math.max(0, Number((baseTime + deltaMs / 1000).toFixed(3))),
+                ...(pass !== undefined ? { pass } : {}),
                 isPin: true,
               },
               rec.durationSec
@@ -1126,11 +1182,17 @@ export const App: React.FC = () => {
           schemaVersion?: number
           points?: AlignmentPoint[]
           pins?: AlignmentPoint[]
+          segments?: MeasureSegment[]
           globalDelayMs?: number
           inputBinding?: AlignmentInputBinding
         }
         try {
-          parsed = JSON.parse(await file.text()) as typeof parsed
+          const rawJson: unknown = JSON.parse(await file.text())
+          if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
+            setNotice(tRef.current('import.pinsParseErr'))
+            return
+          }
+          parsed = rawJson as typeof parsed
         } catch {
           setNotice(tRef.current('import.pinsParseErr'))
           return
@@ -1148,12 +1210,21 @@ export const App: React.FC = () => {
         const maxDur = activeRec?.durationSec
         // Preserve estimated vs manual pin distinction when loading v2 pipeline alignments
         const isPipelineAlignment = Boolean(parsed.inputBinding || parsed.schemaVersion)
-        const acc = normalizeAlignmentPoints(
-          raw,
-          baseBundle.meter,
-          maxDur,
-          isPipelineAlignment ? undefined : true
-        )
+        let acc: AlignmentPoint[]
+        try {
+          acc = normalizeAlignmentPoints(
+            raw,
+            baseBundle.meter,
+            maxDur,
+            isPipelineAlignment ? undefined : true,
+            parsed.segments
+          )
+        } catch (err) {
+          setNotice(
+            err instanceof Error ? err.message : tRef.current('import.pinsParseErr')
+          )
+          return
+        }
 
         if (acc.length < 2) {
           setNotice(tRef.current('import.pinsMinErr'))
@@ -1164,7 +1235,9 @@ export const App: React.FC = () => {
         applyAlignmentUpdate(
           () => acc,
           typeof parsed.globalDelayMs === 'number' ? parsed.globalDelayMs : undefined,
-          parsed.inputBinding
+          parsed.inputBinding,
+          false,
+          parsed.segments ?? null
         )
       },
 
@@ -1182,6 +1255,7 @@ export const App: React.FC = () => {
           label: active.label,
           durationSec: active.durationSec,
           globalDelayMs: active.globalDelayMs,
+          ...(active.segments ? { segments: active.segments } : {}),
           ...(active.inputBinding ? { inputBinding: active.inputBinding } : {}),
           points: active.alignment,
         }
@@ -1244,12 +1318,13 @@ export const App: React.FC = () => {
             autoAlign.points,
             currentBundle.meter,
             latestRec.durationSec,
-            undefined
+            undefined,
+            autoAlign.segments
           )
           if (normalized.length < 2) return
           const nextDelay = autoAlign.globalDelayMs ?? 0
           if (uiRef.current?.activeRecordingId === recordingId) {
-            ctrl.updateAlignment(normalized, nextDelay)
+            ctrl.updateAlignment(normalized, nextDelay, autoAlign.segments ?? null)
           }
           setUi((prev) => {
             if (!prev) return prev
@@ -1262,6 +1337,7 @@ export const App: React.FC = () => {
                   ? {
                       ...r,
                       alignment: normalized,
+                      segments: autoAlign.segments,
                       globalDelayMs: nextDelay,
                       inputBinding: autoAlign.inputBinding,
                       syncState: 'synced',
@@ -1307,7 +1383,7 @@ export const App: React.FC = () => {
     try {
       const xmlText = await extractMusicXmlText(file, tRef.current('import.mxlMissing'))
       const parsed = parseMusicXmlMetadata(xmlText, file.name)
-      const firstM = parsed.meter.pickupBeats > 0 ? 0 : 1
+      const firstM = minMeasureOf(parsed.meter)
       const lastM = parsed.meter.totalMeasures
       const endTick = totalMovementTicks(parsed.meter)
       const estDurationSec = Math.max(10, Math.round(endTick / 480))
@@ -1323,7 +1399,7 @@ export const App: React.FC = () => {
         {
           tick: endTick,
           m: lastM,
-          beat: parsed.meter.numerator,
+          beat: meterAtMeasure(lastM, parsed.meter).numerator,
           timeSec: estDurationSec,
           isPin: true,
           note: tRef.current('import.endPin'),

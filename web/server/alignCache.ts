@@ -3,8 +3,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { resolveWorkDir } from './worksPlugin'
 
-export const PIPELINE_VERSION = '2.1.0'
+export const PIPELINE_VERSION = '2.2.0'
 const SAFE_WORK_OR_MVT_ID_RE = /^[a-z0-9_-]{1,64}$/i
+
+export type RepeatMode = 'auto' | 'take' | 'skip'
 
 const SHA256_RE = /^[0-9a-f]{64}$/i
 const CACHE_KEY_RE = /^[0-9a-f]{24}$/i
@@ -22,11 +24,14 @@ export interface AlignmentOverride {
   schemaVersion: number
   updatedAt: string
   globalDelayMs: number
+  /** `null` explicitly clears base repeat segments back to linear identity; `undefined` preserves base segments. */
+  segments?: Array<[number, number]> | null
   points: Array<{
     tick: number
     m: number
     beat: number
     timeSec: number
+    pass?: number
     isPin?: boolean
     note?: string
     confidence?: number
@@ -40,6 +45,7 @@ export interface AlignmentPayload {
   conductor?: string
   durationSec: number
   globalDelayMs?: number
+  segments?: Array<[number, number]>
   inputBinding?: Record<string, unknown>
   qa?: Record<string, unknown>
   points: AlignmentOverride['points']
@@ -50,7 +56,7 @@ export interface CacheKeyInput {
   audioSha256: string
   featureScoreSha256?: string
   pipelineVersion?: string
-  expandRepeats?: boolean
+  repeatMode?: RepeatMode
 }
 
 export function isValidSha256(value: string): boolean {
@@ -72,12 +78,13 @@ export function sanitizeAudioExt(fileName: string): string {
 
 export function computeCacheKey(input: CacheKeyInput): string {
   const ver = input.pipelineVersion ?? PIPELINE_VERSION
+  const repeatMode = input.repeatMode ?? 'auto'
   const raw = [
     input.scoreSha256.toLowerCase(),
     (input.featureScoreSha256 ?? '').toLowerCase(),
     input.audioSha256.toLowerCase(),
     ver,
-    input.expandRepeats ? '1' : '0',
+    repeatMode,
   ].join(':')
   return sha256Buffer(raw).slice(0, 24)
 }
@@ -162,6 +169,28 @@ export function isValidGlobalDelayMs(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= -5000 && value <= 5000
 }
 
+export function isValidOverrideSegments(
+  value: unknown
+): value is Array<[number, number]> | null | undefined {
+  if (value === undefined || value === null) return true
+  if (!Array.isArray(value) || value.length === 0) return false
+  for (const seg of value) {
+    if (
+      !Array.isArray(seg) ||
+      seg.length !== 2 ||
+      typeof seg[0] !== 'number' ||
+      typeof seg[1] !== 'number' ||
+      !Number.isSafeInteger(seg[0]) ||
+      !Number.isSafeInteger(seg[1]) ||
+      seg[0] < 0 ||
+      seg[0] > seg[1]
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 export function mergeAlignmentWithOverride(
   base: AlignmentPayload,
   override: AlignmentOverride | null
@@ -169,21 +198,28 @@ export function mergeAlignmentWithOverride(
   if (
     !override ||
     !isValidAlignmentPoints(override.points) ||
-    !isValidGlobalDelayMs(override.globalDelayMs)
+    !isValidGlobalDelayMs(override.globalDelayMs) ||
+    !isValidOverrideSegments(override.segments)
   ) {
     return { alignment: base, hasOverride: false }
   }
+  const merged: AlignmentPayload = {
+    ...base,
+    points: override.points,
+    globalDelayMs: override.globalDelayMs,
+    inputBinding: {
+      ...(base.inputBinding ?? {}),
+      status: 'reviewed',
+    },
+  }
+  if (override.segments === null) {
+    delete merged.segments
+  } else if (override.segments !== undefined) {
+    merged.segments = override.segments
+  }
   return {
     hasOverride: true,
-    alignment: {
-      ...base,
-      points: override.points,
-      globalDelayMs: override.globalDelayMs,
-      inputBinding: {
-        ...(base.inputBinding ?? {}),
-        status: 'reviewed',
-      },
-    },
+    alignment: merged,
   }
 }
 
@@ -326,7 +362,7 @@ export function lookupCachedMovementAlignment(params: {
   movementId: string
   scoreSha256: string
   audioSha256: string
-  expandRepeats?: boolean
+  repeatMode?: RepeatMode
   cacheRootOverride?: string
 }):
   | { hit: true; cacheKey: string; alignment: AlignmentPayload; hasOverride: boolean }
@@ -337,7 +373,7 @@ export function lookupCachedMovementAlignment(params: {
     scoreSha256: params.scoreSha256,
     audioSha256: params.audioSha256,
     featureScoreSha256: feature?.sha256,
-    expandRepeats: params.expandRepeats ?? false,
+    repeatMode: params.repeatMode ?? 'auto',
   })
   return readCachedAlignment(paths, cacheKey)
 }

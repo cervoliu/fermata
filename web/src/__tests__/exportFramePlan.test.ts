@@ -11,14 +11,13 @@ import {
 const METER_3_8_PICKUP: MeterSpec = {
   numerator: 3,
   denominator: 8,
-  pickupBeats: 1,
   totalMeasures: 20,
+  irregularBars: [{ m: 0, ticks: 240 }],
 }
 
 const METER_4_4_NO_PICKUP: MeterSpec = {
   numerator: 4,
   denominator: 4,
-  pickupBeats: 0,
   totalMeasures: 10,
 }
 
@@ -79,7 +78,7 @@ describe('export/framePlan', () => {
     expect(r4k60.plan.outputAudioSamples).toBe(1200 * 800)
   })
 
-  it('supports pickup measure 0 only when meter.pickupBeats > 0', () => {
+  it('supports pickup measure 0 only when meter has pickup m=0 in irregularBars', () => {
     const withPickup = computeFramePlan({
       meter: METER_3_8_PICKUP,
       alignment: ALIGN_PICKUP,
@@ -179,7 +178,7 @@ describe('export/framePlan', () => {
   })
 
   it('preserves exact measure-2 start tick and exact 40 frames without preceding-bar rounding or extra frame', () => {
-    const meter3: MeterSpec = { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 3 }
+    const meter3: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 3 }
     const align3: AlignmentPoint[] = [
       { tick: 0, m: 1, beat: 1, timeSec: 0 },
       { tick: 5760, m: 3, beat: 4, timeSec: 4 },

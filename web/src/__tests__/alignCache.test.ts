@@ -50,7 +50,7 @@ describe('alignCache content-addressed storage', () => {
     const kRepeat = computeCacheKey({
       scoreSha256: scoreSha,
       audioSha256: audioSha,
-      expandRepeats: true,
+      repeatMode: 'take',
     })
     expect(k1).toBe(k2)
     expect(isValidCacheKey(k1)).toBe(true)

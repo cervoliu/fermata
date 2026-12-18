@@ -38,7 +38,7 @@ function makeBundle(overrides: Partial<MovementBundle> = {}): MovementBundle {
     tempoMarking: 'Allegro',
     keySignature: 'C major',
     timeSignature: '4/4',
-    meter: { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 4 },
+    meter: { numerator: 4, denominator: 4, totalMeasures: 4 },
     scoreMeasureOffset: 0,
     enabledPlugins: ['score-verovio', 'form-timeline'],
     musicXml: SAMPLE_XML,
@@ -169,7 +169,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       isDemoClock: true,
     }
     const ctrl = new PlaybackController(
-      { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 4 },
+      { numerator: 4, denominator: 4, totalMeasures: 4 },
       slot
     )
 
@@ -252,7 +252,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       isDemoClock: true,
     }
     const ctrl = new PlaybackController(
-      { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 4 },
+      { numerator: 4, denominator: 4, totalMeasures: 4 },
       slot
     )
 
@@ -370,7 +370,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       isDemoClock: true,
     }
     const ctrl = new PlaybackController(
-      { numerator: 4, denominator: 4, pickupBeats: 0, totalMeasures: 4 },
+      { numerator: 4, denominator: 4, totalMeasures: 4 },
       slot
     )
     const stage = document.createElement('div')

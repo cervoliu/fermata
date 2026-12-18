@@ -16,11 +16,25 @@ import json
 import re
 import sys
 import xml.etree.ElementTree as ET
-import zipfile
 from pathlib import Path
+import math
 from typing import Any
 
 from invariants import validate_against_schema
+from meter import (
+    CompiledMeasureGrid,
+    compile_measure_grid,
+    extract_meter_spec_from_musicxml,
+    has_pickup_measure,
+    measure_ticks,
+    min_measure,
+    normalize_meter_for_compare,
+    ticks_per_beat,
+    total_movement_ticks,
+    validate_meter_spec,
+)
+from repeat_structure import load_musicxml_root as parse_musicxml_root
+from repeat_structure import total_segments_ticks, validate_segments
 
 CANONICAL_FAMILIES = {
     "vocal",
@@ -116,19 +130,6 @@ def classify_part(part_name: str) -> tuple[str | None, str]:
         if pat.search(part_name):
             return None, fam
     return None, "ensemble"
-
-
-def parse_musicxml_root(score_path: Path) -> ET.Element:
-    if score_path.suffix.lower() == ".mxl":
-        with zipfile.ZipFile(score_path, "r") as zf:
-            xml_names = [
-                n for n in zf.namelist()
-                if (n.endswith(".xml") or n.endswith(".musicxml")) and not n.startswith("META-INF/")
-            ]
-            if not xml_names:
-                raise ValueError(f"No MusicXML found inside {score_path}")
-            return ET.fromstring(zf.read(xml_names[0]))
-    return ET.parse(score_path).getroot()
 
 
 def extract_score_activity(
@@ -366,16 +367,14 @@ def check_movement(mvt_dir: Path) -> int:
 
     part_ids = {sp.attrib.get("id", "") for sp in root.findall("./part-list/score-part")}
     first_part = root.find("./part")
-    measure_nums = sorted(
-        int(m.attrib["number"])
-        for m in (first_part.findall("./measure") if first_part is not None else [])
-        if m.attrib.get("number", "").isdigit()
-    )
-    if not measure_nums:
-        print(f"[xcheck] ERROR: no numeric measures found in {score_path}")
+    raw_measures = first_part.findall("./measure") if first_part is not None else []
+    if not raw_measures:
+        print(f"[xcheck] ERROR: no measures found in {score_path}")
         return 1
 
-    min_m, max_m = measure_nums[0], measure_nums[-1]
+    score_meter = extract_meter_spec_from_musicxml(root)
+    min_m = min_measure(score_meter)
+    max_m = int(score_meter["totalMeasures"])
     issues: list[str] = []
 
     # Validate canonical JSON files against shared cross-language JSON Schemas in schemas/
@@ -391,6 +390,7 @@ def check_movement(mvt_dir: Path) -> int:
             issues.append(f"schema {label}: {err}")
 
     demo_align_path = mvt_dir / "alignments/demo.alignment.json"
+    align_doc: dict[str, Any] | None = None
     if demo_align_path.exists():
         align_doc = json.loads(demo_align_path.read_text(encoding="utf-8"))
         for err in validate_against_schema(align_doc, "alignment.schema.json"):
@@ -423,26 +423,73 @@ def check_movement(mvt_dir: Path) -> int:
     truth_score_path = score_path
     lead_in_bars = 0
     has_pickup = min_m == 0
-    meter_num = 4
-    pickup_beats = 0
+    active_meter: dict[str, Any] = score_meter
+    meter_num = int(score_meter["numerator"])
     if work_manifest_path.exists():
         manifest_obj = json.loads(work_manifest_path.read_text(encoding="utf-8"))
         for m_entry in manifest_obj.get("movements", []):
             if m_entry.get("id") == mvt_dir.name:
-                m_meter = m_entry.get("meter", {})
-                meter_num = int(m_meter.get("numerator", 4))
-                pickup_beats = int(m_meter.get("pickupBeats", 0))
-                has_pickup = pickup_beats > 0
+                m_meter = m_entry.get("meter")
+                if isinstance(m_meter, dict):
+                    for err in validate_against_schema(m_meter, "common.schema.json", def_name="MeterSpec"):
+                        issues.append(f"schema work.json meter: {err}")
+                    m_issues = validate_meter_spec(m_meter, context=f"work.json {mvt_dir.name}.meter")
+                    issues.extend(m_issues)
+                    if not m_issues:
+                        active_meter = m_meter
+                        meter_num = int(m_meter["numerator"])
+                        has_pickup = has_pickup_measure(m_meter)
+                        if normalize_meter_for_compare(m_meter) != normalize_meter_for_compare(score_meter):
+                            issues.append(
+                                f"work.json {mvt_dir.name}.meter disagrees with {score_path.name} time signatures "
+                                f"(work={m_meter}, score={score_meter})"
+                            )
                 m_paths = m_entry.get("paths", {})
                 feat_rel = m_paths.get("featureScore")
-                if feat_rel and (mvt_dir / feat_rel).exists():
+                has_separate_feature_score = bool(feat_rel and (mvt_dir / feat_rel).exists())
+                if has_separate_feature_score and feat_rel:
                     truth_score_path = mvt_dir / feat_rel
-                    rmap_rel = m_paths.get("reductionMap")
-                    if rmap_rel and (mvt_dir / rmap_rel).exists():
-                        rmap = json.loads((mvt_dir / rmap_rel).read_text(encoding="utf-8"))
+                rmap_rel = m_paths.get("reductionMap")
+                if rmap_rel and (mvt_dir / rmap_rel).exists():
+                    rmap = json.loads((mvt_dir / rmap_rel).read_text(encoding="utf-8"))
+                    # Only apply trimmedLeadInBars when reading the untrimmed full featureScore
+                    if has_separate_feature_score:
                         lead_in_bars = int(rmap.get("trimmedLeadInBars", 0))
-                        has_pickup = bool(rmap.get("hasPickup", has_pickup))
+                    has_pickup = bool(rmap.get("hasPickup", has_pickup))
+                    rmap_meter = rmap.get("meter")
+                    if isinstance(rmap_meter, dict):
+                        rmap_meter_issues = validate_meter_spec(
+                            rmap_meter, context=f"{rmap_rel} meter"
+                        )
+                        if rmap_meter_issues:
+                            issues.extend(rmap_meter_issues)
+                        elif normalize_meter_for_compare(rmap_meter) != normalize_meter_for_compare(active_meter):
+                            issues.append(
+                                f"work.json {mvt_dir.name}.meter disagrees with {rmap_rel} meter "
+                                f"(work={active_meter}, reductionMap={rmap_meter})"
+                            )
                 break
+
+    active_grid: CompiledMeasureGrid | None = (
+        compile_measure_grid(active_meter) if not validate_meter_spec(active_meter) else None
+    )
+    if align_doc is not None and active_grid is not None:
+        align_segs = align_doc.get("segments")
+        if align_segs is not None:
+            seg_issues = validate_segments(align_segs, min_m, max_m, context="demo.alignment.json segments")
+            issues.extend(seg_issues)
+            expected_end_tick = (
+                total_segments_ticks(align_segs, active_grid) if not seg_issues else None
+            )
+        else:
+            expected_end_tick = total_movement_ticks(active_grid)
+        align_pts = align_doc.get("points", [])
+        if align_pts and expected_end_tick is not None:
+            last_tick = align_pts[-1].get("tick")
+            if last_tick != expected_end_tick:
+                issues.append(
+                    f"demo.alignment.json: terminal tick={last_tick} != expected total ticks={expected_end_tick}"
+                )
 
     active_by_inst, active_by_fam, present_instruments = extract_score_activity(
         truth_score_path, lead_in_bars=lead_in_bars, has_pickup=has_pickup
@@ -461,15 +508,38 @@ def check_movement(mvt_dir: Path) -> int:
             m_start = occ["start"]["m"]
             m_end = occ["end"]["m"]
             s_beat = float(occ["start"].get("beat", 1))
-            max_end_beat = float(pickup_beats if (m_end == 0 and pickup_beats > 0) else meter_num)
-            max_start_beat = float(pickup_beats if (m_start == 0 and pickup_beats > 0) else meter_num)
-            e_beat = float(occ["end"].get("beat", max_end_beat))
-            if s_beat < 1 or s_beat > max_start_beat:
-                issues.append(f"motif {mid}/{oid}: start.beat {s_beat} outside [1, {max_start_beat}] for m.{m_start}")
-            if e_beat < 1 or e_beat > max_end_beat:
-                issues.append(f"motif {mid}/{oid}: end.beat {e_beat} outside [1, {max_end_beat}] for m.{m_end}")
-            if m_start > m_end or (m_start == m_end and s_beat > e_beat):
-                issues.append(f"motif {mid}/{oid}: inverted range m.{m_start}:{s_beat}-m.{m_end}:{e_beat}")
+            raw_e_beat = occ["end"].get("beat")
+            if active_grid is not None:
+                start_bar_ticks = measure_ticks(m_start, active_grid)
+                start_tpb = ticks_per_beat(active_grid, m_start)
+                s_offset = int(math.floor((s_beat - 1.0) * start_tpb + 0.5))
+                if s_beat < 1 or s_offset < 0 or s_offset >= start_bar_ticks:
+                    issues.append(
+                        f"motif {mid}/{oid}: start.beat {s_beat} out of range for m.{m_start} ({start_bar_ticks} ticks)"
+                    )
+                if raw_e_beat is not None:
+                    e_beat = float(raw_e_beat)
+                    end_bar_ticks = measure_ticks(m_end, active_grid)
+                    end_tpb = ticks_per_beat(active_grid, m_end)
+                    e_offset = int(math.floor((e_beat - 1.0) * end_tpb + 0.5))
+                    if e_beat < 1 or e_offset < 0 or e_offset >= end_bar_ticks:
+                        issues.append(
+                            f"motif {mid}/{oid}: end.beat {e_beat} out of range for m.{m_end} ({end_bar_ticks} ticks)"
+                        )
+                    if m_start > m_end or (m_start == m_end and s_offset > e_offset):
+                        issues.append(
+                            f"motif {mid}/{oid}: inverted range m.{m_start}:{s_beat}-m.{m_end}:{e_beat}"
+                        )
+                elif m_start > m_end:
+                    issues.append(f"motif {mid}/{oid}: inverted range m.{m_start}-m.{m_end}")
+            else:
+                e_beat = float(raw_e_beat) if raw_e_beat is not None else float(meter_num)
+                if s_beat < 1 or s_beat > float(meter_num):
+                    issues.append(f"motif {mid}/{oid}: start.beat {s_beat} outside [1, {meter_num}] for m.{m_start}")
+                if e_beat < 1 or e_beat > float(meter_num):
+                    issues.append(f"motif {mid}/{oid}: end.beat {e_beat} outside [1, {meter_num}] for m.{m_end}")
+                if m_start > m_end or (m_start == m_end and s_beat > e_beat):
+                    issues.append(f"motif {mid}/{oid}: inverted range m.{m_start}:{s_beat}-m.{m_end}:{e_beat}")
             if m_start < min_m or m_end > max_m:
                 issues.append(f"motif {mid}/{oid}: m.{m_start}-{m_end} out of range [{min_m}, {max_m}]")
             target = occ["target"]
@@ -593,7 +663,7 @@ def check_movement(mvt_dir: Path) -> int:
         return 1
 
     print(
-        f"[xcheck] OK: {len(measure_nums)} measures ({min_m}..{max_m}), "
+        f"[xcheck] OK: {len(raw_measures)} measures ({min_m}..{max_m}), "
         f"{len(form)} contiguous form sections, {len(motifs)} motifs, "
         f"{len(entries)} commentary entries, {overlays_checked} locale overlay(s) verified."
     )

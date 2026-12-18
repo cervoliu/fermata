@@ -1,5 +1,6 @@
 import { unzipSync, strFromU8 } from 'fflate'
-import type { MeterSpec, ReductionMapMeta } from './types'
+import { TICKS_PER_QUARTER, type MeterSpec, type ReductionMapMeta } from './types'
+import { pickupTicks } from './tickMapper'
 
 const MAX_DECOMPRESSED_XML_BYTES = 50 * 1024 * 1024
 const MAX_CONTAINER_XML_BYTES = 1024 * 1024
@@ -968,7 +969,8 @@ export function normalizeFullScoreMusicXml(
     throw new Error('Full score MusicXML contains no <part> elements.')
   }
 
-  const hasPickup = meter.pickupBeats > 0
+  const pTicks = pickupTicks(meter)
+  const hasPickup = pTicks > 0
   const expectedMeasures = meter.totalMeasures + (hasPickup ? 1 : 0)
   const leadInToTrim = reductionMap?.trimmedLeadInBars ?? 0
   const pickupTrimQl = hasPickup && reductionMap?.hasPickup ? reductionMap.pickupTrimQl : 0
@@ -999,7 +1001,7 @@ export function normalizeFullScoreMusicXml(
     )
   }
 
-  const expectedPickupQl = hasPickup ? meter.pickupBeats * (4 / meter.denominator) : 0
+  const expectedPickupQl = hasPickup ? pTicks / TICKS_PER_QUARTER : 0
   const nominalBarQl = meter.numerator * (4 / meter.denominator)
 
   for (const partEl of parts) {

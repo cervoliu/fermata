@@ -1,5 +1,10 @@
-import { barBeatToTick, measureEndTick, tickToTime, timeToTick } from '../core/tickMapper'
-import type { AlignmentPoint, MeterSpec } from '../core/types'
+import { barBeatToTick, measureEndTick, minMeasureOf, tickToTime, timeToTick } from '../core/tickMapper'
+import {
+  buildPerformanceTimeline,
+  clipMeasureSpanToSegment,
+  type PerformanceTimeline,
+} from '../core/performanceTimeline'
+import type { AlignmentPoint, MeasureSegment, MeterSpec } from '../core/types'
 import {
   EXPORT_AUDIO_SAMPLE_RATE,
   EXPORT_MAX_DURATION_SEC,
@@ -20,6 +25,7 @@ import {
 export interface ComputeFramePlanInput {
   meter: MeterSpec
   alignment: AlignmentPoint[]
+  segments?: readonly MeasureSegment[]
   durationSec: number
   globalDelayMs: number
   resolution: ExportResolution
@@ -248,7 +254,7 @@ export function partitionFramePlan(
  * including optional integer-frame title/outro editorial phases and sample-exact 48 kHz bounds.
  */
 export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult {
-  const { meter, alignment, durationSec, globalDelayMs, resolution, fps, scope, editorial } = input
+  const { meter, alignment, segments, durationSec, globalDelayMs, resolution, fps, scope, editorial } = input
 
   if (!Number.isFinite(durationSec) || durationSec <= 0) {
     return {
@@ -293,7 +299,7 @@ export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult 
     startSec = Math.min(scope.startSec, maxStart)
     endSec = Math.min(durationSec, startSec + EXPORT_PREVIEW_DURATION_SEC)
   } else if (scope.kind === 'measures') {
-    const minMeasure = meter.pickupBeats > 0 ? 0 : 1
+    const minMeasure = minMeasureOf(meter)
     const maxMeasure = meter.totalMeasures
     const { firstMeasure, lastMeasure } = scope
 
@@ -311,8 +317,51 @@ export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult 
       }
     }
 
-    const startTick = barBeatToTick(firstMeasure, 1, meter)
-    const endTick = measureEndTick(lastMeasure, meter)
+    let timeline: PerformanceTimeline
+    try {
+      timeline = buildPerformanceTimeline(meter, segments)
+    } catch {
+      return {
+        ok: false,
+        code: 'INVALID_ALIGNMENT',
+        message: 'Recording repeat segments are out of range or malformed.',
+      }
+    }
+    let startTick: number
+    let endTick: number
+
+    if (timeline.isIdentity) {
+      startTick = barBeatToTick(firstMeasure, 1, meter)
+      endTick = measureEndTick(lastMeasure, meter)
+    } else {
+      const containing = timeline.segments.find(
+        (s) => s.startM <= firstMeasure && s.endM >= lastMeasure
+      )
+      if (containing) {
+        const clipped = clipMeasureSpanToSegment(firstMeasure, lastMeasure, containing, meter)!
+        startTick = clipped.tickStart
+        endTick = clipped.tickEnd
+      } else {
+        // Span from first played measure >= firstMeasure to last played measure <= lastMeasure
+        let firstPerf: number | null = null
+        let lastPerf: number | null = null
+        for (const seg of timeline.segments) {
+          const clipped = clipMeasureSpanToSegment(firstMeasure, lastMeasure, seg, meter)
+          if (!clipped) continue
+          if (firstPerf === null) firstPerf = clipped.tickStart
+          lastPerf = clipped.tickEnd
+        }
+        if (firstPerf === null || lastPerf === null || lastPerf <= firstPerf) {
+          return {
+            ok: false,
+            code: 'INVALID_RANGE',
+            message: `Measure range m.${firstMeasure}–${lastMeasure} is skipped by this recording's repeat structure.`,
+          }
+        }
+        startTick = firstPerf
+        endTick = lastPerf
+      }
+    }
     const alignFirstTick = alignment[0].tick
     const alignLastTick = alignment[alignment.length - 1].tick
 

@@ -320,6 +320,7 @@ export class ExportJobManager {
     const planResult = computeFramePlan({
       meter: rec.snapshot.movement.meter,
       alignment: rec.snapshot.recording.alignment,
+      segments: rec.snapshot.recording.segments,
       durationSec: rec.snapshot.recording.durationSec,
       globalDelayMs: rec.snapshot.recording.globalDelayMs,
       resolution: req.resolution,

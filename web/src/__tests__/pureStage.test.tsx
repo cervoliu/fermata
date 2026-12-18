@@ -19,7 +19,7 @@ import { FermataShell } from '../layout/FermataShell'
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 function makeTestBundle(): MovementBundle {
-  const meter = { numerator: 3, denominator: 8, pickupBeats: 1, totalMeasures: 4 }
+  const meter = { numerator: 3, denominator: 8, totalMeasures: 4, irregularBars: [{ m: 0, ticks: 240 }] }
   return {
     work: {
       workId: 'test-work',

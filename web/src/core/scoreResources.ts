@@ -1,4 +1,5 @@
 import { loadFullScoreMusicXml } from './workLoader'
+import { meterSpecKey } from './tickMapper'
 import type { MovementBundle, ScoreEdition } from './types'
 
 const MAX_FULL_SCORE_CACHE = 4
@@ -22,10 +23,7 @@ export function buildFullScoreCacheKey(bundle: MovementBundle): string | null {
     bundle.work.workId,
     bundle.movementId,
     bundle.fullScoreUrl,
-    bundle.meter.numerator,
-    bundle.meter.denominator,
-    bundle.meter.pickupBeats,
-    bundle.meter.totalMeasures,
+    meterSpecKey(bundle.meter),
     bundle.fullScorePreNormalized ? 'pre' : 'norm',
     rm?.trimmedLeadInBars ?? 0,
     rm?.hasPickup ? 1 : 0,

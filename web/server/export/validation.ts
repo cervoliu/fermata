@@ -7,6 +7,9 @@ import {
   type ExportVideoCodec,
   type RenderSessionSnapshot,
 } from '../../src/export/contracts'
+import { validateMeterSpec } from '../../src/core/invariants'
+import { isValidMeasureSegments } from '../../src/core/performanceTimeline'
+import type { MeterSpec } from '../../src/core/types'
 import { isValidAlignmentPoints, isValidGlobalDelayMs, isValidSha256 } from '../alignCache'
 import { isValidSessionId } from './sessionStore'
 
@@ -48,15 +51,11 @@ export function validateRenderSessionSnapshot(
   if (!isRecord(raw.movement) || !isRecord(raw.movement.work) || !isRecord(raw.movement.meter)) {
     return { ok: false, message: 'Missing movement, work, or meter in snapshot.' }
   }
-  const meter = raw.movement.meter
-  if (
-    !isIntInRange(meter.numerator, 1, 64) ||
-    !isIntInRange(meter.denominator, 1, 64) ||
-    !isFiniteInRange(meter.pickupBeats, 0) ||
-    !isIntInRange(meter.totalMeasures, 1)
-  ) {
-    return { ok: false, message: 'Invalid meter specification in snapshot.' }
+  const meterErr = validateMeterSpec(raw.movement.meter, 'snapshot.movement.meter')
+  if (meterErr) {
+    return { ok: false, message: `Invalid meter specification in snapshot (${meterErr}).` }
   }
+  const meter = raw.movement.meter as unknown as MeterSpec
 
   if (!isRecord(raw.score)) {
     return { ok: false, message: 'Missing score metadata in snapshot.' }
@@ -96,6 +95,9 @@ export function validateRenderSessionSnapshot(
   }
   if (!isValidAlignmentPoints(raw.recording.alignment)) {
     return { ok: false, message: 'Invalid alignment points in snapshot.' }
+  }
+  if (raw.recording.segments !== undefined && !isValidMeasureSegments(raw.recording.segments, meter)) {
+    return { ok: false, message: 'Invalid recording segments in snapshot.' }
   }
   if (!isValidGlobalDelayMs(raw.recording.globalDelayMs)) {
     return { ok: false, message: 'Invalid globalDelayMs in snapshot.' }

@@ -1,5 +1,6 @@
-import type { AlignmentPoint } from '../../core/types'
-import { timeToTick } from '../../core/tickMapper'
+import type { AlignmentPoint, MeterSpec } from '../../core/types'
+import { tickToTime, timeToTick } from '../../core/tickMapper'
+import type { CompiledSegment, PerformanceTimeline } from '../../core/performanceTimeline'
 import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
 import { queryActiveStavesInRange, StaffActivityIndex } from './staffActivity'
@@ -26,6 +27,8 @@ export interface BuildDeterministicCondensationPlanInput {
   readonly origWorldTopY: number
   readonly origWorldBottomY: number
   readonly inkEnvelopes?: readonly StaffInkEnvelope[]
+  readonly meter?: MeterSpec
+  readonly timeline?: PerformanceTimeline
 }
 
 export interface DeterministicCondensationPlan {
@@ -40,8 +43,8 @@ export interface DeterministicCondensationPlan {
   readonly staffToGroupIdx: Int32Array
   /** Merged, sorted, non-overlapping active media-time intervals per group index */
   readonly groupActiveIntervals: readonly (readonly TimeInterval[])[]
-  /** Per-measure visible media-time intervals (null if never visible) */
-  readonly measureVisibleIntervals: readonly (TimeInterval | null)[]
+  /** Visible media-time intervals per measure (empty when never visible; multiple entries when repeated) */
+  readonly measureVisibleIntervals: readonly (readonly TimeInterval[])[]
   readonly riseSec: number
   readonly holdSec: number
   readonly fallSec: number
@@ -906,6 +909,8 @@ export function buildDeterministicCondensationPlan(
     origWorldTopY,
     origWorldBottomY,
     inkEnvelopes,
+    meter,
+    timeline,
   } = input
 
   const safeDuration = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0)
@@ -914,79 +919,102 @@ export function buildDeterministicCondensationPlan(
   const measureCount = Math.min(measureGeoms.length, activityIndex.measureCount)
   const delaySec = (Number.isFinite(globalDelayMs) ? globalDelayMs : 0) / 1000
   const alignPoints = alignment as AlignmentPoint[]
+  const useSegmentedTimeline = Boolean(meter && timeline && !timeline.isIdentity)
 
-  const playheadXAtTime = (t: number): number => {
-    const visualTime = Math.max(0, t + delaySec)
-    const tick = timeToTick(visualTime, alignPoints)
-    return worldXAtTick(tick)
+  // Piece-wise monotonic time windows: single [0, safeDuration] when identity, or one per segment.
+  // Evaluating scoreTick directly inside each segment's [perfTickStart, perfTickEnd] eliminates
+  // float-rounding jumps onto the preceding segment at repeat boundaries without any epsilon hack.
+  const segWindows: Array<{ startSec: number; endSec: number; seg: CompiledSegment | null }> = []
+  if (useSegmentedTimeline && timeline && alignPoints.length >= 2) {
+    const segCount = timeline.segments.length
+    for (let idx = 0; idx < segCount; idx++) {
+      const seg = timeline.segments[idx]
+      const isFirst = idx === 0
+      const isLast = idx === segCount - 1
+      const sRaw = isFirst ? 0 : tickToTime(seg.perfTickStart, alignPoints) - delaySec
+      const eRaw = isLast ? safeDuration : tickToTime(seg.perfTickEnd, alignPoints) - delaySec
+      const sClamped = Math.max(0, Math.min(safeDuration, sRaw))
+      const eClamped = Math.max(sClamped, Math.min(safeDuration, eRaw))
+      if (eClamped > sClamped + 1e-9 || (isFirst && isLast)) {
+        segWindows.push({ startSec: sClamped, endSec: eClamped, seg })
+      }
+    }
+  }
+  if (segWindows.length === 0) {
+    segWindows.push({ startSec: 0, endSec: safeDuration, seg: null })
   }
 
-  const measureVisibleIntervals: Array<TimeInterval | null> = new Array(measureCount).fill(null)
+  const measureVisibleIntervals: TimeInterval[][] = Array.from({ length: measureCount }, () => [])
   let anyMeasureVisible = false
 
   if (measureCount > 0) {
-    const xStart = playheadXAtTime(0)
-    const xEnd = playheadXAtTime(safeDuration)
-
-    for (let m = 0; m < measureCount; m++) {
-      const geom = measureGeoms[m]
-      const enterTargetX = geom.left - rightMarginWorld
-      const exitTargetX = geom.right + leftMarginWorld
-
-      // Monotone playhead never brings measure into [X(t) - leftMarginWorld, X(t) + rightMarginWorld]
-      if (xEnd < enterTargetX || xStart > exitTargetX) {
-        measureVisibleIntervals[m] = null
-        continue
+    for (const win of segWindows) {
+      const wStart = win.startSec
+      const wEnd = win.endSec
+      const winSeg = win.seg
+      const playheadXAtTime = (t: number): number => {
+        const visualTime = Math.max(0, t + delaySec)
+        const perfTick = timeToTick(visualTime, alignPoints)
+        if (!winSeg) return worldXAtTick(perfTick)
+        const clampedPerf = Math.max(winSeg.perfTickStart, Math.min(winSeg.perfTickEnd, perfTick))
+        const scoreTick = winSeg.scoreTickStart + (clampedPerf - winSeg.perfTickStart)
+        return worldXAtTick(scoreTick)
       }
+      const xStart = playheadXAtTime(wStart)
+      const xEnd = playheadXAtTime(wEnd)
 
-      let tEnter: number
-      if (xStart >= enterTargetX || safeDuration <= 0) {
-        tEnter = 0
-      } else {
-        let lo = 0
-        let hi = safeDuration
-        for (let iter = 0; iter < 48; iter++) {
-          const mid = (lo + hi) * 0.5
-          if (playheadXAtTime(mid) >= enterTargetX) {
-            hi = mid
-          } else {
-            lo = mid
-          }
+      for (let m = 0; m < measureCount; m++) {
+        const geom = measureGeoms[m]
+        const enterTargetX = geom.left - rightMarginWorld
+        const exitTargetX = geom.right + leftMarginWorld
+
+        if (xEnd < enterTargetX || xStart > exitTargetX) {
+          continue
         }
-        tEnter = hi
-      }
 
-      let tExit: number
-      if (xEnd <= exitTargetX || safeDuration <= 0) {
-        tExit = safeDuration
-      } else {
-        let lo = tEnter
-        let hi = safeDuration
-        for (let iter = 0; iter < 48; iter++) {
-          const mid = (lo + hi) * 0.5
-          if (playheadXAtTime(mid) <= exitTargetX) {
-            lo = mid
-          } else {
-            hi = mid
+        let tEnter: number
+        if (xStart >= enterTargetX || wEnd <= wStart) {
+          tEnter = wStart
+        } else {
+          let lo = wStart
+          let hi = wEnd
+          for (let iter = 0; iter < 48; iter++) {
+            const mid = (lo + hi) * 0.5
+            if (playheadXAtTime(mid) >= enterTargetX) {
+              hi = mid
+            } else {
+              lo = mid
+            }
           }
+          tEnter = hi
         }
-        tExit = lo
-      }
 
-      if (tExit < tEnter) {
-        measureVisibleIntervals[m] = null
-        continue
-      }
+        let tExit: number
+        if (xEnd <= exitTargetX || wEnd <= wStart) {
+          tExit = wEnd
+        } else {
+          let lo = tEnter
+          let hi = wEnd
+          for (let iter = 0; iter < 48; iter++) {
+            const mid = (lo + hi) * 0.5
+            if (playheadXAtTime(mid) <= exitTargetX) {
+              lo = mid
+            } else {
+              hi = mid
+            }
+          }
+          tExit = lo
+        }
 
-      // Verify midpoint lies inside the visible window (rejects skipped measures on alignment jumps)
-      const midX = playheadXAtTime((tEnter + tExit) * 0.5)
-      if (midX < enterTargetX || midX > exitTargetX) {
-        measureVisibleIntervals[m] = null
-        continue
-      }
+        if (tExit < tEnter) continue
 
-      measureVisibleIntervals[m] = { startSec: tEnter, endSec: tExit }
-      anyMeasureVisible = true
+        // Verify midpoint lies inside the visible window (rejects skipped measures on alignment jumps)
+        const midX = playheadXAtTime((tEnter + tExit) * 0.5)
+        if (midX < enterTargetX || midX > exitTargetX) continue
+
+        measureVisibleIntervals[m].push({ startSec: tEnter, endSec: tExit })
+        anyMeasureVisible = true
+      }
     }
   }
 
@@ -1042,13 +1070,15 @@ export function buildDeterministicCondensationPlan(
       effectiveMask = activityIndex.measureActivity[fallbackIdx]
     }
 
-    const vis = measureVisibleIntervals[m]
-    if (!vis) continue
+    const visList = measureVisibleIntervals[m]
+    if (visList.length === 0) continue
 
     for (let g = 0; g < groupCount; g++) {
       const rep = activityIndex.staffGroups[g][0]
       if (effectiveMask[rep]) {
-        rawGroupIntervals[g].push(vis)
+        for (const vis of visList) {
+          rawGroupIntervals[g].push(vis)
+        }
       }
     }
   }

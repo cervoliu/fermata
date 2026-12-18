@@ -12,6 +12,7 @@ import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
 import { resolvePluginsForSlot } from '../plugins/registry'
 import { formatTime } from '../core/tickMapper'
+import { projectFormToPerformance } from '../core/performanceTimeline'
 import { CalibratorDrawer } from './CalibratorDrawer'
 import { ExportIndicator } from './ExportIndicator'
 import { ExportPanel } from './ExportPanel'
@@ -227,21 +228,26 @@ export const FermataShell: React.FC = () => {
         return
       } else if (e.key === 'b' || e.key === 'B') {
         actions.setMode(isBroadcast ? 'workbench' : 'broadcast')
-      } else if (e.key === '[') {
-        const curM = controller.getFrame().m
-        const idx = bundle.form.findIndex((s) => curM >= s.mStart && curM <= s.mEnd)
-        const prev = bundle.form[Math.max(0, idx - 1)]
-        if (prev) actions.seekTick(prev.tickStart)
-      } else if (e.key === ']') {
-        const curM = controller.getFrame().m
-        const idx = bundle.form.findIndex((s) => curM >= s.mStart && curM <= s.mEnd)
-        const next = bundle.form[Math.min(bundle.form.length - 1, idx + 1)]
-        if (next) actions.seekTick(next.tickStart)
+      } else if (e.key === '[' || e.key === ']') {
+        const projected = projectFormToPerformance(
+          bundle.form,
+          controller.getTimeline(),
+          bundle.meter
+        )
+        if (projected.length === 0) return
+        const curTick = controller.getFrame().perfTick
+        const idx = projected.findIndex((s) => curTick >= s.tickStart && curTick < s.tickEnd)
+        const resolvedIdx = idx >= 0 ? idx : projected.length - 1
+        const target =
+          e.key === '['
+            ? projected[Math.max(0, resolvedIdx - 1)]
+            : projected[Math.min(projected.length - 1, resolvedIdx + 1)]
+        if (target) actions.seekPerfTick(target.tickStart)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [actions, anyPopoverOpen, controller, isBroadcast, isCapture, bundle.form])
+  }, [actions, anyPopoverOpen, controller, isBroadcast, isCapture, bundle.form, bundle.meter])
 
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     if (isBroadcast) return

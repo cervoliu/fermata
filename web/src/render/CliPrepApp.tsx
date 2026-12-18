@@ -76,13 +76,16 @@ export const CliPrepApp: React.FC = () => {
           const normalizedPoints = normalizeAlignmentPoints(
             rec.points,
             loadedBundle.meter,
-            rec.durationSec
+            rec.durationSec,
+            undefined,
+            rec.segments
           )
           recording = {
             id: rec.id,
             label: rec.label,
             durationSec: rec.durationSec,
             alignment: normalizedPoints,
+            ...(rec.segments && rec.segments.length > 0 ? { segments: rec.segments } : {}),
             globalDelayMs: rec.globalDelayMs,
             audio: { kind: 'uploaded', sha256: rec.audioSha256.toLowerCase() },
             syncState: rec.syncState ?? 'synced',
@@ -93,6 +96,9 @@ export const CliPrepApp: React.FC = () => {
             label: loadedBundle.defaultAlignment.label,
             durationSec: loadedBundle.defaultAlignment.durationSec,
             alignment: loadedBundle.defaultAlignment.points,
+            ...(loadedBundle.defaultAlignment.segments && loadedBundle.defaultAlignment.segments.length > 0
+              ? { segments: loadedBundle.defaultAlignment.segments }
+              : {}),
             globalDelayMs: loadedBundle.defaultAlignment.globalDelayMs ?? 0,
             audio: { kind: 'silence' },
             syncState: 'bundled',

@@ -2,11 +2,14 @@ import React, { useEffect, useMemo, useRef } from 'react'
 import { PluginProps } from '../../core/types'
 import { useFermata, usePlaybackSelector } from '../../core/context'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
-import { totalMovementTicks } from '../../core/tickMapper'
+import {
+  buildPerformanceTimeline,
+  projectFormToPerformance,
+} from '../../core/performanceTimeline'
 
 /**
  * Two-level razor-thin Form Timeline inspired by tofucurd/score-sync-video:
- * Level 1: Macro five-part alternating form (A1 - B1 - A2 - B2 - A3)
+ * Level 1: Macro form unrolled onto the active recording's monotonic performance timeline
  * Level 2: Sub-phrases inside the active section
  */
 export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
@@ -20,22 +23,29 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   const subTickRef = useRef<HTMLDivElement | null>(null)
   const macroWidthRef = useRef(0)
   const subWidthRef = useRef(0)
-  const safeTotalTicks = Math.max(1, totalMovementTicks(bundle.meter))
+
+  const activeRec = ui.recordings.find((r) => r.id === ui.activeRecordingId)
+  const timeline = useMemo(
+    () => buildPerformanceTimeline(bundle.meter, activeRec?.segments),
+    [bundle.meter, activeRec?.segments]
+  )
+  const projectedForm = useMemo(
+    () => projectFormToPerformance(bundle.form, timeline, bundle.meter),
+    [bundle.form, timeline, bundle.meter]
+  )
+  const safeTotalTicks = Math.max(1, timeline.totalPerfTicks)
 
   const { sectionId, subId } = usePlaybackSelector(
     (f) => {
-      if (bundle.form.length === 0) return { sectionId: '', subId: '' }
+      if (projectedForm.length === 0) return { sectionId: '', subId: '' }
+      const lookupTick = Math.max(0, Math.min(safeTotalTicks - 1, f.perfTick))
       const sec =
-        bundle.form.find((s) => f.m >= s.mStart && f.m <= s.mEnd) ??
-        (f.m > bundle.form[bundle.form.length - 1].mEnd
-          ? bundle.form[bundle.form.length - 1]
-          : bundle.form[0])
+        projectedForm.find((s) => lookupTick >= s.tickStart && lookupTick < s.tickEnd) ??
+        projectedForm[projectedForm.length - 1]
       const sub =
         sec.subs.length > 0
-          ? sec.subs.find((s) => f.m >= s.mStart && f.m <= s.mEnd) ??
-            (f.m > sec.subs[sec.subs.length - 1].mEnd
-              ? sec.subs[sec.subs.length - 1]
-              : sec.subs[0])
+          ? sec.subs.find((s) => lookupTick >= s.tickStart && lookupTick < s.tickEnd) ??
+            sec.subs[sec.subs.length - 1]
           : null
       return { sectionId: sec.id, subId: sub?.id ?? '' }
     },
@@ -43,8 +53,8 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   )
 
   const activeSection = useMemo(
-    () => bundle.form.find((s) => s.id === sectionId) ?? bundle.form[0],
-    [bundle.form, sectionId]
+    () => projectedForm.find((s) => s.id === sectionId) ?? projectedForm[0],
+    [projectedForm, sectionId]
   )
 
   const activeSub = useMemo(() => {
@@ -53,26 +63,26 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   }, [activeSection, subId])
 
   useEffect(() => {
-    const sync = (f: { tick: number }) => {
+    const sync = (f: { perfTick: number }) => {
       if (macroTickRef.current) {
         const w = macroWidthRef.current || macroTrackRef.current?.clientWidth || 0
         if (w > 0) {
           macroWidthRef.current = w
-          const ratio = Math.max(0, Math.min(1, f.tick / safeTotalTicks))
+          const ratio = Math.max(0, Math.min(1, f.perfTick / safeTotalTicks))
           macroTickRef.current.style.transform = `translate3d(${(ratio * w - 0.9).toFixed(2)}px, 0, 0)`
         }
       }
-      if (subTickRef.current && bundle.form.length > 0) {
+      if (subTickRef.current && projectedForm.length > 0) {
         const w = subWidthRef.current || subTrackRef.current?.clientWidth || 0
         if (w > 0) {
           subWidthRef.current = w
-          // Direct tick lookup avoids 1-frame stale React state jumps at section boundaries
-          const lookupTick = Math.max(0, Math.min(safeTotalTicks - 1, f.tick))
+          // Direct perfTick lookup avoids 1-frame stale React state jumps at section boundaries
+          const lookupTick = Math.max(0, Math.min(safeTotalTicks - 1, f.perfTick))
           const sec =
-            bundle.form.find((s) => lookupTick >= s.tickStart && lookupTick < s.tickEnd) ??
-            bundle.form[bundle.form.length - 1]
+            projectedForm.find((s) => lookupTick >= s.tickStart && lookupTick < s.tickEnd) ??
+            projectedForm[projectedForm.length - 1]
           const span = Math.max(1, sec.tickEnd - sec.tickStart)
-          const ratio = Math.max(0, Math.min(1, (f.tick - sec.tickStart) / span))
+          const ratio = Math.max(0, Math.min(1, (f.perfTick - sec.tickStart) / span))
           subTickRef.current.style.transform = `translate3d(${(ratio * w - 0.9).toFixed(2)}px, 0, 0)`
         }
       }
@@ -105,7 +115,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       unsub()
       ro.disconnect()
     }
-  }, [captureCoordinator, controller, safeTotalTicks, bundle.form, sectionId])
+  }, [captureCoordinator, controller, safeTotalTicks, projectedForm, sectionId])
 
   if (!activeSection) return null
 
@@ -125,7 +135,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       </div>
 
       <div className="relative flex w-full text-[11px]">
-        {bundle.form.map((sec) => {
+        {projectedForm.map((sec) => {
           const widthPct = ((sec.tickEnd - sec.tickStart) / safeTotalTicks) * 100
           const isActive = sec.id === activeSection.id
           if (isBroadcast) {
@@ -145,7 +155,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
             <button
               key={sec.id}
               type="button"
-              onClick={() => actions.seekTick(sec.tickStart)}
+              onClick={() => actions.seekPerfTick(sec.tickStart)}
               style={{ width: `${widthPct}%` }}
               className={`cursor-pointer truncate pb-1 text-left transition-colors ${
                 isActive
@@ -169,7 +179,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
           const rect = e.currentTarget.getBoundingClientRect()
           if (rect.width <= 0) return
           const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-          actions.seekTick(Math.round(ratio * safeTotalTicks))
+          actions.seekPerfTick(Math.round(ratio * safeTotalTicks))
         }}
       >
         <div
@@ -208,7 +218,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
             <button
               key={sub.id}
               type="button"
-              onClick={() => actions.seekTick(sub.tickStart)}
+              onClick={() => actions.seekPerfTick(sub.tickStart)}
               style={{ width: `${widthPct}%` }}
               className={`cursor-pointer truncate pb-1 text-left transition-colors ${
                 isActive
@@ -233,7 +243,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
           if (rect.width <= 0) return
           const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
           const maxInSection = Math.max(activeSection.tickStart, activeSection.tickEnd - 1)
-          actions.seekTick(
+          actions.seekPerfTick(
             Math.min(maxInSection, Math.round(activeSection.tickStart + ratio * secSpan))
           )
         }}

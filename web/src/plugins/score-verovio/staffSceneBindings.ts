@@ -46,6 +46,7 @@ export interface MeasureCondenseBinding {
 export interface SystemCondenseBinding {
   leadingPath: BarLineSegmentBinding | null
   grpSyms: AttachedElementBinding[]
+  topPinnedEls: TopPinnedElementBinding[]
   appliedVersion: number
 }
 
@@ -347,9 +348,10 @@ export function indexSystemCondenseBinding(
   mapBBox: (el: SVGGraphicsElement) => { top: number; bottom: number; centerY: number } | null
 ): SystemCondenseBinding {
   const grpSyms: AttachedElementBinding[] = []
+  const topPinnedEls: TopPinnedElementBinding[] = []
   let leadingPath: BarLineSegmentBinding | null = null
   if (!systemEl || staffGeoms.length === 0) {
-    return { leadingPath, grpSyms, appliedVersion: -1 }
+    return { leadingPath, grpSyms, topPinnedEls, appliedVersion: -1 }
   }
 
   for (const child of Array.from(systemEl.children)) {
@@ -391,10 +393,21 @@ export function indexSystemCondenseBinding(
           nativeScaleY: computeNativeScaleY(gEl, mapPoint),
         })
       }
+      continue
+    }
+
+    // Volta brackets (`<g class="ending">`) are system-level siblings of measures in Verovio SVG
+    if (tag === 'g' && child.classList.contains('ending')) {
+      const gEl = child as SVGGElement
+      topPinnedEls.push({
+        el: gEl,
+        baseTransform: gEl.getAttribute('transform') ?? '',
+        nativeScaleY: computeNativeScaleY(gEl, mapPoint),
+      })
     }
   }
 
-  return { leadingPath, grpSyms, appliedVersion: -1 }
+  return { leadingPath, grpSyms, topPinnedEls, appliedVersion: -1 }
 }
 
 /**
@@ -571,6 +584,9 @@ export function applyCondensationToSystem(
     if (w > 0.002) {
       applyTranslateY(gs.el, gs.baseTransform, layout.deltaY[gs.staffIdx] * gs.nativeScaleY)
     }
+  }
+  for (const pinned of sysBinding.topPinnedEls) {
+    applyTranslateY(pinned.el, pinned.baseTransform, layout.topAnchorDeltaY * pinned.nativeScaleY)
   }
 }
 

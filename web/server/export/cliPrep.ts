@@ -16,6 +16,7 @@ import type { LocaleCode } from '../../src/i18n/types'
 import {
   isValidAlignmentPoints,
   isValidGlobalDelayMs,
+  isValidOverrideSegments,
   lookupCachedMovementAlignment,
 } from '../alignCache'
 import { isAllowedCaptureRequestUrl } from './browserDriver'
@@ -56,6 +57,7 @@ interface ParsedAlignmentFile {
   durationSec?: number
   globalDelayMs?: number
   points: AlignmentPoint[]
+  segments?: Array<[number, number]>
 }
 
 function readExplicitAlignmentFile(filePath: string): ParsedAlignmentFile {
@@ -74,7 +76,17 @@ function readExplicitAlignmentFile(filePath: string): ParsedAlignmentFile {
       ? raw.durationSec
       : undefined
   const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : undefined
-  return { label, durationSec, globalDelayMs, points }
+  const rawSegs = Array.isArray(raw) ? undefined : raw.segments
+  if (rawSegs !== undefined && (!isValidOverrideSegments(rawSegs) || rawSegs === null)) {
+    throw new Error(`Alignment file "${resolved}" contains invalid repeat segments.`)
+  }
+  return {
+    label,
+    durationSec,
+    globalDelayMs,
+    points,
+    ...(rawSegs ? { segments: rawSegs } : {}),
+  }
 }
 
 /**
@@ -193,6 +205,7 @@ export async function prepareMovementSessionViaBrowser(
           globalDelayMs: explicitAlign.globalDelayMs ?? 0,
           audioSha256,
           points: explicitAlign.points,
+          ...(explicitAlign.segments ? { segments: explicitAlign.segments } : {}),
           syncState: 'reviewed',
         }
       } else {
@@ -219,6 +232,7 @@ export async function prepareMovementSessionViaBrowser(
           globalDelayMs: cached.alignment.globalDelayMs ?? 0,
           audioSha256,
           points: cached.alignment.points,
+          ...(cached.alignment.segments ? { segments: cached.alignment.segments } : {}),
           syncState: cached.hasOverride ? 'reviewed' : 'synced',
         }
       }

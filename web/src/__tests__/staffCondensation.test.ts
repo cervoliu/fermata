@@ -191,10 +191,10 @@ describe('M2.3 staffCondensation deterministic smooth condensation', () => {
     it('computes forward-playback [tEnter, tExit] with positive and negative globalDelayMs', () => {
       const perMeasure = Array.from({ length: 10 }, (_, m) => [true, m === 5, m === 9])
       const planPos = makePlanFixture({ gaps: [1000, 1000], perMeasure, durationSec: 10, globalDelayMs: 250 })
-      expect(planPos.measureVisibleIntervals[5]).toEqual({ startSec: expect.closeTo(3.25, 5), endSec: expect.closeTo(6.25, 5) })
+      expect(planPos.measureVisibleIntervals[5]).toEqual([{ startSec: expect.closeTo(3.25, 5), endSec: expect.closeTo(6.25, 5) }])
 
       const planNeg = makePlanFixture({ gaps: [1000, 1000], perMeasure, durationSec: 10, globalDelayMs: -300 })
-      expect(planNeg.measureVisibleIntervals[5]).toEqual({ startSec: expect.closeTo(3.8, 5), endSec: expect.closeTo(6.8, 5) })
+      expect(planNeg.measureVisibleIntervals[5]).toEqual([{ startSec: expect.closeTo(3.8, 5), endSec: expect.closeTo(6.8, 5) }])
     })
 
     it('preserves opening weight=1.0, closing plateau, always-visible, and never-visible measures', () => {
@@ -226,11 +226,11 @@ describe('M2.3 staffCondensation deterministic smooth condensation', () => {
           [false, false, false, true],
         ],
       })
-      expect(plan.measureVisibleIntervals[0]).toEqual({ startSec: 0, endSec: expect.closeTo(1.5, 5) })
-      expect(plan.measureVisibleIntervals[1]).toEqual({ startSec: 0, endSec: 10 })
-      expect(plan.measureVisibleIntervals[2]).toEqual({ startSec: expect.closeTo(7.5, 5), endSec: 10 })
-      expect(plan.measureVisibleIntervals[3]).toBeNull()
-      expect(plan.measureVisibleIntervals[4]).toBeNull()
+      expect(plan.measureVisibleIntervals[0]).toEqual([{ startSec: 0, endSec: expect.closeTo(1.5, 5) }])
+      expect(plan.measureVisibleIntervals[1]).toEqual([{ startSec: 0, endSec: 10 }])
+      expect(plan.measureVisibleIntervals[2]).toEqual([{ startSec: expect.closeTo(7.5, 5), endSec: 10 }])
+      expect(plan.measureVisibleIntervals[3]).toEqual([])
+      expect(plan.measureVisibleIntervals[4]).toEqual([])
       expect(Array.from(sampleDeterministicCondensation(plan, 0))).toEqual([1, 1, 0, 0])
       expect(Array.from(sampleDeterministicCondensation(plan, 10))).toEqual([0, 1, 1, 0])
       for (const t of [0, 1.5, 5, 7.5, 10]) {
@@ -249,7 +249,7 @@ describe('M2.3 staffCondensation deterministic smooth condensation', () => {
         rightMarginWorld: 2000,
         perMeasure: Array.from({ length: 12 }, (_, m) => [true, m === 5]),
       })
-      const { startSec: tEnter, endSec: tExit } = plan.measureVisibleIntervals[5]!
+      const { startSec: tEnter, endSec: tExit } = plan.measureVisibleIntervals[5][0]
       expect(tEnter).toBeCloseTo(4.0, 5)
       expect(tExit).toBeCloseTo(6.5, 5)
       const riseStart = tEnter - SMOOTH_CONDENSE_RISE_SEC
@@ -277,8 +277,8 @@ describe('M2.3 staffCondensation deterministic smooth condensation', () => {
           m <= 1 ? [true, false, false] : m <= 6 ? [false, false, false] : [false, true, false]
         ),
       })
-      const tExitM1 = plan.measureVisibleIntervals[1]!.endSec
-      const tExitM6 = plan.measureVisibleIntervals[6]!.endSec
+      const tExitM1 = plan.measureVisibleIntervals[1][0].endSec
+      const tExitM6 = plan.measureVisibleIntervals[6][0].endSec
       expect(plan.groupActiveIntervals[0]).toEqual([{ startSec: 0, endSec: expect.closeTo(tExitM6, 5) }])
       expect(Array.from(sampleDeterministicCondensation(plan, tExitM1 + 2.5))).toEqual([1, 0, 0])
       expect(sampleDeterministicCondensation(plan, tExitM6 + 0.59)[0]).toBe(1)

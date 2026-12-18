@@ -27,6 +27,8 @@ from music21.meter.base import TimeSignature
 
 from invariants import assert_bar_duration_conservation
 from log_utils import log_stage, setup_logging
+from meter import TICKS_PER_QUARTER, _round_half_up, total_movement_ticks, validate_meter_spec
+from repeat_structure import extract_repeat_structure, load_musicxml_root
 
 FAMILY_SPECS: "OrderedDict[str, dict]" = OrderedDict(
     [
@@ -89,7 +91,26 @@ FAMILY_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
-EXPRESSIBLE_TWELFTHS = (24, 18, 12, 9, 8, 6, 4, 3, 2, 1)
+EXPRESSIBLE_TICKS = (
+    1920,
+    1440,
+    960,
+    720,
+    480,
+    360,
+    320,
+    240,
+    180,
+    160,
+    120,
+    90,
+    80,
+    60,
+    40,
+    30,
+    20,
+    15,
+)
 
 
 def classify_part(part: stream.Part) -> str:
@@ -167,17 +188,17 @@ def trim_chord_voices(ch: chord.Chord, max_notes: int) -> chord.Chord:
     return out
 
 
-def split_expressible_twelfths(tw: int) -> List[int]:
-    """Decompose a duration (in 1/12 quarterLength units) into expressible MusicXML parts."""
+def split_expressible_ticks(ticks: int) -> List[int]:
+    """Decompose an integer 480-TPQ duration into expressible MusicXML note/rest values."""
     parts: List[int] = []
-    rem = tw
+    rem = ticks
     while rem > 0:
-        d = duration.Duration(Fraction(rem, 12))
+        d = duration.Duration(Fraction(rem, TICKS_PER_QUARTER))
         if d.type not in ("complex", "inexpressible"):
             parts.append(rem)
             break
-        picked = 1
-        for cand in EXPRESSIBLE_TWELFTHS:
+        picked = rem
+        for cand in EXPRESSIBLE_TICKS:
             if cand <= rem:
                 picked = cand
                 break
@@ -283,6 +304,9 @@ def detect_leadin_and_pickup(
 
     if start_idx >= n_measures:
         return 0, False, 0.0, 0.0
+    if n_measures - start_idx <= 1:
+        # A single retained measure is counted m.1 (with irregularBars if short), never an uncounted pickup m.0
+        return start_idx, False, 0.0, 0.0
 
     # Native MusicXML anacrusis metadata first
     for ms in parts_measures:
@@ -345,7 +369,7 @@ def build_condensed_measure(
     if emit_ts is not None:
         out_m.insert(0.0, TimeSignature(emit_ts.ratioString))
 
-    target_twelfths = max(1, int(round(target_ql * 12)))
+    target_ticks = max(1, _round_half_up(target_ql * TICKS_PER_QUARTER))
 
     active_cues: List[str] = []
     mini_score = stream.Score()
@@ -375,15 +399,18 @@ def build_condensed_measure(
                 if isinstance(el, chord.Chord)
                 else note.Note(el.pitch.nameWithOctave, quarterLength=ql)
             )
-            m_copy.insert(Fraction(off).limit_denominator(24), cloned)
+            m_copy.insert(Fraction(_round_half_up(off * TICKS_PER_QUARTER), TICKS_PER_QUARTER), cloned)
         p.insert(0.0, m_copy)
         mini_score.insert(0.0, p)
 
     if not active_cues:
-        cursor_tw = 0
-        for step in split_expressible_twelfths(target_twelfths):
-            out_m.insert(Fraction(cursor_tw, 12), note.Rest(duration=duration.Duration(Fraction(step, 12))))
-            cursor_tw += step
+        cursor_tk = 0
+        for step in split_expressible_ticks(target_ticks):
+            out_m.insert(
+                Fraction(cursor_tk, TICKS_PER_QUARTER),
+                note.Rest(duration=duration.Duration(Fraction(step, TICKS_PER_QUARTER))),
+            )
+            cursor_tk += step
         return out_m, "", 99
 
     cue_str = format_cue_label(active_cues)
@@ -400,23 +427,26 @@ def build_condensed_measure(
     chordified = mini_score.chordify()
     flat_elems = list(chordified.recurse().notesAndRests)
 
-    cursor_tw = 0
+    cursor_tk = 0
     for el in flat_elems:
-        off_tw = int(round(float(el.getOffsetInHierarchy(chordified)) * 12))
-        ql_tw = int(round(float(el.quarterLength) * 12))
-        if off_tw < cursor_tw:
-            ql_tw -= (cursor_tw - off_tw)
-            off_tw = cursor_tw
-        if off_tw >= target_twelfths or ql_tw <= 0:
+        off_tk = _round_half_up(float(el.getOffsetInHierarchy(chordified)) * TICKS_PER_QUARTER)
+        ql_tk = _round_half_up(float(el.quarterLength) * TICKS_PER_QUARTER)
+        if off_tk < cursor_tk:
+            ql_tk -= cursor_tk - off_tk
+            off_tk = cursor_tk
+        if off_tk >= target_ticks or ql_tk <= 0:
             continue
-        if off_tw > cursor_tw:
-            for step in split_expressible_twelfths(off_tw - cursor_tw):
-                out_m.insert(Fraction(cursor_tw, 12), note.Rest(duration=duration.Duration(Fraction(step, 12))))
-                cursor_tw += step
-        ql_tw = min(ql_tw, target_twelfths - cursor_tw)
-        pieces = split_expressible_twelfths(ql_tw)
+        if off_tk > cursor_tk:
+            for step in split_expressible_ticks(off_tk - cursor_tk):
+                out_m.insert(
+                    Fraction(cursor_tk, TICKS_PER_QUARTER),
+                    note.Rest(duration=duration.Duration(Fraction(step, TICKS_PER_QUARTER))),
+                )
+                cursor_tk += step
+        ql_tk = min(ql_tk, target_ticks - cursor_tk)
+        pieces = split_expressible_ticks(ql_tk)
         for p_idx, step in enumerate(pieces):
-            nd = duration.Duration(Fraction(step, 12))
+            nd = duration.Duration(Fraction(step, TICKS_PER_QUARTER))
             if isinstance(el, chord.Chord):
                 trimmed = trim_chord_voices(el, max_chord_notes)
                 # Build fresh chord per piece so ties never share mutable state across splits
@@ -437,25 +467,121 @@ def build_condensed_measure(
                         n_sub.tie = tie.Tie(t_type)
                 else:
                     item.tie = tie.Tie(t_type)
-            out_m.insert(Fraction(cursor_tw, 12), item)
-            cursor_tw += step
+            out_m.insert(Fraction(cursor_tk, TICKS_PER_QUARTER), item)
+            cursor_tk += step
 
-    if cursor_tw < target_twelfths:
-        for step in split_expressible_twelfths(target_twelfths - cursor_tw):
-            out_m.insert(Fraction(cursor_tw, 12), note.Rest(duration=duration.Duration(Fraction(step, 12))))
-            cursor_tw += step
+    if cursor_tk < target_ticks:
+        for step in split_expressible_ticks(target_ticks - cursor_tk):
+            out_m.insert(
+                Fraction(cursor_tk, TICKS_PER_QUARTER),
+                note.Rest(duration=duration.Duration(Fraction(step, TICKS_PER_QUARTER))),
+            )
+            cursor_tk += step
 
     return out_m, emitted_cue, next_gap
 
 
-def inspect_exported_part_ids(output_path: Path) -> List[dict]:
-    """Read actual exported XML <score-part id> and <part-name> from written .mxl/.musicxml."""
-    if output_path.suffix.lower() == ".mxl":
-        with zipfile.ZipFile(output_path, "r") as z:
-            xml_name = next(n for n in z.namelist() if "META" not in n and n.endswith((".xml", ".musicxml")))
-            root = ET.fromstring(z.read(xml_name))
+def _postprocess_exported_score(
+    input_path: Path,
+    output_path: Path,
+    kept_indices: List[int],
+    has_pickup: bool,
+) -> List[dict]:
+    """Single-pass post-processing of exported MusicXML/MXL:
+    1. Split non-full-measure `<type>whole</type>` rests into two `<type>half</type>` rests so
+       music21 re-parses non-4/4 bars (e.g. 6/4, 9/4) with exact conserved duration.
+    2. Copy `<repeat>` (all staves) and `<ending>` (top staff) barlines from source part[0].
+    3. Return actual exported `<score-part>` IDs and names for `study.reduction-map.json`.
+    """
+    import copy
+
+    src_root = load_musicxml_root(input_path)
+    src_part = src_root.find("./part")
+    src_measures = src_part.findall("./measure") if src_part is not None else []
+    barlines_by_m: Dict[int, List[ET.Element]] = {}
+    for rel_i, src_idx in enumerate(kept_indices):
+        if src_idx >= len(src_measures):
+            continue
+        m_num = rel_i if has_pickup else (rel_i + 1)
+        matching = [
+            bl
+            for bl in src_measures[src_idx].findall("./barline")
+            if bl.find("./repeat") is not None or bl.find("./ending") is not None
+        ]
+        if matching:
+            barlines_by_m[m_num] = matching
+
+    is_mxl = output_path.suffix.lower() == ".mxl"
+    entries: Dict[str, bytes] = {}
+    xml_name = ""
+    if is_mxl:
+        with zipfile.ZipFile(output_path, "r") as zin:
+            entries = {name: zin.read(name) for name in zin.namelist()}
+        xml_name = next(
+            n for n in entries if not n.startswith("META-INF/") and n.endswith((".xml", ".musicxml"))
+        )
+        root = ET.fromstring(entries[xml_name])
     else:
         root = ET.fromstring(output_path.read_bytes())
+
+    changed = False
+    parts = root.findall("./part")
+    for p_idx, part in enumerate(parts):
+        ms_by_num: Dict[int, ET.Element] = {}
+        for ms in part.findall("./measure"):
+            ns = ms.attrib.get("number", "")
+            if ns.isdigit():
+                ms_by_num[int(ns)] = ms
+            for child in list(ms):
+                if child.tag != "note":
+                    continue
+                rest_el = child.find("./rest")
+                if rest_el is None or rest_el.attrib.get("measure") == "yes":
+                    continue
+                type_el = child.find("./type")
+                dur_el = child.find("./duration")
+                if type_el is None or type_el.text != "whole" or dur_el is None or not dur_el.text:
+                    continue
+                if not dur_el.text.strip().isdigit():
+                    continue
+                dur_val = int(dur_el.text.strip())
+                if dur_val < 2 or dur_val % 2 != 0:
+                    continue
+                dur_el.text = str(dur_val // 2)
+                type_el.text = "half"
+                idx = list(ms).index(child)
+                ms.insert(idx + 1, copy.deepcopy(child))
+                changed = True
+
+        for m_num, src_bls in barlines_by_m.items():
+            target_ms = ms_by_num.get(m_num)
+            if target_ms is None:
+                continue
+            for src_bl in src_bls:
+                has_repeat = src_bl.find("./repeat") is not None
+                has_ending = src_bl.find("./ending") is not None
+                if not has_repeat and p_idx > 0:
+                    continue
+                bl_copy = copy.deepcopy(src_bl)
+                if p_idx > 0 and has_ending:
+                    for end_el in list(bl_copy.findall("./ending")):
+                        bl_copy.remove(end_el)
+                if bl_copy.attrib.get("location", "right") == "left":
+                    target_ms.insert(0, bl_copy)
+                else:
+                    target_ms.append(bl_copy)
+                changed = True
+
+    if changed:
+        updated_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        if is_mxl:
+            entries[xml_name] = updated_bytes
+            with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for name, data in entries.items():
+                    zout.writestr(name, data)
+        else:
+            output_path.write_bytes(updated_bytes)
+
     return [
         {
             "xmlPartId": sp.attrib.get("id", ""),
@@ -535,7 +661,7 @@ def reduce_score(
         nominal_ql = float(ts_here.barDuration.quarterLength) if ts_here else 1.5
         if rel_i == 0 and has_pickup:
             trim_val = pickup_trim_ql if pickup_trim_ql > 0 else pickup_pad_left_ql
-            bar_target_ql[src_idx] = max(1 / 12, nominal_ql - trim_val)
+            bar_target_ql[src_idx] = max(1 / TICKS_PER_QUARTER, nominal_ql - trim_val)
         else:
             ref_m = ref_measures[src_idx] if src_idx < len(ref_measures) else None
             if ref_m is not None and 0 < float(ref_m.duration.quarterLength) < nominal_ql - 1e-4:
@@ -630,12 +756,56 @@ def reduce_score(
     assert_bar_duration_conservation(staves_bar_qls, expected_bar_qls)
     log.info("Bar-duration conservation verified across %d staves x %d bars", len(staves_bar_qls), len(expected_bar_qls))
 
+    first_ts = ts_by_idx.get(kept_indices[0]) if kept_indices else None
+    open_num = int(first_ts.numerator) if first_ts is not None else 4
+    open_den = int(first_ts.denominator) if first_ts is not None else 4
+    total_counted = (len(kept_indices) - 1) if has_pickup else len(kept_indices)
+    meter_changes: List[Dict[str, int]] = []
+    irregular_bars: List[Dict[str, int]] = []
+    active_sig = (open_num, open_den)
+    for rel_i, src_idx in enumerate(kept_indices):
+        m_num = rel_i if has_pickup else (rel_i + 1)
+        ts_here = ts_by_idx.get(src_idx)
+        if rel_i > 0 and ts_here is not None:
+            sig = (int(ts_here.numerator), int(ts_here.denominator))
+            if sig != active_sig:
+                meter_changes.append({"m": m_num, "numerator": sig[0], "denominator": sig[1]})
+                active_sig = sig
+        actual_ticks = _round_half_up(bar_target_ql[src_idx] * TICKS_PER_QUARTER)
+        nominal_ticks = active_sig[0] * ((TICKS_PER_QUARTER * 4) // active_sig[1])
+        if m_num == 0 or actual_ticks != nominal_ticks:
+            irregular_bars.append({"m": m_num, "ticks": max(1, actual_ticks)})
+    meter_spec: Dict[str, object] = {
+        "numerator": open_num,
+        "denominator": open_den,
+        "totalMeasures": max(1, total_counted),
+    }
+    if meter_changes:
+        meter_spec["changes"] = meter_changes
+    if irregular_bars:
+        meter_spec["irregularBars"] = irregular_bars
+    meter_issues = validate_meter_spec(meter_spec, context="reduced meter")
+    if meter_issues:
+        raise ValueError("; ".join(meter_issues))
+    # Validate repeat structure BEFORE replacing score or reduction map on disk
+    repeat_struct = extract_repeat_structure(
+        input_path,
+        trimmed_leadin_bars=start_idx,
+        has_pickup=has_pickup,
+    )
+    expected_total_ticks = sum(_round_half_up(ql * TICKS_PER_QUARTER) for ql in expected_bar_qls)
+    meter_total_ticks = total_movement_ticks(meter_spec)
+    if expected_total_ticks != meter_total_ticks:
+        raise ValueError(
+            f"Reduced bar duration sum ({expected_total_ticks} ticks) disagrees with Measure Grid total ({meter_total_ticks} ticks)"
+        )
+
     with log_stage(log, f"export {output_path.name}"):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         fmt = "mxl" if output_path.suffix.lower() == ".mxl" else "musicxml"
         out_score.write(fmt, fp=str(output_path))
+        exported_parts = _postprocess_exported_score(input_path, output_path, kept_indices, has_pickup)
 
-    exported_parts = inspect_exported_part_ids(output_path)
     reduction_map_path = output_path.with_suffix(".reduction-map.json")
     reduction_map = {
         "schemaVersion": 1,
@@ -647,6 +817,8 @@ def reduce_score(
         "pickupTrimQl": pickup_trim_ql,
         "pickupPadLeftQl": pickup_pad_left_ql,
         "totalMeasures": len(kept_indices),
+        "meter": meter_spec,
+        "repeatStructure": repeat_struct.to_metadata_dict(),
         "exportedStaves": [
             {**exp, "family": fam} for exp, fam in zip(exported_parts, ordered_families, strict=True)
         ],
@@ -656,7 +828,11 @@ def reduce_score(
     reduction_map_path.write_text(json.dumps(reduction_map, ensure_ascii=False, indent=2), encoding="utf-8")
     log.info("Wrote reduction map -> %s", reduction_map_path)
 
-    first_ts = ts_by_idx.get(kept_indices[0]) if kept_indices else None
+    ordered_sigs: List[str] = [f"{open_num}/{open_den}"]
+    for ch in meter_changes:
+        s_str = f"{ch['numerator']}/{ch['denominator']}"
+        if s_str not in ordered_sigs:
+            ordered_sigs.append(s_str)
     return {
         "input_parts": len(parts),
         "output_staves": len(ordered_families),
@@ -667,7 +843,8 @@ def reduce_score(
         "has_pickup": has_pickup,
         "pickup_pad_left_ql": pickup_pad_left_ql,
         "total_measures": len(kept_indices),
-        "time_signature": first_ts.ratioString if first_ts else "unknown",
+        "time_signature": " · ".join(ordered_sigs),
+        "meter": meter_spec,
         "output": str(output_path),
         "reduction_map": str(reduction_map_path),
     }

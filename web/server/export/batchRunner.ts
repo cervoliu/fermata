@@ -679,6 +679,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             const planResult = computeFramePlan({
               meter: session.snapshot.movement.meter,
               alignment: session.snapshot.recording.alignment,
+              segments: session.snapshot.recording.segments,
               durationSec: session.snapshot.recording.durationSec,
               globalDelayMs: session.snapshot.recording.globalDelayMs,
               resolution: state.resolution,
