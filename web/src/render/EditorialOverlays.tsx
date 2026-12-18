@@ -15,6 +15,26 @@ interface EditorialOverlaysProps {
   attribution?: AttributionSpec
 }
 
+function normalizeTitleToken(s: string): string {
+  return s.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function shouldShowTempoMarking(movementTitle?: string, tempoMarking?: string): boolean {
+  const tempo = normalizeTitleToken(tempoMarking ?? '')
+  if (!tempo) return false
+  const mvt = normalizeTitleToken(movementTitle ?? '')
+  if (!mvt) return true
+  return mvt !== tempo && !mvt.endsWith(tempo)
+}
+
+function splitRecordingCredit(credit?: string): string[] {
+  if (!credit) return []
+  return credit
+    .split(/\s*[/／]\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+}
+
 /**
  * Deterministic Urtext-styled editorial overlays rendered strictly in sync with
  * CaptureCoordinator's React commit barrier (zero CSS transitions, pure opacity prop).
@@ -27,6 +47,10 @@ export const EditorialOverlays: React.FC<EditorialOverlaysProps> = ({
   attribution,
 }) => {
   const clampedOpacity = Math.max(0, Math.min(1, overlayOpacity))
+  const showTempo = titleCard
+    ? shouldShowTempoMarking(titleCard.movementTitle, titleCard.tempoMarking)
+    : false
+  const creditParts = titleCard ? splitRecordingCredit(titleCard.recordingCredit) : []
 
   return (
     <>
@@ -47,48 +71,53 @@ export const EditorialOverlays: React.FC<EditorialOverlaysProps> = ({
         <div
           data-fermata-title-card
           style={{ opacity: clampedOpacity }}
-          className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center bg-[var(--fm-paper)] px-24 text-center text-[var(--fm-ink)]"
+          className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center bg-[var(--fm-paper)] px-[120px] text-center text-[var(--fm-ink)]"
         >
-          <div className="mb-8 flex items-center gap-2.5 text-[var(--fm-ink-muted)]">
-            <FermataMark className="h-[22px] w-auto text-[var(--fm-ink-secondary)]" />
-            <span className="font-serif-editorial text-[22px] font-medium tracking-[0.12em]">
+          <div className="mb-[66px] flex flex-col items-center gap-[14px]">
+            <FermataMark className="h-[62px] w-auto text-[var(--fm-ink)]" />
+            <span className="font-serif-editorial indent-[0.3em] text-[30px] leading-none font-medium tracking-[0.3em] text-[var(--fm-ink)]">
               fermata
             </span>
           </div>
 
           {titleCard.composer && (
-            <div className="mb-3 font-serif-editorial text-[24px] font-medium tracking-[0.18em] uppercase text-[var(--fm-ink-secondary)]">
+            <div className="mb-[18px] font-serif-editorial indent-[0.24em] text-[27px] font-medium tracking-[0.24em] uppercase text-[var(--fm-ink-secondary)]">
               {titleCard.composer}
             </div>
           )}
 
-          <h1 className="max-w-[1280px] font-serif-editorial text-[64px] font-medium leading-[1.12] tracking-[0.01em] text-[var(--fm-ink)]">
+          <h1 className="max-w-[1440px] font-serif-editorial text-[78px] leading-[1.14] font-medium tracking-[0.015em] text-[var(--fm-ink)]">
             {titleCard.workTitle}
           </h1>
 
           {titleCard.movementTitle && (
-            <div className="mt-4 max-w-[1160px] font-serif-editorial text-[34px] font-normal text-[var(--fm-ink-secondary)]">
+            <div className="mt-[22px] max-w-[1280px] font-serif-editorial text-[38px] font-normal tracking-[0.02em] text-[var(--fm-ink-secondary)]">
               {titleCard.movementTitle}
             </div>
           )}
 
-          {titleCard.tempoMarking && (
-            <div className="mt-2 font-serif-editorial text-[24px] italic text-[var(--fm-ink-muted)]">
+          {showTempo && (
+            <div className="mt-[10px] font-serif-editorial text-[26px] italic tracking-[0.02em] text-[var(--fm-ink-muted)]">
               {titleCard.tempoMarking}
             </div>
           )}
 
-          <div className="my-10 h-px w-[220px] bg-[var(--fm-hairline-strong)]" />
+          {creditParts.length > 0 && (
+            <>
+              <div className="mt-[52px] mb-[44px] h-px w-[150px] bg-[var(--fm-hairline-strong)]" />
 
-          <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2 font-mono-tabular text-[16px] tracking-[0.04em] text-[var(--fm-ink-secondary)]">
-            {titleCard.recordingCredit && <span>{titleCard.recordingCredit}</span>}
-            {titleCard.recordingCredit && titleCard.editionLabel && (
-              <span className="text-[var(--fm-hairline-strong)]">·</span>
-            )}
-            {titleCard.editionLabel && (
-              <span className="text-[var(--fm-ink-muted)]">{titleCard.editionLabel}</span>
-            )}
-          </div>
+              <div className="flex flex-col items-center gap-[8px] font-serif-editorial">
+                <span className="text-[30px] leading-[1.2] font-medium tracking-[0.06em] text-[var(--fm-ink)]">
+                  {creditParts[0]}
+                </span>
+                {creditParts.length > 1 && (
+                  <span className="text-[24px] leading-[1.25] font-normal tracking-[0.09em] text-[var(--fm-ink-secondary)]">
+                    {creditParts.slice(1).join(' · ')}
+                  </span>
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
 

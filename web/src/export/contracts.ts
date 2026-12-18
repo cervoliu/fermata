@@ -35,7 +35,6 @@ export interface TitleCardSpec {
   movementTitle?: string
   tempoMarking?: string
   recordingCredit?: string
-  editionLabel?: string
 }
 
 export interface OutroCardSpec {

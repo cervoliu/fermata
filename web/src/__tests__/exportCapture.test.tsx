@@ -10,6 +10,7 @@ import {
   type ExportJob,
 } from '../export/contracts'
 import * as exportClient from '../export/exportClient'
+import { resolveEditorialSettings } from '../export/presets'
 import {
   buildRenderSessionSnapshot,
   buildRenderSessionSnapshotFromPrepared,
@@ -17,6 +18,7 @@ import {
 import { useExportJobs, type UseExportJobsState } from '../export/useExportJobs'
 import { SegmentedRadio } from '../layout/SegmentedRadio'
 import { CaptureCoordinator } from '../render/CaptureCoordinator'
+import { EditorialOverlays } from '../render/EditorialOverlays'
 
 const SAMPLE_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <score-partwise version="3.1">
@@ -757,6 +759,77 @@ describe('export/snapshot & CaptureCoordinator', () => {
     } finally {
       evictFullScoreCacheKey(cacheKey)
       globalThis.fetch = origFetch
+    }
+  })
+
+  it('EditorialOverlays renders stacked serif credits without Study Score and suppresses redundant tempo markings', async () => {
+    const bundle = makeBundle({
+      work: {
+        workId: 'brahms-sym3',
+        title: 'F 大调第三交响曲，Op. 90',
+        composer: '约翰内斯·勃拉姆斯',
+        locales: ['zh-CN'],
+        movements: [],
+      },
+      title: 'I. Allegro con brio',
+      tempoMarking: 'Allegro con brio',
+    })
+    const editorial = resolveEditorialSettings({
+      bundle,
+      recordingLabel: 'Claudio Abbado / Berliner Philharmoniker',
+      editorial: { titleCard: { durationSec: 3 } },
+    })
+    expect(editorial?.titleCard).toBeDefined()
+    expect('editionLabel' in (editorial?.titleCard ?? {})).toBe(false)
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          <EditorialOverlays
+            phase="title"
+            overlayOpacity={1}
+            titleCard={editorial?.titleCard}
+          />
+        )
+      })
+      const card = container.querySelector('[data-fermata-title-card]')
+      expect(card).not.toBeNull()
+      const text = card?.textContent ?? ''
+      expect(text).toContain('fermata')
+      expect(text).toContain('Claudio Abbado')
+      expect(text).toContain('Berliner Philharmoniker')
+      expect(text).not.toContain('/')
+      expect(text).not.toContain('Study Score')
+      expect(text.match(/Allegro con brio/g)).toHaveLength(1)
+
+      // Distinct tempo marking is still shown when movementTitle doesn't already end with it
+      await act(async () => {
+        root.render(
+          <EditorialOverlays
+            phase="title"
+            overlayOpacity={1}
+            titleCard={{
+              ...editorial!.titleCard!,
+              movementTitle: 'I. Trauermarsch',
+              tempoMarking: 'In gemessenem Schritt',
+              recordingCredit: '克劳迪奥·阿巴多 / 柏林爱乐乐团',
+            }}
+          />
+        )
+      })
+      const updated = container.querySelector('[data-fermata-title-card]')?.textContent ?? ''
+      expect(updated).toContain('I. Trauermarsch')
+      expect(updated).toContain('In gemessenem Schritt')
+      expect(updated).toContain('克劳迪奥·阿巴多')
+      expect(updated).toContain('柏林爱乐乐团')
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+      container.remove()
     }
   })
 })

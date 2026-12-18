@@ -169,7 +169,6 @@ export function validateRenderSessionSnapshot(
         'movementTitle',
         'tempoMarking',
         'recordingCredit',
-        'editionLabel',
       ] as const) {
         if (ed.titleCard[field] !== undefined && typeof ed.titleCard[field] !== 'string') {
           return { ok: false, message: `Invalid editorial.titleCard.${field} (must be string).` }

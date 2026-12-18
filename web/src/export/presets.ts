@@ -118,14 +118,12 @@ function cleanText(val: string | undefined, fallback: string): string {
 export function resolveEditorialSettings(params: {
   bundle: Pick<MovementBundle, 'work' | 'title' | 'tempoMarking'>
   recordingLabel: string
-  edition: ScoreEdition
   editorial?: ExportEditorialSettings
 }): ExportEditorialSettings | undefined {
-  const { bundle, recordingLabel, edition, editorial } = params
+  const { bundle, recordingLabel, editorial } = params
   if (!editorial) return undefined
 
   const composerDefault = bundle.work.composer.split(' / ')[0].split(' · ')[0].trim()
-  const editionDefault = edition === 'full' ? 'Full Score' : 'Study Score'
 
   let titleCard: TitleCardSpec | undefined
   if (editorial.titleCard) {
@@ -140,7 +138,6 @@ export function resolveEditorialSettings(params: {
       movementTitle: cleanText(editorial.titleCard.movementTitle, bundle.title),
       tempoMarking: cleanText(editorial.titleCard.tempoMarking, bundle.tempoMarking ?? ''),
       recordingCredit: cleanText(editorial.titleCard.recordingCredit, recordingLabel),
-      editionLabel: cleanText(editorial.titleCard.editionLabel, editionDefault),
     }
   }
 

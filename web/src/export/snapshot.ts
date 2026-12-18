@@ -279,7 +279,6 @@ export async function buildRenderSessionSnapshotFromPrepared(
   const resolvedEditorial = resolveEditorialSettings({
     bundle,
     recordingLabel: recording.label,
-    edition: resolved.edition,
     editorial,
   })
 
