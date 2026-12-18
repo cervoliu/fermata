@@ -123,9 +123,16 @@ export function buildPartStaffMap(musicXml: string): PartStaffMap {
   return { byInstrument, byFamily }
 }
 
+const GRAND_STAFF_PART_RE =
+  /\b(harp|harfe|arpa|hp\.?|piano|pianoforte|klavier|pno\.?|celest[ae]|organ|orgel|harpsichord|clavicembalo|cembalo|marimba|vibraphone|accordion)\b/i
+
 /**
- * Extract 0-based staff index groups per MusicXML `<score-part>` so multi-staff instruments
- * (e.g. Harp I, Piano, Organ grand staves) always expand and collapse together as a rigid unit.
+ * Extract 0-based staff index groups per MusicXML `<score-part>`.
+ * Rigidly couples multi-staff grand-staff instruments (Harp, Piano, Organ, Celesta, etc.) so
+ * left/right hands expand and collapse together, while keeping multi-staff orchestral section
+ * parts (e.g. Horns 1–4, Clarinets 1–3, divisi Violas/Cellos) independent so resting sibling
+ * staves can condense away cleanly. Cross-staff slurs/ties/beams are still coupled automatically
+ * via `extraCoupledPairs` in `buildStaffActivityIndex`.
  */
 export function extractStaffGroups(musicXml: string): number[][] {
   const groups: number[][] = []
@@ -141,11 +148,23 @@ export function extractStaffGroups(musicXml: string): number[][] {
       const parsedStaves = stavesText ? Number.parseInt(stavesText, 10) : 1
       const stavesCount =
         Number.isFinite(parsedStaves) && parsedStaves > 0 ? Math.min(16, parsedStaves) : 1
-      const group: number[] = []
-      for (let s = 0; s < stavesCount; s++) {
-        group.push(staffCursor + s)
+      const label = [
+        sp.querySelector('part-name')?.textContent ?? '',
+        sp.querySelector('part-abbreviation')?.textContent ?? '',
+        sp.querySelector('score-instrument > instrument-name')?.textContent ?? '',
+      ].join(' ')
+      const isGrandStaff = stavesCount > 1 && GRAND_STAFF_PART_RE.test(label)
+      if (isGrandStaff) {
+        const group: number[] = []
+        for (let s = 0; s < stavesCount; s++) {
+          group.push(staffCursor + s)
+        }
+        groups.push(group)
+      } else {
+        for (let s = 0; s < stavesCount; s++) {
+          groups.push([staffCursor + s])
+        }
       }
-      groups.push(group)
       staffCursor += stavesCount
     }
   } catch {

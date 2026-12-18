@@ -57,9 +57,11 @@ import {
   StaffActivityIndex,
 } from './staffActivity'
 import {
+  AGGRESSIVE_CONDENSE_STAFF_THRESHOLD,
   buildDeterministicCondensationPlan,
   CompactedVerticalLayout,
   computeCompactedVerticalLayout,
+  computeCondensationWindowMargins,
   computeContinuousScoreScale,
   computePeakCondensedWorldHForPlan,
   DeterministicCondensationPlan,
@@ -1008,13 +1010,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
                 : scrollFraming === 'vertical-follow' && scene.verticalFollowPlan
                   ? scene.verticalFollowPlan.playheadX
                   : scene.basePlayheadX
-            const probeTx = probePlayheadX - worldX * probeScale
-            const visWorldLeft = (layout.gutterWidth - probeTx) / probeScale
-            const visWorldRight = (layout.hostW - probeTx) / probeScale
+            const aggressiveCondense =
+              scrollFraming === 'vertical-follow' ||
+              scene.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
+            const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+              probePlayheadX,
+              layout.gutterWidth,
+              layout.hostW,
+              probeScale,
+              aggressiveCondense
+            )
             const { first, last } = findVisibleMeasureRange(
               scene.measureGeoms,
-              visWorldLeft,
-              visWorldRight
+              worldX - leftMarginWorld,
+              worldX + rightMarginWorld
             )
             scene.condenser.updateTarget(first, last, 0, {
               enabled: adaptiveCondenseRef.current,
@@ -1294,12 +1303,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         scene.lastWorldX = worldX
 
         if (scene.staffGeoms.length > 1 && interactionStateRef.current !== 'drag') {
-          const visWorldLeft = (layout.gutterWidth - tx) / layout.scale
-          const visWorldRight = (layout.hostW - tx) / layout.scale
+          const aggressiveCondense =
+            scrollFraming === 'vertical-follow' ||
+            scene.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
+          const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+            layout.playheadX,
+            layout.gutterWidth,
+            layout.hostW,
+            layout.scale,
+            aggressiveCondense
+          )
           const { first, last } = findVisibleMeasureRange(
             scene.measureGeoms,
-            visWorldLeft,
-            visWorldRight
+            worldX - leftMarginWorld,
+            worldX + rightMarginWorld
           )
           const nowMs = performance.now()
           scene.condenser.updateTarget(first, last, nowMs, {
@@ -1484,6 +1501,15 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const floorScale6 = (v: number) => Math.max(0.001, Number((Math.floor(v * 1e6) / 1e6).toFixed(6)))
       const buildPlanForScale = (s: number) => {
         const phX = localPlayheadXForScale(s)
+        const aggressiveCondense =
+          scene.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
+        const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+          phX,
+          gutterWidth,
+          hostW,
+          s,
+          aggressiveCondense
+        )
         return buildDeterministicCondensationPlan({
           staffGeoms: scene.staffGeoms,
           measureGeoms: scene.measureGeoms,
@@ -1492,8 +1518,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           durationSec: planDurationSec,
           globalDelayMs: planGlobalDelayMs,
           worldXAtTick: (tick) => scene.worldCamera.xAtTick(tick),
-          leftMarginWorld: Math.max(0, (phX - gutterWidth) / s),
-          rightMarginWorld: Math.max(0, (hostW - phX) / s),
+          leftMarginWorld,
+          rightMarginWorld,
           origWorldTopY: scene.origWorldTopY,
           origWorldBottomY: scene.origWorldBottomY,
           inkEnvelopes: scene.inkEnvelopes,

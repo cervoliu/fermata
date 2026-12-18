@@ -13,9 +13,11 @@ import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
 import { findVisibleMeasureRange, StaffActivityIndex } from './staffActivity'
 import {
+  AGGRESSIVE_CONDENSE_STAFF_THRESHOLD,
   buildDeterministicCondensationPlan,
   CompactedVerticalLayout,
   computeCompactedVerticalLayout,
+  computeCondensationWindowMargins,
   deriveDeterministicActiveMask,
   DeterministicCondensationPlan,
   sampleDeterministicCondensation,
@@ -272,8 +274,16 @@ function buildSmoothPlanForScale(
   input: BaseFramingPlanInput,
   playheadX: number,
   scale: number,
-  durationSec: number
+  durationSec: number,
+  aggressiveCondense = input.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
 ): DeterministicCondensationPlan {
+  const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+    playheadX,
+    input.gutterWidth,
+    input.hostW,
+    scale,
+    aggressiveCondense
+  )
   return buildDeterministicCondensationPlan({
     staffGeoms: input.staffGeoms,
     measureGeoms: input.measureGeoms,
@@ -282,8 +292,8 @@ function buildSmoothPlanForScale(
     durationSec,
     globalDelayMs: input.globalDelayMs,
     worldXAtTick: input.worldXAtTick,
-    leftMarginWorld: Math.max(0, (playheadX - input.gutterWidth) / scale),
-    rightMarginWorld: Math.max(0, (input.hostW - playheadX) / scale),
+    leftMarginWorld,
+    rightMarginWorld,
     origWorldTopY: input.origWorldTopY,
     origWorldBottomY: input.origWorldBottomY,
     inkEnvelopes: input.inkEnvelopes,
@@ -295,12 +305,20 @@ function sampleSnapWeights(
   wx: number,
   playheadX: number,
   scale: number,
-  out: Float32Array
+  out: Float32Array,
+  aggressiveCondense = input.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
 ): Float32Array {
+  const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+    playheadX,
+    input.gutterWidth,
+    input.hostW,
+    scale,
+    aggressiveCondense
+  )
   const { first, last } = findVisibleMeasureRange(
     input.measureGeoms,
-    wx - (playheadX - input.gutterWidth) / scale,
-    wx + (input.hostW - playheadX) / scale
+    wx - leftMarginWorld,
+    wx + rightMarginWorld
   )
   const mask = deriveDeterministicActiveMask(input.activityIndex, first, last)
   for (let s = 0; s < out.length; s++) out[s] = mask[s] ? 1 : 0
@@ -523,7 +541,7 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
 
   const condensationPlan =
     canCondense && input.condensationTransition === 'smooth'
-      ? buildSmoothPlanForScale(input, playheadX, scale, safeDuration)
+      ? buildSmoothPlanForScale(input, playheadX, scale, safeDuration, true)
       : null
 
   if (staffCount === 0 || safeDuration <= 0) {
@@ -653,7 +671,7 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
       ? allOneWeights
       : condensationPlan
         ? sampleDeterministicCondensation(condensationPlan, t)
-        : sampleSnapWeights(input, wx, playheadX, scale, scratchWeights)
+        : sampleSnapWeights(input, wx, playheadX, scale, scratchWeights, true)
 
     let measureRow: Uint8Array | undefined
     let barHasAnyActive = false
@@ -760,7 +778,7 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
       ? allOneWeights
       : condensationPlan
         ? sampleDeterministicCondensation(condensationPlan, t)
-        : sampleSnapWeights(input, wx, playheadX, scale, scratchWeights)
+        : sampleSnapWeights(input, wx, playheadX, scale, scratchWeights, true)
     const layout = layoutCache.eval(weights)
     const spanTop = Math.min(layout.worldTopY, layout.inkWorldTopY)
     const spanBot = Math.max(layout.worldBottomY, layout.inkWorldBottomY)
