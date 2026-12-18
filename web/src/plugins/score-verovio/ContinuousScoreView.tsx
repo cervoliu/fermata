@@ -499,22 +499,31 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     if (layout.hostW <= 0 || layout.hostH <= 0 || layout.scale <= 0) return
 
     const worldH = Math.max(1, condenseLayout.worldBottomY - condenseLayout.worldTopY)
-    const spanWorldH = Math.max(
-      worldH,
-      Math.max(condenseLayout.worldBottomY, condenseLayout.inkWorldBottomY) -
-        Math.min(condenseLayout.worldTopY, condenseLayout.inkWorldTopY)
-    )
+    const contentH = worldH * layout.scale
+    const captureSpanWorldH =
+      deterministic || isCaptureSurface
+        ? Math.max(
+            worldH,
+            Math.max(condenseLayout.worldBottomY, condenseLayout.inkWorldBottomY) -
+              Math.min(condenseLayout.worldTopY, condenseLayout.inkWorldTopY)
+          )
+        : worldH
     const nextSvgH = Math.max(
       layout.hostH,
-      Math.ceil(spanWorldH * layout.scale + PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX)
+      Math.ceil(captureSpanWorldH * layout.scale + PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX)
     )
-    const nextOffsetY = computeCenteredOffsetY(
-      condenseLayout,
-      layout.scale,
-      nextSvgH,
-      PLAYHEAD_TOP_PAD_PX,
-      PLAYHEAD_BOTTOM_PAD_PX
-    )
+    const nextOffsetY =
+      deterministic || isCaptureSurface
+        ? computeCenteredOffsetY(
+            condenseLayout,
+            layout.scale,
+            nextSvgH,
+            PLAYHEAD_TOP_PAD_PX,
+            PLAYHEAD_BOTTOM_PAD_PX
+          )
+        : PLAYHEAD_TOP_PAD_PX +
+          Math.max(0, nextSvgH - contentH - PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BOTTOM_PAD_PX) * 0.5 -
+          condenseLayout.worldTopY * layout.scale
 
     // Never suppress offsetY/viewBox/gutter updates via the 0.05px tolerance on deterministic capture
     // frames so chunk-boundary renders are 100% independent of prior frame history.
@@ -1165,8 +1174,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     // Stable reference height (H3): depends ONLY on movement geometry + adaptiveCondense toggle,
     // never on dynamically changing current-frame active staves, so horizontal zoom stays 100%
-    // feedback-loop-free. Always compute the peak-fitting base scale so interactive preview
-    // framing (fit-peak / adaptive-zoom / vertical-follow) matches export 1:1.
+    // feedback-loop-free. Preserve the 22px readable interactive floor + manual vertical scroll
+    // for interactive fit-peak preview, while computing peak-fitting scale for capture and
+    // active framing plans (adaptive-zoom / vertical-follow).
     void verticalFollowFocusKey
     const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
     const availH = Math.max(1, hostH - verticalPadPx)
@@ -1177,7 +1187,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       medianStaffHeight: scene.medianStaffHeight,
       typicalRefWorldH: scene.typicalRefWorldH,
       adaptiveCondense: adaptiveCondenseRef.current,
-      isCaptureSurface: true,
+      isCaptureSurface: needsFramingPlan,
       condensationInput: {
         staffGeoms: scene.staffGeoms,
         measureGeoms: scene.measureGeoms,
@@ -1311,22 +1321,29 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       1,
       scene.condenseLayout.worldBottomY - scene.condenseLayout.worldTopY
     )
-    const spanWorldH = Math.max(
-      activeWorldH,
-      Math.max(scene.condenseLayout.worldBottomY, scene.condenseLayout.inkWorldBottomY) -
-        Math.min(scene.condenseLayout.worldTopY, scene.condenseLayout.inkWorldTopY)
-    )
+    const contentH = activeWorldH * scale
+    const captureSpanWorldH = needsFramingPlan
+      ? Math.max(
+          activeWorldH,
+          Math.max(scene.condenseLayout.worldBottomY, scene.condenseLayout.inkWorldBottomY) -
+            Math.min(scene.condenseLayout.worldTopY, scene.condenseLayout.inkWorldTopY)
+        )
+      : activeWorldH
     const svgH =
       scrollFraming === 'vertical-follow'
         ? hostH
-        : Math.max(hostH, Math.ceil(spanWorldH * scale + verticalPadPx))
-    const offsetY = computeCenteredOffsetY(
-      scene.condenseLayout,
-      scale,
-      svgH,
-      PLAYHEAD_TOP_PAD_PX,
-      PLAYHEAD_BOTTOM_PAD_PX
-    )
+        : Math.max(hostH, Math.ceil(captureSpanWorldH * scale + verticalPadPx))
+    const offsetY = needsFramingPlan
+      ? computeCenteredOffsetY(
+          scene.condenseLayout,
+          scale,
+          svgH,
+          PLAYHEAD_TOP_PAD_PX,
+          PLAYHEAD_BOTTOM_PAD_PX
+        )
+      : PLAYHEAD_TOP_PAD_PX +
+        Math.max(0, svgH - contentH - verticalPadPx) * 0.5 -
+        scene.condenseLayout.worldTopY * scale
 
     // Keep sliding SVG strip safely <= 10,240 device px and bounded forward slack for <3ms re-centers;
     // on the deterministic capture surface, size the strip directly to the visible viewport width.
