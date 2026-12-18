@@ -49,7 +49,7 @@ web/
 pipeline/               # Offline uv Python toolchain + invariants.py & tests/
 schemas/                # Cross-language JSON Schemas (common, guide, alignment)
 assets/instruments/     # Orchestral SVG silhouettes (aliased as @assets)
-.claude/skills/         # Project skills: produce-symphony-video, author-movement-guide, find-classical-score, find-classical-audio, split-symphony-audio
+.claude/skills/         # Project skills: produce-symphony-video, author-movement-guide, find-classical-score, find-classical-audio, split-symphony-audio, align-symphony-audio
 ```
 
 ## Environment & Data Boundaries

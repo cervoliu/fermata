@@ -11,6 +11,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
 - 找谱：调用 `find-classical-score`
 - 找无损音频：调用 `find-classical-audio`
 - 整轨按乐章分轨：调用 `split-symphony-audio`（`pipeline/split_movements.py`）
+- 音谱对齐与 QA 精修：调用 `align-symphony-audio`（`pipeline/align_audio.py`）
 - 写曲式/动机/导赏：调用 `author-movement-guide`
 
 ---
@@ -110,7 +111,7 @@ uv --directory pipeline run --frozen python reduce_study_score.py \
 
 ## Stage 5：音谱对齐与同步质量核验（逐乐章）
 
-优先用离线 SyncToolbox 50 Hz `MrMsDTW` 生成规范 480 TPQ 对齐曲线，同时传入完整总谱作为更丰富的声学特征源：
+对每个乐章调用 **`align-symphony-audio`** 执行 **Preflight 体检 → SyncToolbox 50 Hz `MrMsDTW` 初跑 → 强制 QA 排查（绝不单凭 `highConfidenceRatio > 95%` 放行）→ 局部精修与终审门禁**闭环：
 
 ```bash
 uv --directory pipeline run --frozen python align_audio.py \
@@ -125,15 +126,16 @@ uv --directory pipeline run --frozen python align_audio.py \
 
 > 提示：若已将音频放入 `<mvt_dir>/audio/<recording-id>.<ext>` 但尚未离线跑对齐，在工作台选中该录音（或乐章尚无任何已对齐录音而自动选中它）时会触发本地磁盘对齐（零上传），并将不可变底稿写入 `<mvt_dir>/alignments/<recording-id>.json`。后续在工作台校准抽屉微调延迟或手动锚点时，会以 `<recording-id>.override.json` 独立保存覆盖层（绝不破坏底稿，随时可一键恢复），网页预览、网页导出与 CLI 批量导出读取同一份合并结果。
 
-**质量门禁与精修：**
-1. **双录音闭环交叉验证**（有 2 版及以上录音时强烈推荐）：
+**质量门禁与精修（详见 `align-symphony-audio`）：**
+1. **强制 QA 与地标核对**：审看 `anomalies`、`longWaitBars`、`silenceBars`、最低 `confidence` 与 `leadTrimEvidence`（开头全声部休止 `firstSoundingTick` 与尾音 `endSec`），并抽核 5–8 个强弱突变总谱地标与音频 RMS 曲线误差（目标 `< 0.7 s`）。
+2. **局部精修闭环**：对 *ppp* / *pppp* 尾声失信噪比、长休止重进、大幅度 rubato 或曲后长静场，按 `align-symphony-audio` 做局部高通 + AGC 子段 DTW / CQT 锚点提取，通过 `--start-sec` / `--end-sec` 与 `--anchors <anchors.json>`（`[[tick, absSec], ...]`）重跑直至零卡死小节。
+3. **双录音闭环交叉验证**（有 2 版及以上同反复录音时必跑）：
    ```bash
    uv --directory pipeline run --frozen python align_audio.py \
      --cross-check <audio_a> <align_a.json> <audio_b> <align_b.json> --strict-qa
    ```
    关注 `medianLoopErrMs`、`within100msPct` 与 `worstBars`，定位漂移小节。
-2. **局部漂移修复**：对长休止后重进、大幅度 rubato、华彩或弱起段落，可通过 `--start-sec` / `--end-sec` 或 `--anchors <anchors.json>`（`[[tick, absSec], ...]`）施加硬锚点重跑。
-3. **人耳抽检**：在工作台加载音频，重点听 **开头弱起、全休止重进、速度突变、高潮全奏与尾声渐慢**；若有整体恒定偏移，在 **Calibrator 抽屉**微调 `globalDelayMs` 并确认状态达到已验证（避免导出面板报未验证同步警告）。
+4. **人耳抽检**：在工作台加载音频，重点听 **开头弱起/休止、全休止重进、速度突变、高潮全奏与尾声渐慢**；若有主观弹性或整体偏移，在 **Calibrator 抽屉**微调 `globalDelayMs`/锚点（落盘至 `.override.json`）并确认同步状态。
 
 ---
 

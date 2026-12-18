@@ -7,7 +7,7 @@ description: Split a local continuous multi-movement classical audio recording i
 
 将一个本地连续多乐章古典录音（整轨 FLAC / WAV / M4A / 视频音轨等）**无损切分**为逐乐章独立音频文件，满足 `fermata` 对齐与导出所需的硬标准：`start_time == 0`、零重编码、保留乐章尾音混响与合理前导静音。
 
-> **Unix 职责边界**：本 skill **只负责本地音频分轨与边界核验**；不负责音源检索（交给 `find-classical-audio`）或音谱对齐（交给 `produce-symphony-video` / `align_audio.py`）。
+> **Unix 职责边界**：本 skill **只负责本地音频分轨与边界核验**；不负责音源检索（交给 `find-classical-audio`）或音谱对齐（交给 `align-symphony-audio`）。
 
 ---
 
