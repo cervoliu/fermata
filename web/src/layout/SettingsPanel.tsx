@@ -91,7 +91,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       id="fermata-settings-panel"
       role="dialog"
       aria-labelledby={titleId}
-      className="fixed right-4 bottom-12 z-50 flex max-h-[calc(100vh-4.5rem)] w-[min(344px,calc(100vw-2rem))] flex-col overflow-hidden rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper-elevated)] text-[var(--fm-ink)]"
+      className="fixed right-4 bottom-12 z-50 flex max-h-[calc(100vh-4.5rem)] w-[min(376px,calc(100vw-2rem))] flex-col overflow-hidden rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper-elevated)] text-[var(--fm-ink)]"
     >
       {/* Header */}
       <div className="flex shrink-0 items-center justify-between border-b border-[var(--fm-hairline)] px-4 py-2.5">
@@ -240,15 +240,33 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           )}
 
           {ui.scrollMode === 'scroll' && (
-            <label className="mt-2 flex min-h-[30px] cursor-pointer items-center justify-between gap-3">
-              <span className="text-[var(--fm-ink-secondary)]">{t('score.adaptiveCondense')}</span>
-              <input
-                type="checkbox"
-                checked={ui.adaptiveCondense}
-                onChange={actions.toggleAdaptiveCondense}
-                className="h-3.5 w-3.5 cursor-pointer accent-[var(--fm-accent)]"
-              />
-            </label>
+            <>
+              <div className="mt-2 flex min-h-[30px] items-center justify-between gap-2">
+                <span className="shrink-0 text-[var(--fm-ink-secondary)]">
+                  {t('export.scrollFraming')}
+                </span>
+                <SegmentedRadio
+                  name={t('export.scrollFraming')}
+                  value={ui.scrollFraming}
+                  options={[
+                    { value: 'fit-peak', label: t('export.framingFitPeak') },
+                    { value: 'adaptive-zoom', label: t('export.framingAdaptiveZoom') },
+                    { value: 'vertical-follow', label: t('export.framingVerticalFollow') },
+                  ]}
+                  onChange={(next) => actions.setScrollFraming(next)}
+                />
+              </div>
+
+              <label className="mt-2 flex min-h-[30px] cursor-pointer items-center justify-between gap-3">
+                <span className="text-[var(--fm-ink-secondary)]">{t('score.adaptiveCondense')}</span>
+                <input
+                  type="checkbox"
+                  checked={ui.adaptiveCondense}
+                  onChange={actions.toggleAdaptiveCondense}
+                  className="h-3.5 w-3.5 cursor-pointer accent-[var(--fm-accent)]"
+                />
+              </label>
+            </>
           )}
 
           {hasMotifs && (

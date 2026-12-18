@@ -7,8 +7,11 @@ import type {
   RenderFrame,
   ScoreEdition,
   ScoreScrollMode,
+  ScrollFramingMode,
 } from '../core/types'
 import type { LocaleCode } from '../i18n/types'
+
+export type { ScrollFramingMode } from '../core/types'
 
 export const EXPORT_SCHEMA_VERSION = 3 as const
 export const EXPORT_PREVIEW_DURATION_SEC = 15
@@ -17,7 +20,6 @@ export const EXPORT_MAX_DURATION_SEC = 4 * 3600
 export const EXPORT_MIN_DURATION_SEC = 0.25
 
 export type CondensationTransitionMode = 'smooth' | 'snap'
-export type ScrollFramingMode = 'fit-peak' | 'adaptive-zoom' | 'vertical-follow'
 
 export type ExportPresetId =
   | 'workbench-current'

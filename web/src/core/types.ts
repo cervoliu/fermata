@@ -6,6 +6,7 @@ export type AppMode = 'workbench' | 'broadcast'
 export type PresentationSurface = 'interactive' | 'capture'
 export type CommentaryLevel = 'beginner' | 'advanced'
 export type ScoreScrollMode = 'scroll' | 'paged'
+export type ScrollFramingMode = 'fit-peak' | 'adaptive-zoom' | 'vertical-follow'
 export type ScoreEdition = 'study' | 'full'
 export type BeatMapColorBy = 'family' | 'motif'
 
@@ -388,6 +389,7 @@ export interface RenderFrame {
 export interface AppUIState {
   mode: AppMode
   scrollMode: ScoreScrollMode
+  scrollFraming: ScrollFramingMode
   scoreEditionByMode: ScoreEditionByMode
   adaptiveCondense: boolean
   commentaryLevel: CommentaryLevel

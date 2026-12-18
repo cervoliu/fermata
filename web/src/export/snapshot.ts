@@ -323,7 +323,7 @@ export async function buildRenderSessionSnapshot(
     recording,
     visualSettings: ui,
     condensationTransition,
-    scrollFraming,
+    scrollFraming: scrollFraming ?? (ui.scrollMode === 'scroll' ? ui.scrollFraming : 'fit-peak'),
     editorial,
     signal,
   })

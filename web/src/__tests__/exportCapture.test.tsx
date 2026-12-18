@@ -67,6 +67,7 @@ function makeUi(slot: RecordingSlot): AppUIState {
   return {
     mode: 'workbench',
     scrollMode: 'scroll',
+    scrollFraming: 'fit-peak',
     scoreEditionByMode: { scroll: 'study', paged: 'full' },
     adaptiveCondense: true,
     commentaryLevel: 'beginner',
@@ -154,6 +155,28 @@ describe('export/snapshot & CaptureCoordinator', () => {
       sha256: cliAudioSha,
     })
     expect(cliBuilt.snapshot.recording.globalDelayMs).toBe(-40)
+
+    // Snapshot inherits preview ui.scrollFraming in scroll mode and clamps to fit-peak in paged mode
+    const inheritedScroll = await buildRenderSessionSnapshot({
+      bundle,
+      ui: { ...makeUi(demoSlot), scrollFraming: 'vertical-follow' },
+      locale: 'en',
+      activeRecording: demoSlot,
+    })
+    expect(inheritedScroll.snapshot.settings.scrollFraming).toBe('vertical-follow')
+
+    const clampedPaged = await buildRenderSessionSnapshot({
+      bundle,
+      ui: {
+        ...makeUi(demoSlot),
+        scrollMode: 'paged',
+        scoreEditionByMode: { scroll: 'study', paged: 'study' },
+        scrollFraming: 'adaptive-zoom',
+      },
+      locale: 'en',
+      activeRecording: demoSlot,
+    })
+    expect(clampedPaged.snapshot.settings.scrollFraming).toBe('fit-peak')
   })
 
   it('CaptureCoordinator enforces monotonic sequences, waits for React + Score acks, and rejects on error', async () => {

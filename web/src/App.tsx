@@ -10,6 +10,7 @@ import {
   MovementBundle,
   RecordingSlot,
   ScoreShellBridge,
+  ScrollFramingMode,
   WorkCatalogEntry,
 } from './core/types'
 import {
@@ -96,6 +97,26 @@ function readStoredScrollMode(): 'scroll' | 'paged' {
 function writeStoredScrollMode(mode: 'scroll' | 'paged'): void {
   try {
     window.localStorage.setItem('fermata.scrollMode', mode)
+  } catch {
+    // Restricted storage
+  }
+}
+
+function readStoredScrollFraming(): ScrollFramingMode {
+  try {
+    const raw = window.localStorage.getItem('fermata.scrollFraming')
+    if (raw === 'fit-peak' || raw === 'adaptive-zoom' || raw === 'vertical-follow') {
+      return raw
+    }
+  } catch {
+    // Restricted storage
+  }
+  return 'fit-peak'
+}
+
+function writeStoredScrollFraming(framing: ScrollFramingMode): void {
+  try {
+    window.localStorage.setItem('fermata.scrollFraming', framing)
   } catch {
     // Restricted storage
   }
@@ -223,6 +244,12 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (ui) {
+      writeStoredScrollFraming(ui.scrollFraming)
+    }
+  }, [ui?.scrollFraming])
+
+  useEffect(() => {
+    if (ui) {
       writeStoredAdaptiveCondense(ui.adaptiveCondense)
     }
   }, [ui?.adaptiveCondense])
@@ -290,6 +317,7 @@ export const App: React.FC = () => {
         setUi({
           mode: 'workbench',
           scrollMode: readStoredScrollMode(),
+          scrollFraming: readStoredScrollFraming(),
           scoreEditionByMode: { scroll: 'study', paged: 'full' },
           adaptiveCondense: readStoredAdaptiveCondense(),
           commentaryLevel: 'beginner',
@@ -736,6 +764,8 @@ export const App: React.FC = () => {
               }
             : p
         ),
+      setScrollFraming: (scrollFraming) =>
+        setUi((p) => (p ? { ...p, scrollFraming } : p)),
       setScoreEdition: (edition) =>
         setUi((p) =>
           p
@@ -1486,6 +1516,7 @@ export const App: React.FC = () => {
       setUi({
         mode: 'workbench',
         scrollMode: readStoredScrollMode(),
+        scrollFraming: readStoredScrollFraming(),
         scoreEditionByMode: { scroll: 'study', paged: 'full' },
         adaptiveCondense: readStoredAdaptiveCondense(),
         commentaryLevel: 'beginner',

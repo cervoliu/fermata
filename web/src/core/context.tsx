@@ -12,6 +12,7 @@ import {
   ScoreEdition,
   ScoreScrollMode,
   ScoreShellBridge,
+  ScrollFramingMode,
   WorkCatalogEntry,
 } from './types'
 import { PlaybackController } from './playbackController'
@@ -20,6 +21,7 @@ export interface FermataActions {
   setMode: (mode: AppMode) => void
   setScrollMode: (scrollMode: ScoreScrollMode) => void
   toggleScrollMode: () => void
+  setScrollFraming: (framing: ScrollFramingMode) => void
   setScoreEdition: (edition: ScoreEdition) => void
   toggleScoreEdition: () => void
   toggleAdaptiveCondense: () => void

@@ -10,7 +10,6 @@ import {
   type ExportJob,
   type ExportResolution,
   type ExportScope,
-  type ScrollFramingMode,
 } from '../export/contracts'
 import { computeFramePlan } from '../export/framePlan'
 import {
@@ -67,7 +66,6 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   const [fps, setFps] = useState<ExportFps>(60)
   const [encoder, setEncoder] = useState<ExportEncoder>('libx264')
   const [workersChoice, setWorkersChoice] = useState<WorkersChoice>('auto')
-  const [scrollFraming, setScrollFraming] = useState<ScrollFramingMode>('fit-peak')
   const [cardsChoice, setCardsChoice] = useState<'none' | 'title-outro'>('none')
   const [scopeKind, setScopeKind] = useState<ExportScope['kind']>('full')
   const [firstMeasure, setFirstMeasure] = useState<number>(minMeasure)
@@ -260,7 +258,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       encoder,
       scope,
       workers,
-      scrollFraming: ui.scrollMode === 'scroll' ? scrollFraming : 'fit-peak',
+      scrollFraming: ui.scrollMode === 'scroll' ? ui.scrollFraming : 'fit-peak',
       editorial,
     })
   }
@@ -512,13 +510,13 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
               </span>
               <SegmentedRadio
                 name={t('export.scrollFraming')}
-                value={scrollFraming}
+                value={ui.scrollFraming}
                 options={[
                   { value: 'fit-peak', label: t('export.framingFitPeak') },
                   { value: 'adaptive-zoom', label: t('export.framingAdaptiveZoom') },
                   { value: 'vertical-follow', label: t('export.framingVerticalFollow') },
                 ]}
-                onChange={setScrollFraming}
+                onChange={actions.setScrollFraming}
                 disabled={submitting}
               />
             </div>

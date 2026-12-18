@@ -84,6 +84,7 @@ function buildCaptureUiState(
   return {
     mode: 'broadcast',
     scrollMode: mode,
+    scrollFraming: snapshot.settings.scrollFraming,
     scoreEditionByMode: {
       scroll: edition,
       paged: edition,
@@ -211,6 +212,7 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
       setMode: NOOP,
       setScrollMode: NOOP,
       toggleScrollMode: NOOP,
+      setScrollFraming: NOOP,
       setScoreEdition: NOOP,
       toggleScoreEdition: NOOP,
       toggleAdaptiveCondense: NOOP,

@@ -137,6 +137,7 @@ function makeTestUi(mode: 'workbench' | 'broadcast'): AppUIState {
   return {
     mode,
     scrollMode: 'scroll',
+    scrollFraming: 'fit-peak',
     scoreEditionByMode: { scroll: 'study', paged: 'full' },
     adaptiveCondense: true,
     commentaryLevel: 'beginner',
@@ -161,6 +162,7 @@ function makeNoopActions(ui: AppUIState): FermataActions {
     setMode: vi.fn(),
     setScrollMode: vi.fn(),
     toggleScrollMode: vi.fn(),
+    setScrollFraming: vi.fn(),
     setScoreEdition: vi.fn(),
     toggleScoreEdition: vi.fn(),
     toggleAdaptiveCondense: vi.fn(),
@@ -425,6 +427,22 @@ describe('Pure Stage & 16:9 Broadcast export purity', () => {
         scrollRadio.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
       })
       expect(actions.setScrollMode).toHaveBeenCalledWith('paged')
+
+      // Scroll Framing selector is exposed in SettingsPanel while in scroll mode and triggers setScrollFraming
+      const framingGroup = dialog.querySelector('[role="radiogroup"][aria-label="Framing"]')
+      expect(framingGroup).not.toBeNull()
+      const adaptiveZoomBtn = Array.from(framingGroup!.querySelectorAll('button[role="radio"]')).find(
+        (b) => b.textContent === 'Adaptive Zoom'
+      ) as HTMLButtonElement | undefined
+      expect(adaptiveZoomBtn).toBeDefined()
+      act(() => {
+        adaptiveZoomBtn!.click()
+      })
+      expect(actions.setScrollFraming).toHaveBeenCalledWith('adaptive-zoom')
+
+      // Switching to paged mode hides the scroll-only Framing control
+      act(() => renderShell({ ...ui, scrollMode: 'paged' }))
+      expect(dialog.querySelector('[role="radiogroup"][aria-label="Framing"]')).toBeNull()
     } finally {
       act(() => root.unmount())
       host.remove()
