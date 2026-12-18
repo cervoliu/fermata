@@ -46,6 +46,7 @@ from meter import (
     extract_meter_spec_from_musicxml,
     measure_start_tick,
     measure_ticks,
+    ticks_per_beat,
     total_movement_ticks,
     validate_meter_spec,
 )
@@ -444,6 +445,121 @@ def enforce_strict_monotonic_times(points: List[dict], max_duration_sec: float) 
         points[i]["timeSec"] = t
 
 
+def compute_first_sounding_ql(attack_rows: List[dict]) -> float:
+    """Return earliest sounding attack offset (in quarter-lengths) across all parts (>= 0.0)."""
+    if not attack_rows:
+        return 0.0
+    first_ql = min(float(r["start_ql"]) for r in attack_rows)
+    return first_ql if first_ql > 1e-4 else 0.0
+
+
+def build_alignment_points(
+    grid: List[dict],
+    total_ql: float,
+    total_ticks: int,
+    sym_frames_ql: np.ndarray,
+    rec_frames_sec: np.ndarray,
+    is_identity_segments: bool,
+    meter_grid: Optional[CompiledMeasureGrid] = None,
+    first_sounding_ql: float = 0.0,
+) -> Tuple[List[dict], dict]:
+    """Map DTW warp path (sym_frames_ql -> rec_frames_sec) onto canonical measure grid points.
+
+    When the score opens with an all-parts rest (`first_sounding_ql > 0`), DTW aligns
+    `[first_sounding_ql, total_ql]` directly to `[start_sec, end_sec]`. Leading barlines with
+    `offsetQl < first_sounding_ql` are extrapolated backward from `(first_sounding_ql, t_first)`
+    at the local opening tempo and clamped to `>= 0.0`. If clamping occurs and `first_sounding_ql`
+    falls strictly inside a measure, an explicit sub-bar point is inserted at `first_sounding_tick`
+    so playback lands cleanly on the first sounding attack instead of lagging across the truncated rest.
+    """
+    first_sounding_tick = _round_half_up(first_sounding_ql * TICKS_PER_QUARTER)
+    has_lead_rest = first_sounding_ql > 1e-4
+    lead_rest_clamped = False
+    opening_sec_per_ql: Optional[float] = None
+    t_first: Optional[float] = None
+    backfilled_first_bar_sec: Optional[float] = None
+
+    if has_lead_rest:
+        t_first = safe_interp(first_sounding_ql, sym_frames_ql, rec_frames_sec)
+        ref_ql = next(
+            (float(item["offsetQl"]) for item in grid if float(item["offsetQl"]) >= first_sounding_ql + 1.0 - 1e-4),
+            total_ql,
+        )
+        t_ref = safe_interp(ref_ql, sym_frames_ql, rec_frames_sec)
+        opening_sec_per_ql = max(1e-3, (t_ref - t_first) / max(1e-3, ref_ql - first_sounding_ql))
+
+    points: List[dict] = []
+    for idx, item in enumerate(grid):
+        off_ql = float(item["offsetQl"])
+        if has_lead_rest and off_ql < first_sounding_ql - 1e-4:
+            assert t_first is not None and opening_sec_per_ql is not None
+            t_raw = t_first - (first_sounding_ql - off_ql) * opening_sec_per_ql
+            if t_raw < 0.0:
+                lead_rest_clamped = True
+                t = 0.0
+            else:
+                t = t_raw
+            if idx == 0:
+                backfilled_first_bar_sec = t
+        else:
+            t = safe_interp(off_ql, sym_frames_ql, rec_frames_sec)
+
+        pt: dict = {
+            "tick": item["tick"],
+            "m": item["m"],
+            "beat": 1,
+            "timeSec": t,
+            "note": f"m.{item['m']}" if item["pass"] == 1 else f"m.{item['m']} (pass {item['pass']})",
+        }
+        if not is_identity_segments:
+            pt["pass"] = int(item["pass"])
+        points.append(pt)
+
+        # If leading-rest extrapolation clamped to 0.0 and the first sounding attack sits strictly
+        # inside this bar, anchor that exact attack tick so interpolation hits it with zero lag.
+        if has_lead_rest and lead_rest_clamped:
+            assert t_first is not None
+            bar_start_tick = int(item["tick"])
+            bar_end_tick = int(grid[idx + 1]["tick"]) if idx + 1 < len(grid) else total_ticks
+            if bar_start_tick < first_sounding_tick < bar_end_tick:
+                tpb = ticks_per_beat(meter_grid, int(item["m"])) if meter_grid is not None else TICKS_PER_QUARTER
+                raw_beat = 1.0 + (first_sounding_tick - bar_start_tick) / float(tpb)
+                beat_val: int | float = int(round(raw_beat)) if abs(raw_beat - round(raw_beat)) < 1e-6 else round(raw_beat, 4)
+                onset_pt: dict = {
+                    "tick": first_sounding_tick,
+                    "m": item["m"],
+                    "beat": beat_val,
+                    "timeSec": t_first,
+                    "note": f"m.{item['m']} beat {beat_val:g} (first sounding onset)",
+                }
+                if not is_identity_segments:
+                    onset_pt["pass"] = int(item["pass"])
+                points.append(onset_pt)
+
+    end_t = safe_interp(total_ql, sym_frames_ql, rec_frames_sec)
+    points.append(
+        {
+            "tick": total_ticks,
+            "m": grid[-1]["m"] + 1,
+            "beat": 1,
+            "timeSec": end_t,
+            "note": "End",
+        }
+    )
+
+    evidence: dict = {
+        "firstSoundingQl": round(first_sounding_ql, 4),
+        "firstSoundingTick": int(first_sounding_tick),
+    }
+    if has_lead_rest:
+        evidence["leadRestClampedToZero"] = lead_rest_clamped
+        if backfilled_first_bar_sec is not None:
+            evidence["leadRestBackfilledSec"] = round(backfilled_first_bar_sec, 3)
+        if opening_sec_per_ql is not None:
+            evidence["openingTempoBpm"] = round(60.0 / opening_sec_per_ql, 1)
+    return points, evidence
+
+
 def audit_alignment(
     points: List[dict],
     total_ticks: int,
@@ -460,54 +576,75 @@ def audit_alignment(
     rms_db = librosa.amplitude_to_db(rms, ref=np.max)
     noise_floor_db = float(np.percentile(rms_db, 5))
 
+    bar_indices = [i for i, p in enumerate(points) if abs(float(p.get("beat", 1)) - 1.0) < 1e-6]
+    if len(bar_indices) < 2:
+        bar_indices = list(range(len(points)))
+
     bpms: List[float] = []
-    for i in range(len(points) - 1):
-        dt = max(1e-3, points[i + 1]["timeSec"] - points[i]["timeSec"])
-        dq = max(1e-3, (points[i + 1]["tick"] - points[i]["tick"]) / float(TICKS_PER_QUARTER))
+    bar_dts: List[float] = []
+    for k in range(len(bar_indices) - 1):
+        i0 = bar_indices[k]
+        i1 = bar_indices[k + 1]
+        p0 = points[i0]
+        p1 = points[i1]
+        full_dt = max(1e-3, p1["timeSec"] - p0["timeSec"])
+        bar_dts.append(full_dt)
+        # When bar 0 was clamped at t=0 across a truncated leading rest and has an interior
+        # first-sounding onset point, audit its musical tempo over the sounding portion.
+        if k == 0 and i1 - i0 > 1 and p0["timeSec"] <= 0.02:
+            onset_p = points[i0 + 1]
+            dt = max(1e-3, p1["timeSec"] - onset_p["timeSec"])
+            dq = max(1e-3, (p1["tick"] - onset_p["tick"]) / float(TICKS_PER_QUARTER))
+        else:
+            dt = full_dt
+            dq = max(1e-3, (p1["tick"] - p0["tick"]) / float(TICKS_PER_QUARTER))
         bpms.append((dq / dt) * 60.0)
 
     bpm_arr = np.array(bpms, dtype=float)
-    global_med_dt = float(
-        np.median([points[i + 1]["timeSec"] - points[i]["timeSec"] for i in range(len(points) - 1)])
-    )
+    global_med_dt = float(np.median(bar_dts))
     anomalies: List[dict] = []
     silence_bars: List[int] = []
     long_wait_bars: List[int] = []
 
-    for i in range(len(bpms)):
-        lo = max(0, i - 2)
-        hi = min(len(bpms), i + 3)
+    for k in range(len(bpms)):
+        i0 = bar_indices[k]
+        i1 = bar_indices[k + 1]
+        p0 = points[i0]
+        p1 = points[i1]
+        lo = max(0, k - 2)
+        hi = min(len(bpms), k + 3)
         local_med = float(np.median(bpm_arr[lo:hi]))
-        ratio = bpms[i] / max(local_med, 1e-3)
-        conf = max(0.0, min(1.0, 1.0 - abs(np.log2(max(ratio, 1e-3)))))
-        points[i]["confidence"] = round(conf, 3)
+        ratio = bpms[k] / max(local_med, 1e-3)
+        conf = round(float(max(0.0, min(1.0, 1.0 - abs(np.log2(max(ratio, 1e-3)))))), 3)
+        for j in range(i0, i1):
+            points[j]["confidence"] = conf
 
-        t0 = points[i]["timeSec"]
-        t1 = points[i + 1]["timeSec"]
+        t0 = p0["timeSec"]
+        t1 = p1["timeSec"]
         f0 = max(0, min(len(rms_db) - 1, int(t0 * FEATURE_RATE)))
         f1 = max(f0 + 1, min(len(rms_db), int(t1 * FEATURE_RATE)))
         bar_max_db = float(np.max(rms_db[f0:f1]))
         if bar_max_db < noise_floor_db + 3.0:
-            silence_bars.append(int(points[i].get("m", i)))
+            silence_bars.append(int(p0.get("m", k)))
         if (t1 - t0) > max(4.0, global_med_dt * 2.8):
-            long_wait_bars.append(int(points[i].get("m", i)))
+            long_wait_bars.append(int(p0.get("m", k)))
 
         if ratio > 1.45 or ratio < 0.65:
             anomalies.append(
                 {
-                    "m": points[i].get("m"),
-                    "timeSec": points[i]["timeSec"],
-                    "localBpm": round(bpms[i], 1),
+                    "m": p0.get("m"),
+                    "timeSec": p0["timeSec"],
+                    "localBpm": round(bpms[k], 1),
                     "medianBpm": round(local_med, 1),
                     "ratio": round(ratio, 2),
                 }
             )
 
-    points[-1]["confidence"] = points[-2].get("confidence", 1.0)
-    high_conf = sum(1 for p in points[:-1] if p.get("confidence", 1.0) >= 0.65)
+    points[-1]["confidence"] = points[bar_indices[-2]].get("confidence", 1.0)
+    high_conf = sum(1 for idx in bar_indices[:-1] if points[idx].get("confidence", 1.0) >= 0.65)
     return {
-        "totalMeasures": len(points) - 1,
-        "highConfidenceRatio": round(high_conf / max(1, len(points) - 1), 4),
+        "totalMeasures": len(bar_indices) - 1,
+        "highConfidenceRatio": round(high_conf / max(1, len(bar_indices) - 1), 4),
         "anomalyCount": len(anomalies),
         "anomalies": anomalies[:20],
         "silenceBarCount": len(silence_bars),
@@ -710,7 +847,10 @@ def align_recording(
         y_full, sr_raw = librosa.load(str(audio_path), sr=FS, mono=True)
         sr = int(sr_raw)
         full_duration = len(y_full) / float(sr)
-        opening_pcs = [r["pitch"] % 12 for r in urtext_att if r["start_ql"] <= 3.5]
+        urtext_first_ql = compute_first_sounding_ql(urtext_att)
+        opening_pcs = [
+            r["pitch"] % 12 for r in urtext_att if r["start_ql"] <= urtext_first_ql + 3.5
+        ]
         start_sec, end_sec, trim_evidence = detect_musical_window(
             y_full, sr, opening_pcs, start_sec_override, end_sec_override, log
         )
@@ -756,11 +896,26 @@ def align_recording(
                 f"Assembled segment ticks ({c_total_ticks}) != Measure Grid segment ticks ({expected_seg_ticks})"
             )
 
+        lead_rest_ql = compute_first_sounding_ql(c_att)
+        sounding_total_ql = max(1e-3, c_total_ql - lead_rest_ql)
+        if lead_rest_ql > 1e-4:
+            dtw_occ = [{**r, "start_ql": max(0.0, float(r["start_ql"]) - lead_rest_ql)} for r in c_occ]
+            dtw_att = [{**r, "start_ql": max(0.0, float(r["start_ql"]) - lead_rest_ql)} for r in c_att]
+            log.info(
+                "Leading all-parts rest detected: firstSoundingQl=%.3f (tick=%d); anchoring DTW start %.3fs to first sounding attack",
+                lead_rest_ql,
+                _round_half_up(lead_rest_ql * TICKS_PER_QUARTER),
+                start_sec,
+            )
+        else:
+            dtw_occ = c_occ
+            dtw_att = c_att
+
         with log_stage(log, f"symbolic features & MrMsDTW ({cand_name}: {len(c_grid)} bars, {c_total_ticks} ticks)"):
             sym_chroma, sym_dlnco, sec_per_ql = compute_symbolic_sync_features(
-                occupancy_rows=c_occ,
-                attack_rows=c_att,
-                total_ql=c_total_ql,
+                occupancy_rows=dtw_occ,
+                attack_rows=dtw_att,
+                total_ql=sounding_total_ql,
                 target_duration_sec=win_dur,
                 feature_rate=FEATURE_RATE,
             )
@@ -769,7 +924,7 @@ def align_recording(
                 converted: List[Tuple[float, float]] = []
                 for pair in raw_anchors:
                     a_tick, a_abs_sec = float(pair[0]), float(pair[1])
-                    s_sec = (a_tick / float(TICKS_PER_QUARTER)) * sec_per_ql
+                    s_sec = ((a_tick / float(TICKS_PER_QUARTER)) - lead_rest_ql) * sec_per_ql
                     r_sec = a_abs_sec - start_sec
                     if 0.2 < s_sec < win_dur - 0.2 and 0.2 < r_sec < win_dur - 0.2:
                         converted.append((s_sec, r_sec))
@@ -795,6 +950,7 @@ def align_recording(
                     "total_ql": c_total_ql,
                     "total_ticks": c_total_ticks,
                     "sec_per_ql": sec_per_ql,
+                    "lead_rest_ql": lead_rest_ql,
                     "wp": wp,
                     "cosine": cos_score,
                 }
@@ -806,37 +962,24 @@ def align_recording(
     total_ql: float = best["total_ql"]
     total_ticks: int = best["total_ticks"]
     sec_per_ql: float = best["sec_per_ql"]
+    best_lead_rest_ql: float = best["lead_rest_ql"]
     wp: np.ndarray = best["wp"]
 
-    sym_frames_sec = wp[0] / float(FEATURE_RATE)
+    sym_frames_ql = best_lead_rest_ql + (wp[0] / float(FEATURE_RATE)) / sec_per_ql
     rec_frames_sec = (wp[1] / float(FEATURE_RATE)) + start_sec
 
     is_identity_segments = len(chosen_segments) == 1 and chosen_segments[0] == (min_m, max_m)
-    points: List[dict] = []
-    for item in grid:
-        sym_sec = item["offsetQl"] * sec_per_ql
-        t = safe_interp(sym_sec, sym_frames_sec, rec_frames_sec)
-        pt: dict = {
-            "tick": item["tick"],
-            "m": item["m"],
-            "beat": 1,
-            "timeSec": t,
-            "note": f"m.{item['m']}" if item["pass"] == 1 else f"m.{item['m']} (pass {item['pass']})",
-        }
-        if not is_identity_segments:
-            pt["pass"] = int(item["pass"])
-        points.append(pt)
-
-    end_t = safe_interp(total_ql * sec_per_ql, sym_frames_sec, rec_frames_sec)
-    points.append(
-        {
-            "tick": total_ticks,
-            "m": grid[-1]["m"] + 1,
-            "beat": 1,
-            "timeSec": end_t,
-            "note": "End",
-        }
+    points, lead_rest_evidence = build_alignment_points(
+        grid=grid,
+        total_ql=total_ql,
+        total_ticks=total_ticks,
+        sym_frames_ql=sym_frames_ql,
+        rec_frames_sec=rec_frames_sec,
+        is_identity_segments=is_identity_segments,
+        meter_grid=meter_grid,
+        first_sounding_ql=best_lead_rest_ql,
     )
+    trim_evidence.update(lead_rest_evidence)
     enforce_strict_monotonic_times(points, full_duration)
 
     qa = audit_alignment(points, total_ticks, full_duration, y_full, sr)
@@ -971,18 +1114,21 @@ def cross_check_pair(
     ta_grid = (wp_ab[0] / float(FEATURE_RATE)) + start_a
     tb_grid = (wp_ab[1] / float(FEATURE_RATE)) + start_b
 
+    pts_a_bars = [p for p in align_a["points"][:-1] if abs(float(p.get("beat", 1)) - 1.0) < 1e-6]
+    pts_b_bars = [p for p in align_b["points"][:-1] if abs(float(p.get("beat", 1)) - 1.0) < 1e-6]
+
     pts_b_by_tick: Dict[int, float] = {}
-    for p in align_b["points"][:-1]:
+    for p in pts_b_bars:
         tick = int(p["tick"])
         if tick in pts_b_by_tick:
             raise ValueError(f"Duplicate tick {tick} in {align_b_path}")
         pts_b_by_tick[tick] = float(p["timeSec"])
 
-    total_a = max(1, len(align_a["points"]) - 1)
+    total_a = max(1, len(pts_a_bars))
     errs_ms: List[float] = []
     worst: List[dict] = []
     out_of_range = 0
-    for pa in align_a["points"][:-1]:
+    for pa in pts_a_bars:
         tick = int(pa["tick"])
         if tick not in pts_b_by_tick:
             continue
