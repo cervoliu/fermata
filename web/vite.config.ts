@@ -15,6 +15,8 @@ function buildFsDenyPatterns(webRoot: string): string[] {
     '**/.git/**',
     '**/recordings/exports/**',
     '**/.fermata-export-state/**',
+    '**/sources/**',
+    '**/*.override.json',
   ])
   try {
     const { exportsDir, stateDir } = resolveExportPaths(webRoot)
