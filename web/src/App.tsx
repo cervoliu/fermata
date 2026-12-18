@@ -25,6 +25,8 @@ import { extractMusicXmlFromMxlBuffer } from './core/fullScoreNormalizer'
 import {
   cancelAlignment as cancelAlignmentJob,
   cancelAlignmentRequest,
+  detachAlignment,
+  detachAlignmentRequest,
   fetchAlignmentJobStatus,
   resetAlignmentOverride,
   resolveAlignment,
@@ -694,7 +696,11 @@ export const App: React.FC = () => {
     try {
       const onJobId = (jobId: string) => {
         if (!mountedRef.current || ac.signal.aborted) {
-          void cancelAlignmentJob(jobId, { clientId })
+          if (ac.signal.reason === 'detach' || !mountedRef.current) {
+            void detachAlignment(jobId, clientId)
+          } else {
+            void cancelAlignmentJob(jobId, { clientId })
+          }
           return
         }
         if (alignAbortRef.current.get(recordingId) === ac) {
@@ -1023,14 +1029,14 @@ export const App: React.FC = () => {
       mountedRef.current = false
       flushPendingOverrideSaves()
       for (const ac of alignAbortRef.current.values()) {
-        ac.abort()
+        ac.abort('detach')
       }
       alignAbortRef.current.clear()
       for (const meta of alignRunMetaRef.current.values()) {
         if (meta.jobId) {
-          void cancelAlignmentJob(meta.jobId, { clientId: meta.clientId })
+          void detachAlignment(meta.jobId, meta.clientId)
         } else {
-          void cancelAlignmentRequest(meta.requestId, { clientId: meta.clientId })
+          void detachAlignmentRequest(meta.requestId, meta.clientId)
         }
       }
       alignRunMetaRef.current.clear()
@@ -1850,7 +1856,7 @@ export const App: React.FC = () => {
         const ac = alignAbortRef.current.get(recordingId)
         if (ac) {
           alignAbortRef.current.delete(recordingId)
-          ac.abort()
+          ac.abort('cancel')
         }
         const meta = alignRunMetaRef.current.get(recordingId)
         alignRunMetaRef.current.delete(recordingId)

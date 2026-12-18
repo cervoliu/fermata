@@ -223,6 +223,7 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
   const activeJobByKey = new Map<string, string>()
   const jobIdByRequestId = new Map<string, { jobId: string; createdAt: number }>()
   const cancelledRequestIds = new Map<string, number>()
+  const detachedClientsByRequestId = new Map<string, { clients: Set<string>; ts: number }>()
   const queue: AlignJob[] = []
   let currentChild: ChildProcess | null = null
   let currentChildClosed = true
@@ -246,6 +247,11 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
     for (const [reqId, ts] of cancelledRequestIds) {
       if (now - ts > completedJobTtlMs) {
         cancelledRequestIds.delete(reqId)
+      }
+    }
+    for (const [reqId, entry] of detachedClientsByRequestId) {
+      if (now - entry.ts > completedJobTtlMs) {
+        detachedClientsByRequestId.delete(reqId)
       }
     }
   }
@@ -634,15 +640,21 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
       return null
     }
     const subscribers = new Set<string>()
+    const detachedSubscribers = new Set<string>()
     const cleanClient = sanitizeClientToken(spec.clientId)
+    const preDetached = cleanReq ? detachedClientsByRequestId.get(cleanReq)?.clients : undefined
     if (cleanClient) {
-      subscribers.add(cleanClient)
+      if (preDetached?.has(cleanClient)) {
+        detachedSubscribers.add(cleanClient)
+      } else {
+        subscribers.add(cleanClient)
+      }
     }
     const job: AlignJob = {
       ...spec,
       status: 'queued',
       subscribers,
-      detachedSubscribers: new Set<string>(),
+      detachedSubscribers,
       stageId: 'queued',
       stage: defaultAlignStageLabel('queued'),
       progress: 0,
@@ -713,6 +725,51 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
     return serializeJob(job)
   }
 
+  const detachJob = (
+    jobId: string,
+    opts?: { clientId?: string }
+  ): AlignJobResponsePayload | null => {
+    const job = jobsById.get(jobId)
+    if (!job) return null
+    const cleanClient = sanitizeClientToken(opts?.clientId)
+    if (cleanClient) {
+      job.subscribers.delete(cleanClient)
+      job.detachedSubscribers.add(cleanClient)
+    }
+    return serializeJob(job)
+  }
+
+  const detachByRequestId = (
+    requestId: string,
+    opts?: { clientId?: string }
+  ): AlignJobResponsePayload => {
+    pruneOldState()
+    const cleanReq = sanitizeClientToken(requestId)
+    const cleanClient = sanitizeClientToken(opts?.clientId)
+    if (cleanReq) {
+      const mapped = jobIdByRequestId.get(cleanReq)
+      if (mapped) {
+        const res = detachJob(mapped.jobId, { clientId: cleanClient })
+        if (res) return res
+      }
+      if (cleanClient) {
+        let entry = detachedClientsByRequestId.get(cleanReq)
+        if (!entry) {
+          entry = { clients: new Set<string>(), ts: Date.now() }
+          detachedClientsByRequestId.set(cleanReq, entry)
+        }
+        entry.clients.add(cleanClient)
+        entry.ts = Date.now()
+      }
+    }
+    return {
+      jobId: '',
+      status: 'queued',
+      progress: 0,
+      detached: true,
+    }
+  }
+
   const cancelByRequestId = (
     requestId: string,
     opts?: { clientId?: string }
@@ -771,6 +828,8 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
     enqueue,
     attachSubscriber,
     isRequestCancelled,
+    detachJob,
+    detachByRequestId,
     cancelJob,
     cancelByRequestId,
     shutdown,

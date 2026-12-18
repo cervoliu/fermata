@@ -449,6 +449,52 @@ describe('alignJobManager cancellation', () => {
     expect(fs.existsSync(audio)).toBe(false)
     expect(fs.existsSync(score)).toBe(false)
   })
+
+  it('detaches an unmounting UI subscriber without killing background alignment, and allows explicit cancel after returning', () => {
+    const h = makeHarness()
+    const audio = h.makeTempFile('mahler9_m1.flac')
+    const score = h.makeTempFile('mahler9_m1.musicxml')
+
+    const job = h.manager.enqueue({
+      jobId: 'job_bg_nav',
+      dedupKey: 'work:mahler9/m1/mahler9_m1',
+      destination: {
+        kind: 'work',
+        ref: { workId: 'mahler9', movementId: 'm1', fileName: 'mahler9_m1.flac' },
+      },
+      recordingIdArg: 'mahler9_m1',
+      scorePath: score,
+      cleanupScore: true,
+      audioPath: audio,
+      cleanupAudio: true,
+      label: 'Mahler 9 Mvt 1',
+      repeatMode: 'auto',
+      clientId: 'cli_visit_1',
+    })!
+
+    // User switches away to another movement -> unmount detaches cli_visit_1
+    const detached = h.manager.detachJob('job_bg_nav', { clientId: 'cli_visit_1' })
+    expect(detached?.status).toBe('running')
+    expect(h.manager.getJob('job_bg_nav')?.status).toBe('running')
+    expect(job.subscribers.size).toBe(0)
+    expect(h.killedSignals).toHaveLength(0)
+
+    // Late poll from visit 1 must not re-add cli_visit_1
+    h.manager.attachSubscriber(job, 'cli_visit_1')
+    expect(job.subscribers.size).toBe(0)
+
+    // User returns to Mvt 1 -> attaches cli_visit_2 and explicitly clicks Cancel
+    h.manager.attachSubscriber(job, 'cli_visit_2')
+    expect(job.subscribers.has('cli_visit_2')).toBe(true)
+
+    const cancelled = h.manager.cancelJob('job_bg_nav', { clientId: 'cli_visit_2' })
+    expect(cancelled?.status).toBe('cancelled')
+    expect(cancelled?.detached).toBeUndefined()
+    expect(h.manager.getJob('job_bg_nav')?.status).toBe('cancelled')
+    if (process.platform !== 'win32') {
+      expect(h.killedSignals).toEqual([{ pid: -h.spawned[0].child.pid, signal: 'SIGTERM' }])
+    }
+  })
 })
 
 describe('alignPlugin HTTP middleware end-to-end submission & cancellation', () => {
@@ -530,8 +576,25 @@ describe('alignPlugin HTTP middleware end-to-end submission & cancellation', () 
       expect(submitted.jobId).toMatch(/^job_/)
       expect(spawned).toHaveLength(1)
 
+      // Detach (e.g. movement switch) must leave the job running in the background
+      const detachRes = await fetch(
+        `${baseUrl}/api/align/jobs/${encodeURIComponent(submitted.jobId)}/detach?clientId=cli_http_1`,
+        { method: 'POST' }
+      )
+      expect(detachRes.status).toBe(200)
+      const afterDetach = (await detachRes.json()) as { status: string }
+      expect(afterDetach.status).toBe('running')
+      expect(killed).toHaveLength(0)
+
+      // Returning view re-attaches via poll and then explicitly cancels
+      const reattachRes = await fetch(
+        `${baseUrl}/api/align/jobs/${encodeURIComponent(submitted.jobId)}?clientId=cli_http_2`
+      )
+      expect(reattachRes.status).toBe(200)
+      expect(((await reattachRes.json()) as { status: string }).status).toBe('running')
+
       const cancelRes = await fetch(
-        `${baseUrl}/api/align/jobs/${encodeURIComponent(submitted.jobId)}/cancel?clientId=cli_http_1`,
+        `${baseUrl}/api/align/jobs/${encodeURIComponent(submitted.jobId)}/cancel?clientId=cli_http_2`,
         { method: 'POST' }
       )
       expect(cancelRes.status).toBe(200)

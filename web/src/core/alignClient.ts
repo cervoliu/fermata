@@ -214,6 +214,30 @@ export async function cancelAlignmentRequest(
   }
 }
 
+export async function detachAlignment(jobId: string, clientId: string): Promise<void> {
+  if (!jobId || !clientId) return
+  try {
+    await fetch(
+      `/api/align/jobs/${encodeURIComponent(jobId)}/detach?clientId=${encodeURIComponent(clientId)}`,
+      { method: 'POST', cache: 'no-store', keepalive: true }
+    )
+  } catch {
+    // Best-effort observer cleanup
+  }
+}
+
+export async function detachAlignmentRequest(requestId: string, clientId: string): Promise<void> {
+  if (!requestId || !clientId) return
+  try {
+    await fetch(
+      `/api/align/requests/${encodeURIComponent(requestId)}/detach?clientId=${encodeURIComponent(clientId)}`,
+      { method: 'POST', cache: 'no-store', keepalive: true }
+    )
+  } catch {
+    // Best-effort observer cleanup
+  }
+}
+
 export async function fetchAlignmentJobStatus(jobId: string): Promise<CancelAlignmentResult> {
   if (!jobId) return { ok: false, error: 'Missing jobId' }
   try {
@@ -478,7 +502,11 @@ export async function resolveAlignment(params: {
     throw new Error(submitted.error || 'Missing jobId from alignment service')
   }
   if (params.signal?.aborted) {
-    void cancelAlignment(submitted.jobId, { clientId: params.clientId })
+    if (params.signal.reason === 'detach') {
+      if (params.clientId) void detachAlignment(submitted.jobId, params.clientId)
+    } else {
+      void cancelAlignment(submitted.jobId, { clientId: params.clientId })
+    }
     throw new DOMException('Aborted', 'AbortError')
   }
   params.onJobId?.(submitted.jobId)
@@ -626,7 +654,11 @@ export async function resolveWorkAudioAlignment(params: {
     throw new Error(submitted.error || 'Missing jobId from alignment service')
   }
   if (params.signal?.aborted) {
-    void cancelAlignment(submitted.jobId, { clientId: params.clientId })
+    if (params.signal.reason === 'detach') {
+      if (params.clientId) void detachAlignment(submitted.jobId, params.clientId)
+    } else {
+      void cancelAlignment(submitted.jobId, { clientId: params.clientId })
+    }
     throw new DOMException('Aborted', 'AbortError')
   }
   params.onJobId?.(submitted.jobId)

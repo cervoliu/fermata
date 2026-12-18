@@ -742,6 +742,31 @@ export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): P
             return
           }
 
+          const detachReqMatch = pathname.match(/^\/api\/align\/requests\/([^/]+)\/detach$/)
+          if (method === 'POST' && detachReqMatch) {
+            const requestId = decodePathParam(detachReqMatch[1])
+            const clientId = sanitizeClientToken(url.searchParams.get('clientId'))
+            if (!requestId) {
+              sendJson(res, 400, { error: 'Invalid requestId' })
+              return
+            }
+            sendJson(res, 200, jobManager.detachByRequestId(requestId, { clientId }))
+            return
+          }
+
+          const detachMatch = pathname.match(/^\/api\/align\/jobs\/([^/]+)\/detach$/)
+          if (method === 'POST' && detachMatch) {
+            const jobId = decodePathParam(detachMatch[1])
+            const clientId = sanitizeClientToken(url.searchParams.get('clientId'))
+            const detached = jobId ? jobManager.detachJob(jobId, { clientId }) : null
+            if (!detached) {
+              sendJson(res, 404, { error: 'Job not found' })
+              return
+            }
+            sendJson(res, 200, detached)
+            return
+          }
+
           const cancelReqMatch = pathname.match(/^\/api\/align\/requests\/([^/]+)\/cancel$/)
           if (method === 'POST' && cancelReqMatch) {
             const requestId = decodePathParam(cancelReqMatch[1])
