@@ -15,6 +15,7 @@ import {
 import { computeFramePlan } from '../../src/export/framePlan'
 import type { LocaleCode } from '../../src/i18n/types'
 import { listWorksCatalog } from '../worksPlugin'
+import { resolveWorkRecordingAudioPath } from '../workAlignment'
 import { probeExportHealth } from './capabilities'
 import { CheckpointStore, sha256FileAsync } from './checkpointStore'
 import { prepareMovementSessionViaBrowser } from './cliPrep'
@@ -54,6 +55,7 @@ export interface BatchItemSpec {
   bundleDir?: string
   saveBundleDir?: string
   audioPath?: string
+  recording?: string
   alignmentPath?: string
   recordingLabel?: string
   chapterTitle?: string
@@ -83,6 +85,7 @@ export interface BatchManifestFile {
   workers?: number
   locale?: LocaleCode
   presetId?: Exclude<ExportPresetId, 'workbench-current'>
+  recording?: string
   editorial?: ExportEditorialSettings
   scope?: ExportScope
   continueOnError?: boolean
@@ -267,6 +270,7 @@ export function loadBatchManifest(
       }
       return {
         ...item,
+        recording: item.recording ?? (!item.audioPath ? raw.recording : undefined),
         bundleDir: resolveRel(item.bundleDir),
         saveBundleDir: resolveRel(item.saveBundleDir),
         audioPath: resolveRel(item.audioPath),
@@ -510,40 +514,64 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
 
       // Persist every normalized per-item prepSpec directly inside state.json (single source of truth
       // for both initial execution and --resume, with zero in-memory parallel maps).
-      const items: CliRunItemState[] = specs.map((spec, idx) => {
-        const itemId = spec.id?.trim() ? `${spec.id.trim()}` : `item-${idx}`
-        const explicitChapterTitle = Boolean(spec.chapterTitle?.trim())
-        const resolvedBundleDir = spec.bundleDir ? path.resolve(spec.bundleDir) : undefined
-        const bundleRecipe = resolvedBundleDir
-          ? readBundleRenderRecipe(resolvedBundleDir)
-          : undefined
-        return {
-          itemId,
-          jobId: buildCliItemJobId(runId, idx),
-          label: spec.recordingLabel || spec.chapterTitle || spec.movementId || itemId,
-          chapterTitle: spec.chapterTitle?.trim() || spec.movementId || `Part ${idx + 1}`,
-          workId: spec.workId,
-          movementId: spec.movementId,
-          bundleDir: resolvedBundleDir,
-          audioPath: spec.audioPath ? path.resolve(spec.audioPath) : undefined,
-          alignmentPath: spec.alignmentPath ? path.resolve(spec.alignmentPath) : undefined,
-          prepSpec: {
-            locale: spec.locale ?? params.locale,
-            presetId: spec.presetId ?? params.presetId,
-            scope: spec.scope ?? params.scopeOverride ?? bundleRecipe?.scope ?? params.scope,
-            editionOverride: spec.editionOverride,
-            modeOverride: spec.modeOverride,
-            scrollFramingOverride: spec.scrollFramingOverride,
-            condensationOverride: spec.condensationOverride,
-            editorial: spec.editorial ?? params.editorial,
-            recordingLabel: spec.recordingLabel,
-            filenameLabel: spec.filenameLabel ?? bundleRecipe?.filenameLabel,
-            saveBundleDir: spec.saveBundleDir ? path.resolve(spec.saveBundleDir) : undefined,
-            explicitChapterTitle,
-          },
-          status: 'pending',
-        }
-      })
+      const items: CliRunItemState[] = await Promise.all(
+        specs.map(async (spec, idx): Promise<CliRunItemState> => {
+          const itemId = spec.id?.trim() ? `${spec.id.trim()}` : `item-${idx}`
+          const explicitChapterTitle = Boolean(spec.chapterTitle?.trim())
+          const resolvedBundleDir = spec.bundleDir ? path.resolve(spec.bundleDir) : undefined
+          const bundleRecipe = resolvedBundleDir
+            ? readBundleRenderRecipe(resolvedBundleDir)
+            : undefined
+
+          let resolvedAudioPath = spec.audioPath ? path.resolve(spec.audioPath) : undefined
+          if (spec.recording) {
+            if (resolvedAudioPath) {
+              throw new Error(
+                `Item "${itemId}" cannot specify both audioPath and recording ("${spec.recording}").`
+              )
+            }
+            if (!spec.workId || !spec.movementId) {
+              throw new Error(
+                `Item "${itemId}" uses recording "${spec.recording}", which requires both workId and movementId.`
+              )
+            }
+            const resolvedRec = await resolveWorkRecordingAudioPath({
+              webRoot: params.webRoot,
+              workId: spec.workId,
+              movementId: spec.movementId,
+              recording: spec.recording,
+            })
+            resolvedAudioPath = resolvedRec.audioPath
+          }
+
+          return {
+            itemId,
+            jobId: buildCliItemJobId(runId, idx),
+            label: spec.recordingLabel || spec.chapterTitle || spec.movementId || itemId,
+            chapterTitle: spec.chapterTitle?.trim() || spec.movementId || `Part ${idx + 1}`,
+            workId: spec.workId,
+            movementId: spec.movementId,
+            bundleDir: resolvedBundleDir,
+            audioPath: resolvedAudioPath,
+            alignmentPath: spec.alignmentPath ? path.resolve(spec.alignmentPath) : undefined,
+            prepSpec: {
+              locale: spec.locale ?? params.locale,
+              presetId: spec.presetId ?? params.presetId,
+              scope: spec.scope ?? params.scopeOverride ?? bundleRecipe?.scope ?? params.scope,
+              editionOverride: spec.editionOverride,
+              modeOverride: spec.modeOverride,
+              scrollFramingOverride: spec.scrollFramingOverride,
+              condensationOverride: spec.condensationOverride,
+              editorial: spec.editorial ?? params.editorial,
+              recordingLabel: spec.recordingLabel,
+              filenameLabel: spec.filenameLabel ?? bundleRecipe?.filenameLabel,
+              saveBundleDir: spec.saveBundleDir ? path.resolve(spec.saveBundleDir) : undefined,
+              explicitChapterTitle,
+            },
+            status: 'pending',
+          }
+        })
+      )
 
       const concat: CliConcatPlan | undefined = params.concat
         ? {

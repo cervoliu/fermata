@@ -11,6 +11,7 @@ import {
   loadEffectiveWorkAlignment,
   resetWorkAlignmentOverride,
   resolveCanonicalWorkAudioRefFromDiskPath,
+  resolveWorkRecordingAudioPath,
   saveWorkAlignmentOverride,
 } from '../../server/workAlignment'
 import {
@@ -435,6 +436,96 @@ describe('work-bundle audio single-owner alignment, security boundaries, Range &
     expect(replaced.alignment.durationSec).toBe(15)
     expect(replaced.hasOverride).toBe(false)
     expect(fs.existsSync(path.join(mvtDir, 'alignments', 'abbado.override.json'))).toBe(false)
+  })
+
+  it('resolves CLI --recording <stem|auto> deterministically and fails fast on ambiguity or unaligned audio', async () => {
+    const { mvtDir, studyScoreSha256 } = writeMinimalWork(externalWorksDir, 'brahms-sym3', 'm1')
+    const abbadoBytes = Buffer.from('ABBADO-CLI-BYTES')
+    const karajanBytes = Buffer.from('KARAJAN-CLI-BYTES')
+    const unalignedBytes = Buffer.from('WALTER-UNALIGNED-BYTES')
+
+    const abbadoPath = path.join(mvtDir, 'audio', 'abbado-bpo.m4a')
+    const karajanPath = path.join(mvtDir, 'audio', 'karajan-1964.flac')
+    const walterPath = path.join(mvtDir, 'audio', 'walter-1960.wav')
+    fs.writeFileSync(abbadoPath, abbadoBytes)
+    fs.writeFileSync(walterPath, unalignedBytes)
+
+    // With 0 aligned recordings, --recording auto and unaligned stem both fail loudly
+    await expect(
+      resolveWorkRecordingAudioPath({
+        webRoot,
+        workId: 'brahms-sym3',
+        movementId: 'm1',
+        recording: 'auto',
+      })
+    ).rejects.toThrow(/No ready aligned recording/i)
+    await expect(
+      resolveWorkRecordingAudioPath({
+        webRoot,
+        workId: 'brahms-sym3',
+        movementId: 'm1',
+        recording: 'walter-1960',
+      })
+    ).rejects.toThrow(/no alignment base/i)
+
+    // Create 1 aligned recording -> both --recording auto and --recording abbado-bpo succeed
+    await createWorkAlignmentBase(
+      webRoot,
+      { workId: 'brahms-sym3', movementId: 'm1', fileName: 'abbado-bpo.m4a' },
+      makeValidAlignment({
+        recordingId: 'abbado-bpo',
+        label: 'Abbado / BPO',
+        audioSha256: sha256Buf(abbadoBytes),
+        scoreSha256: studyScoreSha256,
+      })
+    )
+    const autoOne = await resolveWorkRecordingAudioPath({
+      webRoot,
+      workId: 'brahms-sym3',
+      movementId: 'm1',
+      recording: 'auto',
+    })
+    expect(autoOne.audioPath).toBe(fs.realpathSync(abbadoPath))
+    expect(autoOne.stem).toBe('abbado-bpo')
+
+    // Add a 2nd aligned recording -> --recording auto fails fast with ambiguity listing stems; explicit stem succeeds
+    fs.writeFileSync(karajanPath, karajanBytes)
+    await createWorkAlignmentBase(
+      webRoot,
+      { workId: 'brahms-sym3', movementId: 'm1', fileName: 'karajan-1964.flac' },
+      makeValidAlignment({
+        recordingId: 'karajan-1964',
+        label: 'Karajan / BPO',
+        audioSha256: sha256Buf(karajanBytes),
+        scoreSha256: studyScoreSha256,
+      })
+    )
+    await expect(
+      resolveWorkRecordingAudioPath({
+        webRoot,
+        workId: 'brahms-sym3',
+        movementId: 'm1',
+        recording: 'auto',
+      })
+    ).rejects.toThrow(/Ambiguous --recording auto.*abbado-bpo.*karajan-1964/i)
+
+    const explicit = await resolveWorkRecordingAudioPath({
+      webRoot,
+      workId: 'brahms-sym3',
+      movementId: 'm1',
+      recording: 'karajan-1964',
+    })
+    expect(explicit.audioPath).toBe(fs.realpathSync(karajanPath))
+
+    // Unknown stem lists available stems
+    await expect(
+      resolveWorkRecordingAudioPath({
+        webRoot,
+        workId: 'brahms-sym3',
+        movementId: 'm1',
+        recording: 'bernstein',
+      })
+    ).rejects.toThrow(/not found.*abbado-bpo.*karajan-1964/i)
   })
 
   it('serves audio files with HTTP 200, 206 Range slices, HEAD, and 416 out-of-range', async () => {

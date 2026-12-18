@@ -184,12 +184,17 @@ cd web && npm run dev
 
 ---
 
-## Stage 8：全乐章后台导出与整曲合成
+## Stage 8：全乐章后台导出（默认分 P）与按需整曲合成
 
-确认 15 秒预览满意后，按乐章批量正式出片：
-1. **逐乐章全片导出**：
-   - 导出范围切回 `全乐章`；
-   - 推荐默认参数：`1080p`（或发布精修用 `4K`）+ `60 fps`（连续卷轴）/ `30 fps`（翻页）+ `libx264`（CRF 16，画质与压缩率最稳）+ 并发数 `自动`（内存吃紧时降至 `1` 或 `2`）；
+确认 15 秒预览满意后，按乐章批量正式出片（默认**逐乐章分 P 输出独立 MP4**）：
+1. **逐乐章分 P 导出（工作台或 agent-facing CLI）**：
+   - 工作台：导出范围切回 `全乐章`，推荐默认参数：`1080p`（或发布精修用 `4K`）+ `60 fps`（连续卷轴）/ `30 fps`（翻页）+ `libx264`（CRF 16）+ 并发数 `自动`；
+   - CLI（agent-facing，确定性零猜测）：先 `inspect` 检查各乐章音频与对齐就绪度，再通过 `--recording <stem|auto>` 一键分 P 导出全部乐章：
+     ```bash
+     node web/dist-cli/fermata-export.mjs inspect --work <work-id>
+     node web/dist-cli/fermata-export.mjs batch --work <work-id> --movements all --recording <stem|auto> --json
+     ```
+     （`--recording auto` 仅在乐章内恰有 1 版已对齐且无冲突的录音时自动选中，多版本或未对齐会直接报错并列出候选 stem；不传 `--recording`/`--audio` 则保持无声演示时钟导出。）
    - 长乐章自动按 ~10s 分片并行渲染并落盘检查点，支持中断后**断点续传**；成片默认输出到 `recordings/exports/`（或 `FERMATA_EXPORTS_DIR`）。
 2. **按需无损拼合成整部交响曲长片**：
    - 只要各乐章使用完全一致的导出参数（同分辨率、同帧率、同编码器），可在检查所有乐章成片均通过后用 FFmpeg concat 无损秒拼：

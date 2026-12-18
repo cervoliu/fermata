@@ -31,6 +31,9 @@ import {
   readBundleRenderRecipe,
   type PortableRenderRecipe,
 } from '../export/sessionStore'
+import { discoverMovementRecordings } from '../workAlignment'
+import { getAudioFileStem } from '../workPaths'
+import { listWorksCatalog } from '../worksPlugin'
 
 /**
  * Resolve `web/` root relative to this module's location (`dist-cli/fermata-export.mjs` or `server/cli/fermata-export.ts`),
@@ -87,24 +90,26 @@ function parseEditorialFlags(
 function formatHelp(): string {
   return [
     'Usage:',
-    '  fermata-export render --work <workId> --movement <mvtId> [options]',
+    '  fermata-export inspect [--work <workId>] [--json]',
+    '  fermata-export render --work <workId> --movement <mvtId> [--recording <stem|auto>] [options]',
     '  fermata-export render --bundle <dir> [options]',
     '  fermata-export batch --manifest <batch.json> [options]',
-    '  fermata-export batch --work <workId> --movements <all|m1,m2> [--audio-dir <dir>] [--concat <full.mp4>]',
+    '  fermata-export batch --work <workId> --movements <all|m1,m2> [--recording <stem|auto> | --audio-dir <dir>] [--concat <full.mp4>]',
     '  fermata-export resume --run <runId> [--state-dir <dir>]',
     '',
     'Options:',
     '  --work <id>            Work ID from bundled or FERMATA_WORKS_DIR catalog',
     '  --movement <id>        Exact movement ID inside work.json',
     '  --movements <list>     Comma-separated movement IDs or "all" (batch mode)',
+    '  --recording <stem|auto> Select recording from movements/<mvt>/audio/ ("auto" requires exactly 1 aligned recording)',
     '  --manifest <file>      Batch manifest JSON file (batch mode)',
-    '  --audio-dir <dir>      Directory of <movementId>.{flac,wav,mp3,m4a} files (batch shorthand)',
+    '  --audio-dir <dir>      Legacy external directory of <movementId>.{flac,wav,mp3,m4a} files (batch shorthand)',
     '  --concat <file.mp4>    Synthesize chaptered full-work MP4 with continuous AAC audio',
     '  --continue-on-error    Continue remaining batch items when one fails',
     '  --bundle <dir>         Render directly from a portable session directory',
     '  --save-bundle <dir>    Export prepared sealed session as a portable directory',
-    '  --audio <file>         Local recording audio file (FLAC/WAV/MP3/M4A)',
-    '  --alignment <file>     Explicit alignment JSON (otherwise looks up pipeline/cache)',
+    '  --audio <file>         Explicit external recording audio file (FLAC/WAV/MP3/M4A)',
+    '  --alignment <file>     Explicit alignment JSON (otherwise reads work alignments/<stem>.json + .override.json, or pipeline/cache for external audio)',
     '  --label <text>         Recording label override',
     '  --locale <code>        Locale code (default: en)',
     '  --preset <id>          concert-score | study-commentary | clean-paged (default: concert-score)',
@@ -232,6 +237,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
       work: { type: 'string' },
       movement: { type: 'string' },
       movements: { type: 'string' },
+      recording: { type: 'string' },
       manifest: { type: 'string' },
       'audio-dir': { type: 'string' },
       concat: { type: 'string' },
@@ -303,6 +309,50 @@ export async function runCliMain(argv: string[]): Promise<number> {
   process.once('SIGTERM', onSig)
 
   try {
+    if (command === 'inspect') {
+      const catalog = listWorksCatalog(webRoot)
+      const selectedWorks = values.work
+        ? catalog.works.filter((w) => w.workId === values.work)
+        : catalog.works
+      if (values.work && selectedWorks.length === 0) {
+        throw new Error(
+          `Work "${values.work}" not found in bundled or FERMATA_WORKS_DIR catalog (available: ${catalog.works.map((w) => w.workId).join(', ') || 'none'}).`
+        )
+      }
+      const works = await Promise.all(
+        selectedWorks.map(async (w) => ({
+          workId: w.workId,
+          title: w.title,
+          composer: w.composer,
+          source: w.source,
+          movements: await Promise.all(
+            w.movements.map(async (m) => {
+              const disc = await discoverMovementRecordings(webRoot, w.workId, m.id)
+              return {
+                id: m.id,
+                index: m.index,
+                title: m.title,
+                recordings: disc.recordings.map((r) => ({
+                  stem: getAudioFileStem(r.fileName),
+                  fileName: r.fileName,
+                  label: r.label,
+                  aligned: Boolean(r.alignment && r.baseSha256 && !r.warning),
+                  hasOverride: Boolean(r.hasOverride),
+                  ...(r.alignment ? { durationSec: r.alignment.durationSec } : {}),
+                  ...(r.warning ? { warning: r.warning } : {}),
+                  ...(r.canRealign ? { canRealign: true } : {}),
+                })),
+                warnings: disc.warnings,
+              }
+            })
+          ),
+        }))
+      )
+      const report = { externalWorksDir: catalog.externalWorksDir, works }
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
+      return 0
+    }
+
     if (command === 'resume') {
       if (!values.run) throw new Error('resume requires --run <runId>')
       const defaults = resolveOutputSettingsWithRecipe({
@@ -332,6 +382,9 @@ export async function runCliMain(argv: string[]): Promise<number> {
       if (!values.bundle && (!values.work || !values.movement)) {
         throw new Error('render requires --bundle <dir> or both --work <id> and --movement <id>.')
       }
+      if (values.recording && values.audio) {
+        throw new Error('render cannot combine --recording with --audio.')
+      }
       const bundleRecipe = values.bundle ? readBundleRenderRecipe(values.bundle) : undefined
       const resolvedOut = resolveOutputSettingsWithRecipe({
         cliResolution: values.resolution,
@@ -347,6 +400,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
         bundleDir: values.bundle,
         saveBundleDir: values['save-bundle'],
         audioPath: values.audio,
+        recording: values.recording,
         alignmentPath: values.alignment,
         recordingLabel: values.label,
         filenameLabel: resolvedOut.filenameLabel,
@@ -421,6 +475,9 @@ export async function runCliMain(argv: string[]): Promise<number> {
       if (!values.work || !values.movements) {
         throw new Error('batch requires either --manifest <batch.json> or --work <id> --movements <all|m1,m2>.')
       }
+      if (values.recording && values['audio-dir']) {
+        throw new Error('batch cannot combine --recording with --audio-dir.')
+      }
       const resolvedOut = resolveOutputSettingsWithRecipe({
         cliResolution: values.resolution,
         cliFps: values.fps,
@@ -435,6 +492,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
       })
       const items = expanded.items.map((it) => ({
         ...it,
+        ...(values.recording ? { recording: values.recording } : {}),
         editionOverride,
         modeOverride,
         scrollFramingOverride,

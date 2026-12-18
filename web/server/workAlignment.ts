@@ -804,6 +804,108 @@ export async function discoverMovementRecordings(
 }
 
 /**
+ * Resolve a movement's local audio file path inside `FERMATA_WORKS_DIR/<workId>/movements/<movementId>/audio/`
+ * for agent-facing CLI commands (`--recording <stem|auto>`).
+ *
+ * Strictly deterministic and fail-fast:
+ * - `"auto"` succeeds ONLY when exactly one aligned, warning-free recording exists.
+ * - `<stem>` (or exact `<fileName>`) matches case-insensitively against discovered recordings
+ *   and fails with an actionable list of available stems/states on miss, conflict, or unaligned audio.
+ */
+export async function resolveWorkRecordingAudioPath(params: {
+  webRoot: string
+  workId: string
+  movementId: string
+  recording: string
+}): Promise<{ audioPath: string; fileName: string; stem: string; label: string }> {
+  const spec = params.recording.trim()
+  if (!spec) {
+    throw new Error('Recording selector cannot be empty. Pass a recording stem or "auto".')
+  }
+  const { recordings, warnings } = await discoverMovementRecordings(
+    params.webRoot,
+    params.workId,
+    params.movementId
+  )
+  const ready = recordings.filter((r) => Boolean(r.alignment && r.baseSha256 && !r.warning))
+  const describeAll = () => {
+    if (recordings.length === 0) {
+      const warnSuffix = warnings.length > 0 ? ` (warnings: ${warnings.join('; ')})` : ''
+      return `none found in movements/${params.movementId}/audio/${warnSuffix}`
+    }
+    return recordings
+      .map((r) => {
+        const stem = getAudioFileStem(r.fileName)
+        const state = r.warning
+          ? `conflict: ${r.warning}`
+          : r.alignment && r.baseSha256
+            ? r.hasOverride
+              ? 'calibrated'
+              : 'aligned'
+            : 'unaligned'
+        return `${stem} (${r.fileName}: ${state})`
+      })
+      .join(', ')
+  }
+
+  let selected: DiscoveredWorkRecording | undefined
+  if (spec.toLowerCase() === 'auto') {
+    if (ready.length === 1) {
+      selected = ready[0]
+    } else if (ready.length === 0) {
+      throw new Error(
+        `No ready aligned recording found for "${params.workId}/${params.movementId}" (--recording auto). Available: ${describeAll()}.`
+      )
+    } else {
+      const readyStems = ready.map((r) => getAudioFileStem(r.fileName)).join(', ')
+      throw new Error(
+        `Ambiguous --recording auto for "${params.workId}/${params.movementId}": found ${ready.length} aligned recordings (${readyStems}). Pass --recording <stem> explicitly.`
+      )
+    }
+  } else {
+    const specLower = spec.toLowerCase()
+    selected = recordings.find(
+      (r) =>
+        r.fileName.toLowerCase() === specLower ||
+        getAudioFileStem(r.fileName).toLowerCase() === specLower
+    )
+    if (!selected) {
+      throw new Error(
+        `Recording "${spec}" not found for "${params.workId}/${params.movementId}". Available: ${describeAll()}.`
+      )
+    }
+    if (selected.warning) {
+      throw new Error(
+        `Recording "${spec}" for "${params.workId}/${params.movementId}" cannot be exported: ${selected.warning}`
+      )
+    }
+    if (!selected.alignment || !selected.baseSha256) {
+      throw new Error(
+        `Recording "${spec}" (${selected.fileName}) for "${params.workId}/${params.movementId}" has no alignment base yet. Align it via align_audio.py or the Fermata workbench first.`
+      )
+    }
+  }
+
+  const safePath = resolveSafeWorkAudioFile(
+    params.webRoot,
+    params.workId,
+    params.movementId,
+    selected.fileName
+  )
+  if (!safePath) {
+    throw new Error(
+      `Resolved work audio file "${selected.fileName}" is no longer readable for "${params.workId}/${params.movementId}".`
+    )
+  }
+  return {
+    audioPath: safePath,
+    fileName: selected.fileName,
+    stem: getAudioFileStem(selected.fileName),
+    label: selected.label,
+  }
+}
+
+/**
  * Check whether an arbitrary disk path is strictly a canonical audio file inside
  * `<workId>/movements/<movementId>/audio/` (by realpath identity).
  */
