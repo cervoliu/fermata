@@ -31,7 +31,7 @@ export interface ContinuousScoreProjection {
   readonly nominalSmoothingBarTicks: number
 }
 
-function timelineKey(meter: MeterSpec, timeline: PerformanceTimeline): string {
+export function timelineKey(meter: MeterSpec, timeline: PerformanceTimeline): string {
   if (timeline.isIdentity) return 'identity'
   return meterSpecKey(meter) + '|' + timeline.segments.map(s => s.startM + '-' + s.endM).join(',')
 }
@@ -136,11 +136,26 @@ export function findOccurrenceByLinearM(p: ContinuousScoreProjection, linearM: n
   return p.occurrences[linearM - p.occurrences[0].linearM] ?? null
 }
 
-export function projectScoreIntervalToOccurrence(start: number, end: number, occ: ScoreOccurrence) {
+export function projectScoreIntervalToOccurrence(
+  start: number, end: number,
+  occ: Pick<ScoreOccurrence, 'scoreTickStart' | 'scoreTickEnd' | 'perfTickStart'>,
+) {
   const a = Math.max(start, occ.scoreTickStart)
   const b = Math.min(end, occ.scoreTickEnd)
   const offset = occ.perfTickStart - occ.scoreTickStart
   return a < b ? { tickStart: a + offset, tickEnd: b + offset } : null
+}
+
+/** Both compiled segments and individual bars translate ticks by a constant offset. */
+export function projectScoreIntervalToTimeline(
+  interval: { tickStart: number; tickEnd: number },
+  timeline?: PerformanceTimeline,
+) {
+  const { tickStart, tickEnd } = interval
+  if (!timeline || timeline.isIdentity) return [{ tickStart, tickEnd }]
+  return timeline.segments.flatMap(seg =>
+    projectScoreIntervalToOccurrence(tickStart, tickEnd, seg) ?? []
+  )
 }
 
 function parse(xml: string): Document {

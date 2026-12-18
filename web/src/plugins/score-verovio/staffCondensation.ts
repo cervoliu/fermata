@@ -1,6 +1,5 @@
-import type { AlignmentPoint, MeterSpec } from '../../core/types'
-import { tickToTime, timeToTick } from '../../core/tickMapper'
-import type { CompiledSegment, PerformanceTimeline } from '../../core/performanceTimeline'
+import type { AlignmentPoint } from '../../core/types'
+import { timeToTick } from '../../core/tickMapper'
 import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
 import { queryActiveStavesInRange, StaffActivityIndex } from './staffActivity'
@@ -27,8 +26,6 @@ export interface BuildDeterministicCondensationPlanInput {
   readonly origWorldTopY: number
   readonly origWorldBottomY: number
   readonly inkEnvelopes?: readonly StaffInkEnvelope[]
-  readonly meter?: MeterSpec
-  readonly timeline?: PerformanceTimeline
 }
 
 export interface DeterministicCondensationPlan {
@@ -43,7 +40,7 @@ export interface DeterministicCondensationPlan {
   readonly staffToGroupIdx: Int32Array
   /** Merged, sorted, non-overlapping active media-time intervals per group index */
   readonly groupActiveIntervals: readonly (readonly TimeInterval[])[]
-  /** Visible media-time intervals per measure (empty when never visible; multiple entries when repeated) */
+  /** Visible media-time intervals per unfolded measure (empty when never visible) */
   readonly measureVisibleIntervals: readonly (readonly TimeInterval[])[]
   readonly riseSec: number
   readonly holdSec: number
@@ -909,8 +906,6 @@ export function buildDeterministicCondensationPlan(
     origWorldTopY,
     origWorldBottomY,
     inkEnvelopes,
-    meter,
-    timeline,
   } = input
 
   const safeDuration = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0)
@@ -919,102 +914,67 @@ export function buildDeterministicCondensationPlan(
   const measureCount = Math.min(measureGeoms.length, activityIndex.measureCount)
   const delaySec = (Number.isFinite(globalDelayMs) ? globalDelayMs : 0) / 1000
   const alignPoints = alignment as AlignmentPoint[]
-  const useSegmentedTimeline = Boolean(meter && timeline && !timeline.isIdentity)
-
-  // Piece-wise monotonic time windows: single [0, safeDuration] when identity, or one per segment.
-  // Evaluating scoreTick directly inside each segment's [perfTickStart, perfTickEnd] eliminates
-  // float-rounding jumps onto the preceding segment at repeat boundaries without any epsilon hack.
-  const segWindows: Array<{ startSec: number; endSec: number; seg: CompiledSegment | null }> = []
-  if (useSegmentedTimeline && timeline && alignPoints.length >= 2) {
-    const segCount = timeline.segments.length
-    for (let idx = 0; idx < segCount; idx++) {
-      const seg = timeline.segments[idx]
-      const isFirst = idx === 0
-      const isLast = idx === segCount - 1
-      const sRaw = isFirst ? 0 : tickToTime(seg.perfTickStart, alignPoints) - delaySec
-      const eRaw = isLast ? safeDuration : tickToTime(seg.perfTickEnd, alignPoints) - delaySec
-      const sClamped = Math.max(0, Math.min(safeDuration, sRaw))
-      const eClamped = Math.max(sClamped, Math.min(safeDuration, eRaw))
-      if (eClamped > sClamped + 1e-9 || (isFirst && isLast)) {
-        segWindows.push({ startSec: sClamped, endSec: eClamped, seg })
-      }
-    }
-  }
-  if (segWindows.length === 0) {
-    segWindows.push({ startSec: 0, endSec: safeDuration, seg: null })
-  }
+  const playheadXAtTime = (t: number): number =>
+    worldXAtTick(timeToTick(Math.max(0, t + delaySec), alignPoints))
 
   const measureVisibleIntervals: TimeInterval[][] = Array.from({ length: measureCount }, () => [])
   let anyMeasureVisible = false
 
   if (measureCount > 0) {
-    for (const win of segWindows) {
-      const wStart = win.startSec
-      const wEnd = win.endSec
-      const winSeg = win.seg
-      const playheadXAtTime = (t: number): number => {
-        const visualTime = Math.max(0, t + delaySec)
-        const perfTick = timeToTick(visualTime, alignPoints)
-        if (!winSeg) return worldXAtTick(perfTick)
-        const clampedPerf = Math.max(winSeg.perfTickStart, Math.min(winSeg.perfTickEnd, perfTick))
-        const scoreTick = winSeg.scoreTickStart + (clampedPerf - winSeg.perfTickStart)
-        return worldXAtTick(scoreTick)
+    const xStart = playheadXAtTime(0)
+    const xEnd = playheadXAtTime(safeDuration)
+
+    for (let m = 0; m < measureCount; m++) {
+      const geom = measureGeoms[m]
+      const enterTargetX = geom.left - rightMarginWorld
+      const exitTargetX = geom.right + leftMarginWorld
+
+      if (xEnd < enterTargetX || xStart > exitTargetX) {
+        continue
       }
-      const xStart = playheadXAtTime(wStart)
-      const xEnd = playheadXAtTime(wEnd)
 
-      for (let m = 0; m < measureCount; m++) {
-        const geom = measureGeoms[m]
-        const enterTargetX = geom.left - rightMarginWorld
-        const exitTargetX = geom.right + leftMarginWorld
-
-        if (xEnd < enterTargetX || xStart > exitTargetX) {
-          continue
-        }
-
-        let tEnter: number
-        if (xStart >= enterTargetX || wEnd <= wStart) {
-          tEnter = wStart
-        } else {
-          let lo = wStart
-          let hi = wEnd
-          for (let iter = 0; iter < 48; iter++) {
-            const mid = (lo + hi) * 0.5
-            if (playheadXAtTime(mid) >= enterTargetX) {
-              hi = mid
-            } else {
-              lo = mid
-            }
+      let tEnter: number
+      if (xStart >= enterTargetX || safeDuration <= 0) {
+        tEnter = 0
+      } else {
+        let lo = 0
+        let hi = safeDuration
+        for (let iter = 0; iter < 48; iter++) {
+          const mid = (lo + hi) * 0.5
+          if (playheadXAtTime(mid) >= enterTargetX) {
+            hi = mid
+          } else {
+            lo = mid
           }
-          tEnter = hi
         }
-
-        let tExit: number
-        if (xEnd <= exitTargetX || wEnd <= wStart) {
-          tExit = wEnd
-        } else {
-          let lo = tEnter
-          let hi = wEnd
-          for (let iter = 0; iter < 48; iter++) {
-            const mid = (lo + hi) * 0.5
-            if (playheadXAtTime(mid) <= exitTargetX) {
-              lo = mid
-            } else {
-              hi = mid
-            }
-          }
-          tExit = lo
-        }
-
-        if (tExit < tEnter) continue
-
-        // Verify midpoint lies inside the visible window (rejects skipped measures on alignment jumps)
-        const midX = playheadXAtTime((tEnter + tExit) * 0.5)
-        if (midX < enterTargetX || midX > exitTargetX) continue
-
-        measureVisibleIntervals[m].push({ startSec: tEnter, endSec: tExit })
-        anyMeasureVisible = true
+        tEnter = hi
       }
+
+      let tExit: number
+      if (xEnd <= exitTargetX || safeDuration <= 0) {
+        tExit = safeDuration
+      } else {
+        let lo = tEnter
+        let hi = safeDuration
+        for (let iter = 0; iter < 48; iter++) {
+          const mid = (lo + hi) * 0.5
+          if (playheadXAtTime(mid) <= exitTargetX) {
+            lo = mid
+          } else {
+            hi = mid
+          }
+        }
+        tExit = lo
+      }
+
+      if (tExit < tEnter) continue
+
+      // Verify midpoint lies inside the visible window (rejects skipped measures on alignment jumps)
+      const midX = playheadXAtTime((tEnter + tExit) * 0.5)
+      if (midX < enterTargetX || midX > exitTargetX) continue
+
+      measureVisibleIntervals[m].push({ startSec: tEnter, endSec: tExit })
+      anyMeasureVisible = true
     }
   }
 

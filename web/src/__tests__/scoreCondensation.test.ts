@@ -597,6 +597,17 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     expect(pagedRes.map.size).toBe(20)
   }, 15000)
 
+  it.each(['id="a"', '', 'id=" "'])('rejects duplicate or missing SVG measure IDs (%s)', attr => {
+    const tk = {
+      setOptions() {},
+      loadData: () => true,
+      renderToSVG: () => `<svg><g class="measure" id="a"/><g class="measure" ${attr}/></svg>`,
+    } as unknown as Parameters<typeof runContinuousEngraving>[0]
+    expect(() => runContinuousEngraving(tk, '<score/>', {
+      numerator: 4, denominator: 4, totalMeasures: 2,
+    })).toThrow(/(Missing|Duplicate) SVG measure ID/)
+  })
+
   it('H-01 & L-01: never collides equal-length distinct MusicXML sources and returns owning sessionKey on dedup', async () => {
     const mkScore = (midStep: string) => {
       const bars = Array.from({ length: 4 }, (_, i) => {
@@ -619,9 +630,11 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 4 }
     const pContC = engraveContinuousScore(xmlC, meter)
     const pContD = engraveContinuousScore(xmlD, meter)
+    expect(engraveContinuousScore(xmlC, meter)).toBe(pContC)
     expect(pContC).not.toBe(pContD)
     const [resContC, resContD] = await Promise.all([pContC, pContD])
     expect(resContC.svg).not.toBe(resContD.svg)
+    expect(await engraveContinuousScore(xmlC, { ...meter })).toBe(resContC)
 
     // Identical concurrent paged requests share ONE promise and preserve the owning sessionKey (L-01)
     const pPaged1 = engravePagedScore('sess-owner', xmlC, meter, 1)

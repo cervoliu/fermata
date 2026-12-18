@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { PlaybackController } from '../core/playbackController'
 import { acquireFullScoreXml, buildFullScoreCacheKey, evictFullScoreCacheKey } from '../core/scoreResources'
 import type { AppUIState, MovementBundle, RecordingSlot } from '../core/types'
@@ -90,6 +90,12 @@ function makeUi(slot: RecordingSlot): AppUIState {
 }
 
 describe('export/snapshot & CaptureCoordinator', () => {
+  // jsdom has no media loader.
+  beforeAll(() => {
+    const load = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+    return () => load.mockRestore()
+  })
+
   it('freezes allowlisted visual settings and display XML without leaking blob URLs or fullScoreUrl', async () => {
     const demoSlot: RecordingSlot = {
       id: 'demo',

@@ -1,12 +1,21 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { PluginProps, RenderFrame } from '../../core/types'
 import { useFermata } from '../../core/context'
 import type { ScrollFramingMode } from '../../export/contracts'
 import { useCaptureCoordinator, useCaptureSettings } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { localizeStaffLabel } from '../../core/instrumentAssets'
-import { hasPickupMeasure, measureTicks, tickToBarBeat } from '../../core/tickMapper'
-import { formatPassBadge } from '../../core/performanceTimeline'
+import { hasPickupMeasure, meterSpecKey } from '../../core/tickMapper'
+import {
+  assertContinuousEngravingMatchesProjection,
+  buildContinuousScoreProjection,
+  findOccurrenceAtPerfTick,
+  findOccurrenceByLinearM,
+  projectScoreIntervalToOccurrence,
+  timelineKey,
+  type ContinuousScoreProjection,
+} from './continuousScoreProjection'
+import { formatPassBadge, type PerformanceTimeline } from '../../core/performanceTimeline'
 import {
   buildPartStaffMap,
   extractStaffGroups,
@@ -317,6 +326,9 @@ interface ViewportLayout {
 }
 
 interface WorldScene {
+  projection: ContinuousScoreProjection
+  sourceMusicXml: string
+  checkedTimeline?: PerformanceTimeline
   stageEl: HTMLDivElement
   clipEl: HTMLDivElement
   stripSvg: SVGSVGElement
@@ -534,14 +546,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     isCaptureSurface ||
     scrollFraming === 'adaptive-zoom' ||
     scrollFraming === 'vertical-follow'
-  const activeRecording = useMemo(() => {
-    if (!needsFramingPlan) return null
-    return (
-      actions.getActiveRecording() ??
-      ui.recordings.find((r) => r.id === ui.activeRecordingId) ??
-      null
-    )
-  }, [needsFramingPlan, actions, ui.recordings, ui.activeRecordingId])
+  const activeRecording = actions.getActiveRecording() ??
+    ui.recordings.find(r => r.id === ui.activeRecordingId) ?? null
+  const effectiveSegments = activeRecording ? activeRecording.segments : bundle.defaultAlignment.segments
+  const sourceMeterKey = meterSpecKey(bundle.meter)
+  const projectionState = useMemo(() => {
+    try {
+      const projection = buildContinuousScoreProjection({
+        musicXml, meter: bundle.meter, segments: effectiveSegments,
+      })
+      return { projection, error: null }
+    } catch (err) {
+      return { projection: null, error: err instanceof Error ? err.message : 'SCORE_RENDER_FAILED' }
+    }
+  }, [musicXml, bundle.meter, effectiveSegments])
   const planAlignment = needsFramingPlan
     ? (activeRecording?.alignment ?? bundle.defaultAlignment.points)
     : null
@@ -567,9 +585,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const hostRef = useRef<HTMLDivElement | null>(null)
   const mountRef = useRef<HTMLDivElement | null>(null)
   const engravedRef = useRef<EngravedScore | null>(null)
+  const engravedProjectionRef = useRef<ContinuousScoreProjection | null>(null)
   const engravedScoreRef = useRef<{
-    musicXml: string
-    meter: PluginProps['bundle']['meter']
+    sourceMusicXml: string
+    sourceMeterKey: string
+    segmentsKey: string
   } | null>(null)
   const mountedVersionRef = useRef(0)
   const sceneRef = useRef<WorldScene | null>(null)
@@ -1333,8 +1353,10 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       // 5. Imperative playhead top measure-number badge (zero React re-renders; covers playback, deterministic capture & scrubbing)
       const badgeEl = playheadBadgeRef.current
       if (badgeEl) {
-        const nextM = explicitMeasure ?? tickToBarBeat(tick, bundle.meter).m
-        const passSuffix = formatPassBadge(passIndex)
+        const occ = explicitMeasure === undefined ? findOccurrenceAtPerfTick(scene.projection, tick) : null
+        const nextM = explicitMeasure ?? occ?.urtextM
+        if (nextM === undefined) return
+        const passSuffix = formatPassBadge(occ?.passIndex ?? passIndex)
         const nextText = passSuffix ? `${nextM} · ${passSuffix}` : String(nextM)
         if (scene.lastBadgeText !== nextText) {
           scene.lastBadgeText = nextText
@@ -1343,7 +1365,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
     },
     [
-      bundle.meter,
       clearZoomSettleTimer,
       commitCondenseLayoutToDom,
       condensationTransition,
@@ -1366,10 +1387,23 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     ) => {
       const scene = sceneRef.current
       if (!scene) return
-      const worldX = scene.worldCamera.xAtTick(frame.scoreTick)
+      // setRecording/updateAlignment publish synchronously, before React can replace the scene.
+      if (scene.sourceMusicXml !== musicXml) return
+      const timeline = controller.getTimeline()
+      if (scene.checkedTimeline !== timeline) {
+        if (timeline.totalPerfTicks !== scene.projection.totalPerfTicks ||
+            timelineKey(bundle.meter, timeline) !== scene.projection.segmentsKey) {
+          gestureControlRef.current.cancel()
+          clearZoomSettleTimer()
+          stopCondenseRaf()
+          return
+        }
+        scene.checkedTimeline = timeline
+      }
+      const worldX = scene.worldCamera.xAtTick(frame.perfTick)
       renderVisualState(
         worldX,
-        frame.scoreTick,
+        frame.perfTick,
         forceHighlightRefresh,
         controller.isDeterministic(),
         forceCull,
@@ -1389,7 +1423,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         })
       }
     },
-    [captureCoordinator, controller, renderVisualState]
+    [bundle.meter, captureCoordinator, clearZoomSettleTimer, controller, musicXml, renderVisualState, stopCondenseRaf]
   )
 
   // Stage 4 helper: Recompute viewport layout (invariant horizontal scale, clip, stripW, playhead, gutter)
@@ -1460,8 +1494,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           origWorldTopY: scene.origWorldTopY,
           origWorldBottomY: scene.origWorldBottomY,
           inkEnvelopes: scene.inkEnvelopes,
-          meter: bundle.meter,
-          timeline: controller.getTimeline(),
         })
       }
 
@@ -1508,8 +1540,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         fitPeakScale: scale,
         adaptiveCondense: adaptiveCondenseRef.current,
         condensationTransition,
-        meter: bundle.meter,
-        timeline: controller.getTimeline(),
       }
       if (scrollFraming === 'adaptive-zoom') {
         const azPlan = buildAdaptiveZoomPlan({
@@ -1527,6 +1557,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         const focusMeta = focusMetaRef.current
         const vfPlan = buildVerticalFollowPlan({
           ...commonFramingInput,
+          meter: bundle.meter,
+          timeline: controller.getTimeline(),
           commentary: focusMeta.commentary,
           commentaryLevel: focusMeta.commentaryLevel,
           motifs: focusMeta.motifs,
@@ -1628,8 +1660,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     const gx = gestureControlRef.current.getVisualWorldX()
     if (gx !== null && interactionStateRef.current !== 'idle') {
-      const tick = scene.worldCamera.tickAtX(gx)
-      renderVisualState(gx, tick, true, false, true)
+      const perfTick = scene.worldCamera.tickAtX(gx)
+      const occ = findOccurrenceAtPerfTick(scene.projection, perfTick)
+      renderVisualState(gx, perfTick, true, false, true, occ?.urtextM, undefined, occ?.passIndex ?? 1)
     } else {
       applyFrameToDom(controller.getFrame(), true, true)
     }
@@ -1654,13 +1687,15 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   ])
 
   // Stage 1: Engrave MusicXML into single continuous Verovio system off the main thread (Web Worker)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active || !musicXml) return
+    const { projection } = projectionState
     const prev = engravedScoreRef.current
     if (
       prev &&
-      prev.musicXml === musicXml &&
-      prev.meter === bundle.meter &&
+      prev.sourceMusicXml === musicXml &&
+      prev.sourceMeterKey === sourceMeterKey &&
+      prev.segmentsKey === projection?.segmentsKey &&
       engravedRef.current
     ) {
       return
@@ -1668,24 +1703,29 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     let cancelled = false
     const gen = ++engraveGenRef.current
+    gestureControlRef.current.cancel()
     clearZoomSettleTimer()
     stopCondenseRaf()
     window.__fermataScoreReady = false
     if (playheadBadgeRef.current) playheadBadgeRef.current.style.visibility = 'hidden'
-    setLoading(true)
-    setError(null)
+    setLoading(Boolean(projection))
+    setError(projectionState.error)
+    engravedProjectionRef.current = null
+    engravedScoreRef.current = null
     engravedRef.current = null
     sceneRef.current = null
     mountedVersionRef.current = 0
     mountRef.current?.replaceChildren()
+    if (!projection) return
 
     void (async () => {
       try {
-        const result = await engraveContinuousScore(musicXml, bundle.meter)
+        const result = await engraveContinuousScore(projection.musicXml, projection.meter)
 
         if (!result || cancelled || engraveGenRef.current !== gen) return
         engravedRef.current = result
-        engravedScoreRef.current = { musicXml, meter: bundle.meter }
+        engravedProjectionRef.current = projection
+        engravedScoreRef.current = { sourceMusicXml: musicXml, sourceMeterKey, segmentsKey: projection.segmentsKey }
         setLoading(false)
         setEngraveVersion((v) => v + 1)
       } catch (err) {
@@ -1693,7 +1733,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           const msg = err instanceof Error ? err.message : 'SCORE_RENDER_FAILED'
           setError(msg)
           setLoading(false)
-          if (activeRef.current) {
+          if (activeRef.current && projection.isIdentity) {
             onEngraveErrorRef.current?.(musicXml, msg)
           }
         }
@@ -1703,7 +1743,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     return () => {
       cancelled = true
     }
-  }, [active, musicXml, bundle.meter, clearZoomSettleTimer, stopCondenseRaf])
+  }, [active, musicXml, sourceMeterKey, projectionState, clearZoomSettleTimer, stopCondenseRaf])
 
   useEffect(() => {
     if (!active) {
@@ -1720,6 +1760,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       sceneRef.current = null
       engravedRef.current = null
       engravedScoreRef.current = null
+      engravedProjectionRef.current = null
       mountedVersionRef.current = 0
       if (activeRef.current) window.__fermataScoreReady = false
       mountRef.current?.replaceChildren()
@@ -1731,12 +1772,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     if (!active || engraveVersion === 0) return
     const mount = mountRef.current
     const engraved = engravedRef.current
-    if (!mount || !engraved) return
+    const projection = engravedProjectionRef.current
+    if (!mount || !engraved || !projection) return
     if (mountedVersionRef.current === engraveVersion && sceneRef.current) return
 
     mount.replaceChildren()
     sceneRef.current = null
     window.__fermataScoreReady = false
+
+    try {
+      assertContinuousEngravingMatchesProjection(engraved.svg, engraved.timemap, projection)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'SCORE_RENDER_FAILED')
+      return
+    }
 
     // Single HTML parse into detached container, then adopt nodes into viewport-sized root <svg>
     const tempDiv = document.createElement('div')
@@ -1744,7 +1793,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const parsedSvg = tempDiv.querySelector('svg')
     if (!parsedSvg) {
       setError('SCORE_RENDER_FAILED')
-      onEngraveErrorRef.current?.(musicXml, 'SCORE_RENDER_FAILED')
+      if (projection.isIdentity) onEngraveErrorRef.current?.(musicXml, 'SCORE_RENDER_FAILED')
       return
     }
 
@@ -1953,7 +2002,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const measureByNum = new Map<number, MeasureGeom>()
     const canonicalNums: number[] = []
 
-    const hasPickup = hasPickupMeasure(bundle.meter)
+    const hasPickup = hasPickupMeasure(projection.meter)
     const INK_OVERSCAN = 1200
 
     // Single pass to index notes, chords, rests, and per-measure staff bounds before binding control events
@@ -2183,14 +2232,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const knots = buildCameraKnots(
       measureGeoms,
       rawOnsets,
-      bundle.meter
+      projection.meter
     )
     const exactCamera = createPchipScrollCamera(knots)
     // Tighter 0.35-bar Gaussian smoothing keeps scroll velocity silky while tracking active noteheads
     // closely under the rock-solid fixed playhead (zero horizontal playhead jitter).
     const worldCamera = createSmoothScrollCamera(
       exactCamera,
-      0.35 * measureTicks(1, bundle.meter)
+      0.35 * projection.nominalSmoothingBarTicks
     )
 
     // Compute world vertical bounds (from system ink + comfortable staff padding)
@@ -2229,9 +2278,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     // 4. Build isolated pinned left staff gutter using active edition's MusicXML signature timelines (M12)
     const xmlTimelines = extractSignatureTimelinesFromMusicXml(
-      musicXml,
+      projection.musicXml,
       staffGeoms,
-      bundle.meter,
+      projection.meter,
       defsEl
     )
     const timelines =
@@ -2241,7 +2290,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
             measureEls,
             canonicalNums,
             staffGeoms,
-            bundle.meter,
+            projection.meter,
             mapPtForEl
           )
     const initialDisplayLabels = staffGeoms.map((g) => localizeStaffLabel(g.label, tRef.current))
@@ -2264,6 +2313,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     }
 
     sceneRef.current = {
+      projection,
+      sourceMusicXml: musicXml,
       stageEl,
       clipEl,
       stripSvg,
@@ -2323,7 +2374,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     mountedVersionRef.current = engraveVersion
     setSceneVersion((v) => v + 1)
-  }, [active, engraveVersion, musicXml, bundle.meter, fallbackLabels, staffGroups, instanceId])
+  }, [active, engraveVersion, musicXml, fallbackLabels, staffGroups, instanceId])
 
   // Update pinned left-gutter staff names immediately on i18n locale toggle (zero re-engraving)
   useEffect(() => {
@@ -2351,13 +2402,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
       for (const mItem of scene.measures) {
         const mGeom = mItem.geom
+        const occ = findOccurrenceByLinearM(scene.projection, mGeom.mNum)
+        if (!occ) continue
         const perStaffNotes = scene.measureStaffNoteIds.get(mGeom.mNum) ?? []
 
         for (const motif of bundle.motifs) {
           if (ui.activeMotifId && ui.activeMotifId !== motif.id) continue
-          for (const occ of motif.occurrences) {
-            if (mGeom.mNum < occ.start.m || mGeom.mNum > occ.end.m) continue
-            const staffIndices = resolveTargetStaffIndices(occ.target, partStaffMap)
+          for (const motifOcc of motif.occurrences) {
+            if (occ.urtextM < motifOcc.start.m || occ.urtextM > motifOcc.end.m) continue
+            const isBoundaryBar = occ.urtextM === motifOcc.start.m || occ.urtextM === motifOcc.end.m
+            const projected = isBoundaryBar
+              ? projectScoreIntervalToOccurrence(motifOcc.tickStart, motifOcc.tickEnd, occ)
+              : null
+            if (isBoundaryBar && !projected) continue
+            const staffIndices = resolveTargetStaffIndices(motifOcc.target, partStaffMap)
             for (const staffIdx of staffIndices) {
               const sg = scene.staffGeoms[staffIdx]
               if (!sg) continue
@@ -2390,11 +2448,10 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
                 appliedVersion: -1,
               })
 
-              const isBoundaryBar = mGeom.mNum === occ.start.m || mGeom.mNum === occ.end.m
               for (const nid of staffNotes) {
-                if (isBoundaryBar) {
+                if (projected) {
                   const nTick = noteOnsetTick.get(nid)
-                  if (nTick !== undefined && (nTick < occ.tickStart || nTick >= occ.tickEnd)) {
+                  if (nTick !== undefined && (nTick < projected.tickStart || nTick >= projected.tickEnd)) {
                     continue
                   }
                 }
@@ -2521,14 +2578,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (cur.layout.windowInitialized && cur.layout.scale > 0) {
         return clampWorldX(cur, (cur.layout.playheadX - cur.layout.lastTx) / cur.layout.scale)
       }
-      return cur.worldCamera.xAtTick(controller.getFrame().scoreTick)
+      return cur.worldCamera.xAtTick(controller.getFrame().perfTick)
     }
 
     const commitAudioSeek = (cur: WorldScene, worldX: number, bias: 'earliest' | 'latest') => {
-      const targetTick = cur.worldCamera.tickAtX(worldX, bias)
+      const targetPerfTick = cur.worldCamera.tickAtX(worldX, bias)
       gestureControlRef.current.isInternalSeek = true
       try {
-        actions.seekScoreTick(targetTick)
+        actions.seekPerfTick(targetPerfTick)
       } finally {
         gestureControlRef.current.isInternalSeek = false
       }
@@ -2548,8 +2605,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     ) => {
       const clamped = clampWorldX(cur, worldX)
       visualWorldX = clamped
-      const tick = cur.worldCamera.tickAtX(clamped, bias)
-      renderVisualState(clamped, tick, false, false)
+      const perfTick = cur.worldCamera.tickAtX(clamped, bias)
+      const occ = findOccurrenceAtPerfTick(cur.projection, perfTick)
+      renderVisualState(clamped, perfTick, false, false, false, occ?.urtextM, undefined, occ?.passIndex ?? 1)
 
       if (throttleMs !== null && performance.now() - lastAudioSeekMs >= throttleMs) {
         commitAudioSeek(cur, clamped, bias)
@@ -2764,7 +2822,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         if (targetMeasure) {
           const resumeAfterClick = pausedByActiveGesture
           pausedByActiveGesture = false
-          actions.seekMeasure(targetMeasure.mNum)
+          const occ = findOccurrenceByLinearM(cur.projection, targetMeasure.mNum)
+          if (occ) actions.seekPerfTick(occ.perfTickStart)
           if (resumeAfterClick) {
             void controller.play()
           }
