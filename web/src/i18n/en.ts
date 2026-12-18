@@ -113,6 +113,8 @@ export const EN_MESSAGES = {
   'sync.estimated': 'Estimated',
   'sync.failed': 'Sync failed',
   'sync.retry': 'Retry',
+  'sync.stale': 'Alignment outdated',
+  'sync.realign': 'Re-align',
 
   'export.button': 'Export',
   'export.buttonTitle': 'Export 16:9 presentation video (MP4)',

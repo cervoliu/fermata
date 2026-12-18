@@ -344,6 +344,7 @@ export interface DiscoveredWorkRecording {
   hasOverride?: boolean
   baseSha256?: string
   warning?: string
+  canRealign?: boolean
 }
 
 export interface RecordingSlot {
@@ -356,6 +357,7 @@ export interface RecordingSlot {
   alignmentTarget?: AlignmentTarget
   hasOverride?: boolean
   warning?: string
+  canRealign?: boolean
   durationSec: number
   alignment: AlignmentPoint[]
   segments?: MeasureSegment[]

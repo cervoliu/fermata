@@ -451,13 +451,13 @@ export const FermataShell: React.FC = () => {
                 title={activeRecording.syncError}
                 className="inline-flex items-center gap-1.5 rounded border border-[#c77b68] bg-[var(--fm-paper)] px-2 py-0.5 text-[11px] text-[#9e432e]"
               >
-                {t('sync.failed')}
+                {activeRecording.canRealign ? t('sync.stale') : t('sync.failed')}
                 <button
                   type="button"
                   onClick={() => actions.retryAlignment(activeRecording.id)}
                   className="cursor-pointer underline hover:opacity-80"
                 >
-                  {t('sync.retry')}
+                  {activeRecording.canRealign ? t('sync.realign') : t('sync.retry')}
                 </button>
               </span>
             ) : activeRecording?.syncState === 'estimated' ? (
