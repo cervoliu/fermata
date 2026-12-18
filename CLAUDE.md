@@ -54,7 +54,7 @@ assets/instruments/     # Orchestral SVG silhouettes (aliased as @assets)
 
 ## Environment & Data Boundaries
 
-- `FERMATA_WORKS_DIR` (shell env or `web/.env.local`): external directory of work bundles (`work.json`, optional `i18n/zh-CN.json`, `movements/<id>/{score,guide,alignments}/`).
+- `FERMATA_WORKS_DIR` (shell env or `web/.env.local`): external directory of work bundles (`work.json`, optional `i18n/zh-CN.json`, optional private `sources/`, `movements/<id>/{score,guide,alignments,audio}/`). Audio files in `movements/<id>/audio/<stem>.<ext>` are auto-discovered over loopback with HTTP Range streaming, bound to immutable `alignments/<stem>.json` + optional calibration `alignments/<stem>.override.json` (single source of truth for workbench & CLI), aligned on disk on demand, and attached via CoW copy on export.
 - `FERMATA_EXPORTS_DIR` (optional, shell or `web/.env.local`): override video export output directory (defaults to `recordings/exports/`). Must not overlap `web/public`, `web/src`, `web/dist`, or `FERMATA_WORKS_DIR`.
 - `FERMATA_BROWSER_PATH` (optional): explicit Chromium binary for video export (otherwise auto-discovers Chrome/Edge/Chromium/Playwright cache). Video export also requires `ffmpeg` and `ffprobe` on `PATH`; `FERMATA_EXPORT_WORKERS` optionally overrides parallel chunk worker concurrency.
 - Never commit commercial audio, renders, or local runtime state (`recordings/local/`, `recordings/exports/`, `.fermata-export-state/`, `pipeline/cache/`, `pipeline/workspace/`, `web/.env.local` are gitignored).

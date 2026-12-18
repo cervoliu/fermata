@@ -44,23 +44,26 @@ description: End-to-end production workflow for turning a complete symphony (or 
 
 ## Stage 2：获取无损音频与乐章分轨
 
-调用 **`find-classical-audio`** 准备合法、无 DRM 的 **16-bit / 44.1 kHz FLAC 或 WAV**（商业无损或公版录音，存放于本地 gitignored 目录如 `recordings/local/`，绝不提交进仓库）。
+调用 **`find-classical-audio`** 准备合法、无 DRM 的 **16-bit / 44.1 kHz FLAC 或 WAV**（商业无损或公版录音，绝不提交进仓库）：
+- 未切分的整轨母带/原始下载文件可统一放在 `FERMATA_WORKS_DIR/<work-id>/sources/`；
+- 分轨后的逐乐章音频直接放入对应乐章的 `FERMATA_WORKS_DIR/<work-id>/movements/<mvt>/audio/<recording-id>.<ext>`，与 `alignments/<recording-id>.json` **同名即自动绑定**（工作台打开或切换乐章时自动挂载播放、无需手动导入，导出时本地服务端直读零上传）。
 
 **入库前硬核对：**
-1. **一乐章一轨**：若获取的是整部交响曲单文件（或 FLAC+CUE），调用 **`split-symphony-audio`**（`pipeline/split_movements.py`）先 `--inspect` 审看乐章间歇再无损切分为逐乐章独立音频文件，并确认零 `WARN`；
+1. **一乐章一轨**：若获取的是整部交响曲单文件（或 FLAC+CUE），调用 **`split-symphony-audio`**（`pipeline/split_movements.py`）先 `--inspect` 审看乐章间歇再无损切分，并将各乐章成品放入 `movements/<mvt>/audio/<recording-id>.<ext>`，确认零 `WARN`；
 2. **核对反复一致性**：确认目标录音在呈示部、谐谑曲等处的反复处理与 Stage 1 总谱一致；若不一致，明确记录需要在对齐阶段启用 `--expand-repeats` 或调整总谱反复；
-3. 如做多版本对比，建议至少配 1 版音质干净、节奏稳健的现代参考录音作为主对齐基准。
+3. 如做多版本对比，可在同一乐章的 `audio/` 下并列放入多版录音（不同 `<recording-id>`），建议至少配 1 版音质干净、节奏稳健的现代参考录音作为主对齐基准。
 
 ---
 
 ## Stage 3：搭建作品包骨架（`FERMATA_WORKS_DIR/<work-id>/`）
 
-在 `FERMATA_WORKS_DIR` 下建立标准目录结构：
+在 `FERMATA_WORKS_DIR` 下建立标准目录结构（谱子、导赏、对齐与本地录音统一收拢在同一作品目录下，通过独立子目录保持版权隔离）：
 
 ```text
 <work-id>/
   work.json                        # 作品清单、locales、各乐章元数据与相对路径
   i18n/zh-CN.json                  # 可选：作品级中文标题/作曲家覆盖（纯文本）
+  sources/                         # 可选（私有）：未切分的整轨母带/原始下载文件
   movements/
     mvt1/
       score/
@@ -74,7 +77,11 @@ description: End-to-end production workflow for turning a complete symphony (or 
         lyrics.json                # 可选：声乐/合唱乐章歌词
       i18n/zh-CN.json              # 可选：乐章级中文纯文本覆盖
       alignments/
-        <recording-id>.json        # Stage 5 生成的 480 TPQ 对齐曲线
+        demo.alignment.json        # 内置无声演示时钟
+        <recording-id>.json        # Stage 5 生成的不可变 480 TPQ 对齐底稿（与下方音频同名自动绑定）
+        <recording-id>.override.json # 可选：工作台校准抽屉生成的微调覆盖层（一键恢复即删除此文件）
+      audio/                       # 本地私有录音（自动发现、仅限回环 Range 播放、绝不提交）
+        <recording-id>.flac        # 支持 .flac / .wav / .m4a / .mp3 / .ogg / .opus / .aac（同乐章 stem 需唯一）
     mvt2/ ...
 ```
 
@@ -110,11 +117,13 @@ uv --directory pipeline run --frozen python align_audio.py \
   -s <mvt_dir>/score/study.musicxml \
   --feature-score <mvt_dir>/score/full.mxl \
   --reduction-map <mvt_dir>/score/study.reduction-map.json \
-  -a <path/to/mvt_audio.flac> \
+  -a <mvt_dir>/audio/<recording-id>.flac \
   -o <mvt_dir>/alignments/<recording-id>.json \
   --recording-id <recording-id> \
   --label "<Conductor / Orchestra (Year)>"
 ```
+
+> 提示：若已将音频放入 `<mvt_dir>/audio/<recording-id>.<ext>` 但尚未离线跑对齐，在工作台选中该录音（或乐章尚无任何已对齐录音而自动选中它）时会触发本地磁盘对齐（零上传），并将不可变底稿写入 `<mvt_dir>/alignments/<recording-id>.json`。后续在工作台校准抽屉微调延迟或手动锚点时，会以 `<recording-id>.override.json` 独立保存覆盖层（绝不破坏底稿，随时可一键恢复），网页预览、网页导出与 CLI 批量导出读取同一份合并结果。
 
 **质量门禁与精修：**
 1. **双录音闭环交叉验证**（有 2 版及以上录音时强烈推荐）：
@@ -196,4 +205,4 @@ cd web && npm run dev
 
 - **整部交响曲采用“单乐章端到端打样 → 全乐章批量铺开”**：先走完 1 个乐章的 Stage 1–7 并验收 15 秒预览，再复用相同视觉预设批量跑完其余乐章，避免返工。
 - **不要跳过 `inspect_score_facts.py` 与 `xcheck_cards.py`**：乐章一多最容易在小节号、弱起 `m = 0` 和 i18n 键名上出隐蔽错位。
-- **严禁提交商业音频、导出的视频或本地缓存**：`recordings/local/`、`recordings/exports/`、`.fermata-export-state/`、`pipeline/cache/`、`pipeline/workspace/` 均为本地运行态数据。
+- **严禁提交商业音频、导出的视频或本地缓存**：`recordings/local/`、`recordings/exports/`、`.fermata-export-state/`、`pipeline/cache/`、`pipeline/workspace/` 均为本地运行态数据；若将 `FERMATA_WORKS_DIR` 单独纳入版本管理，请务必在其 `.gitignore` 中忽略 `**/audio/` 与 `**/sources/`。
