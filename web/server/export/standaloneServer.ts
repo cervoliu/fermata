@@ -11,8 +11,10 @@ import {
   type LocalSecurityContext,
 } from '../localRequest'
 import {
+  classifyWorkRelativePath,
   listWorksCatalog,
   resolveSafeWorkAssetFile,
+  resolveWorkDir,
   WORK_ASSET_MIME_TYPES,
 } from '../worksPlugin'
 import { isValidSessionId, type SessionStore } from './sessionStore'
@@ -140,8 +142,19 @@ export async function startStandaloneRenderServer(params: {
       return
     }
 
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const pathname = url.pathname
+    const rawUrl = req.url ?? '/'
+    const rawPathPart = rawUrl.split(/[?#]/, 1)[0] ?? '/'
+    if (rawPathPart.startsWith('//')) {
+      sendJson(res, 400, { error: 'Bad Request' })
+      return
+    }
+    let pathname: string
+    try {
+      pathname = decodeURIComponent(rawPathPart).replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+    } catch {
+      sendJson(res, 400, { error: 'Bad Request' })
+      return
+    }
 
     // Worker-only capability-gated render hydration endpoints (identical to exportPlugin.ts)
     if (pathname.startsWith('/api/export/render/')) {
@@ -180,16 +193,28 @@ export async function startStandaloneRenderServer(params: {
       return
     }
     if (pathname.startsWith('/works/')) {
-      let relPath: string
-      try {
-        relPath = decodeURIComponent(pathname.slice('/works/'.length))
-      } catch {
-        sendJson(res, 400, { error: 'Bad Request' })
+      const relPath = pathname.slice('/works/'.length)
+      const slashIdx = relPath.indexOf('/')
+      const firstSeg = slashIdx >= 0 ? relPath.slice(0, slashIdx) : relPath
+      const relInsideWork = slashIdx >= 0 ? relPath.slice(slashIdx + 1) : ''
+      // Standalone capture server only needs public scores/guides/manifests — never serve sources/, overrides, or work audio
+      if (classifyWorkRelativePath(relInsideWork) !== 'public') {
+        sendJson(res, 403, { error: 'Forbidden' })
         return
       }
       const safeFile = resolveSafeWorkAssetFile(resolvedWebRoot, relPath)
       if (!safeFile) {
         sendJson(res, 404, { error: 'Work asset not found' })
+        return
+      }
+      const workDir = resolveWorkDir(resolvedWebRoot, firstSeg)
+      if (!workDir) {
+        sendJson(res, 404, { error: 'Work asset not found' })
+        return
+      }
+      const realWorkRoot = fs.realpathSync(workDir)
+      if (classifyWorkRelativePath(path.relative(realWorkRoot, safeFile)) !== 'public') {
+        sendJson(res, 403, { error: 'Forbidden' })
         return
       }
       const ext = path.extname(safeFile).toLowerCase()
@@ -202,10 +227,21 @@ export async function startStandaloneRenderServer(params: {
       return
     }
 
+    // Never allow work assets (including dist/works/...) to leak via generic static fallback
+    if (pathname.startsWith('/dist/works/') || pathname.startsWith('/public/works/')) {
+      sendJson(res, 403, { error: 'Forbidden' })
+      return
+    }
+
     // Built frontend assets from web/dist/
     const staticFile = resolveStaticDistFile(realDistDir, pathname)
     if (!staticFile) {
       sendJson(res, 404, { error: 'Not found' })
+      return
+    }
+    const distWorksRoot = path.join(realDistDir, 'works')
+    if (staticFile === distWorksRoot || staticFile.startsWith(distWorksRoot + path.sep)) {
+      sendJson(res, 403, { error: 'Forbidden' })
       return
     }
     const ext = path.extname(staticFile).toLowerCase()

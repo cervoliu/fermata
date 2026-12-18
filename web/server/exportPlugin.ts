@@ -18,6 +18,7 @@ import {
   verifyCsrfRequest,
   verifyWorkerCapability,
 } from './localRequest'
+import { isSafeWorkAudioFileName, isSafeWorkId, resolveSafeWorkAudioFile } from './workPaths'
 
 function pipeFileResponse(
   res: ServerResponse,
@@ -419,6 +420,43 @@ export function fermataExportPlugin(): Plugin {
               return
             }
             sendJson(res, 200, { ok: true })
+            return
+          }
+
+          // PUT /api/export/sessions/:id/audio-ref (zero-upload CoW attach from FERMATA_WORKS_DIR audio/)
+          if (method === 'PUT' && pathname.startsWith('/api/export/sessions/') && pathname.endsWith('/audio-ref')) {
+            if (!hasContentType(req, 'application/json')) {
+              sendJson(res, 415, { error: 'Expected Content-Type: application/json' })
+              return
+            }
+            const sessionId = pathname.slice('/api/export/sessions/'.length, -'/audio-ref'.length)
+            const text = await readTextBody(req, 16 * 1024)
+            let parsed: unknown
+            try {
+              parsed = JSON.parse(text)
+            } catch {
+              sendJson(res, 400, { error: 'Malformed JSON body' })
+              return
+            }
+            const body = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+            const workId = typeof body?.workId === 'string' ? body.workId : ''
+            const movementId = typeof body?.movementId === 'string' ? body.movementId : ''
+            const fileName = typeof body?.fileName === 'string' ? body.fileName : ''
+            if (!isSafeWorkId(workId) || !isSafeWorkId(movementId) || !isSafeWorkAudioFileName(fileName)) {
+              sendJson(res, 400, { error: 'Invalid work audio reference' })
+              return
+            }
+            const safeAudioPath = resolveSafeWorkAudioFile(webRoot, workId, movementId, fileName)
+            if (!safeAudioPath) {
+              sendJson(res, 404, { error: 'Work audio file not found' })
+              return
+            }
+            const result = activeManager.sessions.attachLocalAudio(sessionId, safeAudioPath)
+            if (!result.ok) {
+              sendJson(res, result.status, { error: result.message })
+              return
+            }
+            sendJson(res, 200, { ok: true, bytes: result.bytes, sha256: result.sha256 })
             return
           }
 

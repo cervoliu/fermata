@@ -6,6 +6,7 @@ import type {
   RecordingSlot,
   ScoreEdition,
   ScoreScrollMode,
+  WorkAudioRef,
 } from '../core/types'
 import type { LocaleCode } from '../i18n/types'
 import {
@@ -155,10 +156,17 @@ export interface PreparedRecording {
 
 export async function prepareRecordingFromSlot(
   activeRecording: RecordingSlot
-): Promise<{ recording: PreparedRecording; audioFile?: File }> {
+): Promise<{ recording: PreparedRecording; audioFile?: File; workAudioRef?: WorkAudioRef }> {
+  const hasWorkAudio = Boolean(!activeRecording.isDemoClock && activeRecording.workAudioRef)
   const hasAudioFile = Boolean(!activeRecording.isDemoClock && activeRecording.sourceFile)
   let audio: FrozenAudio = { kind: 'silence' }
-  if (hasAudioFile && activeRecording.sourceFile) {
+  if (hasWorkAudio && activeRecording.workAudioRef) {
+    const sha256 = activeRecording.audioSha256
+    if (!sha256 || !/^[0-9a-f]{64}$/i.test(sha256)) {
+      throw new Error('Missing verified SHA-256 digest for local work audio recording')
+    }
+    audio = { kind: 'uploaded', sha256: sha256.toLowerCase() }
+  } else if (hasAudioFile && activeRecording.sourceFile) {
     let sha256 = activeRecording.audioSha256
     if (!sha256) {
       const buf = await activeRecording.sourceFile.arrayBuffer()
@@ -180,7 +188,8 @@ export async function prepareRecordingFromSlot(
       audio,
       syncState: activeRecording.syncState,
     },
-    audioFile: hasAudioFile ? activeRecording.sourceFile : undefined,
+    audioFile: !hasWorkAudio && hasAudioFile ? activeRecording.sourceFile : undefined,
+    workAudioRef: hasWorkAudio ? activeRecording.workAudioRef : undefined,
   }
 }
 
@@ -304,17 +313,18 @@ export interface BuildSnapshotParams {
 
 export interface BuiltRenderSession extends BuiltPreparedSession {
   audioFile?: File
+  workAudioRef?: WorkAudioRef
 }
 
 /**
- * Workbench adapter: freezes live UI state and browser-uploaded `RecordingSlot` into a RenderSessionSnapshot.
+ * Workbench adapter: freezes live UI state and browser-uploaded or work-bundled `RecordingSlot` into a RenderSessionSnapshot.
  */
 export async function buildRenderSessionSnapshot(
   params: BuildSnapshotParams
 ): Promise<BuiltRenderSession> {
   const { bundle, ui, locale, activeRecording, condensationTransition, scrollFraming, editorial, signal } =
     params
-  const { recording, audioFile } = await prepareRecordingFromSlot(activeRecording)
+  const { recording, audioFile, workAudioRef } = await prepareRecordingFromSlot(activeRecording)
   const built = await buildRenderSessionSnapshotFromPrepared({
     bundle,
     locale,
@@ -330,5 +340,6 @@ export async function buildRenderSessionSnapshot(
   return {
     ...built,
     audioFile,
+    workAudioRef,
   }
 }

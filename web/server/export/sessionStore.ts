@@ -390,6 +390,62 @@ export class SessionStore {
     })
   }
 
+  public attachLocalAudio(
+    sessionId: string,
+    sourceFilePath: string
+  ): { ok: true; bytes: number; sha256: string } | { ok: false; status: number; message: string } {
+    const rec = this.get(sessionId)
+    if (!rec) return { ok: false, status: 404, message: 'Session not found' }
+    if (rec.sealed) return { ok: false, status: 409, message: 'Session already sealed' }
+    if (rec.snapshot.recording.audio.kind !== 'uploaded') {
+      return {
+        ok: false,
+        status: 409,
+        message: 'Session does not accept audio attachment (audio.kind=silence)',
+      }
+    }
+
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(sourceFilePath)
+    } catch {
+      return { ok: false, status: 404, message: 'Local work audio file not found' }
+    }
+    if (!stat.isFile() || stat.size <= 0) {
+      return { ok: false, status: 400, message: 'Local work audio file is empty or unreadable' }
+    }
+    if (stat.size > EXPORT_LIMITS.maxAudioBytes) {
+      return { ok: false, status: 413, message: 'Local work audio exceeds size limit' }
+    }
+
+    const tmpPath = `${rec.audioPath}.${crypto.randomBytes(6).toString('hex')}.tmp`
+    rec.activeUploads += 1
+    try {
+      copyFileWithCow(sourceFilePath, tmpPath)
+      const sha256 = sha256FileSync(tmpPath)
+      if (this.sessions.get(rec.sessionId) !== rec || rec.sealed) {
+        safeUnlink(tmpPath)
+        return { ok: false, status: 409, message: 'Session was sealed or deleted during audio attach' }
+      }
+      if (sha256 !== rec.snapshot.recording.audio.sha256.toLowerCase()) {
+        safeUnlink(tmpPath)
+        return { ok: false, status: 422, message: 'Audio SHA-256 mismatch against snapshot' }
+      }
+      fs.renameSync(tmpPath, rec.audioPath)
+      rec.hasAudio = true
+      return { ok: true, bytes: stat.size, sha256 }
+    } catch (err) {
+      safeUnlink(tmpPath)
+      return {
+        ok: false,
+        status: 500,
+        message: err instanceof Error ? err.message : String(err),
+      }
+    } finally {
+      rec.activeUploads = Math.max(0, rec.activeUploads - 1)
+    }
+  }
+
   public seal(sessionId: string): { ok: true; record: SessionRecord } | { ok: false; status: number; message: string } {
     const rec = this.get(sessionId)
     if (!rec) return { ok: false, status: 404, message: 'Session not found' }

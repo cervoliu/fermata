@@ -19,6 +19,10 @@ import {
   isValidOverrideSegments,
   lookupCachedMovementAlignment,
 } from '../alignCache'
+import {
+  loadEffectiveWorkAlignment,
+  resolveCanonicalWorkAudioRefFromDiskPath,
+} from '../workAlignment'
 import { isAllowedCaptureRequestUrl } from './browserDriver'
 import type { DiscoveredBrowser } from './capabilities'
 import { sha256FileAsync } from './checkpointStore'
@@ -93,7 +97,8 @@ function readExplicitAlignmentFile(filePath: string): ParsedAlignmentFile {
  * Two-step headless browser preparation transaction for CLI & batch runs:
  * 1. Node probes & hashes local audio (never passing audio bytes through Playwright).
  * 2. Short-lived Chromium page loads movement + locale overlays and returns raw study `musicXml` SHA-256.
- * 3. Node resolves explicit `--alignment` or `pipeline/cache` alignment (merging `.override.json`).
+ * 3. Node resolves recording alignment by single ownership:
+ *    explicit `--alignment` > canonical work recording (`alignments/<stem>.json` + `.override.json`) > `pipeline/cache` (for external audio only).
  * 4. Browser runs exact `resolveDisplayMusicXml` + preset expansion + snapshot construction.
  * 5. Preparation Chromium closes immediately before any render worker launches.
  */
@@ -191,16 +196,14 @@ export async function prepareMovementSessionViaBrowser(
       throw new DOMException('Aborted', 'AbortError')
     }
 
-    // Step 3: Resolve recording alignment in Node
+    // Step 3: Resolve recording alignment in Node (single alignment owner: explicit > canonical work dir > pipeline/cache for ad-hoc audio)
     let recordingOverride: CliPrepBuildInput['recordingOverride']
     if (resolvedAudioPath && audioSha256 && audioDurationSec !== undefined) {
+      const audioStem = path.basename(resolvedAudioPath, path.extname(resolvedAudioPath))
       if (explicitAlign) {
         recordingOverride = {
           id: `cli-${audioSha256.slice(0, 12)}`,
-          label:
-            params.recordingLabel ||
-            explicitAlign.label ||
-            path.basename(resolvedAudioPath, path.extname(resolvedAudioPath)),
+          label: params.recordingLabel || explicitAlign.label || audioStem,
           durationSec: audioDurationSec,
           globalDelayMs: explicitAlign.globalDelayMs ?? 0,
           audioSha256,
@@ -209,31 +212,61 @@ export async function prepareMovementSessionViaBrowser(
           syncState: 'reviewed',
         }
       } else {
-        const cached = lookupCachedMovementAlignment({
-          webRoot: params.webRoot,
-          workId: inspected.workId,
-          movementId: inspected.movementId,
-          scoreSha256: inspected.studyXmlSha256,
-          audioSha256,
-          cacheRootOverride: params.alignCacheRoot,
-        })
-        if (!cached.hit) {
-          throw new Error(
-            `No cached alignment found in pipeline/cache for "${inspected.workId}/${inspected.movementId}" and "${path.basename(resolvedAudioPath)}" (cacheKey=${cached.cacheKey}). Pass --alignment <file.json> or align the recording in Fermata workbench first.`
-          )
-        }
-        recordingOverride = {
-          id: cached.alignment.recordingId || `cli-${audioSha256.slice(0, 12)}`,
-          label:
-            params.recordingLabel ||
-            cached.alignment.label ||
-            path.basename(resolvedAudioPath, path.extname(resolvedAudioPath)),
-          durationSec: audioDurationSec,
-          globalDelayMs: cached.alignment.globalDelayMs ?? 0,
-          audioSha256,
-          points: cached.alignment.points,
-          ...(cached.alignment.segments ? { segments: cached.alignment.segments } : {}),
-          syncState: cached.hasOverride ? 'reviewed' : 'synced',
+        const canonicalRef = resolveCanonicalWorkAudioRefFromDiskPath(
+          params.webRoot,
+          inspected.workId,
+          inspected.movementId,
+          resolvedAudioPath
+        )
+        if (canonicalRef) {
+          // Canonical work recordings are owned exclusively by the work directory (never fall back to pipeline/cache).
+          const effective = await loadEffectiveWorkAlignment(params.webRoot, canonicalRef)
+          if (effective.state !== 'ready') {
+            throw new Error(
+              effective.state === 'conflict'
+                ? `Invalid work alignment for "${canonicalRef.workId}/${canonicalRef.movementId}/${canonicalRef.fileName}": ${effective.reason}`
+                : `No alignment found in work directory for "${canonicalRef.workId}/${canonicalRef.movementId}/${canonicalRef.fileName}". Align the recording in Fermata workbench or run align_audio.py first.`
+            )
+          }
+          if (effective.warning) {
+            throw new Error(
+              `Cannot export "${canonicalRef.workId}/${canonicalRef.movementId}/${canonicalRef.fileName}": ${effective.warning}`
+            )
+          }
+          recordingOverride = {
+            id: effective.alignment.recordingId || audioStem,
+            label: params.recordingLabel || effective.alignment.label || audioStem,
+            durationSec: effective.alignment.durationSec,
+            globalDelayMs: effective.alignment.globalDelayMs ?? 0,
+            audioSha256,
+            points: effective.alignment.points,
+            ...(effective.alignment.segments ? { segments: effective.alignment.segments } : {}),
+            syncState: effective.hasOverride ? 'reviewed' : 'synced',
+          }
+        } else {
+          const cached = lookupCachedMovementAlignment({
+            webRoot: params.webRoot,
+            workId: inspected.workId,
+            movementId: inspected.movementId,
+            scoreSha256: inspected.studyXmlSha256,
+            audioSha256,
+            cacheRootOverride: params.alignCacheRoot,
+          })
+          if (!cached.hit) {
+            throw new Error(
+              `No cached alignment found in pipeline/cache for "${inspected.workId}/${inspected.movementId}" and "${path.basename(resolvedAudioPath)}" (cacheKey=${cached.cacheKey}). Pass --alignment <file.json> or align the recording in Fermata workbench first.`
+            )
+          }
+          recordingOverride = {
+            id: cached.alignment.recordingId || `cli-${audioSha256.slice(0, 12)}`,
+            label: params.recordingLabel || cached.alignment.label || audioStem,
+            durationSec: audioDurationSec,
+            globalDelayMs: cached.alignment.globalDelayMs ?? 0,
+            audioSha256,
+            points: cached.alignment.points,
+            ...(cached.alignment.segments ? { segments: cached.alignment.segments } : {}),
+            syncState: cached.hasOverride ? 'reviewed' : 'synced',
+          }
         }
       }
     }

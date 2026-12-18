@@ -168,6 +168,7 @@ export function useExportJobs(enabled = true) {
           snapshot: built.snapshot,
           displayXml: built.displayXml,
           audioFile: built.audioFile,
+          workAudioRef: built.workAudioRef,
           resolution: args.resolution,
           fps: args.fps,
           encoder: args.encoder,
