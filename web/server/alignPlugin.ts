@@ -1,4 +1,3 @@
-import { spawn, type ChildProcess } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -23,16 +22,10 @@ import {
   scoreBlobPath,
   writeOverride,
   writeScoreBlob,
-  type AlignmentPayload,
   type RepeatMode,
 } from './alignCache'
-import {
-  applyAlignProgressUpdate,
-  createStderrProgressScanner,
-  defaultAlignStageLabel,
-  type AlignStageId,
-} from './alignProgress'
-import { createWorkAlignmentBase, loadEffectiveWorkAlignment } from './workAlignment'
+import { createAlignJobManager } from './alignJobManager'
+import { loadEffectiveWorkAlignment } from './workAlignment'
 import {
   getAudioFileStem,
   isSafeWorkAudioFileName,
@@ -50,43 +43,8 @@ function parseRepeatModeParam(raw: string | null): RepeatMode {
 
 const MAX_SCORE_BYTES = 32 * 1024 * 1024 // 32 MiB
 const MAX_AUDIO_BYTES = 512 * 1024 * 1024 // 512 MiB
-const MAX_QUEUED_JOBS = 8
-const JOB_TIMEOUT_MS = 5 * 60 * 1000 // 5 minutes
-const COMPLETED_JOB_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i
-
-type AlignmentDestination =
-  | { kind: 'cache'; cacheKey: string }
-  | { kind: 'work'; ref: WorkAudioRef; replaceExisting?: boolean }
-
-interface AlignJob {
-  jobId: string
-  dedupKey: string
-  destination: AlignmentDestination
-  recordingIdArg: string
-  scorePath: string
-  cleanupScore?: boolean
-  featureScorePath?: string
-  reductionMapPath?: string
-  audioPath: string
-  cleanupAudio: boolean
-  label: string
-  repeatMode: RepeatMode
-  status: 'queued' | 'running' | 'done' | 'failed'
-  stage?: string
-  stageId?: AlignStageId
-  progress: number
-  detail?: string
-  audioDurationSec?: number
-  alignment?: AlignmentPayload
-  hasOverride?: boolean
-  baseSha256?: string
-  error?: string
-  createdAt: number
-  startedAt?: number
-  finishedAt?: number
-}
 
 function sanitizeLabel(raw: string): string {
   // Strip null bytes and ASCII control characters; cap length
@@ -216,6 +174,14 @@ function safeUnlink(filePath: string): void {
   }
 }
 
+function decodePathParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return null
+  }
+}
+
 export function fermataAlignPlugin(): Plugin {
   return {
     name: 'fermata-local-align',
@@ -232,305 +198,15 @@ export function fermataAlignPlugin(): Plugin {
       )
       fs.mkdirSync(instanceTmpDir, { recursive: true })
 
-      const jobsById = new Map<string, AlignJob>()
-      const activeJobByKey = new Map<string, string>()
-      const queue: AlignJob[] = []
-      let currentChild: ChildProcess | null = null
-      let running = false
-      let shuttingDown = false
-
-      const pruneOldJobs = () => {
-        const now = Date.now()
-        for (const [id, job] of jobsById) {
-          if (job.finishedAt && now - job.finishedAt > COMPLETED_JOB_TTL_MS) {
-            jobsById.delete(id)
-          }
-        }
-      }
-
-      const serializeJobProgress = (job: AlignJob) => {
-        const now = Date.now()
-        const queueIndex = job.status === 'queued' ? queue.indexOf(job) : -1
-        const queuePosition = queueIndex >= 0 ? queueIndex + 1 : undefined
-        const elapsedMs =
-          job.startedAt !== undefined
-            ? Math.max(0, (job.finishedAt ?? now) - job.startedAt)
-            : job.status === 'queued'
-              ? Math.max(0, now - job.createdAt)
-              : undefined
-
-        return {
-          status: job.status,
-          stage: job.stage,
-          ...(job.stageId ? { stageId: job.stageId } : {}),
-          progress: job.progress,
-          ...(job.detail ? { detail: job.detail } : {}),
-          ...(job.startedAt !== undefined ? { startedAt: job.startedAt } : {}),
-          ...(elapsedMs !== undefined ? { elapsedMs } : {}),
-          ...(job.audioDurationSec !== undefined
-            ? { audioDurationSec: job.audioDurationSec }
-            : {}),
-          ...(queuePosition !== undefined ? { queuePosition } : {}),
-        }
-      }
-
-      const pumpQueue = () => {
-        if (running || shuttingDown) return
-        pruneOldJobs()
-        const job = queue.shift()
-        if (!job) return
-        running = true
-        job.status = 'running'
-        job.startedAt = Date.now()
-        job.stageId = 'starting'
-        job.stage = defaultAlignStageLabel('starting')
-        job.progress = Math.max(job.progress, 0.01)
-
-        const tmpOutPath = path.join(instanceTmpDir, `${job.jobId}.alignment.json`)
-        const logPath = path.join(cachePaths.jobsDir, `${job.jobId}.log`)
-
-        const args = [
-          '--directory',
-          pipelineDir,
-          'run',
-          '--frozen',
-          'python',
-          'align_audio.py',
-          '--score',
-          job.scorePath,
-          '--audio',
-          job.audioPath,
-          '--output',
-          tmpOutPath,
-          `--recording-id=${job.recordingIdArg}`,
-          `--label=${job.label}`,
-          '--log-file',
-          logPath,
-        ]
-        if (job.featureScorePath) {
-          args.push('--feature-score', job.featureScorePath)
-        }
-        if (job.reductionMapPath) {
-          args.push('--reduction-map', job.reductionMapPath)
-        }
-        args.push('--repeats', job.repeatMode)
-
-        let finalized = false
-        let timeoutHandle: NodeJS.Timeout | null = null
-
-        const finalizeOnce = (outcome: {
-          status: 'done' | 'failed'
-          alignment?: AlignmentPayload
-          hasOverride?: boolean
-          baseSha256?: string
-          error?: string
-        }) => {
-          if (finalized) return
-          finalized = true
-          if (timeoutHandle) {
-            clearTimeout(timeoutHandle)
-            timeoutHandle = null
-          }
-          if (job.cleanupAudio) {
-            safeUnlink(job.audioPath)
-          }
-          if (job.cleanupScore) {
-            safeUnlink(job.scorePath)
-          }
-          safeUnlink(tmpOutPath)
-          job.status = outcome.status
-          if (outcome.status === 'done') {
-            job.stageId = 'done'
-            job.stage = 'Synced'
-            job.progress = 1
-            job.detail = undefined
-          } else {
-            job.stage = undefined
-          }
-          job.alignment = outcome.alignment
-          job.hasOverride = outcome.hasOverride
-          job.baseSha256 = outcome.baseSha256
-          job.error = outcome.error
-          job.finishedAt = Date.now()
-          if (activeJobByKey.get(job.dedupKey) === job.jobId) {
-            activeJobByKey.delete(job.dedupKey)
-          }
-          currentChild = null
-          running = false
-          if (!shuttingDown) {
-            pumpQueue()
-          }
-        }
-
-        let child: ChildProcess
-        try {
-          child = spawn('uv', args, {
-            cwd: pipelineDir,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          })
-        } catch (err) {
-          finalizeOnce({
-            status: 'failed',
-            error: `Failed to spawn uv/align_audio.py: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          })
-          return
-        }
-
-        currentChild = child
-        timeoutHandle = setTimeout(() => {
-          if (!child.killed) {
-            child.kill('SIGTERM')
-          }
-          finalizeOnce({
-            status: 'failed',
-            error: 'Alignment timed out after 5 minutes',
-          })
-        }, JOB_TIMEOUT_MS)
-
-        let stderrLogTail = ''
-        let receivedStructuredProgress = false
-        const stderrScanner = createStderrProgressScanner(
-          (update) => {
-            if (finalized) return
-            receivedStructuredProgress = true
-            const next = applyAlignProgressUpdate(
-              {
-                stageId: job.stageId ?? 'starting',
-                stage: job.stage ?? defaultAlignStageLabel('starting'),
-                progress: job.progress,
-                detail: job.detail,
-                audioDurationSec: job.audioDurationSec,
-              },
-              update
-            )
-            job.stageId = next.stageId
-            job.stage = next.stage
-            job.progress = next.progress
-            job.detail = next.detail
-            job.audioDurationSec = next.audioDurationSec
-          },
-          (logLine) => {
-            stderrLogTail = (stderrLogTail + (stderrLogTail ? '\n' : '') + logLine).slice(-4000)
-            if (!receivedStructuredProgress && !finalized) {
-              job.stage = logLine.slice(0, 140)
-            }
-          }
-        )
-
-        child.stderr?.on('data', (buf: Buffer) => {
-          stderrScanner.push(buf.toString('utf-8'))
-        })
-
-        child.on('error', (err) => {
-          finalizeOnce({
-            status: 'failed',
-            error: `Failed to spawn uv/align_audio.py: ${err.message}`,
-          })
-        })
-
-        child.on('close', (code) => {
-          stderrScanner.flush()
-          if (finalized) return
-          if (code === 0 && fs.existsSync(tmpOutPath)) {
-            if (job.destination.kind === 'work') {
-              const workDest = job.destination
-              void (async () => {
-                try {
-                  const produced = JSON.parse(
-                    fs.readFileSync(tmpOutPath, 'utf-8')
-                  ) as AlignmentPayload
-                  const published = await createWorkAlignmentBase(webRoot, workDest.ref, produced, {
-                    replaceExisting: Boolean(workDest.replaceExisting),
-                  })
-                  if (published.state === 'ready') {
-                    finalizeOnce({
-                      status: 'done',
-                      alignment: published.alignment,
-                      hasOverride: published.hasOverride,
-                      baseSha256: published.baseSha256,
-                    })
-                    return
-                  }
-                  finalizeOnce({
-                    status: 'failed',
-                    error:
-                      published.state === 'conflict'
-                        ? published.reason
-                        : 'Work alignment missing after publication',
-                  })
-                } catch (err) {
-                  finalizeOnce({
-                    status: 'failed',
-                    error: err instanceof Error ? err.message : String(err),
-                  })
-                }
-              })()
-              return
-            }
-
-            try {
-              const finalPath = alignmentFilePath(cachePaths, job.destination.cacheKey)
-              fs.renameSync(tmpOutPath, finalPath)
-              const cached = readCachedAlignment(cachePaths, job.destination.cacheKey)
-              if (cached.hit) {
-                finalizeOnce({
-                  status: 'done',
-                  alignment: cached.alignment,
-                  hasOverride: cached.hasOverride,
-                })
-                return
-              }
-              finalizeOnce({
-                status: 'failed',
-                error: 'Alignment file missing after write',
-              })
-            } catch (err) {
-              finalizeOnce({
-                status: 'failed',
-                error: err instanceof Error ? err.message : String(err),
-              })
-            }
-          } else {
-            const lastLines = stderrLogTail
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .filter(Boolean)
-              .slice(-4)
-              .join(' | ')
-            finalizeOnce({
-              status: 'failed',
-              error: lastLines || `align_audio.py exited with code ${code}`,
-            })
-          }
-        })
-      }
+      const jobManager = createAlignJobManager({
+        webRoot,
+        pipelineDir,
+        cachePaths,
+        instanceTmpDir,
+      })
 
       server.httpServer?.once('close', () => {
-        shuttingDown = true
-        while (queue.length > 0) {
-          const queued = queue.shift()!
-          if (queued.cleanupAudio) {
-            safeUnlink(queued.audioPath)
-          }
-          if (queued.cleanupScore) {
-            safeUnlink(queued.scorePath)
-          }
-          if (activeJobByKey.get(queued.dedupKey) === queued.jobId) {
-            activeJobByKey.delete(queued.dedupKey)
-          }
-          queued.status = 'failed'
-          queued.error = 'Server shutting down'
-        }
-        if (currentChild && !currentChild.killed) {
-          currentChild.kill('SIGTERM')
-        }
-        try {
-          fs.rmSync(instanceTmpDir, { recursive: true, force: true })
-        } catch {
-          // ignore
-        }
+        jobManager.shutdown()
       })
 
       server.middlewares.use((req, res, next) => {
@@ -578,7 +254,7 @@ export function fermataAlignPlugin(): Plugin {
               sendJson(res, 200, cached)
               return
             }
-            const existingJobId = activeJobByKey.get(`cache:${cacheKey}`)
+            const existingJobId = jobManager.getActiveJobId(`cache:${cacheKey}`)
             sendJson(res, 200, {
               hit: false,
               cacheKey,
@@ -647,21 +323,18 @@ export function fermataAlignPlugin(): Plugin {
             }
 
             const dedupKey = `cache:${cacheKey}`
-            const existingBefore = activeJobByKey.get(dedupKey)
+            const existingBefore = jobManager.getActiveJob(dedupKey)
             if (existingBefore) {
-              const existing = jobsById.get(existingBefore)
-              if (existing) {
-                req.resume()
-                sendJson(res, 202, {
-                  jobId: existing.jobId,
-                  cacheKey,
-                  ...serializeJobProgress(existing),
-                })
-                return
-              }
+              req.resume()
+              sendJson(res, 202, {
+                jobId: existingBefore.jobId,
+                cacheKey,
+                ...jobManager.serializeProgress(existingBefore),
+              })
+              return
             }
 
-            if (queue.length >= MAX_QUEUED_JOBS) {
+            if (jobManager.isQueueFull()) {
               sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
               return
             }
@@ -701,21 +374,18 @@ export function fermataAlignPlugin(): Plugin {
               return
             }
 
-            const existingAfter = activeJobByKey.get(dedupKey)
+            const existingAfter = jobManager.getActiveJob(dedupKey)
             if (existingAfter) {
-              const existing = jobsById.get(existingAfter)
-              if (existing) {
-                safeUnlink(audioPath)
-                sendJson(res, 202, {
-                  jobId: existing.jobId,
-                  cacheKey,
-                  ...serializeJobProgress(existing),
-                })
-                return
-              }
+              safeUnlink(audioPath)
+              sendJson(res, 202, {
+                jobId: existingAfter.jobId,
+                cacheKey,
+                ...jobManager.serializeProgress(existingAfter),
+              })
+              return
             }
 
-            const job: AlignJob = {
+            const job = jobManager.enqueue({
               jobId,
               dedupKey,
               destination: { kind: 'cache', cacheKey },
@@ -727,21 +397,17 @@ export function fermataAlignPlugin(): Plugin {
               cleanupAudio: true,
               label,
               repeatMode,
-              status: 'queued',
-              stageId: 'queued',
-              stage: defaultAlignStageLabel('queued'),
-              progress: 0,
-              createdAt: Date.now(),
+            })
+            if (!job) {
+              safeUnlink(audioPath)
+              sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
+              return
             }
-            jobsById.set(jobId, job)
-            activeJobByKey.set(dedupKey, jobId)
-            queue.push(job)
-            pumpQueue()
 
             sendJson(res, 202, {
               jobId,
               cacheKey,
-              ...serializeJobProgress(job),
+              ...jobManager.serializeProgress(job),
             })
             return
           }
@@ -820,20 +486,17 @@ export function fermataAlignPlugin(): Plugin {
               }
 
               const dedupKey = `work:${workId}/${movementId}/${stem.toLowerCase()}`
-              const activeId = activeJobByKey.get(dedupKey)
-              if (activeId) {
-                const activeJob = jobsById.get(activeId)
-                if (activeJob) {
-                  if (replaceExisting && activeJob.destination.kind === 'work') {
-                    activeJob.destination.replaceExisting = true
-                  }
-                  sendJson(res, 202, {
-                    jobId: activeJob.jobId,
-                    audioSha256: audioSha,
-                    ...serializeJobProgress(activeJob),
-                  })
-                  return
+              const activeJob = jobManager.getActiveJob(dedupKey)
+              if (activeJob) {
+                if (replaceExisting && activeJob.destination.kind === 'work') {
+                  activeJob.destination.replaceExisting = true
                 }
+                sendJson(res, 202, {
+                  jobId: activeJob.jobId,
+                  audioSha256: audioSha,
+                  ...jobManager.serializeProgress(activeJob),
+                })
+                return
               }
 
               const studyScore = await resolveCanonicalMovementStudyScore(
@@ -845,7 +508,7 @@ export function fermataAlignPlugin(): Plugin {
                 sendJson(res, 404, { error: 'Canonical movement study score not found' })
                 return
               }
-              if (queue.length >= MAX_QUEUED_JOBS) {
+              if (jobManager.isQueueFull()) {
                 sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
                 return
               }
@@ -878,7 +541,7 @@ export function fermataAlignPlugin(): Plugin {
                 })
                 return
               }
-              const job: AlignJob = {
+              const job = jobManager.enqueue({
                 jobId,
                 dedupKey,
                 destination: { kind: 'work', ref, ...(replaceExisting ? { replaceExisting: true } : {}) },
@@ -891,21 +554,18 @@ export function fermataAlignPlugin(): Plugin {
                 cleanupAudio: true,
                 label,
                 repeatMode,
-                status: 'queued',
-                stageId: 'queued',
-                stage: defaultAlignStageLabel('queued'),
-                progress: 0,
-                createdAt: Date.now(),
+              })
+              if (!job) {
+                safeUnlink(audioSnapshotPath)
+                safeUnlink(scoreSnapshotPath)
+                sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
+                return
               }
-              jobsById.set(jobId, job)
-              activeJobByKey.set(dedupKey, jobId)
-              queue.push(job)
-              pumpQueue()
 
               sendJson(res, 202, {
                 jobId,
                 audioSha256: audioSha,
-                ...serializeJobProgress(job),
+                ...jobManager.serializeProgress(job),
               })
               return
             }
@@ -934,18 +594,15 @@ export function fermataAlignPlugin(): Plugin {
               return
             }
             const dedupKey = `cache:${cacheKey}`
-            const existingBefore = activeJobByKey.get(dedupKey)
+            const existingBefore = jobManager.getActiveJob(dedupKey)
             if (existingBefore) {
-              const existing = jobsById.get(existingBefore)
-              if (existing) {
-                sendJson(res, 202, {
-                  jobId: existing.jobId,
-                  cacheKey,
-                  audioSha256: audioSha,
-                  ...serializeJobProgress(existing),
-                })
-                return
-              }
+              sendJson(res, 202, {
+                jobId: existingBefore.jobId,
+                cacheKey,
+                audioSha256: audioSha,
+                ...jobManager.serializeProgress(existingBefore),
+              })
+              return
             }
             const scorePath = scoreBlobPath(cachePaths, scoreSha)
             if (!fs.existsSync(scorePath)) {
@@ -955,7 +612,7 @@ export function fermataAlignPlugin(): Plugin {
               })
               return
             }
-            if (queue.length >= MAX_QUEUED_JOBS) {
+            if (jobManager.isQueueFull()) {
               sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
               return
             }
@@ -979,7 +636,7 @@ export function fermataAlignPlugin(): Plugin {
               })
               return
             }
-            const job: AlignJob = {
+            const job = jobManager.enqueue({
               jobId,
               dedupKey,
               destination: { kind: 'cache', cacheKey },
@@ -989,42 +646,54 @@ export function fermataAlignPlugin(): Plugin {
               cleanupAudio: true,
               label,
               repeatMode,
-              status: 'queued',
-              stageId: 'queued',
-              stage: defaultAlignStageLabel('queued'),
-              progress: 0,
-              createdAt: Date.now(),
+            })
+            if (!job) {
+              safeUnlink(audioSnapshotPath)
+              sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
+              return
             }
-            jobsById.set(jobId, job)
-            activeJobByKey.set(dedupKey, jobId)
-            queue.push(job)
-            pumpQueue()
 
             sendJson(res, 202, {
               jobId,
               cacheKey,
               audioSha256: audioSha,
-              ...serializeJobProgress(job),
+              ...jobManager.serializeProgress(job),
             })
             return
           }
 
-          if (method === 'GET' && pathname.startsWith('/api/align/jobs/')) {
-            const jobId = pathname.slice('/api/align/jobs/'.length)
-            const job = jobsById.get(jobId)
+          const cancelMatch = pathname.match(/^\/api\/align\/jobs\/([^/]+)\/cancel$/)
+          if (method === 'POST' && cancelMatch) {
+            const jobId = decodePathParam(cancelMatch[1])
+            const cancelled = jobId ? jobManager.cancelJob(jobId) : null
+            if (!cancelled) {
+              sendJson(res, 404, { error: 'Job not found' })
+              return
+            }
+            sendJson(res, 200, jobManager.serializeJob(cancelled))
+            return
+          }
+
+          const jobMatch = pathname.match(/^\/api\/align\/jobs\/([^/]+)$/)
+          if (method === 'DELETE' && jobMatch) {
+            const jobId = decodePathParam(jobMatch[1])
+            const cancelled = jobId ? jobManager.cancelJob(jobId) : null
+            if (!cancelled) {
+              sendJson(res, 404, { error: 'Job not found' })
+              return
+            }
+            sendJson(res, 200, jobManager.serializeJob(cancelled))
+            return
+          }
+
+          if (method === 'GET' && jobMatch) {
+            const jobId = decodePathParam(jobMatch[1])
+            const job = jobId ? jobManager.getJob(jobId) : undefined
             if (!job) {
               sendJson(res, 404, { error: 'Job not found' })
               return
             }
-            sendJson(res, 200, {
-              jobId: job.jobId,
-              ...(job.destination.kind === 'cache' ? { cacheKey: job.destination.cacheKey } : {}),
-              ...(job.baseSha256 ? { baseSha256: job.baseSha256 } : {}),
-              ...serializeJobProgress(job),
-              alignment: job.alignment,
-              hasOverride: job.hasOverride,
-              error: job.error,
-            })
+            sendJson(res, 200, jobManager.serializeJob(job))
             return
           }
 

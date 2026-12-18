@@ -252,6 +252,7 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
             recording={activeRecording}
             variant="banner"
             message={t('calibrator.aligningHint')}
+            onCancel={() => void actions.cancelAlignment(activeRecording.id)}
           />
         </div>
       )}

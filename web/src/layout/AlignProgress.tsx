@@ -48,12 +48,14 @@ interface AlignProgressProps {
   recording: RecordingSlot
   variant?: 'inline' | 'banner'
   message?: string
+  onCancel?: () => void
 }
 
 export const AlignProgress: React.FC<AlignProgressProps> = ({
   recording,
   variant = 'inline',
   message,
+  onCancel,
 }) => {
   const { t } = useLocale()
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
@@ -114,10 +116,23 @@ export const AlignProgress: React.FC<AlignProgressProps> = ({
             <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--fm-accent)]" />
             <span className="truncate font-medium">{stageLabel}</span>
           </span>
-          <span className="font-mono-tabular shrink-0 text-[10.5px] text-[var(--fm-ink-muted)]">
-            <span className="font-medium text-[var(--fm-accent)]">{pct}%</span>
-            {elapsedText ? ` · ${elapsedText}` : ''}
-          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="font-mono-tabular text-[10.5px] text-[var(--fm-ink-muted)]">
+              <span className="font-medium text-[var(--fm-accent)]">{pct}%</span>
+              {elapsedText ? ` · ${elapsedText}` : ''}
+            </span>
+            {onCancel && (
+              <button
+                type="button"
+                onClick={onCancel}
+                aria-label={t('sync.cancelTitle')}
+                title={t('sync.cancelTitle')}
+                className="cursor-pointer rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper-elevated)] px-2 py-0.5 text-[10.5px] text-[var(--fm-ink-secondary)] transition-colors hover:border-[#9e432e] hover:text-[#9e432e]"
+              >
+                {t('sync.cancel')}
+              </button>
+            )}
+          </div>
         </div>
         <div
           role="progressbar"
@@ -163,6 +178,17 @@ export const AlignProgress: React.FC<AlignProgressProps> = ({
         <span className="font-mono-tabular hidden shrink-0 text-[10.5px] text-[var(--fm-ink-muted)] sm:inline">
           {elapsedText}
         </span>
+      )}
+      {onCancel && (
+        <button
+          type="button"
+          onClick={onCancel}
+          aria-label={t('sync.cancelTitle')}
+          title={t('sync.cancelTitle')}
+          className="ml-0.5 shrink-0 cursor-pointer border-l border-[var(--fm-hairline)] pl-2 text-[10.5px] text-[var(--fm-ink-secondary)] transition-colors hover:text-[#9e432e]"
+        >
+          {t('sync.cancel')}
+        </button>
       )}
     </div>
   )

@@ -636,6 +636,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
               recording={activeRecording}
               variant="banner"
               message={t('export.warnAligning')}
+              onCancel={() => void actions.cancelAlignment(activeRecording.id)}
             />
           )}
 

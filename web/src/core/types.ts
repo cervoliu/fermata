@@ -398,6 +398,7 @@ export interface RecordingSlot {
   syncElapsedMs?: number
   syncAudioDurationSec?: number
   syncQueuePosition?: number
+  syncCancelled?: boolean
   syncError?: string
 }
 

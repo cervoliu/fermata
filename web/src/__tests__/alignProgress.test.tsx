@@ -11,7 +11,7 @@ import {
   type AlignProgressState,
   type ParsedAlignProgress,
 } from '../../server/alignProgress'
-import { resolveWorkAudioAlignment } from '../core/alignClient'
+import { cancelAlignment, resolveWorkAudioAlignment } from '../core/alignClient'
 import type { AlignmentProgressUpdate, RecordingSlot } from '../core/types'
 import { LocaleProvider } from '../i18n/context'
 import { AlignProgress, formatAlignElapsed } from '../layout/AlignProgress'
@@ -227,6 +227,71 @@ describe('alignClient polling & monotonic clamping', () => {
     expect(seen[1].stageId).toBe('audio_features')
     expect(seen[1].audioDurationSec).toBe(1680)
   })
+
+  it('calls POST /api/align/jobs/:jobId/cancel and resolves cancelled status cleanly during polling', async () => {
+    vi.useFakeTimers()
+    const calls: Array<{ url: string; method: string }> = []
+    const responses: Array<Record<string, unknown>> = [
+      { ok: true, pipelineVersion: '2.2.0' }, // /api/align/health (may be cached)
+      {
+        jobId: 'job_cancel_me',
+        status: 'running',
+        stageId: 'audio_features',
+        progress: 0.3,
+      },
+      {
+        jobId: 'job_cancel_me',
+        status: 'cancelled',
+        progress: 0.3,
+      },
+      {
+        jobId: 'job_cancel_me',
+        status: 'cancelled',
+        progress: 0.3,
+      },
+    ]
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        calls.push({ url, method })
+        if (url.endsWith('/health')) {
+          return new Response(JSON.stringify(responses[0]), { status: 200 })
+        }
+        if (url.endsWith('/work-audio')) {
+          return new Response(JSON.stringify(responses[1]), { status: 202 })
+        }
+        if (url.endsWith('/cancel')) {
+          return new Response(JSON.stringify(responses[3]), { status: 200 })
+        }
+        return new Response(JSON.stringify(responses[2]), { status: 200 })
+      })
+    )
+
+    let reportedJobId = ''
+    const promise = resolveWorkAudioAlignment({
+      workAudioRef: { workId: 'mahler9', movementId: 'm1', fileName: 'full.flac' },
+      scoreSource: 'canonical',
+      label: 'Full Symphony',
+      onJobId: (id) => {
+        reportedJobId = id
+      },
+    })
+
+    await vi.runAllTimersAsync()
+    const result = await promise
+
+    expect(reportedJobId).toBe('job_cancel_me')
+    expect(result.status).toBe('cancelled')
+
+    const cancelOk = await cancelAlignment('job_cancel_me')
+    expect(cancelOk).toBe(true)
+    expect(calls).toContainEqual({
+      url: '/api/align/jobs/job_cancel_me/cancel',
+      method: 'POST',
+    })
+  })
 })
 
 describe('AlignProgress UI component', () => {
@@ -294,5 +359,38 @@ describe('AlignProgress UI component', () => {
     expect(bar?.getAttribute('aria-valuenow')).toBe('0')
     expect(container.textContent).toContain('Queued (#2)')
     expect(container.textContent).toContain('Automatic alignment is still running.')
+  })
+
+  it('renders Urtext Cancel button and invokes onCancel in both inline and banner variants', () => {
+    const onCancelInline = vi.fn()
+    const inlineEl = renderInDom(
+      <LocaleProvider>
+        <AlignProgress recording={baseRec} variant="inline" onCancel={onCancelInline} />
+      </LocaleProvider>
+    )
+    const inlineBtn = inlineEl.querySelector('button')
+    expect(inlineBtn?.textContent).toBe('Cancel')
+    act(() => {
+      inlineBtn?.click()
+    })
+    expect(onCancelInline).toHaveBeenCalledTimes(1)
+
+    const onCancelBanner = vi.fn()
+    const bannerEl = renderInDom(
+      <LocaleProvider>
+        <AlignProgress
+          recording={baseRec}
+          variant="banner"
+          message="Aligning"
+          onCancel={onCancelBanner}
+        />
+      </LocaleProvider>
+    )
+    const bannerBtn = bannerEl.querySelector('button')
+    expect(bannerBtn?.textContent).toBe('Cancel')
+    act(() => {
+      bannerBtn?.click()
+    })
+    expect(onCancelBanner).toHaveBeenCalledTimes(1)
   })
 })

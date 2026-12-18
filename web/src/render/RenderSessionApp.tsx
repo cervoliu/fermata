@@ -243,6 +243,7 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
       importPinsJson: NOOP_ASYNC,
       exportPinsJson: NOOP,
       retryAlignment: NOOP,
+      cancelAlignment: NOOP_ASYNC,
       resetAlignmentToAuto: NOOP_ASYNC,
       selectWorkMovement: NOOP,
       getActiveAlignment: () => rec?.alignment ?? [],

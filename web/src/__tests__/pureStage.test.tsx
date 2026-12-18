@@ -192,6 +192,7 @@ function makeNoopActions(ui: AppUIState): FermataActions {
     importPinsJson: vi.fn(async () => {}),
     exportPinsJson: vi.fn(),
     retryAlignment: vi.fn(),
+    cancelAlignment: vi.fn(async () => {}),
     resetAlignmentToAuto: vi.fn(async () => {}),
     selectWorkMovement: vi.fn(),
     getActiveAlignment: () => ui.recordings[0].alignment,

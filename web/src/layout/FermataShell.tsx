@@ -430,7 +430,11 @@ export const FermataShell: React.FC = () => {
                 {t('app.demoHint')}
               </span>
             ) : activeRecording?.syncState === 'aligning' ? (
-              <AlignProgress recording={activeRecording} variant="inline" />
+              <AlignProgress
+                recording={activeRecording}
+                variant="inline"
+                onCancel={() => void actions.cancelAlignment(activeRecording.id)}
+              />
             ) : activeRecording?.syncState === 'synced' ? (
               <span className="inline-flex items-center gap-1 rounded border border-[var(--fm-hairline)] px-2 py-0.5 text-[11px] text-[var(--fm-ink-muted)]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#3f7a5a]" />
@@ -456,9 +460,22 @@ export const FermataShell: React.FC = () => {
                 </button>
               </span>
             ) : activeRecording?.syncState === 'estimated' ? (
-              <span className="inline-flex items-center rounded border border-[var(--fm-hairline)] px-2 py-0.5 text-[11px] text-[var(--fm-ink-muted)]">
-                {t('sync.estimated')}
-              </span>
+              activeRecording.syncCancelled ? (
+                <span className="inline-flex items-center gap-1.5 rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2 py-0.5 text-[11px] text-[var(--fm-ink-secondary)]">
+                  {t('sync.cancelled')}
+                  <button
+                    type="button"
+                    onClick={() => actions.retryAlignment(activeRecording.id)}
+                    className="cursor-pointer text-[var(--fm-accent)] underline hover:opacity-80"
+                  >
+                    {t('sync.retry')}
+                  </button>
+                </span>
+              ) : (
+                <span className="inline-flex items-center rounded border border-[var(--fm-hairline)] px-2 py-0.5 text-[11px] text-[var(--fm-ink-muted)]">
+                  {t('sync.estimated')}
+                </span>
+              )
             ) : null}
 
             {scoreBridge?.fullLoadFailed && !settingsOpen && (

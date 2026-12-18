@@ -14,7 +14,7 @@ export interface AlignHealthResult {
 }
 
 export interface ResolveAlignmentResult {
-  status: 'unavailable' | 'done'
+  status: 'unavailable' | 'done' | 'cancelled'
   alignmentTarget?: AlignmentTarget
   scoreSha256?: string
   audioSha256?: string
@@ -128,7 +128,7 @@ interface AlignJobResponse {
   cacheKey?: string
   baseSha256?: string
   audioSha256?: string
-  status: 'queued' | 'running' | 'done' | 'failed'
+  status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
   stage?: string
   stageId?: AlignmentStageId
   progress?: number
@@ -140,6 +140,19 @@ interface AlignJobResponse {
   alignment?: AlignmentFile
   hasOverride?: boolean
   error?: string
+}
+
+export async function cancelAlignment(jobId: string): Promise<boolean> {
+  if (!jobId) return false
+  try {
+    const res = await fetch(`/api/align/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+      cache: 'no-store',
+    })
+    return res.ok
+  } catch {
+    return false
+  }
 }
 
 function normalizeJobProgress(
@@ -189,17 +202,22 @@ function normalizeJobProgress(
   }
 }
 
+type PollJobResult =
+  | {
+      status: 'done'
+      cacheKey?: string
+      baseSha256?: string
+      alignment: AlignmentFile
+      hasOverride: boolean
+    }
+  | { status: 'cancelled' }
+
 async function pollJob(
   jobId: string,
   signal?: AbortSignal,
   onProgress?: (update: AlignmentProgressUpdate) => void,
   initialProgress = 0
-): Promise<{
-  cacheKey?: string
-  baseSha256?: string
-  alignment: AlignmentFile
-  hasOverride: boolean
-}> {
+): Promise<PollJobResult> {
   let maxProgress = Math.max(0, Math.min(0.99, initialProgress))
   while (true) {
     if (signal?.aborted) {
@@ -213,6 +231,9 @@ async function pollJob(
       throw new Error(`Alignment job poll failed (${res.status})`)
     }
     const data = (await res.json()) as AlignJobResponse
+    if (data.status === 'cancelled') {
+      return { status: 'cancelled' }
+    }
     const { update, nextMaxProgress } = normalizeJobProgress(data, maxProgress)
     maxProgress = nextMaxProgress
     if (onProgress && Object.keys(update).length > 0) {
@@ -220,6 +241,7 @@ async function pollJob(
     }
     if (data.status === 'done' && data.alignment) {
       return {
+        status: 'done',
         cacheKey: data.cacheKey,
         baseSha256: data.baseSha256,
         alignment: data.alignment,
@@ -241,6 +263,7 @@ export async function resolveAlignment(params: {
   movementId?: string
   repeatMode?: 'auto' | 'take' | 'skip'
   signal?: AbortSignal
+  onJobId?: (jobId: string) => void
   onProgress?: (update: AlignmentProgressUpdate) => void
 }): Promise<ResolveAlignmentResult> {
   const health = await checkAlignService()
@@ -296,7 +319,11 @@ export async function resolveAlignment(params: {
       }
     }
     if (cached.activeJobId) {
+      params.onJobId?.(cached.activeJobId)
       const done = await pollJob(cached.activeJobId, params.signal, params.onProgress)
+      if (done.status === 'cancelled') {
+        return { status: 'cancelled' }
+      }
       return {
         status: 'done',
         alignmentTarget: done.cacheKey ? { kind: 'cache', cacheKey: done.cacheKey } : undefined,
@@ -346,6 +373,9 @@ export async function resolveAlignment(params: {
 
   const submitted = (await jobRes.json()) as AlignJobResponse & { cacheKey: string }
 
+  if (submitted.status === 'cancelled') {
+    return { status: 'cancelled' }
+  }
   if (submitted.status === 'done' && submitted.alignment) {
     return {
       status: 'done',
@@ -360,6 +390,11 @@ export async function resolveAlignment(params: {
   if (!submitted.jobId) {
     throw new Error(submitted.error || 'Missing jobId from alignment service')
   }
+  if (params.signal?.aborted) {
+    void cancelAlignment(submitted.jobId)
+    throw new DOMException('Aborted', 'AbortError')
+  }
+  params.onJobId?.(submitted.jobId)
 
   const initial = normalizeJobProgress(submitted, 0.01)
   if (params.onProgress && Object.keys(initial.update).length > 0) {
@@ -372,6 +407,9 @@ export async function resolveAlignment(params: {
     params.onProgress,
     initial.nextMaxProgress
   )
+  if (done.status === 'cancelled') {
+    return { status: 'cancelled' }
+  }
   return {
     status: 'done',
     alignmentTarget: done.cacheKey ? { kind: 'cache', cacheKey: done.cacheKey } : undefined,
@@ -397,6 +435,7 @@ export async function resolveWorkAudioAlignment(params: {
   replaceExisting?: boolean
   repeatMode?: 'auto' | 'take' | 'skip'
   signal?: AbortSignal
+  onJobId?: (jobId: string) => void
   onProgress?: (update: AlignmentProgressUpdate) => void
 }): Promise<ResolveAlignmentResult> {
   const health = await checkAlignService()
@@ -477,6 +516,9 @@ export async function resolveWorkAudioAlignment(params: {
     return undefined
   }
 
+  if (submitted.status === 'cancelled') {
+    return { status: 'cancelled' }
+  }
   if (submitted.status === 'done' && submitted.alignment) {
     return {
       status: 'done',
@@ -491,6 +533,11 @@ export async function resolveWorkAudioAlignment(params: {
   if (!submitted.jobId) {
     throw new Error(submitted.error || 'Missing jobId from alignment service')
   }
+  if (params.signal?.aborted) {
+    void cancelAlignment(submitted.jobId)
+    throw new DOMException('Aborted', 'AbortError')
+  }
+  params.onJobId?.(submitted.jobId)
 
   const initial = normalizeJobProgress(submitted, 0)
   if (params.onProgress && Object.keys(initial.update).length > 0) {
@@ -503,6 +550,9 @@ export async function resolveWorkAudioAlignment(params: {
     params.onProgress,
     initial.nextMaxProgress
   )
+  if (done.status === 'cancelled') {
+    return { status: 'cancelled' }
+  }
   return {
     status: 'done',
     alignmentTarget: buildTarget(done.cacheKey, done.baseSha256),
