@@ -13,6 +13,20 @@
     "conductor": { "type": "string" },
     "durationSec": { "type": "number", "exclusiveMinimum": 0 },
     "globalDelayMs": { "type": "number" },
+    "segments": {
+      "description": "Ordered inclusive Urtext measure spans played by this recording. Omitted means a single linear pass [[minM, totalMeasures]].",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "array",
+        "prefixItems": [
+          { "type": "integer", "minimum": 0 },
+          { "type": "integer", "minimum": 0 }
+        ],
+        "minItems": 2,
+        "maxItems": 2
+      }
+    },
     "inputBinding": {
       "type": "object",
       "properties": {
@@ -32,6 +46,7 @@
         },
         "leadTrimMethod": { "type": "string" },
         "leadTrimEvidence": { "type": "object" },
+        "repeatMode": { "type": "string", "enum": ["auto", "take", "skip", "custom"] },
         "status": { "type": "string", "enum": ["estimated", "reviewed", "manual"] },
         "pipelineVersion": { "type": "string" }
       }
@@ -44,10 +59,23 @@
         "type": "object",
         "required": ["tick", "m", "beat", "timeSec"],
         "properties": {
-          "tick": { "type": "integer", "minimum": 0 },
-          "m": { "type": "integer", "minimum": 0 },
+          "tick": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Monotonic 480 TPQ performance tick (perfTick)."
+          },
+          "m": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Canonical Urtext measure number (terminal sentinel may be lastSegEnd + 1)."
+          },
           "beat": { "type": "number", "minimum": 1 },
           "timeSec": { "type": "number", "minimum": 0 },
+          "pass": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional 1-indexed visit count of Urtext measure m."
+          },
           "isPin": { "type": "boolean" },
           "note": { "type": "string" },
           "confidence": { "type": "number", "minimum": 0, "maximum": 1 }

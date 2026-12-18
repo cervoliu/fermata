@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -38,8 +39,27 @@ from invariants import (
     assert_nonzero_audio_energy,
 )
 from log_utils import log_stage, setup_logging
+from meter import (
+    CompiledMeasureGrid,
+    _round_half_up,
+    compile_measure_grid,
+    extract_meter_spec_from_musicxml,
+    measure_start_tick,
+    measure_ticks,
+    total_movement_ticks,
+    validate_meter_spec,
+)
+from repeat_structure import (
+    MeasureSegment,
+    coalesce_segments,
+    load_musicxml_root,
+    parse_repeat_graph,
+    parse_segments_arg,
+    total_segments_ticks,
+    validate_segments,
+)
 
-PIPELINE_VERSION = "2.1.0"
+PIPELINE_VERSION = "2.2.0"
 TICKS_PER_QUARTER = 480
 FS = 22050
 FEATURE_RATE = 50  # 22050 / 50 == 441 samples exact integer hop
@@ -53,21 +73,11 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def parse_measure_grid(
-    score_path: Path,
-    expand_repeats: bool = False,
-) -> Tuple[List[dict], float, int]:
-    """Parse canonical measure grid (m, offsetQl, tick, durQl) from MusicXML/MXL."""
+def parse_measure_grid(score_path: Path) -> Tuple[List[dict], float, int]:
+    """Parse canonical Urtext measure grid (m, offsetQl, tick, durQl) from MusicXML/MXL."""
     s = music21.converter.parse(str(score_path))
     if not isinstance(s, stream.Score):
         raise ValueError(f"Expected a multi-part Score in {score_path}, got {type(s).__name__}")
-    if expand_repeats:
-        try:
-            expanded = s.expandRepeats()
-            if isinstance(expanded, stream.Score):
-                s = expanded
-        except Exception:
-            pass
     if not s.parts:
         raise ValueError(f"No parts found in {score_path}")
 
@@ -80,7 +90,7 @@ def parse_measure_grid(
     m0 = measures[0]
     m0_bar_ql = float(m0.barDuration.quarterLength)
     m0_dur_ql = float(m0.duration.quarterLength)
-    has_pickup = (
+    has_pickup = len(measures) > 1 and (
         m0.number == 0
         or float(m0.paddingLeft or 0.0) > 1e-4
         or (0.0 < m0_dur_ql < m0_bar_ql - 1e-4)
@@ -96,13 +106,13 @@ def parse_measure_grid(
             {
                 "m": int(canonical_m),
                 "offsetQl": m_off,
-                "tick": int(round(m_off * TICKS_PER_QUARTER)),
+                "tick": _round_half_up(m_off * TICKS_PER_QUARTER),
                 "durQl": m_ql,
             }
         )
 
     total_ql = grid[-1]["offsetQl"] + grid[-1]["durQl"]
-    total_ticks = int(round(total_ql * TICKS_PER_QUARTER))
+    total_ticks = _round_half_up(total_ql * TICKS_PER_QUARTER)
     return grid, total_ql, total_ticks
 
 
@@ -110,25 +120,19 @@ def extract_symbolic_notes(
     score_path: Path,
     total_ql: float,
     trim_leadin_ql: float = 0.0,
-    expand_repeats: bool = False,
+    trimmed_leadin_bars: int = 0,
 ) -> Tuple[List[dict], List[dict]]:
     """Extract concert-pitch (occupancy_rows, attack_rows), filtering hidden/grace notes & merging ties."""
     s = music21.converter.parse(str(score_path))
     if not isinstance(s, stream.Score):
         raise ValueError(f"Expected a Score in {score_path}, got {type(s).__name__}")
     s.toSoundingPitch(inPlace=True)
-    if expand_repeats:
-        try:
-            expanded = s.expandRepeats()
-            if isinstance(expanded, stream.Score):
-                s = expanded
-        except Exception:
-            pass
 
     if not s.parts:
         raise ValueError(f"No parts found in {score_path}")
-    first_m = s.parts[0].getElementsByClass(stream.Measure).first()
-    origin = (float(first_m.offset) if first_m is not None else 0.0) + trim_leadin_ql
+    p0_measures = list(s.parts[0].getElementsByClass(stream.Measure))
+    start_idx = max(0, min(trimmed_leadin_bars, len(p0_measures) - 1)) if p0_measures else 0
+    origin = (float(p0_measures[start_idx].offset) if p0_measures else 0.0) + trim_leadin_ql
 
     occupancy_rows: List[dict] = []
     attack_rows: List[dict] = []
@@ -516,6 +520,88 @@ def audit_alignment(
     }
 
 
+def assemble_performance_timeline(
+    urtext_grid: List[dict],
+    urtext_occ: List[dict],
+    urtext_att: List[dict],
+    segments: List[MeasureSegment],
+    meter_grid: Optional[CompiledMeasureGrid] = None,
+) -> Tuple[List[dict], List[dict], List[dict], float, int]:
+    """Assemble monotonic performance grid and shifted symbolic notes for arbitrary Urtext measure segments.
+
+    Uses canonical `CompiledMeasureGrid` bar durations when supplied (which already encode exact
+    480-TPQ durations for both nominal and irregular bars) while preserving music21 `durQl` for DTW.
+    """
+    by_m = {int(row["m"]): row for row in urtext_grid}
+    perf_grid: List[dict] = []
+    perf_occ: List[dict] = []
+    perf_att: List[dict] = []
+    visit_counts: Dict[int, int] = {}
+    perf_offset_ql = 0.0
+    perf_tick_acc = 0
+
+    for start_m, end_m in segments:
+        if start_m not in by_m or end_m not in by_m:
+            raise ValueError(f"Segment [{start_m}, {end_m}] references measure outside Urtext grid")
+        seg_perf_start_ql = perf_offset_ql
+        u_start = float(by_m[start_m]["offsetQl"])
+        u_end = float(by_m[end_m]["offsetQl"]) + float(by_m[end_m]["durQl"])
+
+        for m_num in range(start_m, end_m + 1):
+            row = by_m[m_num]
+            bar_ql = float(row["durQl"])
+            bar_ticks = (
+                measure_ticks(m_num, meter_grid)
+                if meter_grid is not None
+                else _round_half_up(bar_ql * TICKS_PER_QUARTER)
+            )
+            visit_counts[m_num] = visit_counts.get(m_num, 0) + 1
+            perf_grid.append(
+                {
+                    "m": m_num,
+                    "pass": visit_counts[m_num],
+                    "offsetQl": perf_offset_ql,
+                    "durQl": bar_ql,
+                    "tick": perf_tick_acc,
+                }
+            )
+            perf_offset_ql += bar_ql
+            perf_tick_acc += bar_ticks
+
+        shift = seg_perf_start_ql - u_start
+        for r in urtext_occ:
+            r_start = float(r["start_ql"])
+            r_end = r_start + float(r["dur_ql"])
+            if r_start >= u_end - 1e-4 or r_end <= u_start + 1e-4:
+                continue
+            cs = max(r_start, u_start)
+            ce = min(r_end, u_end)
+            if ce - cs > 1e-4:
+                perf_occ.append({**r, "start_ql": cs + shift, "dur_ql": ce - cs})
+        for r in urtext_att:
+            r_start = float(r["start_ql"])
+            if r_start < u_start - 1e-4 or r_start >= u_end - 1e-4:
+                continue
+            ce = min(r_start + float(r["dur_ql"]), u_end)
+            dur = max(1e-3, ce - max(r_start, u_start))
+            perf_att.append({**r, "start_ql": max(r_start, u_start) + shift, "dur_ql": dur})
+
+    return perf_grid, perf_occ, perf_att, perf_offset_ql, perf_tick_acc
+
+
+def mean_path_chroma_cosine(sym_chroma: np.ndarray, rec_chroma: np.ndarray, wp: np.ndarray) -> float:
+    """Mean L2-normalized chroma cosine similarity along a DTW warp path."""
+    if wp.shape[1] == 0:
+        return 0.0
+    si = np.clip(wp[0].astype(int), 0, sym_chroma.shape[1] - 1)
+    ri = np.clip(wp[1].astype(int), 0, rec_chroma.shape[1] - 1)
+    s_vecs = sym_chroma[:, si]
+    r_vecs = rec_chroma[:, ri]
+    dots = np.sum(s_vecs * r_vecs, axis=0)
+    norms = np.linalg.norm(s_vecs, axis=0) * np.linalg.norm(r_vecs, axis=0) + 1e-8
+    return float(np.mean(dots / norms))
+
+
 def align_recording(
     score_path: Path,
     audio_path: Path,
@@ -528,107 +614,218 @@ def align_recording(
     end_sec_override: Optional[float] = None,
     threshold_rec: int = 10000,
     anchors_path: Optional[Path] = None,
-    expand_repeats: bool = False,
+    repeat_mode: str = "auto",
+    segments_override: Optional[List[MeasureSegment]] = None,
     logger=None,
 ) -> dict:
     log = logger or setup_logging("fermata.align")
     feat_path = feature_score_path or score_path
 
     with log_stage(log, f"parse score grid ({score_path.name}) & notes ({feat_path.name})"):
-        grid, total_ql, total_ticks = parse_measure_grid(score_path, expand_repeats=expand_repeats)
-        # If feature_score is the raw full score, check reduction-map.json for lead-in trim offset
-        trim_ql = 0.0
-        if feature_score_path is not None:
-            rmap_path = reduction_map_path or score_path.with_suffix(".reduction-map.json")
-            if rmap_path.exists():
-                rmap = json.loads(rmap_path.read_text(encoding="utf-8"))
-                trimmed_bars = int(rmap.get("trimmedLeadInBars", 0))
-                trim_pickup_ql = float(rmap.get("pickupTrimQl", 0.0))
-                bar_ql = float(grid[1]["durQl"]) if len(grid) > 1 else 1.5
-                trim_ql = trimmed_bars * bar_ql + trim_pickup_ql
-                log.info("Applied reduction-map lead-in offset %.2f qL to feature score", trim_ql)
-        occupancy_rows, attack_rows = extract_symbolic_notes(
-            feat_path, total_ql=total_ql, trim_leadin_ql=trim_ql, expand_repeats=expand_repeats
+        urtext_grid, urtext_total_ql, urtext_total_ticks = parse_measure_grid(score_path)
+        rmap_path = reduction_map_path or score_path.with_suffix(".reduction-map.json")
+        rmap = json.loads(rmap_path.read_text(encoding="utf-8")) if rmap_path.exists() else None
+
+        meter_spec: dict
+        if isinstance(rmap, dict) and isinstance(rmap.get("meter"), dict):
+            meter_spec = rmap["meter"]
+        else:
+            meter_spec = extract_meter_spec_from_musicxml(load_musicxml_root(score_path))
+
+        meter_issues = validate_meter_spec(meter_spec, context=f"{score_path.name} meter")
+        if meter_issues:
+            raise ValueError("; ".join(meter_issues))
+        meter_grid = compile_measure_grid(meter_spec)
+        expected_bars = meter_grid.max_m - meter_grid.min_m + 1
+        if len(urtext_grid) != expected_bars:
+            raise ValueError(
+                f"Score measure count ({len(urtext_grid)}) disagrees with Measure Grid ({expected_bars}) "
+                f"for {score_path.name}"
+            )
+        # Anchor canonical numbering and integer ticks to the compiled Measure Grid (single source of truth)
+        for idx, row in enumerate(urtext_grid):
+            m_num = meter_grid.min_m + idx
+            row["m"] = m_num
+            exp_tick = measure_start_tick(m_num, meter_grid)
+            if abs(float(row["offsetQl"]) * TICKS_PER_QUARTER - exp_tick) > 1.0:
+                raise ValueError(
+                    f"Score grid drift at m.{m_num}: grid offset={float(row['offsetQl']) * TICKS_PER_QUARTER:.2f} "
+                    f"vs Measure Grid tick={exp_tick}"
+                )
+            row["tick"] = exp_tick
+        expected_total = total_movement_ticks(meter_grid)
+        if abs(urtext_total_ql * TICKS_PER_QUARTER - expected_total) > 1.0:
+            raise ValueError(
+                f"Score grid total_ticks={urtext_total_ticks} disagrees with Measure Grid total={expected_total} "
+                f"for {score_path.name}"
+            )
+        urtext_total_ticks = expected_total
+
+        min_m = meter_grid.min_m
+        max_m = meter_grid.max_m
+        trimmed_bars = int(rmap.get("trimmedLeadInBars", 0)) if isinstance(rmap, dict) else 0
+        has_pickup = min_m == 0
+
+        # Validate explicit --segments BEFORE and WITHOUT running automatic repeat extraction
+        repeat_graph = None
+        if segments_override is not None:
+            seg_issues = validate_segments(segments_override, min_m, max_m, context="--segments")
+            if seg_issues:
+                raise ValueError("; ".join(seg_issues))
+        else:
+            repeat_graph = parse_repeat_graph(
+                feat_path if feature_score_path is not None else score_path,
+                trimmed_leadin_bars=trimmed_bars if feature_score_path is not None else 0,
+                has_pickup=has_pickup,
+            )
+
+        # If feature_score is the raw full score, apply exact lead-in bar offset from feature_score itself
+        trim_pickup_ql = 0.0
+        feat_leadin_bars = 0
+        if feature_score_path is not None and isinstance(rmap, dict):
+            feat_leadin_bars = trimmed_bars
+            trim_pickup_ql = float(rmap.get("pickupTrimQl", 0.0))
+            log.info(
+                "Applying reduction-map lead-in (%d bars + %.2f qL pickup trim) to feature score",
+                feat_leadin_bars,
+                trim_pickup_ql,
+            )
+
+        urtext_occ, urtext_att = extract_symbolic_notes(
+            feat_path,
+            total_ql=urtext_total_ql,
+            trim_leadin_ql=trim_pickup_ql,
+            trimmed_leadin_bars=feat_leadin_bars,
         )
         log.info(
-            "Parsed %d measures (%d ticks), %d occupancy notes, %d physical attacks",
-            len(grid),
-            total_ticks,
-            len(occupancy_rows),
-            len(attack_rows),
+            "Parsed %d Urtext measures (%d ticks, hasRepeats=%s), %d occupancy notes, %d physical attacks",
+            len(urtext_grid),
+            urtext_total_ticks,
+            repeat_graph.has_repeats if repeat_graph is not None else "custom",
+            len(urtext_occ),
+            len(urtext_att),
         )
 
     with log_stage(log, f"load audio & detect musical window ({audio_path.name})"):
         y_full, sr_raw = librosa.load(str(audio_path), sr=FS, mono=True)
         sr = int(sr_raw)
         full_duration = len(y_full) / float(sr)
-        opening_pcs = [r["pitch"] % 12 for r in attack_rows if r["start_ql"] <= 3.5]
+        opening_pcs = [r["pitch"] % 12 for r in urtext_att if r["start_ql"] <= 3.5]
         start_sec, end_sec, trim_evidence = detect_musical_window(
             y_full, sr, opening_pcs, start_sec_override, end_sec_override, log
         )
         y_win = y_full[int(round(start_sec * sr)) : int(round(end_sec * sr))]
         win_dur = len(y_win) / float(sr)
 
-    with log_stage(log, "compute 50Hz symbolic + tuning-compensated audio features"):
-        sym_chroma, sym_dlnco, sec_per_ql = compute_symbolic_sync_features(
-            occupancy_rows=occupancy_rows,
-            attack_rows=attack_rows,
-            total_ql=total_ql,
-            target_duration_sec=win_dur,
-            feature_rate=FEATURE_RATE,
-        )
+    with log_stage(log, "compute tuning-compensated 50Hz audio features"):
         rec_chroma, rec_dlnco, tuning_cents = compute_audio_sync_features(
             y_win, fs=sr, feature_rate=FEATURE_RATE
         )
-        log.info(
-            "Features ready: sym=%s rec=%s tuningOffset=%+d cents",
-            sym_chroma.shape,
-            rec_chroma.shape,
-            tuning_cents,
-        )
+        log.info("Audio features ready: rec=%s tuningOffset=%+d cents", rec_chroma.shape, tuning_cents)
 
-    # Parse optional exterior anchors [[tick, absSec], ...] -> interior scaled symbolic sec & window-relative audio sec
-    anchors_sec: Optional[List[Tuple[float, float]]] = None
-    if anchors_path is not None and anchors_path.exists():
-        raw_anchors = json.loads(anchors_path.read_text(encoding="utf-8"))
-        converted: List[Tuple[float, float]] = []
-        for pair in raw_anchors:
-            a_tick, a_abs_sec = float(pair[0]), float(pair[1])
-            s_sec = (a_tick / float(TICKS_PER_QUARTER)) * sec_per_ql
-            r_sec = a_abs_sec - start_sec
-            if 0.2 < s_sec < win_dur - 0.2 and 0.2 < r_sec < win_dur - 0.2:
-                converted.append((s_sec, r_sec))
-        converted.sort(key=lambda x: x[0])
-        if converted:
-            anchors_sec = converted
-            log.info("Loaded %d interior alignment anchors from %s", len(converted), anchors_path)
+    effective_mode = "custom" if segments_override is not None else repeat_mode
+    candidates: List[Tuple[str, List[MeasureSegment]]] = []
+    if segments_override is not None:
+        candidates = [("custom", list(segments_override))]
+    elif repeat_graph is None or not repeat_graph.has_repeats:
+        candidates = [("linear", [(min_m, max_m)])]
+    elif repeat_mode == "take":
+        candidates = [("take", list(repeat_graph.simulate_playback(take_repeats=True)))]
+    elif repeat_mode == "skip":
+        candidates = [("skip", list(repeat_graph.simulate_playback(take_repeats=False)))]
+    else:
+        candidates = [
+            ("take", list(repeat_graph.simulate_playback(take_repeats=True))),
+            ("skip", list(repeat_graph.simulate_playback(take_repeats=False))),
+        ]
 
-    with log_stage(log, f"SyncToolbox MrMsDTW (threshold_rec={threshold_rec})"):
-        wp = run_mrmsdtw(
-            sym_chroma,
-            sym_dlnco,
-            rec_chroma,
-            rec_dlnco,
-            threshold_rec=threshold_rec,
-            anchors_sec=anchors_sec,
+    raw_anchors = (
+        json.loads(anchors_path.read_text(encoding="utf-8"))
+        if anchors_path is not None and anchors_path.exists()
+        else None
+    )
+
+    candidate_results: List[dict] = []
+    for cand_name, cand_segs in candidates:
+        c_grid, c_occ, c_att, c_total_ql, c_total_ticks = assemble_performance_timeline(
+            urtext_grid, urtext_occ, urtext_att, cand_segs, meter_grid=meter_grid
         )
+        expected_seg_ticks = total_segments_ticks(cand_segs, meter_grid)
+        if c_total_ticks != expected_seg_ticks:
+            raise ValueError(
+                f"Assembled segment ticks ({c_total_ticks}) != Measure Grid segment ticks ({expected_seg_ticks})"
+            )
+
+        with log_stage(log, f"symbolic features & MrMsDTW ({cand_name}: {len(c_grid)} bars, {c_total_ticks} ticks)"):
+            sym_chroma, sym_dlnco, sec_per_ql = compute_symbolic_sync_features(
+                occupancy_rows=c_occ,
+                attack_rows=c_att,
+                total_ql=c_total_ql,
+                target_duration_sec=win_dur,
+                feature_rate=FEATURE_RATE,
+            )
+            anchors_sec: Optional[List[Tuple[float, float]]] = None
+            if raw_anchors:
+                converted: List[Tuple[float, float]] = []
+                for pair in raw_anchors:
+                    a_tick, a_abs_sec = float(pair[0]), float(pair[1])
+                    s_sec = (a_tick / float(TICKS_PER_QUARTER)) * sec_per_ql
+                    r_sec = a_abs_sec - start_sec
+                    if 0.2 < s_sec < win_dur - 0.2 and 0.2 < r_sec < win_dur - 0.2:
+                        converted.append((s_sec, r_sec))
+                converted.sort(key=lambda x: x[0])
+                if converted:
+                    anchors_sec = converted
+
+            wp = run_mrmsdtw(
+                sym_chroma,
+                sym_dlnco,
+                rec_chroma,
+                rec_dlnco,
+                threshold_rec=threshold_rec,
+                anchors_sec=anchors_sec,
+            )
+            cos_score = mean_path_chroma_cosine(sym_chroma, rec_chroma, wp)
+            log.info("Candidate %s chroma cosine=%.4f", cand_name, cos_score)
+            candidate_results.append(
+                {
+                    "name": cand_name,
+                    "segments": cand_segs,
+                    "grid": c_grid,
+                    "total_ql": c_total_ql,
+                    "total_ticks": c_total_ticks,
+                    "sec_per_ql": sec_per_ql,
+                    "wp": wp,
+                    "cosine": cos_score,
+                }
+            )
+
+    best = max(candidate_results, key=lambda r: float(r["cosine"]))
+    chosen_segments: List[MeasureSegment] = best["segments"]
+    grid: List[dict] = best["grid"]
+    total_ql: float = best["total_ql"]
+    total_ticks: int = best["total_ticks"]
+    sec_per_ql: float = best["sec_per_ql"]
+    wp: np.ndarray = best["wp"]
 
     sym_frames_sec = wp[0] / float(FEATURE_RATE)
     rec_frames_sec = (wp[1] / float(FEATURE_RATE)) + start_sec
 
+    is_identity_segments = len(chosen_segments) == 1 and chosen_segments[0] == (min_m, max_m)
     points: List[dict] = []
     for item in grid:
         sym_sec = item["offsetQl"] * sec_per_ql
         t = safe_interp(sym_sec, sym_frames_sec, rec_frames_sec)
-        points.append(
-            {
-                "tick": item["tick"],
-                "m": item["m"],
-                "beat": 1,
-                "timeSec": t,
-                "note": f"m.{item['m']}",
-            }
-        )
+        pt: dict = {
+            "tick": item["tick"],
+            "m": item["m"],
+            "beat": 1,
+            "timeSec": t,
+            "note": f"m.{item['m']}" if item["pass"] == 1 else f"m.{item['m']} (pass {item['pass']})",
+        }
+        if not is_identity_segments:
+            pt["pass"] = int(item["pass"])
+        points.append(pt)
 
     end_t = safe_interp(total_ql * sec_per_ql, sym_frames_sec, rec_frames_sec)
     points.append(
@@ -645,13 +842,30 @@ def align_recording(
     qa = audit_alignment(points, total_ticks, full_duration, y_full, sr)
     if abs(tuning_cents) > 45:
         qa["tuningWarning"] = f"Large tuning offset detected ({tuning_cents:+d} cents)"
+    if len(candidate_results) == 2:
+        take_res = next(r for r in candidate_results if r["name"] == "take")
+        skip_res = next(r for r in candidate_results if r["name"] == "skip")
+        margin = abs(float(take_res["cosine"]) - float(skip_res["cosine"]))
+        qa["repeatDetection"] = {
+            "mode": "auto",
+            "chosen": best["name"],
+            "takeCosine": round(float(take_res["cosine"]), 4),
+            "skipCosine": round(float(skip_res["cosine"]), 4),
+            "margin": round(margin, 4),
+        }
+        if margin < 0.03:
+            qa["repeatWarning"] = (
+                f"Low repeat-detection confidence margin ({margin:.3f}); "
+                f"verify whether recording took or skipped repeats"
+            )
 
-    payload = {
+    payload: dict = {
         "schemaVersion": 2,
         "recordingId": recording_id or audio_path.stem,
         "label": label or audio_path.stem,
         "durationSec": round(full_duration, 3),
         "globalDelayMs": 0,
+        **({"segments": [[a, b] for a, b in chosen_segments]} if not is_identity_segments else {}),
         "inputBinding": {
             "scoreSha256": sha256_file(score_path),
             "featureScoreSha256": sha256_file(feat_path),
@@ -664,23 +878,54 @@ def align_recording(
             "alignWindowSec": [round(start_sec, 3), round(end_sec, 3)],
             "leadTrimMethod": trim_evidence["method"],
             "leadTrimEvidence": trim_evidence,
+            "repeatMode": effective_mode,
             "status": "estimated",
             "pipelineVersion": PIPELINE_VERSION,
         },
         "qa": qa,
         "points": points,
     }
-    assert_alignment_invariants(payload, expected_total_ticks=total_ticks)
+    assert_alignment_invariants(payload, expected_total_ticks=total_ticks, min_m=min_m, max_m=max_m)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     log.info(
-        "Wrote alignment (%d points, highConf=%.1f%%, anomalies=%d) -> %s",
+        "Wrote alignment (%d points, mode=%s, highConf=%.1f%%, anomalies=%d) -> %s",
         len(points),
+        effective_mode,
         qa["highConfidenceRatio"] * 100.0,
         qa["anomalyCount"],
         output_path,
     )
     return payload
+
+
+def _alignments_have_equivalent_segments(align_a: dict, align_b: dict) -> bool:
+    """Return True iff two alignments on the same score traverse the same playback segment order."""
+    raw_a = align_a.get("segments")
+    raw_b = align_b.get("segments")
+    segs_a = coalesce_segments([(int(a), int(b)) for a, b in raw_a]) if isinstance(raw_a, list) and raw_a else None
+    segs_b = coalesce_segments([(int(a), int(b)) for a, b in raw_b]) if isinstance(raw_b, list) and raw_b else None
+
+    if segs_a is None and segs_b is None:
+        return True
+    if segs_a is not None and segs_b is not None:
+        return segs_a == segs_b
+
+    # One alignment omits `segments` (implicit full linear score) and the other supplies explicit segments:
+    # equivalent iff explicit segments coalesce to one contiguous linear span matching start m and total ticks.
+    explicit = segs_a if segs_a is not None else segs_b
+    assert explicit is not None
+    if len(explicit) != 1:
+        return False
+    pts_a = align_a.get("points") or []
+    pts_b = align_b.get("points") or []
+    if len(pts_a) < 2 or len(pts_b) < 2:
+        return False
+    return (
+        int(pts_a[0]["m"]) == explicit[0][0]
+        and int(pts_b[0]["m"]) == explicit[0][0]
+        and int(pts_a[-1]["tick"]) == int(pts_b[-1]["tick"])
+    )
 
 
 def cross_check_pair(
@@ -695,6 +940,12 @@ def cross_check_pair(
     log = logger or setup_logging("fermata.align")
     align_a = json.loads(align_a_path.read_text(encoding="utf-8"))
     align_b = json.loads(align_b_path.read_text(encoding="utf-8"))
+
+    if not _alignments_have_equivalent_segments(align_a, align_b):
+        raise ValueError(
+            f"Cannot run global audio-to-audio cross-check across mismatched repeat segments: "
+            f"A={align_a.get('segments')} vs B={align_b.get('segments')}"
+        )
 
     win_a = align_a.get("inputBinding", {}).get("alignWindowSec")
     win_b = align_b.get("inputBinding", {}).get("alignWindowSec")
@@ -721,20 +972,21 @@ def cross_check_pair(
     tb_grid = (wp_ab[1] / float(FEATURE_RATE)) + start_b
 
     pts_b_by_tick: Dict[int, float] = {}
-    for p in align_b["points"]:
-        if p["tick"] in pts_b_by_tick:
-            raise ValueError(f"Duplicate tick {p['tick']} in {align_b_path}")
-        pts_b_by_tick[p["tick"]] = p["timeSec"]
+    for p in align_b["points"][:-1]:
+        tick = int(p["tick"])
+        if tick in pts_b_by_tick:
+            raise ValueError(f"Duplicate tick {tick} in {align_b_path}")
+        pts_b_by_tick[tick] = float(p["timeSec"])
 
     total_a = max(1, len(align_a["points"]) - 1)
     errs_ms: List[float] = []
     worst: List[dict] = []
     out_of_range = 0
     for pa in align_a["points"][:-1]:
-        tick = pa["tick"]
+        tick = int(pa["tick"])
         if tick not in pts_b_by_tick:
             continue
-        t_a = pa["timeSec"]
+        t_a = float(pa["timeSec"])
         if t_a < ta_grid[0] or t_a > ta_grid[-1]:
             out_of_range += 1
         tb_direct = safe_interp(t_a, ta_grid, tb_grid)
@@ -744,6 +996,7 @@ def cross_check_pair(
             worst.append(
                 {
                     "m": pa.get("m"),
+                    "pass": pa.get("pass", 1),
                     "timeA": t_a,
                     "timeB": pts_b_by_tick[tick],
                     "errMs": round(err_ms, 1),
@@ -783,7 +1036,17 @@ def main() -> None:
     parser.add_argument("--end-sec", type=float, default=None, help="Explicit musical end timestamp in seconds")
     parser.add_argument("--threshold-rec", type=int, default=10000, help="SyncToolbox MrMsDTW threshold_rec (default: 10000)")
     parser.add_argument("--anchors", type=Path, default=None, help="Optional JSON file of [[tick, absSec], ...] interior anchors")
-    parser.add_argument("--expand-repeats", action="store_true", help="Expand repeats when building reference timeline")
+    parser.add_argument(
+        "--repeats",
+        choices=("auto", "take", "skip"),
+        default="auto",
+        help="Repeat handling mode: auto (2-candidate cosine detection), take, or skip (default: auto)",
+    )
+    parser.add_argument(
+        "--segments",
+        default=None,
+        help="Explicit Urtext measure segments override, e.g. '1-72,1-70,73-226'",
+    )
     parser.add_argument("--log-level", default="INFO", help="Logging verbosity: DEBUG, INFO, WARNING, ERROR")
     parser.add_argument("--log-file", type=Path, default=None, help="Optional path for rotating debug log file")
     parser.add_argument("--strict-qa", action="store_true", help="Fail non-zero if --cross-check median error > 250ms or coverage < 98%")
@@ -799,9 +1062,13 @@ def main() -> None:
 
     if args.cross_check:
         a_audio, a_json, b_audio, b_json = [Path(p) for p in args.cross_check]
-        report = cross_check_pair(
-            a_audio, a_json, b_audio, b_json, threshold_rec=args.threshold_rec, logger=logger
-        )
+        try:
+            report = cross_check_pair(
+                a_audio, a_json, b_audio, b_json, threshold_rec=args.threshold_rec, logger=logger
+            )
+        except ValueError as exc:
+            print(f"[align] ERROR: {exc}", file=sys.stderr)
+            raise SystemExit(1) from None
         print(json.dumps(report, ensure_ascii=False, indent=2))
         if args.strict_qa:
             assert_closed_loop_quality(report)
@@ -822,7 +1089,8 @@ def main() -> None:
         end_sec_override=args.end_sec,
         threshold_rec=args.threshold_rec,
         anchors_path=args.anchors,
-        expand_repeats=args.expand_repeats,
+        repeat_mode=args.repeats,
+        segments_override=parse_segments_arg(args.segments) if args.segments else None,
         logger=logger,
     )
     print(json.dumps(payload["qa"], ensure_ascii=False, indent=2))
