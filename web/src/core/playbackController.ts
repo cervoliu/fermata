@@ -100,6 +100,12 @@ export class PlaybackController {
     this.audio.addEventListener('seeked', this.onAudioSeeked)
     this.audio.addEventListener('ratechange', this.onAudioRateChange)
 
+    if (!initialRecording.isDemoClock && initialRecording.objectUrl) {
+      this.audio.defaultPlaybackRate = this.playbackRate
+      this.audio.src = initialRecording.objectUrl
+      this.audio.load()
+    }
+
     this.currentFrame = this.computeFrame(0)
     this.renderAtHandler = (t: number) => this.renderAtDeterministic(t)
     window.__renderAt = this.renderAtHandler

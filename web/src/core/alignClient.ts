@@ -1,4 +1,10 @@
-import type { AlignmentFile, AlignmentPoint, MeasureSegment } from './types'
+import type {
+  AlignmentFile,
+  AlignmentPoint,
+  AlignmentTarget,
+  MeasureSegment,
+  WorkAudioRef,
+} from './types'
 
 export interface AlignHealthResult {
   available: boolean
@@ -7,7 +13,7 @@ export interface AlignHealthResult {
 
 export interface ResolveAlignmentResult {
   status: 'unavailable' | 'done'
-  cacheKey?: string
+  alignmentTarget?: AlignmentTarget
   scoreSha256?: string
   audioSha256?: string
   alignment?: AlignmentFile
@@ -117,7 +123,12 @@ async function pollJob(
   jobId: string,
   signal?: AbortSignal,
   onStage?: (stage: string) => void
-): Promise<{ cacheKey: string; alignment: AlignmentFile; hasOverride: boolean }> {
+): Promise<{
+  cacheKey?: string
+  baseSha256?: string
+  alignment: AlignmentFile
+  hasOverride: boolean
+}> {
   while (true) {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError')
@@ -130,7 +141,8 @@ async function pollJob(
       throw new Error(`Alignment job poll failed (${res.status})`)
     }
     const data = (await res.json()) as {
-      cacheKey: string
+      cacheKey?: string
+      baseSha256?: string
       status: 'queued' | 'running' | 'done' | 'failed'
       stage?: string
       alignment?: AlignmentFile
@@ -143,6 +155,7 @@ async function pollJob(
     if (data.status === 'done' && data.alignment) {
       return {
         cacheKey: data.cacheKey,
+        baseSha256: data.baseSha256,
         alignment: data.alignment,
         hasOverride: Boolean(data.hasOverride),
       }
@@ -208,7 +221,7 @@ export async function resolveAlignment(params: {
     if (cached.hit && cached.alignment) {
       return {
         status: 'done',
-        cacheKey: cached.cacheKey,
+        alignmentTarget: { kind: 'cache', cacheKey: cached.cacheKey },
         scoreSha256,
         audioSha256,
         alignment: cached.alignment,
@@ -220,7 +233,7 @@ export async function resolveAlignment(params: {
       const done = await pollJob(cached.activeJobId, params.signal, params.onStage)
       return {
         status: 'done',
-        cacheKey: done.cacheKey,
+        alignmentTarget: done.cacheKey ? { kind: 'cache', cacheKey: done.cacheKey } : undefined,
         scoreSha256,
         audioSha256,
         alignment: done.alignment,
@@ -273,7 +286,7 @@ export async function resolveAlignment(params: {
   if (submitted.status === 'done' && submitted.alignment) {
     return {
       status: 'done',
-      cacheKey: submitted.cacheKey,
+      alignmentTarget: { kind: 'cache', cacheKey: submitted.cacheKey },
       scoreSha256,
       audioSha256,
       alignment: submitted.alignment,
@@ -288,7 +301,7 @@ export async function resolveAlignment(params: {
   const done = await pollJob(submitted.jobId, params.signal, params.onStage)
   return {
     status: 'done',
-    cacheKey: done.cacheKey,
+    alignmentTarget: done.cacheKey ? { kind: 'cache', cacheKey: done.cacheKey } : undefined,
     scoreSha256,
     audioSha256,
     alignment: done.alignment,
@@ -297,12 +310,160 @@ export async function resolveAlignment(params: {
   }
 }
 
+/**
+ * Align a work-bundled local audio file directly on disk (zero browser audio upload).
+ * - `scoreSource: 'canonical'` -> work-directory owned (`movements/<mvt>/alignments/<stem>.json`), zero score upload.
+ * - `scoreSource: 'imported'` -> cache-owned strictly (`pipeline/cache`), never writes into the work directory.
+ */
+export async function resolveWorkAudioAlignment(params: {
+  workAudioRef: WorkAudioRef
+  scoreSource: 'canonical' | 'imported'
+  musicXml?: string
+  audioSha256?: string
+  label: string
+  repeatMode?: 'auto' | 'take' | 'skip'
+  signal?: AbortSignal
+  onStage?: (stage: string) => void
+}): Promise<ResolveAlignmentResult> {
+  const health = await checkAlignService()
+  if (!health.available) {
+    return { status: 'unavailable' }
+  }
+  if (params.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+
+  const scoreSha256 =
+    params.scoreSource === 'imported' && params.musicXml
+      ? await sha256Text(params.musicXml)
+      : undefined
+  if (params.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+
+  const postJob = () =>
+    fetch('/api/align/jobs/work-audio', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({
+        workId: params.workAudioRef.workId,
+        movementId: params.workAudioRef.movementId,
+        fileName: params.workAudioRef.fileName,
+        scoreSource: params.scoreSource,
+        ...(scoreSha256 ? { scoreSha: scoreSha256 } : {}),
+        label: params.label,
+        ...(params.repeatMode ? { repeatMode: params.repeatMode } : {}),
+      }),
+      signal: params.signal,
+    })
+
+  let jobRes = await postJob()
+  if (
+    jobRes.status === 409 &&
+    params.scoreSource === 'imported' &&
+    params.musicXml &&
+    scoreSha256
+  ) {
+    const body = (await jobRes.json().catch(() => null)) as { code?: string; error?: string } | null
+    if (body?.code === 'SCORE_REQUIRED') {
+      params.onStage?.('Starting local audio alignment…')
+      await ensureScoreUploaded(params.musicXml, scoreSha256)
+      if (params.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      jobRes = await postJob()
+    } else {
+      throw new Error(body?.error || 'Local alignment conflict')
+    }
+  }
+
+  if (!jobRes.ok) {
+    const errText = await jobRes.text().catch(() => jobRes.statusText)
+    throw new Error(`Failed to start local alignment job: ${errText}`)
+  }
+
+  const submitted = (await jobRes.json()) as {
+    jobId?: string
+    cacheKey?: string
+    baseSha256?: string
+    audioSha256?: string
+    status: 'queued' | 'running' | 'done' | 'failed'
+    alignment?: AlignmentFile
+    hasOverride?: boolean
+    error?: string
+  }
+  const resolvedAudioSha = submitted.audioSha256 ?? params.audioSha256?.toLowerCase()
+
+  const buildTarget = (
+    cacheKey?: string,
+    baseSha256?: string
+  ): AlignmentTarget | undefined => {
+    if (params.scoreSource === 'canonical' && baseSha256) {
+      return { kind: 'work', ref: params.workAudioRef, baseSha256 }
+    }
+    if (params.scoreSource === 'imported' && cacheKey) {
+      return { kind: 'cache', cacheKey }
+    }
+    return undefined
+  }
+
+  if (submitted.status === 'done' && submitted.alignment) {
+    return {
+      status: 'done',
+      alignmentTarget: buildTarget(submitted.cacheKey, submitted.baseSha256),
+      scoreSha256,
+      audioSha256: resolvedAudioSha,
+      alignment: submitted.alignment,
+      hasOverride: Boolean(submitted.hasOverride),
+      fromCache: true,
+    }
+  }
+  if (!submitted.jobId) {
+    throw new Error(submitted.error || 'Missing jobId from alignment service')
+  }
+
+  const done = await pollJob(submitted.jobId, params.signal, params.onStage)
+  return {
+    status: 'done',
+    alignmentTarget: buildTarget(done.cacheKey, done.baseSha256),
+    scoreSha256,
+    audioSha256: resolvedAudioSha,
+    alignment: done.alignment,
+    hasOverride: done.hasOverride,
+    fromCache: false,
+  }
+}
+
+function workOverrideUrl(ref: WorkAudioRef): string {
+  return `/api/works/${encodeURIComponent(ref.workId)}/movements/${encodeURIComponent(ref.movementId)}/recordings/${encodeURIComponent(ref.fileName)}/override`
+}
+
 export async function saveAlignmentOverride(
-  cacheKey: string,
+  target: AlignmentTarget,
   points: AlignmentPoint[],
   globalDelayMs: number,
   segments?: readonly MeasureSegment[] | null
 ): Promise<boolean> {
+  if (target.kind === 'work') {
+    try {
+      const res = await fetch(workOverrideUrl(target.ref), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'If-Match': target.baseSha256,
+        },
+        body: JSON.stringify({
+          points,
+          globalDelayMs,
+          ...(segments !== undefined ? { segments } : {}),
+        }),
+      })
+      return res.ok
+    } catch {
+      return false
+    }
+  }
+
   const health = await checkAlignService()
   if (!health.available) return false
   try {
@@ -310,7 +471,7 @@ export async function saveAlignmentOverride(
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        cacheKey,
+        cacheKey: target.cacheKey,
         points,
         globalDelayMs,
         ...(segments !== undefined ? { segments } : {}),
@@ -323,13 +484,29 @@ export async function saveAlignmentOverride(
 }
 
 export async function resetAlignmentOverride(
-  cacheKey: string
+  target: AlignmentTarget
 ): Promise<AlignmentFile | null> {
+  if (target.kind === 'work') {
+    try {
+      const res = await fetch(workOverrideUrl(target.ref), {
+        method: 'DELETE',
+        headers: {
+          'If-Match': target.baseSha256,
+        },
+      })
+      if (!res.ok) return null
+      const data = (await res.json()) as { alignment?: AlignmentFile | null }
+      return data.alignment ?? null
+    } catch {
+      return null
+    }
+  }
+
   const health = await checkAlignService()
   if (!health.available) return null
   try {
     const res = await fetch(
-      `/api/align/override?cacheKey=${encodeURIComponent(cacheKey)}`,
+      `/api/align/override?cacheKey=${encodeURIComponent(target.cacheKey)}`,
       { method: 'DELETE' }
     )
     if (!res.ok) return null
