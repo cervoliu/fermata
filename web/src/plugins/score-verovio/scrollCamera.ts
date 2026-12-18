@@ -48,6 +48,17 @@ export interface ScrollCamera {
   tickAtX(x: number, bias?: 'earliest' | 'latest'): number
 }
 
+export interface ScrollCameraConstraints {
+  /** Measured real notehead attack columns to keep tightly anchored under the playhead. */
+  readonly attacks: readonly CameraKnot[]
+  /**
+   * Maximum horizontal deviation from each interior real attack as a fraction of its tighter
+   * adjacent attack-column spacing `min(x_i - x_{i-1}, x_{i+1} - x_i)`.
+   * Defaults to `0.15` (clamped to `[0, 0.45]`).
+   */
+  readonly maxSpacingFraction?: number
+}
+
 /**
  * Single canonical sequence-to-measure mapping consistent with musicXmlParser.ts.
  * Printed `data-n` labels are preserved separately for display and never drive alignment ticks.
@@ -331,15 +342,22 @@ export function createPchipScrollCamera(rawKnots: readonly CameraKnot[]): Scroll
 
 /**
  * Stateless, zero-phase smooth world camera built by odd-symmetric Gaussian convolution of an
- * exact onset-level ScrollCamera, then wrapped in a monotone PCHIP spline.
+ * exact onset-level ScrollCamera, optionally constrained to stay tightly anchored to real
+ * notehead attack columns, then wrapped in a monotone PCHIP spline.
  *
- * Eliminates per-barline/key-signature/triplet rubber-banding (~30x–60x lower RMS acceleration)
- * while guaranteeing exact endpoints, strict monotonicity, zero phase lag, and 100% deterministic
- * random-access evaluation for `window.__renderAt(timeSec)`.
+ * Without `constraints`, eliminates per-barline/key-signature/triplet rubber-banding (~30x–60x
+ * lower RMS acceleration). With `constraints`, uses the Gaussian curve as the preferred smooth
+ * trajectory while bounding horizontal drift at every real attack column to
+ * `maxSpacingFraction * min(dxLeft, dxRight)` — preventing dense short-note ornaments (e.g.
+ * 32nd-note grupettos with wide accidentals adjacent to long sustained notes) from drifting
+ * 1–2 noteheads ahead/behind the fixed playhead while keeping synthetic rest/barline anchors
+ * freely smoothed. Guarantees exact endpoints, strict monotonicity, zero phase lag, and 100%
+ * deterministic random-access evaluation for `window.__renderAt(timeSec)`.
  */
 export function createSmoothScrollCamera(
   exactCamera: ScrollCamera,
-  sigmaTicks: number
+  sigmaTicks: number,
+  constraints?: ScrollCameraConstraints
 ): ScrollCamera {
   const srcKnots = exactCamera.knots
   if (srcKnots.length <= 2 || !Number.isFinite(sigmaTicks) || sigmaTicks <= 0) {
@@ -423,7 +441,129 @@ export function createSmoothScrollCamera(
   smoothedKnots[0].x = x0
   smoothedKnots[smoothedKnots.length - 1].x = xMax
 
-  return createPchipScrollCamera(smoothedKnots)
+  const baseline = createPchipScrollCamera(smoothedKnots)
+  if (!constraints || constraints.attacks.length === 0) {
+    return baseline
+  }
+
+  const rawAlpha = constraints.maxSpacingFraction ?? 0.15
+  const alpha = Number.isFinite(rawAlpha) ? Math.max(0, Math.min(0.45, rawAlpha)) : 0.15
+
+  // Assemble exact endpoints + normalized interior real attacks within (t0, tMax)
+  const rawAnchors: CameraKnot[] = [
+    { tick: t0, x: x0, mNum: srcKnots[0].mNum },
+    { tick: tMax, x: xMax, mNum: srcKnots[srcKnots.length - 1].mNum },
+  ]
+  for (const atk of constraints.attacks) {
+    if (!Number.isFinite(atk.tick) || !Number.isFinite(atk.x)) continue
+    if (atk.tick <= t0 || atk.tick >= tMax) continue
+    rawAnchors.push({
+      tick: atk.tick,
+      x: Math.max(x0, Math.min(xMax, atk.x)),
+      mNum: atk.mNum,
+    })
+  }
+  const anchors = normalizeKnotsForSpline(rawAnchors)
+  if (anchors.length <= 2) {
+    return baseline
+  }
+  anchors[0].x = x0
+  anchors[anchors.length - 1].x = xMax
+
+  const m = anchors.length
+  const targets = new Float64Array(m)
+  const baseAtAnchor = new Float64Array(m)
+  targets[0] = x0
+  targets[m - 1] = xMax
+  baseAtAnchor[0] = baseline.xAtTick(anchors[0].tick)
+  baseAtAnchor[m - 1] = baseline.xAtTick(anchors[m - 1].tick)
+
+  let anyViolated = false
+  for (let i = 1; i < m - 1; i++) {
+    const xExact = anchors[i].x
+    const bVal = baseline.xAtTick(anchors[i].tick)
+    baseAtAnchor[i] = bVal
+    const dxL = xExact - anchors[i - 1].x
+    const dxR = anchors[i + 1].x - xExact
+    const delta = dxL > 0 && dxR > 0 ? alpha * Math.min(dxL, dxR) : 0
+    const lo = xExact - delta
+    const hi = xExact + delta
+    if (bVal < lo - 1e-6 || bVal > hi + 1e-6) {
+      anyViolated = true
+    }
+    const clamped = Math.max(lo, Math.min(hi, bVal))
+    targets[i] = Math.max(targets[i - 1], Math.min(xMax, clamped))
+  }
+
+  if (!anyViolated) {
+    return baseline
+  }
+
+  // Merge uniform Gaussian sample ticks and constrained attack ticks so dense ornaments
+  // (e.g. 60-tick 32nd notes) are always explicitly resolved in the final PCHIP spline.
+  const mergedTicks: number[] = []
+  let si = 0
+  let ai = 0
+  while (si < sampleTicks.length || ai < m) {
+    const st = si < sampleTicks.length ? sampleTicks[si] : Number.POSITIVE_INFINITY
+    const at = ai < m ? anchors[ai].tick : Number.POSITIVE_INFINITY
+    let nextTick: number
+    if (st < at) {
+      nextTick = st
+      si++
+    } else if (at < st) {
+      nextTick = at
+      ai++
+    } else {
+      nextTick = at
+      si++
+      ai++
+    }
+    if (mergedTicks.length === 0 || mergedTicks[mergedTicks.length - 1] !== nextTick) {
+      mergedTicks.push(nextTick)
+    }
+  }
+
+  // Redistribute motion smoothly between consecutive constrained targets along baseline's relative progress
+  const constrainedKnots: CameraKnot[] = new Array(mergedTicks.length)
+  let seg = 0
+  for (let i = 0; i < mergedTicks.length; i++) {
+    const t = mergedTicks[i]
+    while (seg + 1 < m - 1 && anchors[seg + 1].tick <= t) {
+      seg++
+    }
+    let y: number
+    if (i === 0) {
+      y = x0
+    } else if (i === mergedTicks.length - 1) {
+      y = xMax
+    } else if (t === anchors[seg].tick) {
+      y = targets[seg]
+    } else if (t === anchors[seg + 1].tick) {
+      y = targets[seg + 1]
+    } else {
+      const tA = anchors[seg].tick
+      const tB = anchors[seg + 1].tick
+      const bA = baseAtAnchor[seg]
+      const bB = baseAtAnchor[seg + 1]
+      const denom = bB - bA
+      const progress =
+        denom > 1e-9
+          ? Math.max(0, Math.min(1, (baseline.xAtTick(t) - bA) / denom))
+          : tB > tA
+            ? (t - tA) / (tB - tA)
+            : 0
+      y = targets[seg] + (targets[seg + 1] - targets[seg]) * progress
+    }
+    if (i > 0) {
+      y = Math.max(constrainedKnots[i - 1].x, Math.min(xMax, y))
+    }
+    constrainedKnots[i] = { tick: t, x: y, mNum: 0 }
+  }
+  constrainedKnots[0].x = x0
+  constrainedKnots[constrainedKnots.length - 1].x = xMax
+
+  return createPchipScrollCamera(constrainedKnots)
 }
 
 /**
