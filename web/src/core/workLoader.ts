@@ -4,6 +4,7 @@ import {
   BeatMapEvent,
   BeatMapFamily,
   CommentaryEntry,
+  DiscoveredWorkRecording,
   FormSection,
   LyricLine,
   MeasureSegment,
@@ -490,4 +491,42 @@ export async function loadFullScoreMusicXml(
     return rawXml
   }
   return normalizeFullScoreMusicXml(rawXml, meter, reductionMap)
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
+
+/**
+ * Discover local audio recordings and their effective merged alignments from
+ * `FERMATA_WORKS_DIR/<workId>/movements/<movementId>/audio/`.
+ * Returns empty silently on static builds.
+ */
+export async function fetchDiscoveredWorkRecordings(
+  workId: string,
+  movementId: string
+): Promise<{ recordings: DiscoveredWorkRecording[]; warnings: string[] }> {
+  try {
+    const res = await fetch(
+      `/api/works/${encodeURIComponent(workId)}/movements/${encodeURIComponent(movementId)}/recordings`,
+      { cache: 'no-store' }
+    )
+    if (!res.ok) return { recordings: [], warnings: [] }
+    const data = (await res.json()) as { recordings?: unknown; warnings?: unknown }
+    const recordings = Array.isArray(data.recordings)
+      ? data.recordings.filter(
+          (r): r is DiscoveredWorkRecording =>
+            Boolean(r) &&
+            typeof r === 'object' &&
+            typeof (r as DiscoveredWorkRecording).fileName === 'string' &&
+            typeof (r as DiscoveredWorkRecording).audioUrl === 'string' &&
+            typeof (r as DiscoveredWorkRecording).audioSha256 === 'string' &&
+            SHA256_HEX_RE.test((r as DiscoveredWorkRecording).audioSha256)
+        )
+      : []
+    const warnings = Array.isArray(data.warnings)
+      ? data.warnings.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+      : []
+    return { recordings, warnings }
+  } catch {
+    return { recordings: [], warnings: [] }
+  }
 }

@@ -107,9 +107,25 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
     return list
   }, [bundle.form, bundle.meter, timeline, maxMeasure, t])
 
+  const calibrationBlocked = Boolean(
+    activeRecording &&
+      !activeRecording.isDemoClock &&
+      activeRecording.workAudioRef &&
+      !activeRecording.alignmentTarget
+  )
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || shortcutsSuspended || e.metaKey || e.ctrlKey || e.altKey) return
+      if (
+        e.defaultPrevented ||
+        shortcutsSuspended ||
+        calibrationBlocked ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey
+      ) {
+        return
+      }
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -129,7 +145,7 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [actions, shortcutsSuspended])
+  }, [actions, shortcutsSuspended, calibrationBlocked])
 
   const pins = useMemo(
     () => actions.getActiveAlignment().filter((p) => p.isPin),
@@ -160,16 +176,17 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
               min={-250}
               max={250}
               step={10}
+              disabled={calibrationBlocked}
               value={ui.globalDelayMs}
               onChange={(e) => actions.setGlobalDelayMs(Number(e.target.value))}
-              className="w-20 accent-[var(--fm-accent)]"
+              className="w-20 accent-[var(--fm-accent)] disabled:opacity-40"
             />
             <span className="font-mono-tabular w-12 text-right">
               {ui.globalDelayMs >= 0 ? `+${ui.globalDelayMs}` : ui.globalDelayMs}ms
             </span>
           </label>
 
-          {activeRecording?.syncState === 'reviewed' && activeRecording.cacheKey && (
+          {activeRecording?.hasOverride && activeRecording.alignmentTarget && (
             <button
               type="button"
               onClick={() => void actions.resetAlignmentToAuto(activeRecording.id)}

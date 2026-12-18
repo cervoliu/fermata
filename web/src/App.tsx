@@ -3,14 +3,17 @@ import {
   AlignmentInputBinding,
   AlignmentPoint,
   AlignmentSyncState,
+  AlignmentTarget,
   AppUIState,
   BeatMapColorBy,
+  DiscoveredWorkRecording,
   MeasureSegment,
   MeterSpec,
   MovementBundle,
   RecordingSlot,
   ScoreShellBridge,
   ScrollFramingMode,
+  WorkAudioRef,
   WorkCatalogEntry,
 } from './core/types'
 import {
@@ -21,10 +24,12 @@ import { extractMusicXmlFromMxlBuffer } from './core/fullScoreNormalizer'
 import {
   resetAlignmentOverride,
   resolveAlignment,
+  resolveWorkAudioAlignment,
   saveAlignmentOverride,
 } from './core/alignClient'
 import {
   applyLocaleOverlay,
+  fetchDiscoveredWorkRecordings,
   loadLocaleOverlays,
   loadMovementBundle,
   normalizeAlignmentPoints,
@@ -224,8 +229,10 @@ export const App: React.FC = () => {
   const objectUrlsRef = useRef<string[]>([])
   const alignAbortRef = useRef<Map<string, AbortController>>(new Map())
   const overrideTimerRef = useRef<Map<string, number>>(new Map())
+  const pendingOverrideFlushRef = useRef<Map<string, () => void>>(new Map())
   const overrideChainRef = useRef<Map<string, Promise<void>>>(new Map())
   const editRevRef = useRef<Map<string, number>>(new Map())
+  const isCanonicalScoreRef = useRef<boolean>(true)
   const scoreGenRef = useRef<number>(0)
   const baseBundleRef = useRef<MovementBundle | null>(null)
   const uiRef = useRef<AppUIState | null>(null)
@@ -284,12 +291,347 @@ export const App: React.FC = () => {
     }
   }, [])
 
+  type AlignAudioSource =
+    | { kind: 'file'; file: File }
+    | { kind: 'work-audio'; workAudioRef: WorkAudioRef; audioSha256?: string }
+
+  const alignmentTargetKey = (target: AlignmentTarget): string =>
+    target.kind === 'work'
+      ? `work:${target.ref.workId}:${target.ref.movementId}:${target.ref.fileName}`
+      : `cache:${target.cacheKey}`
+
+  const resolveAlignSource = (rec: RecordingSlot): AlignAudioSource | null => {
+    if (rec.isDemoClock) return null
+    if (rec.sourceFile) return { kind: 'file', file: rec.sourceFile }
+    if (rec.workAudioRef) {
+      return {
+        kind: 'work-audio',
+        workAudioRef: rec.workAudioRef,
+        audioSha256: rec.audioSha256,
+      }
+    }
+    return null
+  }
+
+  const enqueueOverrideOp = (opKey: string, op: () => Promise<void>) => {
+    const prev = overrideChainRef.current.get(opKey) ?? Promise.resolve()
+    const next = prev
+      .catch(() => undefined)
+      .then(op)
+      .finally(() => {
+        if (overrideChainRef.current.get(opKey) === next) {
+          overrideChainRef.current.delete(opKey)
+        }
+      })
+    overrideChainRef.current.set(opKey, next)
+    return next
+  }
+
+  const flushPendingOverrideSaves = () => {
+    const flushers = Array.from(pendingOverrideFlushRef.current.values())
+    pendingOverrideFlushRef.current.clear()
+    for (const timer of overrideTimerRef.current.values()) {
+      window.clearTimeout(timer)
+    }
+    overrideTimerRef.current.clear()
+    for (const flush of flushers) {
+      flush()
+    }
+  }
+
+  const patchRecording = (recordingId: string, patch: Partial<RecordingSlot>) => {
+    setUi((prev) => {
+      if (!prev) return prev
+      return {
+        ...prev,
+        recordings: prev.recordings.map((rec) =>
+          rec.id === recordingId ? { ...rec, ...patch } : rec
+        ),
+      }
+    })
+  }
+
+  const scheduleOverrideSave = (
+    recordingId: string,
+    target: AlignmentTarget,
+    expectedScoreGen: number,
+    points: AlignmentPoint[],
+    globalDelayMs: number,
+    segments?: readonly MeasureSegment[] | null
+  ) => {
+    const opKey = alignmentTargetKey(target)
+    const prevTimer = overrideTimerRef.current.get(opKey)
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer)
+    }
+    const flush = () => {
+      overrideTimerRef.current.delete(opKey)
+      pendingOverrideFlushRef.current.delete(opKey)
+      void enqueueOverrideOp(opKey, async () => {
+        const ok = await saveAlignmentOverride(target, points, globalDelayMs, segments)
+        if (!ok) {
+          if (mountedRef.current) {
+            setNotice(
+              'Could not persist calibration override locally (still active in this session).'
+            )
+          }
+          if (mountedRef.current && scoreGenRef.current === expectedScoreGen) {
+            patchRecording(recordingId, { syncError: 'Override save failed' })
+          }
+        }
+      })
+    }
+    pendingOverrideFlushRef.current.set(opKey, flush)
+    const timer = window.setTimeout(flush, 500)
+    overrideTimerRef.current.set(opKey, timer)
+  }
+
+  const runAutoAlign = async (
+    recordingId: string,
+    source: AlignAudioSource,
+    musicXml: string,
+    meter: MeterSpec,
+    label: string,
+    expectedScoreGen: number,
+    bundleIds?: { workId: string; movementId: string }
+  ) => {
+    const prevAc = alignAbortRef.current.get(recordingId)
+    if (prevAc) prevAc.abort()
+    const ac = new AbortController()
+    alignAbortRef.current.set(recordingId, ac)
+
+    const startEditRev = editRevRef.current.get(recordingId) ?? 0
+
+    patchRecording(recordingId, {
+      syncState: 'aligning',
+      syncStage: 'Checking alignment…',
+      syncError: undefined,
+    })
+
+    try {
+      const onStage = (stage: string) => {
+        if (!mountedRef.current || ac.signal.aborted) return
+        if (scoreGenRef.current !== expectedScoreGen) return
+        patchRecording(recordingId, { syncStage: stage })
+      }
+      const isCanonicalWorkAlign =
+        source.kind === 'work-audio' &&
+        isCanonicalScoreRef.current &&
+        Boolean(bundleIds) &&
+        source.workAudioRef.workId === bundleIds?.workId &&
+        source.workAudioRef.movementId === bundleIds?.movementId
+
+      const result =
+        source.kind === 'file'
+          ? await resolveAlignment({
+              musicXml,
+              audioFile: source.file,
+              label,
+              workId: isCanonicalScoreRef.current ? bundleIds?.workId : undefined,
+              movementId: isCanonicalScoreRef.current ? bundleIds?.movementId : undefined,
+              signal: ac.signal,
+              onStage,
+            })
+          : await resolveWorkAudioAlignment({
+              workAudioRef: source.workAudioRef,
+              scoreSource: isCanonicalWorkAlign ? 'canonical' : 'imported',
+              musicXml: isCanonicalWorkAlign ? undefined : musicXml,
+              audioSha256: source.audioSha256,
+              label,
+              signal: ac.signal,
+              onStage,
+            })
+
+      if (!mountedRef.current || ac.signal.aborted) return
+      if (scoreGenRef.current !== expectedScoreGen) return
+
+      if (result.status === 'unavailable') {
+        patchRecording(recordingId, {
+          syncState: 'estimated',
+          syncStage: undefined,
+        })
+        return
+      }
+
+      if (result.status === 'done' && result.alignment) {
+        const currentRec = uiRef.current?.recordings.find((r) => r.id === recordingId)
+        if (!currentRec) return
+
+        // Preserve manual calibration or JSON import made while cache auto-alignment was running
+        const currentEditRev = editRevRef.current.get(recordingId) ?? 0
+        if (currentEditRev !== startEditRev) {
+          patchRecording(recordingId, {
+            alignmentTarget: result.alignmentTarget,
+            hasOverride: true,
+            scoreSha256: result.scoreSha256,
+            audioSha256: result.audioSha256 ?? currentRec.audioSha256,
+            syncState: 'reviewed',
+            syncStage: undefined,
+            syncError: undefined,
+          })
+          if (result.alignmentTarget) {
+            scheduleOverrideSave(
+              recordingId,
+              result.alignmentTarget,
+              expectedScoreGen,
+              currentRec.alignment,
+              currentRec.globalDelayMs,
+              currentRec.segments ?? null
+            )
+          }
+          return
+        }
+
+        const resolvedDurationSec =
+          Number.isFinite(result.alignment.durationSec) && result.alignment.durationSec > 0
+            ? result.alignment.durationSec
+            : currentRec.durationSec
+
+        const normalized = normalizeAlignmentPoints(
+          result.alignment.points,
+          meter,
+          resolvedDurationSec,
+          undefined,
+          result.alignment.segments
+        )
+        if (normalized.length < 2) {
+          patchRecording(recordingId, {
+            syncState: 'failed',
+            syncStage: undefined,
+            syncError: 'Alignment produced fewer than 2 valid anchor points',
+          })
+          return
+        }
+
+        const nextDelay = result.alignment.globalDelayMs ?? 0
+        const nextSegments = result.alignment.segments
+        const hasOverride = Boolean(result.hasOverride)
+        const nextState: AlignmentSyncState = hasOverride
+          ? 'reviewed'
+          : result.alignmentTarget?.kind === 'work'
+            ? 'bundled'
+            : 'synced'
+
+        const activeCtrl = controllerRef.current
+        if (activeCtrl && uiRef.current?.activeRecordingId === recordingId) {
+          activeCtrl.updateAlignment(normalized, nextDelay, nextSegments ?? null)
+        }
+
+        setUi((prev) => {
+          if (!prev) return prev
+          const isActive = prev.activeRecordingId === recordingId
+          return {
+            ...prev,
+            globalDelayMs: isActive ? nextDelay : prev.globalDelayMs,
+            recordings: prev.recordings.map((rec) =>
+              rec.id === recordingId
+                ? {
+                    ...rec,
+                    durationSec: resolvedDurationSec,
+                    alignment: normalized,
+                    segments: nextSegments,
+                    globalDelayMs: nextDelay,
+                    inputBinding: result.alignment?.inputBinding,
+                    alignmentTarget: result.alignmentTarget,
+                    hasOverride,
+                    scoreSha256: result.scoreSha256,
+                    audioSha256: result.audioSha256 ?? rec.audioSha256,
+                    syncState: nextState,
+                    syncStage: undefined,
+                    syncError: undefined,
+                  }
+                : rec
+            ),
+          }
+        })
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
+      if (!mountedRef.current || ac.signal.aborted) return
+      if (scoreGenRef.current !== expectedScoreGen) return
+      patchRecording(recordingId, {
+        syncState: 'failed',
+        syncStage: undefined,
+        syncError: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      if (alignAbortRef.current.get(recordingId) === ac) {
+        alignAbortRef.current.delete(recordingId)
+      }
+    }
+  }
+
+  const createWorkRecordingSlot = (
+    rec: DiscoveredWorkRecording,
+    loaded: MovementBundle
+  ): RecordingSlot => {
+    const ref: WorkAudioRef = {
+      workId: loaded.work.workId,
+      movementId: loaded.movementId,
+      fileName: rec.fileName,
+    }
+    const id = `work:${ref.workId}:${ref.movementId}:${encodeURIComponent(ref.fileName)}`
+
+    if (rec.alignment && rec.baseSha256) {
+      try {
+        const normalized = normalizeAlignmentPoints(
+          rec.alignment.points,
+          loaded.meter,
+          rec.alignment.durationSec,
+          undefined,
+          rec.alignment.segments
+        )
+        if (normalized.length >= 2) {
+          const hasOverride = Boolean(rec.hasOverride)
+          return {
+            id,
+            label: rec.alignment.label || rec.label,
+            fileName: rec.fileName,
+            objectUrl: rec.audioUrl,
+            workAudioRef: ref,
+            alignmentTarget: { kind: 'work', ref, baseSha256: rec.baseSha256 },
+            hasOverride,
+            ...(rec.warning ? { warning: rec.warning } : {}),
+            audioSha256: rec.audioSha256,
+            durationSec: rec.alignment.durationSec,
+            alignment: normalized,
+            ...(rec.alignment.segments ? { segments: rec.alignment.segments } : {}),
+            globalDelayMs: rec.alignment.globalDelayMs ?? 0,
+            isDemoClock: false,
+            inputBinding: rec.alignment.inputBinding,
+            syncState: hasOverride ? 'reviewed' : 'bundled',
+          }
+        }
+      } catch {
+        // Fall through to estimated slot if meter invariants fail
+      }
+    }
+
+    return {
+      id,
+      label: rec.label,
+      fileName: rec.fileName,
+      objectUrl: rec.audioUrl,
+      workAudioRef: ref,
+      ...(rec.warning ? { warning: rec.warning } : {}),
+      audioSha256: rec.audioSha256,
+      durationSec: loaded.defaultAlignment.durationSec,
+      alignment: loaded.defaultAlignment.points,
+      ...(loaded.defaultAlignment.segments ? { segments: loaded.defaultAlignment.segments } : {}),
+      globalDelayMs: 0,
+      isDemoClock: false,
+      syncState: 'estimated',
+    }
+  }
+
   // Load canonical English work bundle whenever target work/movement changes
   useEffect(() => {
     if (!workTarget) return
     mountedRef.current = true
     let cancelled = false
     scoreGenRef.current += 1
+    const expectedScoreGen = scoreGenRef.current
+    isCanonicalScoreRef.current = true
     setLoadError(null)
     setNotice(null)
 
@@ -298,8 +640,20 @@ export const App: React.FC = () => {
         const loaded = await loadMovementBundle(workTarget.baseUrl, workTarget.movementId)
         if (cancelled) return
 
+        // Wait for any flushed calibration saves/resets from prior navigation before discovering
+        if (overrideChainRef.current.size > 0) {
+          await Promise.allSettled(Array.from(overrideChainRef.current.values()))
+        }
+        if (cancelled) return
+
+        const { recordings: discovered, warnings } = await fetchDiscoveredWorkRecordings(
+          loaded.work.workId,
+          loaded.movementId
+        )
+        if (cancelled) return
+
         const demoSlot: RecordingSlot = {
-          id: loaded.defaultAlignment.recordingId,
+          id: `demo:${loaded.defaultAlignment.recordingId}`,
           label: loaded.defaultAlignment.label,
           durationSec: loaded.defaultAlignment.durationSec,
           alignment: loaded.defaultAlignment.points,
@@ -310,10 +664,22 @@ export const App: React.FC = () => {
           syncState: 'bundled',
         }
 
-        const ctrl = new PlaybackController(loaded.meter, demoSlot)
+        const workSlots = discovered.map((rec) => createWorkRecordingSlot(rec, loaded))
+        const allRecordings = [...workSlots, demoSlot]
+        const initialSlot =
+          workSlots.find((s) => s.alignmentTarget?.kind === 'work') ??
+          workSlots.find((s) => !s.warning) ??
+          demoSlot
+
+        const ctrl = new PlaybackController(loaded.meter, initialSlot)
         controllerRef.current = ctrl
 
         setBaseBundle(loaded)
+        if (warnings.length > 0) {
+          setNotice(warnings[0])
+        } else if (initialSlot.warning) {
+          setNotice(initialSlot.warning)
+        }
         setUi({
           mode: 'workbench',
           scrollMode: readStoredScrollMode(),
@@ -331,10 +697,65 @@ export const App: React.FC = () => {
           commentaryFontScale: readStoredNum('fermata.commentaryFontScale', 1.0, 0.85, 1.5),
           calibratorOpen: false,
           lyricsOpen: loaded.lyrics.length > 0,
-          activeRecordingId: demoSlot.id,
-          recordings: [demoSlot],
-          globalDelayMs: demoSlot.globalDelayMs,
+          activeRecordingId: initialSlot.id,
+          recordings: allRecordings,
+          globalDelayMs: initialSlot.globalDelayMs,
         })
+
+        // Probe real audio duration and trigger on-disk alignment when the selected work recording has no base yet
+        if (initialSlot.workAudioRef && !initialSlot.alignmentTarget && !initialSlot.warning) {
+          if (initialSlot.objectUrl) {
+            const slotId = initialSlot.id
+            void probeAudioDuration(
+              initialSlot.objectUrl,
+              tRef.current('import.audioDurationErr'),
+              tRef.current('import.audioDecodeErr')
+            )
+              .then((probedDur) => {
+                if (cancelled || !mountedRef.current || scoreGenRef.current !== expectedScoreGen) {
+                  return
+                }
+                const rescaled = rescaleAlignmentToDuration(
+                  loaded.defaultAlignment.points,
+                  probedDur
+                )
+                setUi((prev) => {
+                  if (!prev) return prev
+                  return {
+                    ...prev,
+                    recordings: prev.recordings.map((r) =>
+                      r.id === slotId && !r.alignmentTarget
+                        ? { ...r, durationSec: probedDur, alignment: rescaled }
+                        : r
+                    ),
+                  }
+                })
+                if (
+                  controllerRef.current === ctrl &&
+                  uiRef.current?.activeRecordingId === slotId &&
+                  !uiRef.current.recordings.find((r) => r.id === slotId)?.alignmentTarget
+                ) {
+                  ctrl.updateAlignment(rescaled)
+                }
+              })
+              .catch(() => {
+                // Non-fatal: alignment will resolve exact duration
+              })
+          }
+          void runAutoAlign(
+            initialSlot.id,
+            {
+              kind: 'work-audio',
+              workAudioRef: initialSlot.workAudioRef,
+              audioSha256: initialSlot.audioSha256,
+            },
+            loaded.musicXml,
+            loaded.meter,
+            initialSlot.label,
+            expectedScoreGen,
+            { workId: loaded.work.workId, movementId: loaded.movementId }
+          )
+        }
       } catch (err) {
         if (!cancelled) {
           setLoadError(err instanceof Error ? err.message : tRef.current('app.loadError'))
@@ -345,14 +766,12 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true
       mountedRef.current = false
+      flushPendingOverrideSaves()
       for (const ac of alignAbortRef.current.values()) {
         ac.abort()
       }
       alignAbortRef.current.clear()
-      for (const timer of overrideTimerRef.current.values()) {
-        window.clearTimeout(timer)
-      }
-      overrideTimerRef.current.clear()
+      editRevRef.current.clear()
       controllerRef.current?.dispose()
       controllerRef.current = null
       for (const url of objectUrlsRef.current) {
@@ -467,208 +886,6 @@ export const App: React.FC = () => {
     if (!baseBundle || !controllerRef.current) return null
     const ctrl = controllerRef.current
 
-    const enqueueOverrideOp = (cacheKey: string, op: () => Promise<void>) => {
-      const prev = overrideChainRef.current.get(cacheKey) ?? Promise.resolve()
-      const next = prev
-        .catch(() => undefined)
-        .then(op)
-        .finally(() => {
-          if (overrideChainRef.current.get(cacheKey) === next) {
-            overrideChainRef.current.delete(cacheKey)
-          }
-        })
-      overrideChainRef.current.set(cacheKey, next)
-      return next
-    }
-
-    const scheduleOverrideSave = (
-      recordingId: string,
-      cacheKey: string,
-      expectedScoreGen: number,
-      points: AlignmentPoint[],
-      globalDelayMs: number,
-      segments?: readonly MeasureSegment[] | null
-    ) => {
-      const prevTimer = overrideTimerRef.current.get(cacheKey)
-      if (prevTimer !== undefined) {
-        window.clearTimeout(prevTimer)
-      }
-      const timer = window.setTimeout(() => {
-        overrideTimerRef.current.delete(cacheKey)
-        if (!mountedRef.current || scoreGenRef.current !== expectedScoreGen) return
-        void enqueueOverrideOp(cacheKey, async () => {
-          if (!mountedRef.current || scoreGenRef.current !== expectedScoreGen) return
-          const ok = await saveAlignmentOverride(cacheKey, points, globalDelayMs, segments)
-          if (!ok && mountedRef.current) {
-            setNotice('Could not persist calibration override locally (still active in this session).')
-            patchRecording(recordingId, { syncError: 'Override save failed' })
-          }
-        })
-      }, 500)
-      overrideTimerRef.current.set(cacheKey, timer)
-    }
-
-    const patchRecording = (
-      recordingId: string,
-      patch: Partial<RecordingSlot>
-    ) => {
-      setUi((prev) => {
-        if (!prev) return prev
-        return {
-          ...prev,
-          recordings: prev.recordings.map((rec) =>
-            rec.id === recordingId ? { ...rec, ...patch } : rec
-          ),
-        }
-      })
-    }
-
-    const runAutoAlign = async (
-      recordingId: string,
-      audioFile: File,
-      musicXml: string,
-      meter: MeterSpec,
-      label: string,
-      expectedScoreGen: number,
-      bundleIds?: { workId: string; movementId: string }
-    ) => {
-      const prevAc = alignAbortRef.current.get(recordingId)
-      if (prevAc) prevAc.abort()
-      const ac = new AbortController()
-      alignAbortRef.current.set(recordingId, ac)
-
-      const startEditRev = editRevRef.current.get(recordingId) ?? 0
-
-      patchRecording(recordingId, {
-        syncState: 'aligning',
-        syncStage: 'Checking cache…',
-        syncError: undefined,
-      })
-
-      try {
-        const result = await resolveAlignment({
-          musicXml,
-          audioFile,
-          label,
-          workId: bundleIds?.workId,
-          movementId: bundleIds?.movementId,
-          signal: ac.signal,
-          onStage: (stage) => {
-            if (!mountedRef.current || ac.signal.aborted) return
-            if (scoreGenRef.current !== expectedScoreGen) return
-            patchRecording(recordingId, { syncStage: stage })
-          },
-        })
-
-        if (!mountedRef.current || ac.signal.aborted) return
-        if (scoreGenRef.current !== expectedScoreGen) return
-
-        if (result.status === 'unavailable') {
-          patchRecording(recordingId, {
-            syncState: 'estimated',
-            syncStage: undefined,
-          })
-          return
-        }
-
-        if (result.status === 'done' && result.alignment) {
-          const currentRec = uiRef.current?.recordings.find(
-            (r) => r.id === recordingId
-          )
-          if (!currentRec) return
-
-          // Preserve manual calibration or JSON import made while auto-alignment was running
-          const currentEditRev = editRevRef.current.get(recordingId) ?? 0
-          if (currentEditRev !== startEditRev) {
-            patchRecording(recordingId, {
-              cacheKey: result.cacheKey,
-              scoreSha256: result.scoreSha256,
-              audioSha256: result.audioSha256,
-              syncState: 'reviewed',
-              syncStage: undefined,
-              syncError: undefined,
-            })
-            if (result.cacheKey) {
-              scheduleOverrideSave(
-                recordingId,
-                result.cacheKey,
-                expectedScoreGen,
-                currentRec.alignment,
-                currentRec.globalDelayMs,
-                currentRec.segments ?? null
-              )
-            }
-            return
-          }
-
-          const normalized = normalizeAlignmentPoints(
-            result.alignment.points,
-            meter,
-            currentRec.durationSec,
-            undefined,
-            result.alignment.segments
-          )
-          if (normalized.length < 2) {
-            patchRecording(recordingId, {
-              syncState: 'failed',
-              syncStage: undefined,
-              syncError: 'Alignment produced fewer than 2 valid anchor points',
-            })
-            return
-          }
-
-          const nextDelay = result.alignment.globalDelayMs ?? 0
-          const nextSegments = result.alignment.segments
-          const nextState: AlignmentSyncState = result.hasOverride
-            ? 'reviewed'
-            : 'synced'
-
-          if (uiRef.current?.activeRecordingId === recordingId) {
-            ctrl.updateAlignment(normalized, nextDelay, nextSegments ?? null)
-          }
-
-          setUi((prev) => {
-            if (!prev) return prev
-            const isActive = prev.activeRecordingId === recordingId
-            return {
-              ...prev,
-              globalDelayMs: isActive ? nextDelay : prev.globalDelayMs,
-              recordings: prev.recordings.map((rec) =>
-                rec.id === recordingId
-                  ? {
-                      ...rec,
-                      alignment: normalized,
-                      segments: nextSegments,
-                      globalDelayMs: nextDelay,
-                      inputBinding: result.alignment?.inputBinding,
-                      cacheKey: result.cacheKey,
-                      scoreSha256: result.scoreSha256,
-                      audioSha256: result.audioSha256,
-                      syncState: nextState,
-                      syncStage: undefined,
-                      syncError: undefined,
-                    }
-                  : rec
-              ),
-            }
-          })
-        }
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') return
-        if (!mountedRef.current || ac.signal.aborted) return
-        if (scoreGenRef.current !== expectedScoreGen) return
-        patchRecording(recordingId, {
-          syncState: 'failed',
-          syncStage: undefined,
-          syncError: err instanceof Error ? err.message : String(err),
-        })
-      } finally {
-        if (alignAbortRef.current.get(recordingId) === ac) {
-          alignAbortRef.current.delete(recordingId)
-        }
-      }
-    }
-
     const applyAlignmentUpdate = (
       updater: (pts: AlignmentPoint[], rec: RecordingSlot) => AlignmentPoint[],
       overrideDelayMs?: number,
@@ -682,6 +899,15 @@ export const App: React.FC = () => {
         (r) => r.id === currentUi.activeRecordingId
       )
       if (!activeRec) return
+      // Work recordings require an established base alignment before calibration can be saved
+      if (
+        persistAsOverride &&
+        !activeRec.isDemoClock &&
+        activeRec.workAudioRef &&
+        !activeRec.alignmentTarget
+      ) {
+        return
+      }
 
       const nextPts = updater(activeRec.alignment, activeRec)
       const nextDelay = overrideDelayMs ?? activeRec.globalDelayMs
@@ -696,10 +922,10 @@ export const App: React.FC = () => {
       const nextRev = (editRevRef.current.get(activeRec.id) ?? 0) + 1
       editRevRef.current.set(activeRec.id, nextRev)
 
-      if (persistAsOverride && activeRec.cacheKey && !activeRec.isDemoClock) {
+      if (persistAsOverride && activeRec.alignmentTarget && !activeRec.isDemoClock) {
         scheduleOverrideSave(
           activeRec.id,
-          activeRec.cacheKey,
+          activeRec.alignmentTarget,
           scoreGenRef.current,
           nextPts,
           nextDelay,
@@ -720,6 +946,10 @@ export const App: React.FC = () => {
                   segments: resolvedSegments,
                   globalDelayMs: nextDelay,
                   inputBinding: nextBinding ?? rec.inputBinding,
+                  hasOverride:
+                    persistAsOverride && !rec.isDemoClock && Boolean(rec.alignmentTarget)
+                      ? true
+                      : rec.hasOverride,
                   syncState:
                     persistAsOverride && !rec.isDemoClock
                       ? 'reviewed'
@@ -849,6 +1079,9 @@ export const App: React.FC = () => {
         const target = currentUi?.recordings.find((r) => r.id === recordingId)
         if (!target) return
         ctrl.setRecording(target, true)
+        if (target.warning) {
+          setNotice(target.warning)
+        }
         setUi((p) =>
           p
             ? {
@@ -858,6 +1091,31 @@ export const App: React.FC = () => {
               }
             : p
         )
+        if (
+          !target.isDemoClock &&
+          target.workAudioRef &&
+          !target.alignmentTarget &&
+          !target.warning &&
+          target.syncState === 'estimated' &&
+          !alignAbortRef.current.has(target.id)
+        ) {
+          const currentBundle = baseBundleRef.current ?? baseBundle
+          void runAutoAlign(
+            target.id,
+            {
+              kind: 'work-audio',
+              workAudioRef: target.workAudioRef,
+              audioSha256: target.audioSha256,
+            },
+            currentBundle.musicXml,
+            currentBundle.meter,
+            target.label,
+            scoreGenRef.current,
+            isCanonicalScoreRef.current && !currentBundle.isExternalImport
+              ? { workId: currentBundle.work.workId, movementId: currentBundle.movementId }
+              : undefined
+          )
+        }
       },
 
       addLocalRecording: async (file) => {
@@ -891,7 +1149,7 @@ export const App: React.FC = () => {
           currentBundle.defaultAlignment.points,
           durationSec
         )
-        const id = `local-${Date.now()}`
+        const id = `local:${Date.now()}`
         const slot: RecordingSlot = {
           id,
           label: file.name,
@@ -918,12 +1176,13 @@ export const App: React.FC = () => {
               }
             : p
         )
-        const bundleIds = !currentBundle.isExternalImport
-          ? { workId: currentBundle.work.workId, movementId: currentBundle.movementId }
-          : undefined
+        const bundleIds =
+          isCanonicalScoreRef.current && !currentBundle.isExternalImport
+            ? { workId: currentBundle.work.workId, movementId: currentBundle.movementId }
+            : undefined
         void runAutoAlign(
           id,
-          file,
+          { kind: 'file', file },
           currentBundle.musicXml,
           currentBundle.meter,
           file.name,
@@ -946,13 +1205,11 @@ export const App: React.FC = () => {
             !latestBundle.isExternalImport &&
             meterSpecKey(parsed.meter) === meterSpecKey(latestBundle.meter)
 
-          // Bump score generation and cancel any pending override timers for the previous score
+          // Flush pending calibrations for the previous score before switching ownership to cache
+          flushPendingOverrideSaves()
+          isCanonicalScoreRef.current = false
           scoreGenRef.current += 1
           const nextScoreGen = scoreGenRef.current
-          for (const timer of overrideTimerRef.current.values()) {
-            window.clearTimeout(timer)
-          }
-          overrideTimerRef.current.clear()
 
           setNotice(null)
           ctrl.setMeter(parsed.meter, !isSameWorkStructure)
@@ -977,7 +1234,7 @@ export const App: React.FC = () => {
             }
             baseBundleRef.current = updatedBundle
             setBaseBundle(updatedBundle)
-            // Clear stale cache identity before re-aligning against the new score
+            // Clear stale alignment ownership before re-aligning against the imported score (cache-owned only)
             setUi((prev) =>
               prev
                 ? {
@@ -987,7 +1244,8 @@ export const App: React.FC = () => {
                         ? rec
                         : {
                             ...rec,
-                            cacheKey: undefined,
+                            alignmentTarget: undefined,
+                            hasOverride: false,
                             scoreSha256: undefined,
                             inputBinding: undefined,
                             syncState: 'estimated',
@@ -997,20 +1255,16 @@ export const App: React.FC = () => {
                   }
                 : prev
             )
-            const bundleIds = {
-              workId: updatedBundle.work.workId,
-              movementId: updatedBundle.movementId,
-            }
             for (const rec of uiRef.current?.recordings ?? []) {
-              if (!rec.isDemoClock && rec.sourceFile) {
+              const source = resolveAlignSource(rec)
+              if (source) {
                 void runAutoAlign(
                   rec.id,
-                  rec.sourceFile,
+                  source,
                   xmlText,
                   parsed.meter,
                   rec.label,
-                  nextScoreGen,
-                  bundleIds
+                  nextScoreGen
                 )
               }
             }
@@ -1047,7 +1301,8 @@ export const App: React.FC = () => {
             alignment: makeLinearAlignment(rec.durationSec),
             segments: undefined,
             inputBinding: undefined,
-            cacheKey: undefined,
+            alignmentTarget: undefined,
+            hasOverride: false,
             scoreSha256: undefined,
             syncState: rec.isDemoClock ? ('bundled' as const) : ('estimated' as const),
             syncStage: undefined,
@@ -1132,10 +1387,11 @@ export const App: React.FC = () => {
           baseBundleRef.current = nextExternalBundle
           setBaseBundle(nextExternalBundle)
           for (const rec of nextRecs) {
-            if (!rec.isDemoClock && rec.sourceFile) {
+            const source = resolveAlignSource(rec)
+            if (source) {
               void runAutoAlign(
                 rec.id,
-                rec.sourceFile,
+                source,
                 xmlText,
                 parsed.meter,
                 rec.label,
@@ -1302,14 +1558,16 @@ export const App: React.FC = () => {
 
       retryAlignment: (recordingId) => {
         const rec = uiRef.current?.recordings.find((r) => r.id === recordingId)
-        if (!rec || rec.isDemoClock || !rec.sourceFile) return
+        const source = rec ? resolveAlignSource(rec) : null
+        if (!rec || !source) return
         const currentBundle = baseBundleRef.current ?? baseBundle
-        const bundleIds = !currentBundle.isExternalImport
-          ? { workId: currentBundle.work.workId, movementId: currentBundle.movementId }
-          : undefined
+        const bundleIds =
+          isCanonicalScoreRef.current && !currentBundle.isExternalImport
+            ? { workId: currentBundle.work.workId, movementId: currentBundle.movementId }
+            : undefined
         void runAutoAlign(
           rec.id,
-          rec.sourceFile,
+          source,
           currentBundle.musicXml,
           currentBundle.meter,
           rec.label,
@@ -1320,19 +1578,21 @@ export const App: React.FC = () => {
 
       resetAlignmentToAuto: async (recordingId) => {
         const rec = uiRef.current?.recordings.find((r) => r.id === recordingId)
-        if (!rec || !rec.cacheKey) return
-        const targetCacheKey = rec.cacheKey
+        const target = rec?.alignmentTarget
+        if (!rec || !target) return
+        const opKey = alignmentTargetKey(target)
         const expectedScoreGen = scoreGenRef.current
-        const prevTimer = overrideTimerRef.current.get(targetCacheKey)
+        const prevTimer = overrideTimerRef.current.get(opKey)
         if (prevTimer !== undefined) {
           window.clearTimeout(prevTimer)
-          overrideTimerRef.current.delete(targetCacheKey)
+          overrideTimerRef.current.delete(opKey)
         }
+        pendingOverrideFlushRef.current.delete(opKey)
         const resetRev = (editRevRef.current.get(recordingId) ?? 0) + 1
         editRevRef.current.set(recordingId, resetRev)
 
-        await enqueueOverrideOp(targetCacheKey, async () => {
-          const autoAlign = await resetAlignmentOverride(targetCacheKey)
+        await enqueueOverrideOp(opKey, async () => {
+          const autoAlign = await resetAlignmentOverride(target)
           if (!mountedRef.current) return
           if (!autoAlign) {
             setNotice('Could not reset calibration to automatic alignment.')
@@ -1341,7 +1601,13 @@ export const App: React.FC = () => {
           if (scoreGenRef.current !== expectedScoreGen) return
           if ((editRevRef.current.get(recordingId) ?? 0) !== resetRev) return
           const latestRec = uiRef.current?.recordings.find((r) => r.id === recordingId)
-          if (!latestRec || latestRec.cacheKey !== targetCacheKey) return
+          if (
+            !latestRec ||
+            !latestRec.alignmentTarget ||
+            alignmentTargetKey(latestRec.alignmentTarget) !== opKey
+          ) {
+            return
+          }
 
           const currentBundle = baseBundleRef.current ?? baseBundle
           const normalized = normalizeAlignmentPoints(
@@ -1370,7 +1636,8 @@ export const App: React.FC = () => {
                       segments: autoAlign.segments,
                       globalDelayMs: nextDelay,
                       inputBinding: autoAlign.inputBinding,
-                      syncState: 'synced',
+                      hasOverride: false,
+                      syncState: target.kind === 'work' ? 'bundled' : 'synced',
                       syncError: undefined,
                     }
                   : r
