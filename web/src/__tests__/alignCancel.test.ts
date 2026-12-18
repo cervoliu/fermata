@@ -153,8 +153,8 @@ describe('alignJobManager cancellation', () => {
 
     const cancelled = h.manager.cancelJob('job_b')
     expect(cancelled?.status).toBe('cancelled')
-    expect(h.manager.serializeJob(cancelled!).status).toBe('cancelled')
-    expect(h.manager.serializeJob(cancelled!).queuePosition).toBeUndefined()
+    expect(cancelled?.queuePosition).toBeUndefined()
+    expect(h.manager.serializeJob(h.manager.getJob('job_b')!).status).toBe('cancelled')
     expect(h.manager.getActiveJobId('cache:bbbbbbbbbbbbbbbbbbbbbbbb')).toBeUndefined()
     expect(fs.existsSync(audioB)).toBe(false)
     expect(fs.existsSync(scoreB)).toBe(false)
@@ -214,7 +214,7 @@ describe('alignJobManager cancellation', () => {
     // Cancel running job A
     const cancelled = h.manager.cancelJob('job_running_work')
     expect(cancelled?.status).toBe('cancelled')
-    expect(h.manager.serializeJob(cancelled!).status).toBe('cancelled')
+    expect(h.manager.serializeJob(h.manager.getJob('job_running_work')!).status).toBe('cancelled')
     expect(h.manager.getActiveJobId('work:mahler9/m1/long_symphony')).toBeUndefined()
     expect(fs.existsSync(audioA)).toBe(false)
     expect(fs.existsSync(scoreA)).toBe(false)
@@ -281,5 +281,165 @@ describe('alignJobManager cancellation', () => {
 
     expect(fs.existsSync(alignmentFilePath(h.cachePaths, cacheKey))).toBe(false)
     expect(h.manager.getJob('job_cache_race')?.status).toBe('cancelled')
+  })
+
+  it('keeps SIGKILL escalation armed when leader exits but descendant still holds stdio open', async () => {
+    vi.useFakeTimers()
+    const h = makeHarness({ sigkillGraceMs: 40 })
+    const audio = h.makeTempFile('desc.flac')
+    const score = h.makeTempFile('desc.musicxml')
+
+    h.manager.enqueue({
+      jobId: 'job_descendant',
+      dedupKey: 'cache:eeeeeeeeeeeeeeeeeeeeeeee',
+      destination: { kind: 'cache', cacheKey: 'eeeeeeeeeeeeeeeeeeeeeeee' },
+      recordingIdArg: 'rec-e',
+      scorePath: score,
+      cleanupScore: true,
+      audioPath: audio,
+      cleanupAudio: true,
+      label: 'Descendant Test',
+      repeatMode: 'auto',
+    })
+
+    const child = h.spawned[0].child
+    h.manager.cancelJob('job_descendant')
+
+    // Leader (`uv`) exits on SIGTERM, but descendant (`python`) keeps pipe open so `close` has NOT fired
+    child.exitCode = 0
+    child.emit('exit', 0, null)
+
+    await vi.advanceTimersByTimeAsync(50)
+    if (process.platform !== 'win32') {
+      expect(h.killedSignals).toEqual([
+        { pid: -child.pid, signal: 'SIGTERM' },
+        { pid: -child.pid, signal: 'SIGKILL' },
+      ])
+    }
+
+    child.emit('close', null, 'SIGKILL')
+  })
+
+  it('treats active work publication as an atomic commit phase so cancelled status is never falsely returned', async () => {
+    const h = makeHarness()
+    let resolvePublish!: (value: Awaited<ReturnType<typeof h.publishWorkAlignment>>) => void
+    h.publishWorkAlignment.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePublish = resolve
+        })
+    )
+
+    const audio = h.makeTempFile('pub.flac')
+    const score = h.makeTempFile('pub.musicxml')
+    h.manager.enqueue({
+      jobId: 'job_pub_commit',
+      dedupKey: 'work:m9/m1/pub',
+      destination: { kind: 'work', ref: { workId: 'm9', movementId: 'm1', fileName: 'pub.flac' } },
+      recordingIdArg: 'pub',
+      scorePath: score,
+      cleanupScore: true,
+      audioPath: audio,
+      cleanupAudio: true,
+      label: 'Pub Test',
+      repeatMode: 'auto',
+    })
+
+    const child = h.spawned[0].child
+    const tmpOut = path.join(h.instanceTmpDir, 'job_pub_commit.alignment.json')
+    fs.writeFileSync(tmpOut, JSON.stringify({ schemaVersion: 2, points: [] }), 'utf-8')
+    child.finish(0)
+
+    // Cancel arrives while createWorkAlignmentBase is mid-commit
+    const midCancel = h.manager.cancelJob('job_pub_commit')
+    expect(midCancel?.status).toBe('running')
+
+    resolvePublish({
+      state: 'ready',
+      alignment: {
+        schemaVersion: 2,
+        recordingId: 'pub',
+        label: 'Pub Test',
+        durationSec: 100,
+        globalDelayMs: 0,
+        points: [
+          { tick: 0, m: 1, beat: 1, timeSec: 0 },
+          { tick: 1920, m: 2, beat: 1, timeSec: 4 },
+        ],
+      },
+      hasOverride: false,
+      baseSha256: 'f'.repeat(64),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(h.manager.getJob('job_pub_commit')?.status).toBe('done')
+  })
+
+  it('detaches individual consumers of a deduplicated job and only kills when the last consumer cancels', () => {
+    const h = makeHarness()
+    const audio = h.makeTempFile('shared.flac')
+    const score = h.makeTempFile('shared.musicxml')
+
+    const job = h.manager.enqueue({
+      jobId: 'job_shared',
+      dedupKey: 'cache:ffffffffffffffffffffffff',
+      destination: { kind: 'cache', cacheKey: 'ffffffffffffffffffffffff' },
+      recordingIdArg: 'rec-shared',
+      scorePath: score,
+      cleanupScore: true,
+      audioPath: audio,
+      cleanupAudio: true,
+      label: 'Shared Rec',
+      repeatMode: 'auto',
+      clientId: 'cli_tab_1',
+    })!
+    h.manager.attachSubscriber(job, 'cli_tab_2')
+
+    // First consumer cancels -> detached only, underlying job keeps running
+    const firstCancel = h.manager.cancelJob('job_shared', { clientId: 'cli_tab_1' })
+    expect(firstCancel?.status).toBe('cancelled')
+    expect(firstCancel?.detached).toBe(true)
+    expect(h.manager.getJob('job_shared')?.status).toBe('running')
+    expect(h.killedSignals).toHaveLength(0)
+
+    // Last consumer cancels -> terminates underlying job
+    const lastCancel = h.manager.cancelJob('job_shared', { clientId: 'cli_tab_2' })
+    expect(lastCancel?.status).toBe('cancelled')
+    expect(lastCancel?.detached).toBeUndefined()
+    expect(h.manager.getJob('job_shared')?.status).toBe('cancelled')
+    if (process.platform !== 'win32') {
+      expect(h.killedSignals).toEqual([{ pid: -h.spawned[0].child.pid, signal: 'SIGTERM' }])
+    }
+  })
+
+  it('prevents enqueueing an in-flight request that was already cancelled via requestId', () => {
+    const h = makeHarness()
+    const audio = h.makeTempFile('inflight.flac')
+    const score = h.makeTempFile('inflight.musicxml')
+
+    const preCancel = h.manager.cancelByRequestId('req_in_flight_1', { clientId: 'cli_1' })
+    expect(preCancel.status).toBe('cancelled')
+    expect(h.manager.isRequestCancelled('req_in_flight_1')).toBe(true)
+
+    const job = h.manager.enqueue({
+      jobId: 'job_late',
+      dedupKey: 'cache:111111111111111111111111',
+      destination: { kind: 'cache', cacheKey: '111111111111111111111111' },
+      recordingIdArg: 'rec-late',
+      scorePath: score,
+      cleanupScore: true,
+      audioPath: audio,
+      cleanupAudio: true,
+      label: 'Late',
+      repeatMode: 'auto',
+      clientId: 'cli_1',
+      requestId: 'req_in_flight_1',
+    })
+
+    expect(job?.status).toBe('cancelled')
+    expect(h.spawned).toHaveLength(0)
+    expect(fs.existsSync(audio)).toBe(false)
+    expect(fs.existsSync(score)).toBe(false)
   })
 })

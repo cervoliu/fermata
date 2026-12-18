@@ -285,10 +285,11 @@ describe('alignClient polling & monotonic clamping', () => {
     expect(reportedJobId).toBe('job_cancel_me')
     expect(result.status).toBe('cancelled')
 
-    const cancelOk = await cancelAlignment('job_cancel_me')
-    expect(cancelOk).toBe(true)
+    const cancelRes = await cancelAlignment('job_cancel_me', { clientId: 'cli_test' })
+    expect(cancelRes.ok).toBe(true)
+    expect(cancelRes.status).toBe('cancelled')
     expect(calls).toContainEqual({
-      url: '/api/align/jobs/job_cancel_me/cancel',
+      url: '/api/align/jobs/job_cancel_me/cancel?clientId=cli_test',
       method: 'POST',
     })
   })

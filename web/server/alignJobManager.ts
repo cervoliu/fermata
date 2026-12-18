@@ -38,6 +38,7 @@ export interface AlignJob {
   repeatMode: RepeatMode
   status: AlignJobStatus
   cancelRequested?: boolean
+  subscribers: Set<string>
   stage?: string
   stageId?: AlignStageId
   progress: number
@@ -65,6 +66,8 @@ export interface NewAlignJobSpec {
   cleanupAudio: boolean
   label: string
   repeatMode: RepeatMode
+  clientId?: string
+  requestId?: string
 }
 
 export interface AlignJobProgressPayload {
@@ -86,6 +89,7 @@ export interface AlignJobResponsePayload extends AlignJobProgressPayload {
   alignment?: AlignmentPayload
   hasOverride?: boolean
   error?: string
+  detached?: boolean
 }
 
 export type SpawnProcessFn = (
@@ -114,6 +118,13 @@ const DEFAULT_MAX_QUEUED_JOBS = 8
 const DEFAULT_JOB_TIMEOUT_MS = 5 * 60 * 1000 // 5 minutes
 const DEFAULT_COMPLETED_JOB_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const DEFAULT_SIGKILL_GRACE_MS = 1500
+const SAFE_TOKEN_RE = /^[a-zA-Z0-9._:-]{1,128}$/
+
+export function sanitizeClientToken(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return SAFE_TOKEN_RE.test(trimmed) ? trimmed : undefined
+}
 
 function safeUnlink(filePath: string): void {
   try {
@@ -138,43 +149,49 @@ function sendSignalToProcessTree(
       // Fall back to direct child signal if process group no longer exists or is unsupported
     }
   }
-  try {
-    child.kill(signal)
-  } catch {
-    // Already exited
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill(signal)
+    } catch {
+      // Already exited
+    }
   }
 }
 
+/**
+ * Terminate a spawned process and its detached process group cleanly.
+ * Keeps SIGKILL escalation armed until stdio `close` (not leader `exit`) so
+ * descendants that outlive the `uv` wrapper while ignoring SIGTERM are still killed.
+ */
 export function terminateProcessTree(
   child: ChildProcess,
   graceMs: number = DEFAULT_SIGKILL_GRACE_MS,
-  killProcess: KillProcessFn = (pid, sig) => process.kill(pid, sig)
+  killProcess: KillProcessFn = (pid, sig) => process.kill(pid, sig),
+  isClosed?: () => boolean
 ): () => void {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  if (isClosed?.()) {
     return () => {}
   }
 
   sendSignalToProcessTree(child, 'SIGTERM', killProcess)
 
-  let cleared = false
+  let closed = Boolean(isClosed?.())
   let killTimer: NodeJS.Timeout | null = null
   const clear = () => {
-    if (cleared) return
-    cleared = true
+    if (closed) return
+    closed = true
     if (killTimer) {
       clearTimeout(killTimer)
       killTimer = null
     }
-    child.off('exit', clear)
     child.off('close', clear)
   }
 
-  if (child.exitCode === null && child.signalCode === null) {
-    child.once('exit', clear)
+  if (!closed) {
     child.once('close', clear)
     killTimer = setTimeout(() => {
       killTimer = null
-      if (child.exitCode === null && child.signalCode === null) {
+      if (!closed && !isClosed?.()) {
         sendSignalToProcessTree(child, 'SIGKILL', killProcess)
       }
     }, Math.max(10, graceMs))
@@ -203,18 +220,31 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
 
   const jobsById = new Map<string, AlignJob>()
   const activeJobByKey = new Map<string, string>()
+  const jobIdByRequestId = new Map<string, { jobId: string; createdAt: number }>()
+  const cancelledRequestIds = new Map<string, number>()
   const queue: AlignJob[] = []
   let currentChild: ChildProcess | null = null
-  let cancelRunningJob: (() => void) | null = null
+  let currentChildClosed = true
+  let cancelRunningJob: (() => boolean) | null = null
   let runningJobId: string | null = null
   let running = false
   let shuttingDown = false
 
-  const pruneOldJobs = () => {
+  const pruneOldState = () => {
     const now = Date.now()
     for (const [id, job] of jobsById) {
       if (job.finishedAt && now - job.finishedAt > completedJobTtlMs) {
         jobsById.delete(id)
+      }
+    }
+    for (const [reqId, entry] of jobIdByRequestId) {
+      if (now - entry.createdAt > completedJobTtlMs && !jobsById.has(entry.jobId)) {
+        jobIdByRequestId.delete(reqId)
+      }
+    }
+    for (const [reqId, ts] of cancelledRequestIds) {
+      if (now - ts > completedJobTtlMs) {
+        cancelledRequestIds.delete(reqId)
       }
     }
   }
@@ -255,7 +285,7 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
 
   const pumpQueue = () => {
     if (running || shuttingDown) return
-    pruneOldJobs()
+    pruneOldState()
     const job = queue.shift()
     if (!job) return
     running = true
@@ -296,6 +326,7 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
     args.push('--repeats', job.repeatMode)
 
     let finalized = false
+    let publishing = false
     let runnerReleased = false
     let childClosed = false
     let timeoutHandle: NodeJS.Timeout | null = null
@@ -312,6 +343,7 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
         runningJobId = null
         cancelRunningJob = null
         currentChild = null
+        currentChildClosed = true
       }
       running = false
       if (!shuttingDown) {
@@ -378,24 +410,41 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
     }
 
     currentChild = child
+    currentChildClosed = false
 
+    // Returns true if the job was cancelled; false if atomic disk publication is already committing.
     cancelRunningJob = () => {
+      if (publishing || finalized) {
+        return false
+      }
       job.cancelRequested = true
       finalizeJobState({ status: 'cancelled' })
       if (!childClosed) {
-        clearKillTimer = terminateProcessTree(child, sigkillGraceMs, killProcess)
+        clearKillTimer = terminateProcessTree(
+          child,
+          sigkillGraceMs,
+          killProcess,
+          () => childClosed
+        )
       } else {
         releaseRunner()
       }
+      return true
     }
 
     timeoutHandle = setTimeout(() => {
+      if (publishing || finalized) return
       finalizeJobState({
         status: 'failed',
         error: 'Alignment timed out after 5 minutes',
       })
       if (!childClosed) {
-        clearKillTimer = terminateProcessTree(child, sigkillGraceMs, killProcess)
+        clearKillTimer = terminateProcessTree(
+          child,
+          sigkillGraceMs,
+          killProcess,
+          () => childClosed
+        )
       } else {
         releaseRunner()
       }
@@ -437,6 +486,7 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
 
     child.on('error', (err) => {
       childClosed = true
+      currentChildClosed = true
       finalizeJobState({
         status: 'failed',
         error: `Failed to spawn uv/align_audio.py: ${err.message}`,
@@ -446,6 +496,7 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
 
     child.on('close', (code) => {
       childClosed = true
+      currentChildClosed = true
       stderrScanner.flush()
       if (finalized || job.cancelRequested) {
         safeUnlink(tmpOutPath)
@@ -453,31 +504,19 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
         return
       }
       if (code === 0 && fs.existsSync(tmpOutPath)) {
+        // Enter non-cancellable atomic commit phase so cancelled jobs can never publish
+        // and publication can never be torn down mid-write.
+        publishing = true
         if (job.destination.kind === 'work') {
           const workDest = job.destination
           void (async () => {
             try {
-              if (finalized || job.cancelRequested) {
-                safeUnlink(tmpOutPath)
-                releaseRunner()
-                return
-              }
               const produced = JSON.parse(
                 fs.readFileSync(tmpOutPath, 'utf-8')
               ) as AlignmentPayload
-              if (finalized || job.cancelRequested) {
-                safeUnlink(tmpOutPath)
-                releaseRunner()
-                return
-              }
               const published = await publishWorkAlignment(webRoot, workDest.ref, produced, {
                 replaceExisting: Boolean(workDest.replaceExisting),
               })
-              if (finalized || job.cancelRequested) {
-                safeUnlink(tmpOutPath)
-                releaseRunner()
-                return
-              }
               if (published.state === 'ready') {
                 finalizeJobState({
                   status: 'done',
@@ -508,11 +547,6 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
         }
 
         try {
-          if (finalized || job.cancelRequested) {
-            safeUnlink(tmpOutPath)
-            releaseRunner()
-            return
-          }
           const finalPath = alignmentFilePath(cachePaths, job.destination.cacheKey)
           fs.renameSync(tmpOutPath, finalPath)
           const cached = readCachedAlignment(cachePaths, job.destination.cacheKey)
@@ -553,13 +587,55 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
     })
   }
 
+  const attachSubscriber = (job: AlignJob, clientId?: string, requestId?: string): void => {
+    const cleanClient = sanitizeClientToken(clientId)
+    if (cleanClient && (job.status === 'queued' || job.status === 'running')) {
+      job.subscribers.add(cleanClient)
+    }
+    const cleanReq = sanitizeClientToken(requestId)
+    if (cleanReq) {
+      jobIdByRequestId.set(cleanReq, { jobId: job.jobId, createdAt: Date.now() })
+    }
+  }
+
+  const isRequestCancelled = (requestId?: string): boolean => {
+    const cleanReq = sanitizeClientToken(requestId)
+    return Boolean(cleanReq && cancelledRequestIds.has(cleanReq))
+  }
+
   const enqueue = (spec: NewAlignJobSpec): AlignJob | null => {
+    pruneOldState()
+    const cleanReq = sanitizeClientToken(spec.requestId)
+    if (cleanReq && cancelledRequestIds.has(cleanReq)) {
+      if (spec.cleanupAudio) safeUnlink(spec.audioPath)
+      if (spec.cleanupScore) safeUnlink(spec.scorePath)
+      const cancelledJob: AlignJob = {
+        ...spec,
+        status: 'cancelled',
+        cancelRequested: true,
+        subscribers: new Set<string>(),
+        stageId: 'queued',
+        progress: 0,
+        createdAt: Date.now(),
+        finishedAt: Date.now(),
+      }
+      jobsById.set(cancelledJob.jobId, cancelledJob)
+      jobIdByRequestId.set(cleanReq, { jobId: cancelledJob.jobId, createdAt: cancelledJob.createdAt })
+      return cancelledJob
+    }
+
     if (queue.length >= maxQueuedJobs) {
       return null
+    }
+    const subscribers = new Set<string>()
+    const cleanClient = sanitizeClientToken(spec.clientId)
+    if (cleanClient) {
+      subscribers.add(cleanClient)
     }
     const job: AlignJob = {
       ...spec,
       status: 'queued',
+      subscribers,
       stageId: 'queued',
       stage: defaultAlignStageLabel('queued'),
       progress: 0,
@@ -567,14 +643,37 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
     }
     jobsById.set(job.jobId, job)
     activeJobByKey.set(job.dedupKey, job.jobId)
+    if (cleanReq) {
+      jobIdByRequestId.set(cleanReq, { jobId: job.jobId, createdAt: job.createdAt })
+    }
     queue.push(job)
     pumpQueue()
     return job
   }
 
-  const cancelJob = (jobId: string): AlignJob | null => {
+  const cancelJob = (
+    jobId: string,
+    opts?: { clientId?: string }
+  ): AlignJobResponsePayload | null => {
     const job = jobsById.get(jobId)
     if (!job) return null
+
+    const cleanClient = sanitizeClientToken(opts?.clientId)
+    if (
+      cleanClient &&
+      (job.status === 'queued' || job.status === 'running') &&
+      job.subscribers.size > 0
+    ) {
+      job.subscribers.delete(cleanClient)
+      if (job.subscribers.size > 0) {
+        // Other consumers still rely on this deduplicated job: detach only this consumer
+        return {
+          ...serializeJob(job),
+          status: 'cancelled',
+          detached: true,
+        }
+      }
+    }
 
     if (job.status === 'queued') {
       const idx = queue.indexOf(job)
@@ -595,15 +694,36 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
       job.stage = undefined
       job.detail = undefined
       job.finishedAt = Date.now()
-      return job
+      return serializeJob(job)
     }
 
     if (job.status === 'running' && runningJobId === job.jobId && cancelRunningJob) {
       cancelRunningJob()
-      return job
+      return serializeJob(job)
     }
 
-    return job
+    return serializeJob(job)
+  }
+
+  const cancelByRequestId = (
+    requestId: string,
+    opts?: { clientId?: string }
+  ): AlignJobResponsePayload => {
+    pruneOldState()
+    const cleanReq = sanitizeClientToken(requestId)
+    if (cleanReq) {
+      cancelledRequestIds.set(cleanReq, Date.now())
+      const mapped = jobIdByRequestId.get(cleanReq)
+      if (mapped) {
+        const res = cancelJob(mapped.jobId, opts)
+        if (res) return res
+      }
+    }
+    return {
+      jobId: '',
+      status: 'cancelled',
+      progress: 0,
+    }
   }
 
   const shutdown = () => {
@@ -625,7 +745,12 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
       queued.finishedAt = Date.now()
     }
     if (currentChild) {
-      terminateProcessTree(currentChild, sigkillGraceMs, killProcess)
+      terminateProcessTree(
+        currentChild,
+        sigkillGraceMs,
+        killProcess,
+        () => currentChildClosed
+      )
     }
     try {
       fs.rmSync(instanceTmpDir, { recursive: true, force: true })
@@ -636,7 +761,10 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
 
   return {
     enqueue,
+    attachSubscriber,
+    isRequestCancelled,
     cancelJob,
+    cancelByRequestId,
     shutdown,
     getJob: (jobId: string) => jobsById.get(jobId),
     getActiveJob: (dedupKey: string) => {

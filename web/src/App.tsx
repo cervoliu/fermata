@@ -24,10 +24,13 @@ import {
 import { extractMusicXmlFromMxlBuffer } from './core/fullScoreNormalizer'
 import {
   cancelAlignment as cancelAlignmentJob,
+  cancelAlignmentRequest,
+  fetchAlignmentJobStatus,
   resetAlignmentOverride,
   resolveAlignment,
   resolveWorkAudioAlignment,
   saveAlignmentOverride,
+  type ResolveAlignmentResult,
 } from './core/alignClient'
 import {
   applyLocaleOverlay,
@@ -230,15 +233,25 @@ export const App: React.FC = () => {
   const mountedRef = useRef(true)
   const objectUrlsRef = useRef<string[]>([])
   const alignAbortRef = useRef<Map<string, AbortController>>(new Map())
-  const alignJobIdRef = useRef<Map<string, string>>(new Map())
-  const alignPrevStateRef = useRef<
+  const alignRunMetaRef = useRef<
     Map<
       string,
       {
-        syncState?: AlignmentSyncState
-        syncError?: string
-        warning?: string
-        canRealign?: boolean
+        clientId: string
+        requestId: string
+        jobId?: string
+        meter: MeterSpec
+        expectedScoreGen: number
+        startEditRev: number
+        workAudioRef?: WorkAudioRef
+        isCanonicalWorkAlign: boolean
+        prevSnapshot: {
+          scoreGen: number
+          syncState?: AlignmentSyncState
+          syncError?: string
+          warning?: string
+          canRealign?: boolean
+        } | null
       }
     >
   >(new Map())
@@ -411,9 +424,26 @@ export const App: React.FC = () => {
     syncQueuePosition: undefined,
   }
 
-  const restoreCancelledRecording = (recordingId: string) => {
-    const prevSnapshot = alignPrevStateRef.current.get(recordingId)
-    alignPrevStateRef.current.delete(recordingId)
+  const makeAlignToken = (prefix: string): string => {
+    const rand =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID().replace(/-/g, '')
+        : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+    return `${prefix}_${rand}`
+  }
+
+  const restoreCancelledRecording = (
+    recordingId: string,
+    prevSnapshot: {
+      scoreGen: number
+      syncState?: AlignmentSyncState
+      syncError?: string
+      warning?: string
+      canRealign?: boolean
+    } | null
+  ) => {
+    const snapshotMatchesScore =
+      prevSnapshot !== null && prevSnapshot.scoreGen === scoreGenRef.current
     setUi((prev) => {
       if (!prev) return prev
       return {
@@ -421,9 +451,11 @@ export const App: React.FC = () => {
         recordings: prev.recordings.map((rec) => {
           if (rec.id !== recordingId) return rec
           const hadValidAlignment =
-            prevSnapshot?.syncState === 'bundled' ||
-            prevSnapshot?.syncState === 'synced' ||
-            prevSnapshot?.syncState === 'reviewed'
+            snapshotMatchesScore &&
+            Boolean(rec.alignmentTarget) &&
+            (prevSnapshot?.syncState === 'bundled' ||
+              prevSnapshot?.syncState === 'synced' ||
+              prevSnapshot?.syncState === 'reviewed')
           if (hadValidAlignment && prevSnapshot?.syncState) {
             return {
               ...rec,
@@ -433,7 +465,7 @@ export const App: React.FC = () => {
               syncError: undefined,
             }
           }
-          if (prevSnapshot?.canRealign && prevSnapshot.syncState === 'failed') {
+          if (snapshotMatchesScore && prevSnapshot?.canRealign && prevSnapshot.syncState === 'failed') {
             return {
               ...rec,
               ...CLEAR_SYNC_PROGRESS,
@@ -469,6 +501,111 @@ export const App: React.FC = () => {
     })
   }
 
+  const applyCompletedAlignment = (
+    recordingId: string,
+    result: ResolveAlignmentResult,
+    meter: MeterSpec,
+    expectedScoreGen: number,
+    startEditRev: number
+  ) => {
+    if (!result.alignment) return
+    const currentRec = uiRef.current?.recordings.find((r) => r.id === recordingId)
+    if (!currentRec) return
+
+    // Preserve manual calibration or JSON import made while cache auto-alignment was running
+    const currentEditRev = editRevRef.current.get(recordingId) ?? 0
+    if (currentEditRev !== startEditRev) {
+      patchRecording(recordingId, {
+        ...CLEAR_SYNC_PROGRESS,
+        alignmentTarget: result.alignmentTarget,
+        hasOverride: true,
+        scoreSha256: result.scoreSha256,
+        audioSha256: result.audioSha256 ?? currentRec.audioSha256,
+        syncState: 'reviewed',
+        syncCancelled: undefined,
+        syncError: undefined,
+      })
+      if (result.alignmentTarget) {
+        scheduleOverrideSave(
+          recordingId,
+          result.alignmentTarget,
+          expectedScoreGen,
+          currentRec.alignment,
+          currentRec.globalDelayMs,
+          currentRec.segments ?? null
+        )
+      }
+      return
+    }
+
+    const resolvedDurationSec =
+      Number.isFinite(result.alignment.durationSec) && result.alignment.durationSec > 0
+        ? result.alignment.durationSec
+        : currentRec.durationSec
+
+    const normalized = normalizeAlignmentPoints(
+      result.alignment.points,
+      meter,
+      resolvedDurationSec,
+      undefined,
+      result.alignment.segments
+    )
+    if (normalized.length < 2) {
+      patchRecording(recordingId, {
+        ...CLEAR_SYNC_PROGRESS,
+        syncState: 'failed',
+        syncCancelled: undefined,
+        syncError: 'Alignment produced fewer than 2 valid anchor points',
+      })
+      return
+    }
+
+    const nextDelay = result.alignment.globalDelayMs ?? 0
+    const nextSegments = result.alignment.segments
+    const hasOverride = Boolean(result.hasOverride)
+    const nextState: AlignmentSyncState = hasOverride
+      ? 'reviewed'
+      : result.alignmentTarget?.kind === 'work'
+        ? 'bundled'
+        : 'synced'
+
+    const activeCtrl = controllerRef.current
+    if (activeCtrl && uiRef.current?.activeRecordingId === recordingId) {
+      activeCtrl.updateAlignment(normalized, nextDelay, nextSegments ?? null)
+    }
+
+    setUi((prev) => {
+      if (!prev) return prev
+      const isActive = prev.activeRecordingId === recordingId
+      return {
+        ...prev,
+        globalDelayMs: isActive ? nextDelay : prev.globalDelayMs,
+        recordings: prev.recordings.map((rec) =>
+          rec.id === recordingId
+            ? {
+                ...rec,
+                ...CLEAR_SYNC_PROGRESS,
+                durationSec: resolvedDurationSec,
+                alignment: normalized,
+                segments: nextSegments,
+                globalDelayMs: nextDelay,
+                inputBinding: result.alignment?.inputBinding,
+                alignmentTarget: result.alignmentTarget,
+                hasOverride,
+                warning: undefined,
+                canRealign: undefined,
+                scoreSha256: result.scoreSha256,
+                audioSha256: result.audioSha256 ?? rec.audioSha256,
+                syncState: nextState,
+                syncCancelled: undefined,
+                syncError: undefined,
+              }
+            : rec
+        ),
+      }
+    })
+  }
+
   const runAutoAlign = async (
     recordingId: string,
     source: AlignAudioSource,
@@ -477,29 +614,68 @@ export const App: React.FC = () => {
     label: string,
     expectedScoreGen: number,
     bundleIds?: { workId: string; movementId: string },
-    opts?: { replaceExisting?: boolean }
+    opts?: {
+      replaceExisting?: boolean
+      prevStateOverride?: {
+        syncState?: AlignmentSyncState
+        syncError?: string
+        warning?: string
+        canRealign?: boolean
+      }
+    }
   ) => {
     const prevAc = alignAbortRef.current.get(recordingId)
     if (prevAc) prevAc.abort()
-    const prevJobId = alignJobIdRef.current.get(recordingId)
-    if (prevJobId) {
-      alignJobIdRef.current.delete(recordingId)
-      void cancelAlignmentJob(prevJobId)
+    const prevMeta = alignRunMetaRef.current.get(recordingId)
+    if (prevMeta) {
+      alignRunMetaRef.current.delete(recordingId)
+      if (prevMeta.jobId) {
+        void cancelAlignmentJob(prevMeta.jobId, { clientId: prevMeta.clientId })
+      } else {
+        void cancelAlignmentRequest(prevMeta.requestId, { clientId: prevMeta.clientId })
+      }
     }
     const ac = new AbortController()
     alignAbortRef.current.set(recordingId, ac)
 
     const existingRec = uiRef.current?.recordings.find((r) => r.id === recordingId)
-    if (existingRec && existingRec.syncState !== 'aligning') {
-      alignPrevStateRef.current.set(recordingId, {
-        syncState: existingRec.syncState,
-        syncError: existingRec.syncError,
-        warning: existingRec.warning,
-        canRealign: existingRec.canRealign,
-      })
-    }
+    const prevSnapshot = opts?.prevStateOverride
+      ? { scoreGen: expectedScoreGen, ...opts.prevStateOverride }
+      : existingRec && existingRec.syncState !== 'aligning'
+        ? {
+            scoreGen: expectedScoreGen,
+            syncState: existingRec.syncState,
+            syncError: existingRec.syncError,
+            warning: existingRec.warning,
+            canRealign: existingRec.canRealign,
+          }
+        : prevMeta?.prevSnapshot?.scoreGen === expectedScoreGen
+          ? prevMeta.prevSnapshot
+          : null
 
     const startEditRev = editRevRef.current.get(recordingId) ?? 0
+    const isCanonicalWorkAlign =
+      source.kind === 'work-audio' &&
+      isCanonicalScoreRef.current &&
+      Boolean(bundleIds) &&
+      source.workAudioRef.workId === bundleIds?.workId &&
+      source.workAudioRef.movementId === bundleIds?.movementId
+
+    const clientId = makeAlignToken('cli')
+    const requestId = makeAlignToken('req')
+    const runMeta = {
+      clientId,
+      requestId,
+      jobId: undefined as string | undefined,
+      meter,
+      expectedScoreGen,
+      startEditRev,
+      workAudioRef: source.kind === 'work-audio' ? source.workAudioRef : undefined,
+      isCanonicalWorkAlign,
+      prevSnapshot,
+    }
+    alignRunMetaRef.current.set(recordingId, runMeta)
+
     const localStartAt = Date.now()
     let maxProgress = 0
 
@@ -518,11 +694,11 @@ export const App: React.FC = () => {
     try {
       const onJobId = (jobId: string) => {
         if (!mountedRef.current || ac.signal.aborted) {
-          void cancelAlignmentJob(jobId)
+          void cancelAlignmentJob(jobId, { clientId })
           return
         }
         if (alignAbortRef.current.get(recordingId) === ac) {
-          alignJobIdRef.current.set(recordingId, jobId)
+          runMeta.jobId = jobId
         }
       }
       const onProgress = (update: AlignmentProgressUpdate) => {
@@ -552,12 +728,6 @@ export const App: React.FC = () => {
             update.stageId === 'queued' ? update.queuePosition : undefined,
         })
       }
-      const isCanonicalWorkAlign =
-        source.kind === 'work-audio' &&
-        isCanonicalScoreRef.current &&
-        Boolean(bundleIds) &&
-        source.workAudioRef.workId === bundleIds?.workId &&
-        source.workAudioRef.movementId === bundleIds?.movementId
 
       const result =
         source.kind === 'file'
@@ -567,6 +737,8 @@ export const App: React.FC = () => {
               label,
               workId: isCanonicalScoreRef.current ? bundleIds?.workId : undefined,
               movementId: isCanonicalScoreRef.current ? bundleIds?.movementId : undefined,
+              clientId,
+              requestId,
               signal: ac.signal,
               onJobId,
               onProgress,
@@ -578,6 +750,8 @@ export const App: React.FC = () => {
               audioSha256: source.audioSha256,
               label,
               replaceExisting: isCanonicalWorkAlign ? Boolean(opts?.replaceExisting) : false,
+              clientId,
+              requestId,
               signal: ac.signal,
               onJobId,
               onProgress,
@@ -587,12 +761,11 @@ export const App: React.FC = () => {
       if (scoreGenRef.current !== expectedScoreGen) return
 
       if (result.status === 'cancelled') {
-        restoreCancelledRecording(recordingId)
+        restoreCancelledRecording(recordingId, runMeta.prevSnapshot)
         return
       }
 
       if (result.status === 'unavailable') {
-        alignPrevStateRef.current.delete(recordingId)
         patchRecording(recordingId, {
           ...CLEAR_SYNC_PROGRESS,
           syncState: 'estimated',
@@ -602,108 +775,12 @@ export const App: React.FC = () => {
       }
 
       if (result.status === 'done' && result.alignment) {
-        alignPrevStateRef.current.delete(recordingId)
-        const currentRec = uiRef.current?.recordings.find((r) => r.id === recordingId)
-        if (!currentRec) return
-
-        // Preserve manual calibration or JSON import made while cache auto-alignment was running
-        const currentEditRev = editRevRef.current.get(recordingId) ?? 0
-        if (currentEditRev !== startEditRev) {
-          patchRecording(recordingId, {
-            ...CLEAR_SYNC_PROGRESS,
-            alignmentTarget: result.alignmentTarget,
-            hasOverride: true,
-            scoreSha256: result.scoreSha256,
-            audioSha256: result.audioSha256 ?? currentRec.audioSha256,
-            syncState: 'reviewed',
-            syncCancelled: undefined,
-            syncError: undefined,
-          })
-          if (result.alignmentTarget) {
-            scheduleOverrideSave(
-              recordingId,
-              result.alignmentTarget,
-              expectedScoreGen,
-              currentRec.alignment,
-              currentRec.globalDelayMs,
-              currentRec.segments ?? null
-            )
-          }
-          return
-        }
-
-        const resolvedDurationSec =
-          Number.isFinite(result.alignment.durationSec) && result.alignment.durationSec > 0
-            ? result.alignment.durationSec
-            : currentRec.durationSec
-
-        const normalized = normalizeAlignmentPoints(
-          result.alignment.points,
-          meter,
-          resolvedDurationSec,
-          undefined,
-          result.alignment.segments
-        )
-        if (normalized.length < 2) {
-          patchRecording(recordingId, {
-            ...CLEAR_SYNC_PROGRESS,
-            syncState: 'failed',
-            syncCancelled: undefined,
-            syncError: 'Alignment produced fewer than 2 valid anchor points',
-          })
-          return
-        }
-
-        const nextDelay = result.alignment.globalDelayMs ?? 0
-        const nextSegments = result.alignment.segments
-        const hasOverride = Boolean(result.hasOverride)
-        const nextState: AlignmentSyncState = hasOverride
-          ? 'reviewed'
-          : result.alignmentTarget?.kind === 'work'
-            ? 'bundled'
-            : 'synced'
-
-        const activeCtrl = controllerRef.current
-        if (activeCtrl && uiRef.current?.activeRecordingId === recordingId) {
-          activeCtrl.updateAlignment(normalized, nextDelay, nextSegments ?? null)
-        }
-
-        setUi((prev) => {
-          if (!prev) return prev
-          const isActive = prev.activeRecordingId === recordingId
-          return {
-            ...prev,
-            globalDelayMs: isActive ? nextDelay : prev.globalDelayMs,
-            recordings: prev.recordings.map((rec) =>
-              rec.id === recordingId
-                ? {
-                    ...rec,
-                    ...CLEAR_SYNC_PROGRESS,
-                    durationSec: resolvedDurationSec,
-                    alignment: normalized,
-                    segments: nextSegments,
-                    globalDelayMs: nextDelay,
-                    inputBinding: result.alignment?.inputBinding,
-                    alignmentTarget: result.alignmentTarget,
-                    hasOverride,
-                    warning: undefined,
-                    canRealign: undefined,
-                    scoreSha256: result.scoreSha256,
-                    audioSha256: result.audioSha256 ?? rec.audioSha256,
-                    syncState: nextState,
-                    syncCancelled: undefined,
-                    syncError: undefined,
-                  }
-                : rec
-            ),
-          }
-        })
+        applyCompletedAlignment(recordingId, result, meter, expectedScoreGen, startEditRev)
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return
       if (!mountedRef.current || ac.signal.aborted) return
       if (scoreGenRef.current !== expectedScoreGen) return
-      alignPrevStateRef.current.delete(recordingId)
       patchRecording(recordingId, {
         ...CLEAR_SYNC_PROGRESS,
         syncState: 'failed',
@@ -713,7 +790,7 @@ export const App: React.FC = () => {
     } finally {
       if (alignAbortRef.current.get(recordingId) === ac) {
         alignAbortRef.current.delete(recordingId)
-        alignJobIdRef.current.delete(recordingId)
+        alignRunMetaRef.current.delete(recordingId)
       }
     }
   }
@@ -949,8 +1026,7 @@ export const App: React.FC = () => {
         ac.abort()
       }
       alignAbortRef.current.clear()
-      alignJobIdRef.current.clear()
-      alignPrevStateRef.current.clear()
+      alignRunMetaRef.current.clear()
       editRevRef.current.clear()
       controllerRef.current?.dispose()
       controllerRef.current = null
@@ -1446,7 +1522,9 @@ export const App: React.FC = () => {
                   xmlText,
                   parsed.meter,
                   rec.label,
-                  nextScoreGen
+                  nextScoreGen,
+                  undefined,
+                  { prevStateOverride: { syncState: 'estimated' } }
                 )
               }
             }
@@ -1577,7 +1655,9 @@ export const App: React.FC = () => {
                 xmlText,
                 parsed.meter,
                 rec.label,
-                nextScoreGen
+                nextScoreGen,
+                undefined,
+                { prevStateOverride: { syncState: 'estimated' } }
               )
             }
           }
@@ -1765,12 +1845,83 @@ export const App: React.FC = () => {
           alignAbortRef.current.delete(recordingId)
           ac.abort()
         }
-        const jobId = alignJobIdRef.current.get(recordingId)
-        alignJobIdRef.current.delete(recordingId)
-        restoreCancelledRecording(recordingId)
-        if (jobId) {
-          await cancelAlignmentJob(jobId)
+        const meta = alignRunMetaRef.current.get(recordingId)
+        alignRunMetaRef.current.delete(recordingId)
+        if (!meta) {
+          restoreCancelledRecording(recordingId, null)
+          return
         }
+
+        let outcome = meta.jobId
+          ? await cancelAlignmentJob(meta.jobId, { clientId: meta.clientId })
+          : await cancelAlignmentRequest(meta.requestId, { clientId: meta.clientId })
+
+        // If the job was already in its brief atomic disk-commit phase, reconcile the final status
+        if (outcome.ok && outcome.status === 'running' && (outcome.jobId || meta.jobId)) {
+          const pollId = outcome.jobId ?? meta.jobId!
+          for (let i = 0; i < 10; i++) {
+            await new Promise((r) => window.setTimeout(r, 100))
+            if (!mountedRef.current || scoreGenRef.current !== meta.expectedScoreGen) return
+            const latest = await fetchAlignmentJobStatus(pollId)
+            if (!latest.ok || latest.status !== 'running') {
+              outcome = latest
+              break
+            }
+          }
+        }
+
+        if (!mountedRef.current || scoreGenRef.current !== meta.expectedScoreGen) return
+
+        if (outcome.ok && outcome.status === 'done' && outcome.alignment) {
+          const alignmentTarget: AlignmentTarget | undefined =
+            meta.isCanonicalWorkAlign && meta.workAudioRef && outcome.baseSha256
+              ? { kind: 'work', ref: meta.workAudioRef, baseSha256: outcome.baseSha256 }
+              : outcome.cacheKey
+                ? { kind: 'cache', cacheKey: outcome.cacheKey }
+                : undefined
+          applyCompletedAlignment(
+            recordingId,
+            {
+              status: 'done',
+              alignmentTarget,
+              alignment: outcome.alignment,
+              hasOverride: Boolean(outcome.hasOverride),
+            },
+            meta.meter,
+            meta.expectedScoreGen,
+            meta.startEditRev
+          )
+          return
+        }
+
+        if (outcome.ok && (outcome.status === 'cancelled' || outcome.detached)) {
+          restoreCancelledRecording(recordingId, meta.prevSnapshot)
+          return
+        }
+
+        if (outcome.notFound) {
+          restoreCancelledRecording(recordingId, meta.prevSnapshot)
+          return
+        }
+
+        if (outcome.ok && outcome.status === 'failed') {
+          patchRecording(recordingId, {
+            ...CLEAR_SYNC_PROGRESS,
+            syncState: 'failed',
+            syncCancelled: undefined,
+            syncError: outcome.error || 'Automatic alignment failed',
+          })
+          return
+        }
+
+        const errMsg = outcome.error || 'Failed to cancel alignment job'
+        setNotice(`Could not cancel alignment: ${errMsg}`)
+        patchRecording(recordingId, {
+          ...CLEAR_SYNC_PROGRESS,
+          syncState: 'failed',
+          syncCancelled: undefined,
+          syncError: errMsg,
+        })
       },
 
       resetAlignmentToAuto: async (recordingId) => {
