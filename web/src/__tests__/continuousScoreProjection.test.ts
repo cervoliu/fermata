@@ -267,6 +267,59 @@ describe('Verovio WASM continuous engraving', () => {
     const tieCounts = Array.from(svgDoc.querySelectorAll('g.measure'), m => m.querySelectorAll('g.tie').length)
     expect(tieCounts).toEqual([0, 1, 0, 0, 1, 0])
   })
+
+  it('restores implicit default treble clef on repeat jump when m1 omits optional <clef>', () => {
+    const noClefOpen = '<attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time></attributes>'
+    const musicXml = score([noClefOpen + note('a'), `<attributes>${bass}</attributes>` + note('b')])
+    const p = project({ meter: { ...common, totalMeasures: 2 }, musicXml, segments: [[1, 2], [1, 2]] })
+    const { svg } = engrave(p)
+    const doc = new DOMParser().parseFromString(svg, 'image/svg+xml')
+    // Extract notehead Y transform from each measure: pass 1 m1 & pass 2 m1 must match (treble), m2s must match (bass)
+    const ys = Array.from(doc.querySelectorAll('g.measure g.notehead use'), u => {
+      const m = /translate\([^,]+,\s*([+-]?[\d.]+)\)|y="([+-]?[\d.]+)"/.exec(u.getAttribute('transform') ?? `y="${u.getAttribute('y') ?? ''}"`)
+      return m ? Number(m[1] ?? m[2]) : Number.NaN
+    })
+    expect(ys).toHaveLength(4)
+    expect(ys[0]).toBe(ys[2])
+    expect(ys[1]).toBe(ys[3])
+    expect(ys[0]).not.toBe(ys[1])
+  })
+
+  it('preserves complete cross-staff slurs across both passes and strips orphaned glissando/slide across jump', () => {
+    const pianoOpen = `<attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves>${treble}${bass.replace('<clef>', '<clef number="2">')}</attributes>`
+    const s1SlurStart = '<note id="p1"><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type><staff>1</staff><notations><slur number="1" type="start"/></notations></note>'
+    const s2SlurStop = '<note id="p2"><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><voice>2</voice><type>whole</type><staff>2</staff><notations><slur number="1" type="stop"/></notations></note>'
+    const pianoXml = score([pianoOpen + s1SlurStart, s2SlurStop])
+    const pianoProj = project({ meter: { ...common, totalMeasures: 2 }, musicXml: pianoXml, segments: [[1, 2], [1, 2]] })
+    const pianoSvg = new DOMParser().parseFromString(engrave(pianoProj).svg, 'image/svg+xml')
+    expect(pianoSvg.querySelectorAll('g.slur')).toHaveLength(2)
+
+    // Glissando + slide from m1 to m2 performed as [[1,1],[1,2]]: pass 1 orphan start must be stripped
+    const glissXml = score([
+      opening + note('g1', 4, 'whole', '', '<glissando number="1" type="start"/><slide number="1" type="start"/>'),
+      note('g2', 4, 'whole', '', '<glissando number="1" type="stop"/><slide number="1" type="stop"/>'),
+    ])
+    const glissProj = project({ meter: { ...common, totalMeasures: 2 }, musicXml: glissXml, segments: [[1, 1], [1, 2]] })
+    const glissDoc = parse(glissProj)
+    expect(glissDoc.querySelectorAll('glissando')).toHaveLength(2)
+    expect(glissDoc.querySelectorAll('slide')).toHaveLength(2)
+    expect(glissDoc.querySelectorAll('measure')[0].querySelectorAll('glissando,slide')).toHaveLength(0)
+    engrave(glissProj)
+  })
+})
+
+it('accounts for replacement measure@number bytes in preflight expansion budget', () => {
+  const longLabel = 'L'.repeat(2000)
+  const extraParts = Array.from({ length: 10 }, (_, idx) =>
+    `<part id="P${idx + 2}"><measure number="1"/><measure number="2"/></part>`
+  ).join('')
+  const partListExtras = Array.from({ length: 10 }, (_, idx) =>
+    `<score-part id="P${idx + 2}"><part-name>P${idx + 2}</part-name></score-part>`
+  ).join('')
+  const xml = `<?xml version="1.0"?><score-partwise version="4.0"><part-list><score-part id="P1"><part-name>P1</part-name></score-part>${partListExtras}</part-list><part id="P1"><measure number="${longLabel}"/><measure number="2"/></part>${extraParts}</score-partwise>`
+  expect(() =>
+    project({ meter: { ...common, totalMeasures: 2 }, musicXml: xml, segments: [[1, 2], [1, 2]], maxExpandedXmlBytes: 10_000 })
+  ).toThrow(/byte limit/)
 })
 
 it('rejects missing, duplicate or misclassified SVG IDs and invalid ticks in either table', () => {

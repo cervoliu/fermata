@@ -91,6 +91,9 @@ it('unfolds fit-peak, seeks pass two and rejects incompatible frames during reco
     await render()
     expect(stage()).not.toBe(skippedStage)
     expect(badge()).toBe('1 · ②')
+    // Unrelated React rerender must never overwrite the imperatively owned pass-2 badge text
+    await render()
+    expect(badge()).toBe('1 · ②')
 
     recording = { id: 'invalid', segments: [[1, 3]] }
     await render()

@@ -207,7 +207,8 @@ interface Marker {
   tie: boolean
 }
 
-const spans = new Set(['slur', 'wedge', 'octave-shift', 'pedal', 'dashes', 'bracket'])
+const spans = new Set(['slur', 'wedge', 'octave-shift', 'pedal', 'dashes', 'bracket', 'glissando', 'slide', 'wavy-line'])
+const partScopedSpans = new Set(['slur', 'glissando', 'slide'])
 
 function analyze(measures: Element[]) {
   const state: State = new Map()
@@ -260,7 +261,9 @@ function analyze(measures: Element[]) {
         const key = tie && pitch
           ? [tag, staff, value(el, 'voice') ?? '1', value(pitch, 'step'),
              Number(value(pitch, 'alter') ?? 0), value(pitch, 'octave')].join('/')
-          : [tag, staff, mark.getAttribute('number') ?? '1'].join('/')
+          : partScopedSpans.has(tag)
+            ? [tag, mark.getAttribute('number') ?? '1'].join('/')
+            : [tag, staff, mark.getAttribute('number') ?? '1'].join('/')
         markers.push({ index: markers.length, key, tie, kind,
           tick: Math.round(onset + (tie && kind === 'start' ? duration : 0)) })
       }
@@ -279,6 +282,7 @@ function reset(parent: Element, name: string) {
   if (name === 'key') el.append(create(el, 'fifths', '0'))
   if (name === 'transpose') el.append(create(el, 'diatonic', '0'), create(el, 'chromatic', '0'))
   if (name === 'staves') el.textContent = '1'
+  if (name === 'clef') el.append(create(el, 'sign', 'G'), create(el, 'line', '2'))
   return el
 }
 
@@ -308,9 +312,12 @@ function restoration(bar: SourceBar, outgoing: State) {
       const desired = target.get(key)
       if (desired) {
         if (restoreBase || cancelBase || !desired.isEqualNode(actual.get(key) ?? null)) delta.push(desired)
-      } else if (!restoreBase && !cancelBase && (name === 'key' || name === 'transpose')) {
+      } else if (!restoreBase && !cancelBase && (name === 'key' || name === 'transpose' || name === 'clef')) {
         const attr = reset(bar.measure, name)
-        attr.setAttribute('number', key.slice(global.length))
+        const staffNum = key.slice(global.length)
+        if (name !== 'clef' || staffNum !== '1' || target.has('staves:') || actual.has('staves:')) {
+          attr.setAttribute('number', staffNum)
+        }
         delta.push(attr)
       }
     }
@@ -527,6 +534,9 @@ function unfold(xml: string, meter: MeterSpec, occurrences: ScoreOccurrence[], b
   const encoder = new TextEncoder()
   const serializer = new XMLSerializer()
   const size = (node: Node) => encoder.encode(serializer.serializeToString(node)).length
+  const escapedAttrBytes = (v: string) =>
+    encoder.encode(v.replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[ch]!))).length
+  const xmlMeasureNumberBytes = xmlMeasureNumbers.map(n => escapedAttrBytes(n))
   function check(bytes: number) {
     if (!(bytes <= budget)) throw new Error(`Expanded XML exceeds byte limit ${budget} (${bytes} bytes)`)
   }
@@ -544,14 +554,20 @@ function unfold(xml: string, meter: MeterSpec, occurrences: ScoreOccurrence[], b
     const final = rightBar(measures[measures.length - 1])
     const heavy = final && value(final, 'bar-style') === 'light-heavy'
     for (const measure of measures) stripNavigation(measure)
-    const sizes = measures.map(measure => ({
-      bytes: size(measure),
-      ids: [measure, ...measure.getElementsByTagName('*')]
-        .reduce((n, el) => n + definitions(el).length, 0),
-    }))
+    const sizes = measures.map(measure => {
+      const hasNum = measure.hasAttribute('number')
+      const origNumBytes = hasNum ? escapedAttrBytes(measure.getAttribute('number') ?? '') : -10 // ' number=""'
+      return {
+        bytes: size(measure),
+        origNumBytes,
+        ids: [measure, ...measure.getElementsByTagName('*')]
+          .reduce((n, el) => n + definitions(el).length, 0),
+      }
+    })
     for (const o of occurrences) {
-      const { bytes, ids } = sizes[o.urtextM - first]
-      estimate += bytes + ids * ('__occ' + o.seq).length
+      const { bytes, origNumBytes, ids } = sizes[o.urtextM - first]
+      const numDelta = Math.max(0, xmlMeasureNumberBytes[o.seq] - origNumBytes)
+      estimate += bytes + numDelta + ids * ('__occ' + o.seq).length
       check(estimate)
     }
     const bars = analyze(measures)

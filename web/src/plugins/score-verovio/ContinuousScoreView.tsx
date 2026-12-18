@@ -316,6 +316,7 @@ interface ViewportLayout {
   svgH: number
   scale: number
   offsetY: number
+  lastGutterOffsetY: number
   gutterWidth: number
   playheadX: number
   topLineY: number
@@ -738,6 +739,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       condenseLayout.compactedCenterY,
       condenseLayout.weights
     )
+    layout.lastGutterOffsetY = layout.offsetY
 
     applyCondensationToSystem(scene.systemBinding, condenseLayout, condenseVersion)
     for (let i = 0; i < scene.measures.length; i++) {
@@ -1115,6 +1117,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           condenseLayout,
           { exactMetrics: true }
         )
+        layout.lastGutterOffsetY = projection.offsetY
         syncFixedPlayheadEl(
           scene.playheadLineEl,
           playheadBadgeRef.current,
@@ -1206,7 +1209,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
           const scaleChanged = Math.abs(projection.scale - layout.scale) > 1e-5
           const svgHChanged = projection.svgH !== layout.svgH
-          const offsetYChanged = Math.abs(projection.offsetY - layout.offsetY) > 0.05
+          const gutterOffsetChanged =
+            !Number.isFinite(layout.lastGutterOffsetY) ||
+            Math.abs(projection.offsetY - layout.lastGutterOffsetY) > 0.01
           const playheadChanged = Math.abs(projection.playheadX - layout.playheadX) > 0.05
 
           layout.scale = projection.scale
@@ -1245,7 +1250,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
             scene.bakedStrip.scale > 0 &&
             Math.abs(projection.scale / scene.bakedStrip.scale - 1) > 1e-5
 
-          if (scaleChanged || svgHChanged || offsetYChanged || condenseChanged) {
+          if (scaleChanged || svgHChanged || gutterOffsetChanged || condenseChanged) {
             gutter.updateScaleAndPlacement(
               projection.scale,
               projection.offsetY,
@@ -1253,6 +1258,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
               scene.condenseLayout,
               { exactMetrics: !(scaleChanged || scaleDriftedFromBaked) }
             )
+            layout.lastGutterOffsetY = projection.offsetY
           }
 
           if (scaleChanged) {
@@ -1628,6 +1634,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       svgH,
       scale,
       offsetY,
+      lastGutterOffsetY: offsetY,
       gutterWidth,
       playheadX,
       topLineY,
@@ -2361,6 +2368,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         svgH: 480,
         scale: 0.055,
         offsetY: 0,
+        lastGutterOffsetY: Number.NaN,
         gutterWidth: 192,
         playheadX: 400,
         topLineY: PLAYHEAD_LINE_TOP_PX,
@@ -3010,9 +3018,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           visibility: 'hidden',
         }}
         className={`fm-playhead-badge ${loading || displayError ? 'hidden' : ''}`}
-      >
-        {controller.getFrame().m}
-      </div>
+      />
     </div>
   )
 })
