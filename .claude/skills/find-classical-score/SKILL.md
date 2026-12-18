@@ -1,65 +1,113 @@
 ---
 name: find-classical-score
-description: Search and acquire machine-readable classical music scores (MusicXML, .mxl, .mscz, MEI, **kern) and authoritative IMSLP PDF references for a given classical work and movement, prioritized for fermata's Verovio WASM rendering and audio-score alignment workflow. Use when the user asks to find, download, or source sheet music / scores (找谱、找总谱、找 MusicXML、找乐谱) for a classical piece.
+description: Search, evaluate, and verify the most trustworthy machine-readable classical music scores (MusicXML, .mxl, .mscz, MEI, **kern) and authoritative IMSLP PDF references for a given classical work and movement, prioritized for fermata's Verovio WASM rendering and audio-score alignment workflow. Use when the user asks to find, download, audit, or source sheet music / scores (找谱、找总谱、找 MusicXML、找乐谱、检查乐谱) for a classical piece.
 ---
 
 # Find Classical Score (`find-classical-score`)
 
-Search for machine-readable symbolic classical scores compatible with `fermata` (Verovio WASM + BeatMap + SyncToolbox DTW alignment) in strict priority order, alongside authoritative IMSLP PDF reference editions.
+Search for the **most trustworthy** machine-readable symbolic classical score compatible with `fermata` (Verovio WASM + BeatMap + SyncToolbox DTW alignment), lock authoritative IMSLP PDF references, and **mandatory-audit every acquired candidate before ingestion or study-score reduction**.
 
 Full background research: [docs/classical-resources.md](../../../docs/classical-resources.md).
 
 ## 1. Confirm Inputs
 
 Infer from conversation context or briefly confirm:
-- **Composer + Work + Catalog Number** (e.g., `Mahler Symphony No. 2`, `Beethoven Op. 67`, `BWV 232`)
+- **Composer + Work + Catalog Number** (e.g., `Brahms Symphony No. 3, Op. 90`, `Mahler Symphony No. 2`, `BWV 232`)
 - **Target Movement** (complete work or specific movement)
 - **Scoring Preference**: Full orchestral score, chamber parts, or Piano/Study Score reduction
 
-## 2. Tiered Search Workflow (Follow in Order; Stop Early on High-Quality Symbolic Hit)
+## 2. Trust-First Tiered Search Workflow
 
+> **Core Principle — Prioritize Editorial Trustworthiness, Not Just Convenience**:
+> Never stop blindly at the first downloadable symbolic file. Compare available candidates by **editorial pedigree** (scholarly proofread critical edition > volunteer transcription from critical edition > volunteer transcription from first print > unverified community upload), completeness, and source edition before selecting one.
+>
 > **Search Tips**:
 > - When `WebSearch` supports `allowed_domains`, **pass domain allowlists** (e.g., `allowed_domains: ["imslp.org"]`) rather than relying solely on `site:` operators (some search backends strip `site:`).
-> - If initial snippets omit deep score URLs, extract exact catalog/plate identifiers (e.g., `GMW 30`, `Plate U.E. 2933`) for a targeted follow-up search and preserve those identifiers in the final report.
+> - If initial snippets omit deep score URLs, extract exact catalog/plate identifiers (e.g., `GMW 30`, `Plate J.B. 3`, `IMSLP #317593`) for targeted follow-ups and preserve them in the report.
 
-### Tier 1: Open-Source Symbolic Corpora (Preferred — CC0 / CC-BY / Academic)
+### Tier 1A: Scholarly / Proofread Symbolic Corpora (Highest Editorial Trust)
 
-Run parallel `WebSearch` calls across:
-1. **OpenScore Series (CC0)** — `fourscoreandmore.org` and GitHub `OpenScore` (Lieder, String Quartets, **OpenScore Orchestra Corpus** with Hauptstimme & `.mm.json` measure maps).
-2. **PDMX (Public Domain MusicXML, Zenodo, CC-BY)** — `pnlong.github.io/PDMX.demo` or local metadata index; filter to `no_license_conflict` + `valid_mxl_pdf` with high ratings.
-3. **KernScores / Humdrum (`**kern`)** — `kern.ccarh.org` (Verovio renders `**kern` natively, or convert via `music21`).
-4. **MEI / DCML Academic Corpora & CPDL** — EPFL DCML / RISM MEI repos (natively supported by Verovio) and `cpdl.org` for choral/vocal works (`vocal-lyrics` plugin).
+Search these first when the repertoire is covered:
+1. **KernScores / Humdrum (`**kern`)** — `kern.ccarh.org` (Stanford CCARH proofread editions; Verovio renders `**kern` natively, or convert via `music21`).
+2. **MEI / DCML Academic Corpora & CPDL** — EPFL DCML, RISM, and scholarly MEI editions (natively supported by Verovio); `cpdl.org` for proofread choral/vocal works (`vocal-lyrics` plugin).
 
-### Tier 2: Community Symbolic Repositories (Best Late-Romantic & Symphonic Coverage)
+### Tier 1B: Open-Source Volunteer/Team Symbolic Corpora (High Structural Trust — Audit Required)
 
-If Tier 1 has no match (e.g., Mahler, R. Strauss, Shostakovich):
-1. **MuseScore.com**: Distinguish Full Score vs. Piano/Condensed arrangements; verify part completeness, bar count, and free vs. PRO access.
+Best CC0/CC-BY coverage for full orchestral scores, string quartets, and Lieder:
+1. **OpenScore Series (CC0)** — `fourscoreandmore.org`, GitHub `OpenScore`, and `MarkGotham/Hauptstimme` (**OpenScore Orchestra Corpus** with Hauptstimme annotations & `.mm.json` measure maps).
+   > **CRITICAL WARNING (OpenScore & Community Transcriptions)**:
+   > OpenScore Orchestra scores are **manually transcribed from IMSLP PDFs by team/community contributors with NO formal note-by-note QA guarantee** (the corpus README explicitly states they *"cannot make any guarantees"*). Real defects found during `fermata` audits include:
+   > - **Transcriber pitch/octave typos** (e.g., Brahms Op. 90 II m.1 Beat 1 Clarinet 1 encoded as written `E4`/sounding `D4` instead of `D5`/sounding `C5`, causing a tonic-triad clash and voice-crossing).
+   > - **Mid-movement split bars numbered as separate full bars** (e.g., Brahms Op. 90 III `2/8 + 1/8` across key-change double bars at m.54+55 and m.100+101), which break `fermata`'s `MeterSpec` tick math or get padded with phantom rests during reduction.
+   > - **Sequential volta bar numbering** causing bar-number offsets after repeats (e.g., Brahms Op. 90 I numbered 226 bars instead of Breitkopf's 224), **missing rehearsal letters**, non-canonical time-signature encodings (`4/4 cut` instead of `2/2`), and reliance on **unrevised first prints** (e.g., 1884 Simrock) rather than later critical collected editions.
+   >
+   > **Never treat OpenScore or any symbolic corpus as zero-error Urtext — always run the Section 3 Audit Gate.**
+2. **PDMX (Public Domain MusicXML, Zenodo, CC-BY)** — `pnlong.github.io/PDMX.demo` or local metadata index; strictly filter to `no_license_conflict` + `valid_mxl_pdf` sorted by rating.
+
+### Tier 2: Community Symbolic Repositories (Variable Trust — Deep Audit Required)
+
+Use when Tier 1 has no match (common for Mahler, R. Strauss, Shostakovich, Rachmaninoff):
+1. **MuseScore.com**: Distinguish Full Score vs. Piano/Condensed arrangements; inspect part completeness, bar count, transpositions, and free vs. PRO access. Treat MIDI-imported uploads as high-risk.
 2. **Musicalion**: Optional paid MusicXML fallback.
 
-### Tier 3: IMSLP (Always Check as Authoritative Reference)
+### Tier 3: IMSLP (Always Lock as Authoritative Ground Truth)
 
-Search `imslp.org` regardless of Tier 1–2 hits:
-1. **Check Typesets / MusicXML first** for volunteer `.mxl / .mscz / .sib` source files.
-2. **Lock Authoritative PDF References**: Record primary first/critical-edition Full Score PDF and Piano Reduction PDF links to verify bar numbers, key signatures, pickups, rehearsal marks, and orchestration.
+Search `imslp.org` **regardless** of Tier 1–2 hits:
+1. **Check Typesets / MusicXML first** for volunteer `.mxl / .mscz / .sib` source files (note which printed edition each typeset was based on).
+2. **Lock Authoritative PDF References**: Prefer **critical / Urtext / complete-works editions** (e.g., Breitkopf & Härtel *Sämtliche Werke*, Bärenreiter, Neue Ausgabe) over unrevised first editions when available in the public domain, plus a Piano Reduction PDF. Record exact IMSLP file IDs and plate numbers to cross-verify bar counts, pickups, repeats, key/meter changes, rehearsal marks, and disputed pitches.
 
 ### Tier 4: OMR Decision Gate (Only When No Usable Symbolic Score Exists)
 
 - **Clean 2–4 staff prints** (solo, piano reduction, string quartet): Vector PDF → **PDFtoMusic Pro**; Scanned PDF → **Audiveris** or **SmartScore 64 Pro**, refined in MuseScore Studio.
-- **15–30 staff scanned orchestral full scores**: **Explicitly advise against full-score OMR** (high error rate on transposing instruments and divisi). Recommend either OMR on an IMSLP 2-staff piano reduction or authoring/condensing via `pipeline/`.
+- **15–30 staff scanned orchestral full scores**: **Explicitly advise against full-score OMR** (high error rate on transposing instruments and divisi). Recommend either OMR on an IMSLP 2-staff piano reduction or condensing from IMSLP PDF references.
 
-## 3. Ingestion & Verification Checklist (`fermata`)
+## 3. Mandatory Candidate Audit & Ingestion Gate (`fermata`)
 
+**Every acquired candidate score MUST pass all six checks below BEFORE running `reduce_study_score.py`, authoring guides, or aligning audio.** If defects are found, fix them in the canonical `full.mxl` first (or reject the candidate for a better source) so downstream Study Score, BeatMap, alignment, and rendering inherit clean data.
+
+### Step 3.1: Convert & Inspect Provenance
 - Convert `.mscz` or `.mid` via local MuseScore Studio CLI:
   ```bash
   mscore -o <work>_<mvt>.mxl <input>.mscz
   ```
-- **Normalize `.mxl` `<part-list>` metadata in place (required)**: Inspect `<part-name>`, `<part-abbreviation>`, and `<score-instrument>/<instrument-name>` in the exported `.mxl`. MIDI imports frequently mislabel parts by MIDI program number (e.g., `Violoncello, VIOLA` or `Harp, CONTRABASS`) or duplicate uppercase suffixes. Fix them directly inside the `.mxl` so downstream Verovio rendering, BeatMap, and `reduce_study_score.py` need zero special-casing.
-- Verify meter changes, opening pickup (`m = 0`), repeat signs (must match target recording), authoritative concert key signature, and total measure count against the IMSLP reference PDF.
+- Inspect `<identification>` (`<source>`, `<creator>`, `<rights>`, `<encoding>`) inside the `.mxl`: record the exact printed source edition (e.g., `IMSLP #317593` = Simrock 1884 first edition) and flag any discrepancy versus the critical edition.
+
+### Step 3.2: Instrumentation, Part Metadata & Transpositions
+- Verify part count and exact scoring against the IMSLP reference (including movements that omit trumpets, trombones, horns 3–4, contrabassoon, or timpani).
+- **Normalize `<part-list>` metadata in place**: Fix MIDI-import mislabels (e.g., `Violoncello, VIOLA`, `Harp, CONTRABASS`) or duplicate uppercase suffixes directly inside the `.mxl`.
+- Audit `<transpose>` (`chromatic`, `octave-change`) on every transposing part (B♭/A clarinets, C basso vs. F/E♭/D horns, F/B♭/D trumpets, contrabass, contrabassoon).
+- Check for **mid-movement instrument switches** (e.g., *Mutano in A*, horn crook changes): verify whether written pitches after the marking still match the active `<transpose>` tag so `toSoundingPitch()` yields the true concert pitch.
+
+### Step 3.3: Measure-Duration Integrity & Mid-Movement Split Bars (CRITICAL)
+- Programmatically verify **every measure of every part**: sum voice-1 note/rest durations (excluding `<grace>` and `<chord>`) and compare against `divisions * 4 * beats / beat_type`.
+- **Opening pickup (`m = 0`)**: Ensure an uncounted anacrusis is encoded cleanly (`number="0" implicit="yes"` or clearly detected) and matches IMSLP.
+- **Mid-movement split bars** (e.g., `2/8 + 1/8` across a key-change double bar): `fermata`'s `MeterSpec` assumes every counted measure `m >= 1` has full nominal duration. **Never leave mid-movement split bars unmerged** — merge each split pair into one full-duration measure (moving the new `<key>` cleanly to the next bar's `<attributes>`), renumber measures sequentially to match Urtext, and complete any truncated final bar complementing an opening pickup so `expected_total_ticks == meter_total_ticks`.
+
+### Step 3.4: Structure, Bar Numbering, Repeats, Meter & Key Changes
+- Cross-check against the IMSLP critical-edition PDF:
+  - Total measure count (flag any offset from sequential 1st/2nd-ending numbering, e.g., `226` vs. Breitkopf `224`).
+  - Time signatures and all mid-movement meter changes (flag `4/4 symbol="cut"` vs. `2/2` if beat-counting matters).
+  - Concert key signatures and all mid-movement key changes.
+  - Repeat barlines and 1st/2nd endings (verify repeat structure matches target recording(s)).
+  - Presence or absence of rehearsal letters/numbers (`<rehearsal>`).
+
+### Step 3.5: Musical Sanity & Pitch Spot-Check
+- Inspect sounding pitches of:
+  - **Measure 1–4 opening chord & principal melody** across all active parts (check for tonic-triad clashes, accidental omissions, wrong octave, or unnatural voice-crossing).
+  - **Every major thematic entrance & return** (exposition vs. reprise/recapitulation/coda): compare parallel statements of the same theme across the movement — a single divergent note on m.1 vs. m.5/m.24/recap immediately exposes a transcriber typo.
+  - **Extreme MIDI range scan** across all parts (flag notes outside plausible instrument range, allowing legitimate extremes like contrabassoon B♭0 = MIDI 22).
+
+### Step 3.6: Post-Reduction Verification
+- Run `pipeline/reduce_study_score.py` and confirm:
+  - **Zero** `Bar duration sum differs from MeterSpec total` warnings.
+  - `study.musicxml` preserves clean pitches at m.1 and clean rhythmic continuity (no phantom rests) across every double bar, key change, meter change, and repeat/volta boundary.
+- If a movement bundle already exists, run `cd pipeline && uv run python xcheck_cards.py <movement_dir>`.
 
 ## 4. Output Format
 
 Present a concise structured report:
-1. **Recommended Primary Path** (1–2 sentences)
-2. **Candidate Score Comparison Table** (`Platform | Format | Scoring / Completeness | License / Cost | Direct Link | Notes`)
-3. **Authoritative Reference PDFs (IMSLP)** (Full Score + Piano Reduction)
-4. **Next Ingestion Steps** (conversion, metadata cleanup, or reduction commands)
+1. **Recommended Primary Path & Trust Verdict** (source chosen, why it is the most trustworthy available, and trust rating)
+2. **Candidate Score Comparison Table** (`Platform | Source Edition | Format | Completeness | Editorial Trust | License | Direct Link | Notes`)
+3. **Authoritative Reference PDFs (IMSLP)** (Critical Full Score + Piano Reduction with IMSLP IDs & plate numbers)
+4. **Candidate Audit Report** (provenance, transpositions, measure-duration/split-bar check, bar-number/repeat/meter comparison, pitch spot-check results, defects fixed, and any remaining caveats)
+5. **Next Ingestion Steps** (conversion, cleanup, or `reduce_study_score.py` commands)
