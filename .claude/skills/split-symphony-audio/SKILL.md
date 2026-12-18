@@ -14,12 +14,12 @@ description: Split a local continuous multi-movement classical audio recording i
 ## 1. 确认输入
 
 从上下文推断或向用户简要确认：
-- **输入文件路径**：本地连续整轨文件（建议存放于 gitignored 的 `recordings/local/`）
+- **输入文件路径**：本地连续整轨文件（建议存放于 `FERMATA_WORKS_DIR/<work-id>/sources/`，或 gitignored 的 `recordings/local/`）
 - **切分依据（三选一）**：
   1. **自动检测**（默认）：乐章数量 `--count N`，可选参考时长 `--approx-durations "13:45,8:29,6:32,9:03"`（面对含长休止/强弱反差极大的慢乐章时极有效）
   2. **CUE 索引**：标准 CDDA `.cue` 文件（`--cue album.cue`）
   3. **显式时间点**：已知切点 `--splits "819.50,1327.75,1716.00"`（支持秒数或 `MM:SS.ss`）
-- **输出目录与命名**：如 `recordings/local/<work>_<conductor>/` 及各乐章文件名 `--names`
+- **输出目录与命名**：切分后建议将各乐章文件直接归入 `FERMATA_WORKS_DIR/<work-id>/movements/<mvt>/audio/<recording-id>.<ext>`（便于工作台自动发现并绑定同名 `alignments/<recording-id>.json`），也可先输出到临时/来源目录（如 `sources/split/` 或 `recordings/local/<work>_<conductor>/`）再按乐章分发
 
 ---
 
