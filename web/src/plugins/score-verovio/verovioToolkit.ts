@@ -204,6 +204,12 @@ export function runContinuousEngraving(
       `Engraved measure count (${headers.length}) does not match canonical movement (${expectedMeasures}).`
     )
   }
+  const ids = new Set<string>()
+  for (const { id } of headers) {
+    if (!id.trim()) throw new Error('Missing SVG measure ID')
+    if (ids.has(id)) throw new Error(`Duplicate SVG measure ID "${id}"`)
+    ids.add(id)
+  }
   const mapping = buildCanonicalMeasureMapping(headers, meter)
   const rawTimemap = tk.renderToTimemap({ includeMeasures: true, includeRests: true })
   const timemap = buildTimemapTables(rawTimemap, mapping.idToCanonicalM, meter)
@@ -305,6 +311,14 @@ const workerPending = new Map<
 
 // H-01: Exact-source in-flight deduplication (nested by parameter key -> exact full musicXml string)
 // so distinct scores of equal length and matching prefix/suffix can NEVER collide!
+// Least recently used first. Include the retained source in the UTF-16 budget.
+const continuousResults: Array<{
+  paramKey: string
+  musicXml: string
+  result: ContinuousEngraveResult
+  bytes: number
+}> = []
+const continuousBudget = 32 * 1024 * 1024
 const inflightContinuous = new Map<string, Map<string, Promise<ContinuousEngraveResult>>>()
 const inflightPaged = new Map<string, Map<string, Promise<PagedEngraveResult>>>()
 const inflightPages = new Map<string, Promise<string>>()
@@ -451,6 +465,12 @@ export function engraveContinuousScore(
   meter: MeterSpec
 ): Promise<ContinuousEngraveResult> {
   const paramKey = meterSpecKey(meter)
+  const hit = continuousResults.findIndex(entry => entry.paramKey === paramKey && entry.musicXml === musicXml)
+  if (hit >= 0) {
+    const [entry] = continuousResults.splice(hit, 1)
+    continuousResults.push(entry)
+    return Promise.resolve(entry.result)
+  }
   const existing = getNestedInflight(inflightContinuous, paramKey, musicXml)
   if (existing) return existing
 
@@ -473,7 +493,17 @@ export function engraveContinuousScore(
       state.setLoadedKey(null)
       return runContinuousEngraving(tk, musicXml, meter)
     })
-  })().finally(() => {
+  })().then(result => {
+    const bytes = 2 * (musicXml.length + result.svg.length)
+    if (bytes <= continuousBudget) {
+      continuousResults.push({ paramKey, musicXml, result, bytes })
+      while (continuousResults.length > 4 ||
+        continuousResults.reduce((sum, entry) => sum + entry.bytes, 0) > continuousBudget) {
+        continuousResults.shift()
+      }
+    }
+    return result
+  }).finally(() => {
     deleteNestedInflight(inflightContinuous, paramKey, musicXml, job)
   })
 

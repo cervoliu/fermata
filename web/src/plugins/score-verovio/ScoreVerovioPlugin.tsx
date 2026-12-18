@@ -8,6 +8,8 @@ import {
   getCachedFullScoreXml,
 } from '../../core/scoreResources'
 import { useLocale } from '../../i18n/context'
+import { buildPerformanceTimeline } from '../../core/performanceTimeline'
+import { projectScoreIntervalToTimeline } from './continuousScoreProjection'
 import { ContinuousScoreView } from './ContinuousScoreView'
 import { PagedScoreView } from './PagedScoreView'
 
@@ -258,6 +260,19 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   const handleMotifSeek = (motifId: string) => {
     const motif = bundle.motifs.find((item) => item.id === motifId)
     if (!motif || motif.occurrences.length === 0) return
+    if (isScrollMode) {
+      const recording = actions.getActiveRecording() ?? ui.recordings.find(r => r.id === ui.activeRecordingId)
+      const timeline = buildPerformanceTimeline(
+        bundle.meter, recording ? recording.segments : bundle.defaultAlignment.segments
+      )
+      const performed = motif.occurrences
+        .flatMap(occ => projectScoreIntervalToTimeline(occ, timeline))
+        .sort((a, b) => a.tickStart - b.tickStart)
+      const current = controller.getFrame().perfTick
+      const next = performed.find(occ => occ.tickStart > current + 10) ?? performed[0]
+      if (next) actions.seekPerfTick(next.tickStart)
+      return
+    }
     const curTick = controller.getFrame().scoreTick
     const nextOcc =
       motif.occurrences.find((o) => o.tickStart > curTick + 10) ?? motif.occurrences[0]

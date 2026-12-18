@@ -100,6 +100,7 @@ body,
   left: 0;
   display: block;
   pointer-events: none;
+  transform-origin: 0 0;
   will-change: transform;
   text-rendering: geometricPrecision;
   shape-rendering: geometricPrecision;

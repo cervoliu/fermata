@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import type { AlignmentPoint, CommentaryEntry, MotifDef, SemanticTarget } from '../core/types'
+import { buildPerformanceTimeline } from '../core/performanceTimeline'
 import { timeToTick } from '../core/tickMapper'
 import type { MeasureGeom } from '../plugins/score-verovio/scrollCamera'
 import {
@@ -286,6 +287,21 @@ describe('M2.4 scrollFraming canonical frame projections & plans', () => {
   })
 
   describe('adaptive-zoom mode', () => {
+    it('zooms through both copies of an unfolded solo and tutti passage', () => {
+      const fixture = makeScoreFixture({
+        staffCount: 24, gap: 1200, measureCount: 120, durationSec: 48,
+        perMeasureNotes: Array.from({ length: 120 }, (_, m) =>
+          Array.from({ length: 24 }, (_, s) => m % 60 >= 30 || s === 0)),
+      })
+      for (const condensationTransition of ['smooth', 'snap'] as const) {
+        const { plan } = makeAdaptivePlan(fixture, { condensationTransition })
+        const scale = (t: number) => sampleAdaptiveZoomScale(plan, t)
+        expect(scale(6)).toBeGreaterThan(scale(18))
+        expect(scale(30)).toBeCloseTo(scale(6))
+        expect(scale(42)).toBeCloseTo(scale(18))
+      }
+    })
+
     it('freezes playheadX, prevents clipping across 24-staff tutti burst, zooms in on solos, and ramps smoothly', () => {
       const fixture = buildTwentyFourStaffFixture()
       const { fitPeakScale, plan: azPlan } = makeAdaptivePlan(fixture)
@@ -396,6 +412,32 @@ describe('M2.4 scrollFraming canonical frame projections & plans', () => {
       const { plan: plan576 } = makeVerticalPlan(fixture, { medianStaffHeight: 576, fitPeakScale: 0.015 })
       expect(plan576.scale).toBe(0.038195)
       expect(plan576.scale * 576).toBeGreaterThanOrEqual(VERTICAL_FOLLOW_MIN_STAFF_PX)
+    })
+
+    it('projects focus across both passes, skips the first ending and keeps sounding states linear', () => {
+      const fixture = buildTwentyFourStaffFixture({ uncondensed: true, durationSec: 36 })
+      const meter = { numerator: 4, denominator: 4, totalMeasures: 30 }
+      const timeline = buildPerformanceTimeline(meter, [[1, 12], [1, 12], [19, 30]])
+      const top = { families: ['woodwinds'], instruments: ['flute'] }
+      const bottom = { families: ['strings_low'], instruments: ['contrabass'] }
+      const seen: number[] = []
+      const { plan } = makeVerticalPlan(fixture, {
+        meter, timeline, hostH: 720, showMotifOverlay: true,
+        worldXAtTick: tick => { seen.push(tick); return fixture.worldXAtTick(tick) },
+        commentary: [makeCommentary('skip', 13, 18, bottom), makeCommentary('top', 1, 6, top)],
+        motifs: [makeMotif('bottom', 7, 12, bottom), makeMotif('skip', 13, 18, bottom)],
+        soundingStates: [
+          { tick: 0, mNum: 1, notesOn: ['bass'] },
+          { tick: 24 * TICKS_PER_MEASURE, mNum: 25, notesOn: ['flute'] },
+        ],
+        noteToStaffIdx: new Map([['bass', 23], ['flute', 0]]),
+      })
+      const y = (t: number) => sampleVerticalFollowCameraTopWorldY(plan, t)
+      expect(y(9)).toBeGreaterThan(y(3) + 10000)
+      expect(y(15)).toBeCloseTo(y(3))
+      expect(y(21)).toBeCloseTo(y(9))
+      expect(y(27)).toBeCloseTo(y(3))
+      expect(seen.at(-1)).toBe(timeline.totalPerfTicks)
     })
 
     it('follows commentary > motif > density priority and selects only the single active commentary entry', () => {

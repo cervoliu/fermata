@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   buildPerformanceTimeline,
   perfTickToScorePosition,
@@ -39,6 +39,12 @@ const SKIPPED_SEGMENTS: MeasureSegment[] = [
 ]
 
 describe('PerformanceTimeline & repeat/volta support', () => {
+  // jsdom has no media loader.
+  beforeAll(() => {
+    const load = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+    return () => load.mockRestore()
+  })
+
   it('computes exact 480 TPQ totals and round-trips Brahms 3 m1 repeat-taken and repeat-skipped', () => {
     const taken = buildPerformanceTimeline(BRAHMS3_M1_METER, TAKEN_SEGMENTS)
     const skipped = buildPerformanceTimeline(BRAHMS3_M1_METER, SKIPPED_SEGMENTS)
@@ -269,25 +275,20 @@ describe('PerformanceTimeline & repeat/volta support', () => {
       { staffIdx: 0, topY: 0, bottomY: 80, centerY: 40, height: 80, label: 'WW' },
       { staffIdx: 1, topY: 160, bottomY: 240, centerY: 200, height: 80, label: 'Str' },
     ]
-    const measureGeoms = Array.from({ length: 6 }, (_, i) => ({
+    const measureGeoms = Array.from({ length: 9 }, (_, i) => ({
       mNum: i + 1,
       left: i * 100,
       right: (i + 1) * 100,
       contentLeft: i * 100 + 10,
       width: 100,
     }))
-    // Staff 0 active only in m.1-2; Staff 1 active only in m.4-6
-    const measureActivity = [
-      new Uint8Array([1, 0]),
-      new Uint8Array([1, 0]),
-      new Uint8Array([1, 0]),
-      new Uint8Array([0, 1]),
-      new Uint8Array([0, 1]),
-      new Uint8Array([0, 1]),
-    ]
+    // Unfold m.1–3 twice, followed by m.4–6.
+    const measureActivity = [1, 2, 3, 1, 2, 3, 4, 5, 6].map(m =>
+      new Uint8Array(m <= 3 ? [1, 0] : [0, 1])
+    )
     const activityIndex: StaffActivityIndex = {
       staffCount: 2,
-      measureCount: 6,
+      measureCount: 9,
       staffGroups: [[0], [1]],
       staffToGroupIdx: new Int32Array([0, 1]),
       measureActivity,
@@ -303,17 +304,18 @@ describe('PerformanceTimeline & repeat/volta support', () => {
       alignment,
       durationSec: 18,
       globalDelayMs: 0,
-      worldXAtTick: (scoreTick) => (scoreTick / 1920) * 100,
+      worldXAtTick: (perfTick) => (perfTick / 1920) * 100,
       leftMarginWorld: 40,
       rightMarginWorld: 40,
       origWorldTopY: -40,
       origWorldBottomY: 280,
-      meter,
-      timeline,
     })
 
     // m.1 (index 0) is visible twice: around t=0..2 (Pass 1) and t=6..8 (Pass 2)
-    expect(plan.measureVisibleIntervals[0].length).toBe(2)
+    expect(plan.measureVisibleIntervals[0]).toHaveLength(1)
+    expect(plan.measureVisibleIntervals[3]).toHaveLength(1)
+    expect(plan.measureVisibleIntervals[0][0].endSec).toBeCloseTo(2.8)
+    expect(plan.measureVisibleIntervals[3][0].startSec).toBeCloseTo(5.2)
     const wPass1 = sampleDeterministicCondensation(plan, 1.0)
     const wPass2 = sampleDeterministicCondensation(plan, 7.0)
     expect(wPass1[0]).toBeCloseTo(1, 3)
@@ -327,16 +329,11 @@ describe('PerformanceTimeline & repeat/volta support', () => {
     ])
     const plan25 = buildDeterministicCondensationPlan({
       staffGeoms,
-      measureGeoms: measureGeoms.slice(0, 4),
+      measureGeoms: measureGeoms.slice(0, 6),
       activityIndex: {
         ...activityIndex,
-        measureCount: 4,
-        measureActivity: [
-          new Uint8Array([1, 0]),
-          new Uint8Array([0, 1]),
-          new Uint8Array([0, 1]),
-          new Uint8Array([0, 1]),
-        ],
+        measureCount: 6,
+        measureActivity: [1, 2, 1, 2, 3, 4].map(m => new Uint8Array(m === 1 ? [1, 0] : [0, 1])),
       },
       alignment: [
         { tick: 0, m: 1, beat: 1, timeSec: 0, isPin: true },
@@ -344,15 +341,15 @@ describe('PerformanceTimeline & repeat/volta support', () => {
       ],
       durationSec: 25,
       globalDelayMs: 0,
-      worldXAtTick: (scoreTick) => (scoreTick / 1920) * 100,
+      worldXAtTick: (perfTick) => (perfTick / 1920) * 100,
       leftMarginWorld: 10,
       rightMarginWorld: 10,
       origWorldTopY: -40,
       origWorldBottomY: 280,
-      meter: m4,
-      timeline: tl25,
     })
-    expect(plan25.measureVisibleIntervals[0].length).toBe(2)
+    expect(plan25.measureVisibleIntervals[0]).toHaveLength(1)
+    expect(plan25.measureVisibleIntervals[2]).toHaveLength(1)
+    expect(plan25.measureVisibleIntervals[2][0].startSec).toBeCloseTo(1.9 * 25 / 6)
     expect(sampleDeterministicCondensation(plan25, 25 / 3 + 0.1)[0]).toBeCloseTo(1, 3)
 
     // Non-zero globalDelayMs keeps opening/closing staves pinned at weight 1 at t=0 and t=durationSec
@@ -363,13 +360,11 @@ describe('PerformanceTimeline & repeat/volta support', () => {
       alignment,
       durationSec: 18,
       globalDelayMs: -500,
-      worldXAtTick: (scoreTick) => (scoreTick / 1920) * 100,
+      worldXAtTick: (perfTick) => (perfTick / 1920) * 100,
       leftMarginWorld: 40,
       rightMarginWorld: 40,
       origWorldTopY: -40,
       origWorldBottomY: 280,
-      meter,
-      timeline,
     })
     expect(sampleDeterministicCondensation(planNegDelay, 0)[0]).toBeCloseTo(1, 3)
     expect(sampleDeterministicCondensation(planNegDelay, 18)[1]).toBeCloseTo(1, 3)

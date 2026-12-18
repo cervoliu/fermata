@@ -6,10 +6,8 @@ import type {
   MotifDef,
 } from '../../core/types'
 import { timeToTick } from '../../core/tickMapper'
-import {
-  perfTickToScorePosition,
-  type PerformanceTimeline,
-} from '../../core/performanceTimeline'
+import type { PerformanceTimeline } from '../../core/performanceTimeline'
+import { projectScoreIntervalToTimeline } from './continuousScoreProjection'
 import type { CondensationTransitionMode, ScrollFramingMode } from '../../export/contracts'
 import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
@@ -82,8 +80,6 @@ interface BaseFramingPlanInput {
   readonly fitPeakScale: number
   readonly adaptiveCondense: boolean
   readonly condensationTransition: CondensationTransitionMode
-  readonly meter?: MeterSpec
-  readonly timeline?: PerformanceTimeline
 }
 
 export interface BuildAdaptiveZoomPlanInput extends BaseFramingPlanInput {
@@ -102,6 +98,8 @@ export interface VerticalFollowPlan {
 }
 
 export interface BuildVerticalFollowPlanInput extends BaseFramingPlanInput {
+  readonly meter?: MeterSpec
+  readonly timeline?: PerformanceTimeline
   readonly commentary?: readonly CommentaryEntry[]
   readonly commentaryLevel?: CommentaryLevel
   readonly motifs?: readonly MotifDef[]
@@ -287,8 +285,6 @@ function buildSmoothPlanForScale(
     origWorldTopY: input.origWorldTopY,
     origWorldBottomY: input.origWorldBottomY,
     inkEnvelopes: input.inkEnvelopes,
-    meter: input.meter,
-    timeline: input.timeline,
   })
 }
 
@@ -382,17 +378,12 @@ export function buildAdaptiveZoomPlan(input: BuildAdaptiveZoomPlanInput): Adapti
   const scratchWeights = new Float32Array(input.staffGeoms.length)
   const layoutCache = createLayoutCache(input)
 
-  const toScoreTick = (perfTick: number): number =>
-    input.meter && input.timeline && !input.timeline.isIdentity
-      ? perfTickToScorePosition(perfTick, input.meter, input.timeline).scoreTick
-      : perfTick
-
   const evalRequiredH = (t: number, snapScale: number, condPlan: DeterministicCondensationPlan | null): number => {
     const weights = condPlan
       ? sampleDeterministicCondensation(condPlan, t)
       : sampleSnapWeights(
           input,
-          input.worldXAtTick(toScoreTick(timeToTick(Math.max(0, t + delaySec), alignPoints))),
+          input.worldXAtTick(timeToTick(Math.max(0, t + delaySec), alignPoints)),
           playheadX,
           snapScale,
           scratchWeights
@@ -546,6 +537,7 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
     }
   }
 
+  const timeline = input.meter ? input.timeline : undefined
   const motifOccsById = new Map<string, ResolvedIntervalFocus[]>()
   const overlayMotifFocus: ResolvedIntervalFocus[] = []
   if (input.partStaffMap) {
@@ -554,10 +546,12 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
       for (const occ of motif.occurrences) {
         const staffIndices = resolveTargetStaffIndices(occ.target, input.partStaffMap)
         if (staffIndices.length === 0) continue
-        const item: ResolvedIntervalFocus = { tickStart: occ.tickStart, tickEnd: occ.tickEnd, staffIndices }
-        list.push(item)
-        if (input.showMotifOverlay && (!input.activeMotifId || input.activeMotifId === motif.id)) {
-          overlayMotifFocus.push(item)
+        for (const interval of projectScoreIntervalToTimeline(occ, timeline)) {
+          const item = { ...interval, staffIndices }
+          list.push(item)
+          if (input.showMotifOverlay && (!input.activeMotifId || input.activeMotifId === motif.id)) {
+            overlayMotifFocus.push(item)
+          }
         }
       }
       if (list.length > 0) motifOccsById.set(motif.id, list)
@@ -565,12 +559,12 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
   }
 
   const commentaryFocus: ResolvedIntervalFocus[] = input.partStaffMap
-    ? (input.commentary ?? []).map((entry) => ({
-        tickStart: entry.tickStart,
-        tickEnd: entry.tickEnd,
-        staffIndices: resolveTargetStaffIndices(entry.focus, input.partStaffMap!),
-        motifIds: entry.motifIds,
-      }))
+    ? (input.commentary ?? []).flatMap((entry) => {
+        const staffIndices = resolveTargetStaffIndices(entry.focus, input.partStaffMap!)
+        return projectScoreIntervalToTimeline(entry, timeline).map(interval => ({
+          ...interval, staffIndices, motifIds: entry.motifIds,
+        }))
+      })
     : []
 
   const { timesSec, n, actualFps } = makeTimeLattice(safeDuration)
@@ -604,12 +598,8 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
 
   for (let i = 0; i < n; i++) {
     const t = timesSec[i]
-    const rawPerfTick = timeToTick(Math.max(0, t + delaySec), alignPoints)
-    const tick =
-      input.meter && input.timeline && !input.timeline.isIdentity
-        ? perfTickToScorePosition(rawPerfTick, input.meter, input.timeline).scoreTick
-        : rawPerfTick
-    const wx = input.worldXAtTick(tick)
+    const perfTick = timeToTick(Math.max(0, t + delaySec), alignPoints)
+    const wx = input.worldXAtTick(perfTick)
     const weights = !canCondense
       ? allOneWeights
       : condensationPlan
@@ -631,7 +621,7 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
     let targetCenterY: number | null = null
 
     // Priority 1: First matching commentary entry (matching CommentaryPlugin.tsx)
-    const activeCf = commentaryFocus.find((cf) => tickMatches(tick, cf.tickStart, cf.tickEnd))
+    const activeCf = commentaryFocus.find((cf) => tickMatches(perfTick, cf.tickStart, cf.tickEnd))
     if (activeCf) {
       if (activeCf.staffIndices.length > 0) {
         targetCenterY = centerOfStaves(activeCf.staffIndices, layout)
@@ -639,7 +629,7 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
         const matched = new Set<number>()
         for (const id of activeCf.motifIds) {
           const occs = motifOccsById.get(id)
-          if (occs) collectMotifStaves(occs, tick, matched)
+          if (occs) collectMotifStaves(occs, perfTick, matched)
         }
         if (matched.size > 0) targetCenterY = centerOfStaves(matched, layout)
       }
@@ -648,13 +638,13 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
     // Priority 2: Active motif overlay span
     if (targetCenterY === null && overlayMotifFocus.length > 0) {
       const matched = new Set<number>()
-      collectMotifStaves(overlayMotifFocus, tick, matched)
+      collectMotifStaves(overlayMotifFocus, perfTick, matched)
       if (matched.size > 0) targetCenterY = centerOfStaves(matched, layout)
     }
 
     // Priority 3: Density-weighted center of active sounding staves
     if (targetCenterY === null && soundingStates.length > 0 && input.noteToStaffIdx) {
-      const sIdx = findLastIndexAtOrBefore(soundingStates, tick)
+      const sIdx = findLastIndexAtOrBefore(soundingStates, perfTick)
       if (sIdx >= 0) {
         noteCounts.fill(0)
         let total = 0

@@ -2,7 +2,7 @@
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { act } from 'react'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { LOCALE_LIST, normalizeLocale } from '../i18n/registry'
 import { LocaleProvider } from '../i18n/context'
 import {
@@ -294,6 +294,16 @@ describe('Scroll-mode authentic engraved key signatures in staff gutter', () => 
 })
 
 describe('Pure Stage & 16:9 Broadcast export purity', () => {
+  // jsdom has no media loader or canvas drawing context.
+  beforeAll(() => {
+    const load = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+    const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+    return () => {
+      context.mockRestore()
+      load.mockRestore()
+    }
+  })
+
   it('renders zero buttons, selects, inputs, or resize separators inside [data-fermata-stage] in Broadcast mode', () => {
     const bundle = makeTestBundle()
     const ui = makeTestUi('broadcast')
