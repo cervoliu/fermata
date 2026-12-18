@@ -44,6 +44,7 @@ export const CONTINUOUS_VEROVIO_OPTIONS: Record<string, unknown> = {
   pageMarginRight: 18,
   spacingLinear: 0.22,
   spacingNonLinear: 0.7,
+  spacingStaff: 16,
   svgAdditionalAttribute: [
     'measure@n',
     'staff@n',
@@ -85,6 +86,7 @@ export const PAGED_VEROVIO_OPTIONS: Record<string, unknown> = {
   pageMarginRight: 18,
   spacingLinear: 0.3,
   spacingNonLinear: 0.55,
+  spacingStaff: 12,
   svgAdditionalAttribute: ['measure@n', 'staff@n'],
 }
 

@@ -384,7 +384,9 @@ export function computeCompactedVerticalLayout(
     }
 
     // Inter-block gap: continuous blend from rawOrigGaps[end] (when next block is fully visible)
-    // toward ink-safe gap only as intervening blocks collapse (zero discontinuity at 0 or identity)
+    // toward full ink-safe clearance against the ACTUAL next visible block below (never a collapsed
+    // intervening staff) as intervening blocks collapse — guaranteeing zero discontinuity at 0 or 1
+    // and zero dynamic/tempo text overlap across collapsed staves.
     let effectiveGap = 0
     if (bi < blockCount - 1) {
       const nextVisibleWeight = suffixMaxBlockW[bi]
@@ -393,8 +395,23 @@ export function computeCompactedVerticalLayout(
         const nextDirectW = blockWeights[bi + 1]
         const skipBlend = 1 - nextDirectW
         const env = inkEnvelopes?.[end]
+        let nextTopPad = 360
+        if (inkEnvelopes) {
+          let rem = 1
+          let topPadSum = 0
+          let topPadW = 0
+          for (let k = bi + 1; k < blockCount && rem > 1e-6; k++) {
+            const kw = blockWeights[k]
+            if (kw <= 0) continue
+            const share = Math.min(rem, kw)
+            topPadSum += (inkEnvelopes[blocks[k].start]?.topPad ?? 360) * share
+            topPadW += share
+            rem -= share
+          }
+          if (topPadW > 0) nextTopPad = topPadSum / topPadW
+        }
         const safeGap = env
-          ? Math.max(medianGap, (env.bottomPad + (inkEnvelopes?.[end + 1]?.topPad ?? 360)) * 0.85)
+          ? Math.max(medianGap, env.bottomPad + nextTopPad + 160)
           : medianGap
         const rawGap = Math.max(0, staffGeoms[end + 1].topY - staffGeoms[end].bottomY)
         const targetGap = rawGap + (Math.max(rawGap, Math.max(240, safeGap)) - rawGap) * skipBlend

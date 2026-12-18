@@ -1136,6 +1136,9 @@ describe('Full-score instrument label distinctions (M13)', () => {
     expect(localizeStaffLabel('Harp I (1)', tZh)).toBe('竖琴 I (1)')
     expect(localizeStaffLabel('Harp I (2)', tZh)).toBe('竖琴 I (2)')
     expect(localizeStaffLabel('Harp II', tZh)).toBe('竖琴 II')
+    expect(localizeStaffLabel('Trombone 1–2', tZh)).toBe('长号 1–2')
+    expect(localizeStaffLabel('Trombone 2–3', tZh)).toBe('长号 2–3')
+    expect(localizeStaffLabel('Horn 1–4 in F (1)', tZh)).toBe('圆号 1–4 in F (1)')
 
     const xml = `<score-partwise><part-list><score-part id="P13"><part-name>Harp I</part-name></score-part></part-list><part id="P13"><measure number="1"><attributes><staves>2</staves></attributes></measure></part></score-partwise>`
     expect(extractFallbackStaffLabels(xml)).toEqual(['Harp I (1)', 'Harp I (2)'])

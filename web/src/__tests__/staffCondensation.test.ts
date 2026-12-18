@@ -185,6 +185,25 @@ describe('M2.3 staffCondensation deterministic smooth condensation', () => {
       const bl3 = checkBarline([1000, 1000], [0, 0.5, 0.5], [0, 1, 1], 4160, 2)
       expect(bl3.getAttribute('d')).toBe('M5000.0 0.0 L5000.0 2440.0')
     })
+
+    it('preserves full ink clearance against the next visible staff across collapsed staves', () => {
+      const { staffGeoms, origWorldTopY, origWorldBottomY } = makeStaffGeoms([1000, 1000], 720, 0, 520)
+      const envelopes = [
+        { topPad: 300, bottomPad: 900 }, // e.g. Tuba with low f dynamic
+        { topPad: 200, bottomPad: 200 }, // collapsed intervening percussion staff
+        { topPad: 1100, bottomPad: 300 }, // e.g. Violin I with tall Tempo I heading above
+      ]
+      const layout = computeCompactedVerticalLayout(
+        staffGeoms,
+        origWorldTopY,
+        origWorldBottomY,
+        new Float32Array([1, 0, 1]),
+        envelopes,
+        new Int32Array([0, 1, 2])
+      )
+      const actualGap = layout.compactedTopY[2] - layout.compactedBottomY[0]
+      expect(actualGap).toBeGreaterThanOrEqual(envelopes[0].bottomPad + envelopes[2].topPad)
+    })
   })
 
   describe('buildDeterministicCondensationPlan preimages, curve & fallback', () => {
