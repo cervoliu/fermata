@@ -1,0 +1,141 @@
+"""Unit tests for structured monotonic alignment progress emission in align_audio.py."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from align_audio import (
+    PROGRESS_PREFIX,
+    ProgressReporter,
+    _DotProgressStream,
+    align_recording,
+    compute_audio_sync_features,
+)
+
+
+def _parse_progress_lines(raw: str) -> list[dict]:
+    events: list[dict] = []
+    for line in raw.splitlines():
+        if line.startswith(PROGRESS_PREFIX):
+            events.append(json.loads(line[len(PROGRESS_PREFIX) :]))
+    return events
+
+
+def test_progress_reporter_enforces_monotonic_clamping_and_duration() -> None:
+    buf = io.StringIO()
+    reporter = ProgressReporter(stream=buf, min_delta=0.0, min_interval_sec=0.0)
+
+    assert reporter.emit("parse_score", -0.5, "start", force=True) == 0.0
+    assert reporter.emit("parse_score", 0.12, force=True) == 0.12
+    # Out-of-order regression must clamp to previous max
+    assert reporter.emit("parse_score", 0.05, force=True) == 0.12
+    reporter.set_audio_duration(123.4567)
+    assert reporter.emit("audio_features", 0.5, "chroma 44/88", force=True) == 0.5
+    # Values above 1.0 clamp to 1.0
+    assert reporter.emit("finalize", 1.8, force=True) == 1.0
+    # NaN / inf clamp safely without breaking monotonicity
+    assert reporter.emit("finalize", float("nan"), force=True) == 1.0
+
+    events = _parse_progress_lines(buf.getvalue())
+    assert [e["progress"] for e in events] == [0.0, 0.12, 0.12, 0.5, 1.0, 1.0]
+    assert "audioDurationSec" not in events[0]
+    assert events[3]["audioDurationSec"] == 123.457
+    assert events[3]["detail"] == "chroma 44/88"
+
+
+def test_dot_progress_stream_counts_dots_and_clamps_to_total() -> None:
+    seen: list[tuple[int, int]] = []
+    stream = _DotProgressStream(total=5, on_step=lambda done, total: seen.append((done, total)))
+    stream.write(".")
+    stream.write("..")
+    stream.write("ignored text")
+    stream.write("....")
+    assert seen == [(1, 5), (3, 5), (5, 5)]
+
+
+def test_compute_audio_sync_features_emits_monotonic_subprogress_and_clean_stdout(capsys) -> None:
+    sr = 22050
+    t = np.linspace(0.0, 2.5, int(sr * 2.5), endpoint=False, dtype=np.float32)
+    y = 0.25 * np.sin(2.0 * np.pi * 440.0 * t) + 0.15 * np.sin(2.0 * np.pi * 659.25 * t)
+
+    steps: list[tuple[float, str]] = []
+    chroma, dlnco, _ = compute_audio_sync_features(
+        y,
+        fs=sr,
+        on_progress=lambda frac, detail: steps.append((frac, detail)),
+    )
+    captured = capsys.readouterr()
+    assert captured.out == "", "SyncToolbox stdout dots must not leak to stdout"
+    assert chroma.shape[0] == 12
+    assert dlnco.shape[1] == chroma.shape[1]
+    assert len(steps) > 100
+    fracs = [f for f, _ in steps]
+    assert fracs[0] == 0.0
+    assert fracs[-1] == 1.0
+    assert all(b >= a for a, b in zip(fracs, fracs[1:], strict=False))
+    assert any(d.startswith("chroma ") for _, d in steps)
+    assert any(d.startswith("onsets ") for _, d in steps)
+
+
+def test_align_recording_emits_full_stage_sequence_monotonically(tmp_path: Path) -> None:
+    score_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN"
+  "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    score_path = tmp_path / "mini.musicxml"
+    score_path.write_text(score_xml, encoding="utf-8")
+
+    sr = 22050
+    notes_hz = [261.63, 329.63, 392.0, 523.25]
+    segs = []
+    for hz in notes_hz:
+        t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+        env = np.minimum(1.0, t * 20.0) * np.minimum(1.0, (1.0 - t) * 20.0)
+        segs.append((0.3 * env * np.sin(2.0 * np.pi * hz * t)).astype(np.float32))
+    audio_path = tmp_path / "mini.wav"
+    sf.write(str(audio_path), np.concatenate(segs), sr)
+
+    out_path = tmp_path / "mini.align.json"
+    buf = io.StringIO()
+    reporter = ProgressReporter(stream=buf, min_delta=0.02, min_interval_sec=0.0)
+
+    align_recording(
+        score_path=score_path,
+        audio_path=audio_path,
+        output_path=out_path,
+        progress_reporter=reporter,
+    )
+
+    events = _parse_progress_lines(buf.getvalue())
+    assert len(events) >= 8
+    stages = [e["stage"] for e in events]
+    for required in ("parse_score", "load_audio", "audio_features", "align_dtw", "finalize"):
+        assert required in stages
+
+    progress_vals = [e["progress"] for e in events]
+    assert progress_vals[0] > 0.0
+    assert progress_vals[-1] == 0.99
+    assert all(b >= a for a, b in zip(progress_vals, progress_vals[1:], strict=False))
+    assert any(abs(e.get("audioDurationSec", 0.0) - 4.0) < 0.05 for e in events)

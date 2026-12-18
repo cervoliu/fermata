@@ -26,6 +26,12 @@ import {
   type AlignmentPayload,
   type RepeatMode,
 } from './alignCache'
+import {
+  applyAlignProgressUpdate,
+  createStderrProgressScanner,
+  defaultAlignStageLabel,
+  type AlignStageId,
+} from './alignProgress'
 import { createWorkAlignmentBase, loadEffectiveWorkAlignment } from './workAlignment'
 import {
   getAudioFileStem,
@@ -69,11 +75,16 @@ interface AlignJob {
   repeatMode: RepeatMode
   status: 'queued' | 'running' | 'done' | 'failed'
   stage?: string
+  stageId?: AlignStageId
+  progress: number
+  detail?: string
+  audioDurationSec?: number
   alignment?: AlignmentPayload
   hasOverride?: boolean
   baseSha256?: string
   error?: string
   createdAt: number
+  startedAt?: number
   finishedAt?: number
 }
 
@@ -237,6 +248,32 @@ export function fermataAlignPlugin(): Plugin {
         }
       }
 
+      const serializeJobProgress = (job: AlignJob) => {
+        const now = Date.now()
+        const queueIndex = job.status === 'queued' ? queue.indexOf(job) : -1
+        const queuePosition = queueIndex >= 0 ? queueIndex + 1 : undefined
+        const elapsedMs =
+          job.startedAt !== undefined
+            ? Math.max(0, (job.finishedAt ?? now) - job.startedAt)
+            : job.status === 'queued'
+              ? Math.max(0, now - job.createdAt)
+              : undefined
+
+        return {
+          status: job.status,
+          stage: job.stage,
+          ...(job.stageId ? { stageId: job.stageId } : {}),
+          progress: job.progress,
+          ...(job.detail ? { detail: job.detail } : {}),
+          ...(job.startedAt !== undefined ? { startedAt: job.startedAt } : {}),
+          ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+          ...(job.audioDurationSec !== undefined
+            ? { audioDurationSec: job.audioDurationSec }
+            : {}),
+          ...(queuePosition !== undefined ? { queuePosition } : {}),
+        }
+      }
+
       const pumpQueue = () => {
         if (running || shuttingDown) return
         pruneOldJobs()
@@ -244,7 +281,10 @@ export function fermataAlignPlugin(): Plugin {
         if (!job) return
         running = true
         job.status = 'running'
-        job.stage = 'Starting SyncToolbox MrMsDTW…'
+        job.startedAt = Date.now()
+        job.stageId = 'starting'
+        job.stage = defaultAlignStageLabel('starting')
+        job.progress = Math.max(job.progress, 0.01)
 
         const tmpOutPath = path.join(instanceTmpDir, `${job.jobId}.alignment.json`)
         const logPath = path.join(cachePaths.jobsDir, `${job.jobId}.log`)
@@ -299,7 +339,14 @@ export function fermataAlignPlugin(): Plugin {
           }
           safeUnlink(tmpOutPath)
           job.status = outcome.status
-          job.stage = outcome.status === 'done' ? 'Synced' : undefined
+          if (outcome.status === 'done') {
+            job.stageId = 'done'
+            job.stage = 'Synced'
+            job.progress = 1
+            job.detail = undefined
+          } else {
+            job.stage = undefined
+          }
           job.alignment = outcome.alignment
           job.hasOverride = outcome.hasOverride
           job.baseSha256 = outcome.baseSha256
@@ -342,17 +389,38 @@ export function fermataAlignPlugin(): Plugin {
           })
         }, JOB_TIMEOUT_MS)
 
-        let stderrTail = ''
-        child.stderr?.on('data', (buf: Buffer) => {
-          const text = buf.toString('utf-8')
-          stderrTail = (stderrTail + text).slice(-4000)
-          const lines = text
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter(Boolean)
-          if (lines.length > 0 && !finalized) {
-            job.stage = lines[lines.length - 1].slice(0, 140)
+        let stderrLogTail = ''
+        let receivedStructuredProgress = false
+        const stderrScanner = createStderrProgressScanner(
+          (update) => {
+            if (finalized) return
+            receivedStructuredProgress = true
+            const next = applyAlignProgressUpdate(
+              {
+                stageId: job.stageId ?? 'starting',
+                stage: job.stage ?? defaultAlignStageLabel('starting'),
+                progress: job.progress,
+                detail: job.detail,
+                audioDurationSec: job.audioDurationSec,
+              },
+              update
+            )
+            job.stageId = next.stageId
+            job.stage = next.stage
+            job.progress = next.progress
+            job.detail = next.detail
+            job.audioDurationSec = next.audioDurationSec
+          },
+          (logLine) => {
+            stderrLogTail = (stderrLogTail + (stderrLogTail ? '\n' : '') + logLine).slice(-4000)
+            if (!receivedStructuredProgress && !finalized) {
+              job.stage = logLine.slice(0, 140)
+            }
           }
+        )
+
+        child.stderr?.on('data', (buf: Buffer) => {
+          stderrScanner.push(buf.toString('utf-8'))
         })
 
         child.on('error', (err) => {
@@ -363,6 +431,7 @@ export function fermataAlignPlugin(): Plugin {
         })
 
         child.on('close', (code) => {
+          stderrScanner.flush()
           if (finalized) return
           if (code === 0 && fs.existsSync(tmpOutPath)) {
             if (job.destination.kind === 'work') {
@@ -424,7 +493,7 @@ export function fermataAlignPlugin(): Plugin {
               })
             }
           } else {
-            const lastLines = stderrTail
+            const lastLines = stderrLogTail
               .split(/\r?\n/)
               .map((l) => l.trim())
               .filter(Boolean)
@@ -586,8 +655,7 @@ export function fermataAlignPlugin(): Plugin {
                 sendJson(res, 202, {
                   jobId: existing.jobId,
                   cacheKey,
-                  status: existing.status,
-                  stage: existing.stage,
+                  ...serializeJobProgress(existing),
                 })
                 return
               }
@@ -641,8 +709,7 @@ export function fermataAlignPlugin(): Plugin {
                 sendJson(res, 202, {
                   jobId: existing.jobId,
                   cacheKey,
-                  status: existing.status,
-                  stage: existing.stage,
+                  ...serializeJobProgress(existing),
                 })
                 return
               }
@@ -661,7 +728,9 @@ export function fermataAlignPlugin(): Plugin {
               label,
               repeatMode,
               status: 'queued',
-              stage: 'Queued for alignment…',
+              stageId: 'queued',
+              stage: defaultAlignStageLabel('queued'),
+              progress: 0,
               createdAt: Date.now(),
             }
             jobsById.set(jobId, job)
@@ -672,8 +741,7 @@ export function fermataAlignPlugin(): Plugin {
             sendJson(res, 202, {
               jobId,
               cacheKey,
-              status: job.status,
-              stage: job.stage,
+              ...serializeJobProgress(job),
             })
             return
           }
@@ -762,8 +830,7 @@ export function fermataAlignPlugin(): Plugin {
                   sendJson(res, 202, {
                     jobId: activeJob.jobId,
                     audioSha256: audioSha,
-                    status: activeJob.status,
-                    stage: activeJob.stage,
+                    ...serializeJobProgress(activeJob),
                   })
                   return
                 }
@@ -825,7 +892,9 @@ export function fermataAlignPlugin(): Plugin {
                 label,
                 repeatMode,
                 status: 'queued',
-                stage: 'Queued for alignment…',
+                stageId: 'queued',
+                stage: defaultAlignStageLabel('queued'),
+                progress: 0,
                 createdAt: Date.now(),
               }
               jobsById.set(jobId, job)
@@ -836,8 +905,7 @@ export function fermataAlignPlugin(): Plugin {
               sendJson(res, 202, {
                 jobId,
                 audioSha256: audioSha,
-                status: job.status,
-                stage: job.stage,
+                ...serializeJobProgress(job),
               })
               return
             }
@@ -874,8 +942,7 @@ export function fermataAlignPlugin(): Plugin {
                   jobId: existing.jobId,
                   cacheKey,
                   audioSha256: audioSha,
-                  status: existing.status,
-                  stage: existing.stage,
+                  ...serializeJobProgress(existing),
                 })
                 return
               }
@@ -923,7 +990,9 @@ export function fermataAlignPlugin(): Plugin {
               label,
               repeatMode,
               status: 'queued',
-              stage: 'Queued for alignment…',
+              stageId: 'queued',
+              stage: defaultAlignStageLabel('queued'),
+              progress: 0,
               createdAt: Date.now(),
             }
             jobsById.set(jobId, job)
@@ -935,8 +1004,7 @@ export function fermataAlignPlugin(): Plugin {
               jobId,
               cacheKey,
               audioSha256: audioSha,
-              status: job.status,
-              stage: job.stage,
+              ...serializeJobProgress(job),
             })
             return
           }
@@ -952,8 +1020,7 @@ export function fermataAlignPlugin(): Plugin {
               jobId: job.jobId,
               ...(job.destination.kind === 'cache' ? { cacheKey: job.destination.cacheKey } : {}),
               ...(job.baseSha256 ? { baseSha256: job.baseSha256 } : {}),
-              status: job.status,
-              stage: job.stage,
+              ...serializeJobProgress(job),
               alignment: job.alignment,
               hasOverride: job.hasOverride,
               error: job.error,

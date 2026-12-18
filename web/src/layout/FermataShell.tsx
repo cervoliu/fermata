@@ -13,6 +13,7 @@ import { useLocale } from '../i18n/context'
 import { resolvePluginsForSlot } from '../plugins/registry'
 import { formatTime } from '../core/tickMapper'
 import { projectFormToPerformance } from '../core/performanceTimeline'
+import { AlignProgress } from './AlignProgress'
 import { CalibratorDrawer } from './CalibratorDrawer'
 import { ExportIndicator } from './ExportIndicator'
 import { ExportPanel } from './ExportPanel'
@@ -429,13 +430,7 @@ export const FermataShell: React.FC = () => {
                 {t('app.demoHint')}
               </span>
             ) : activeRecording?.syncState === 'aligning' ? (
-              <span
-                title={activeRecording.syncStage || t('sync.aligning')}
-                className="inline-flex items-center gap-1.5 rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2 py-0.5 text-[11px] text-[var(--fm-accent)]"
-              >
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--fm-accent)]" />
-                {t('sync.aligning')}
-              </span>
+              <AlignProgress recording={activeRecording} variant="inline" />
             ) : activeRecording?.syncState === 'synced' ? (
               <span className="inline-flex items-center gap-1 rounded border border-[var(--fm-hairline)] px-2 py-0.5 text-[11px] text-[var(--fm-ink-muted)]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#3f7a5a]" />

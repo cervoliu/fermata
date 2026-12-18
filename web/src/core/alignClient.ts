@@ -1,6 +1,8 @@
 import type {
   AlignmentFile,
   AlignmentPoint,
+  AlignmentProgressUpdate,
+  AlignmentStageId,
   AlignmentTarget,
   MeasureSegment,
   WorkAudioRef,
@@ -119,16 +121,86 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+const ALIGN_POLL_INTERVAL_MS = 500
+
+interface AlignJobResponse {
+  jobId?: string
+  cacheKey?: string
+  baseSha256?: string
+  audioSha256?: string
+  status: 'queued' | 'running' | 'done' | 'failed'
+  stage?: string
+  stageId?: AlignmentStageId
+  progress?: number
+  detail?: string
+  startedAt?: number
+  elapsedMs?: number
+  audioDurationSec?: number
+  queuePosition?: number
+  alignment?: AlignmentFile
+  hasOverride?: boolean
+  error?: string
+}
+
+function normalizeJobProgress(
+  data: AlignJobResponse,
+  prevMaxProgress: number
+): { update: AlignmentProgressUpdate; nextMaxProgress: number } {
+  const rawProgress =
+    typeof data.progress === 'number' && Number.isFinite(data.progress)
+      ? Math.max(0, Math.min(1, data.progress))
+      : undefined
+  const bounded =
+    data.status === 'done'
+      ? 1
+      : rawProgress !== undefined
+        ? Math.min(0.99, rawProgress)
+        : undefined
+  const nextMaxProgress =
+    bounded !== undefined ? Math.max(prevMaxProgress, bounded) : prevMaxProgress
+
+  const stageId: AlignmentStageId | undefined =
+    data.stageId ?? (data.status === 'queued' ? 'queued' : data.status === 'done' ? 'done' : undefined)
+
+  return {
+    nextMaxProgress,
+    update: {
+      ...(stageId ? { stageId } : {}),
+      ...(data.stage ? { stage: data.stage } : {}),
+      ...(bounded !== undefined ? { progress: nextMaxProgress } : {}),
+      ...(data.detail ? { detail: data.detail } : {}),
+      ...(typeof data.startedAt === 'number' && Number.isFinite(data.startedAt)
+        ? { startedAt: data.startedAt }
+        : {}),
+      ...(typeof data.elapsedMs === 'number' && Number.isFinite(data.elapsedMs)
+        ? { elapsedMs: Math.max(0, data.elapsedMs) }
+        : {}),
+      ...(typeof data.audioDurationSec === 'number' &&
+      Number.isFinite(data.audioDurationSec) &&
+      data.audioDurationSec > 0
+        ? { audioDurationSec: data.audioDurationSec }
+        : {}),
+      ...(typeof data.queuePosition === 'number' &&
+      Number.isInteger(data.queuePosition) &&
+      data.queuePosition > 0
+        ? { queuePosition: data.queuePosition }
+        : {}),
+    },
+  }
+}
+
 async function pollJob(
   jobId: string,
   signal?: AbortSignal,
-  onStage?: (stage: string) => void
+  onProgress?: (update: AlignmentProgressUpdate) => void,
+  initialProgress = 0
 ): Promise<{
   cacheKey?: string
   baseSha256?: string
   alignment: AlignmentFile
   hasOverride: boolean
 }> {
+  let maxProgress = Math.max(0, Math.min(0.99, initialProgress))
   while (true) {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError')
@@ -140,17 +212,11 @@ async function pollJob(
     if (!res.ok) {
       throw new Error(`Alignment job poll failed (${res.status})`)
     }
-    const data = (await res.json()) as {
-      cacheKey?: string
-      baseSha256?: string
-      status: 'queued' | 'running' | 'done' | 'failed'
-      stage?: string
-      alignment?: AlignmentFile
-      hasOverride?: boolean
-      error?: string
-    }
-    if (data.stage && onStage) {
-      onStage(data.stage)
+    const data = (await res.json()) as AlignJobResponse
+    const { update, nextMaxProgress } = normalizeJobProgress(data, maxProgress)
+    maxProgress = nextMaxProgress
+    if (onProgress && Object.keys(update).length > 0) {
+      onProgress(update)
     }
     if (data.status === 'done' && data.alignment) {
       return {
@@ -163,7 +229,7 @@ async function pollJob(
     if (data.status === 'failed') {
       throw new Error(data.error || 'Automatic alignment failed')
     }
-    await sleep(1000, signal)
+    await sleep(ALIGN_POLL_INTERVAL_MS, signal)
   }
 }
 
@@ -175,7 +241,7 @@ export async function resolveAlignment(params: {
   movementId?: string
   repeatMode?: 'auto' | 'take' | 'skip'
   signal?: AbortSignal
-  onStage?: (stage: string) => void
+  onProgress?: (update: AlignmentProgressUpdate) => void
 }): Promise<ResolveAlignmentResult> {
   const health = await checkAlignService()
   if (!health.available) {
@@ -230,7 +296,7 @@ export async function resolveAlignment(params: {
       }
     }
     if (cached.activeJobId) {
-      const done = await pollJob(cached.activeJobId, params.signal, params.onStage)
+      const done = await pollJob(cached.activeJobId, params.signal, params.onProgress)
       return {
         status: 'done',
         alignmentTarget: done.cacheKey ? { kind: 'cache', cacheKey: done.cacheKey } : undefined,
@@ -244,7 +310,11 @@ export async function resolveAlignment(params: {
   }
 
   // 2. Cache miss -> upload score blob (deduped) and submit audio alignment job
-  params.onStage?.('Uploading audio for automatic alignment…')
+  params.onProgress?.({
+    stageId: 'uploading',
+    stage: 'Uploading audio for automatic alignment…',
+    progress: 0.01,
+  })
   await ensureScoreUploaded(params.musicXml, scoreSha256)
   if (params.signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError')
@@ -274,14 +344,7 @@ export async function resolveAlignment(params: {
     throw new Error(`Failed to start alignment job: ${errText}`)
   }
 
-  const submitted = (await jobRes.json()) as {
-    jobId?: string
-    cacheKey: string
-    status: 'queued' | 'running' | 'done' | 'failed'
-    alignment?: AlignmentFile
-    hasOverride?: boolean
-    error?: string
-  }
+  const submitted = (await jobRes.json()) as AlignJobResponse & { cacheKey: string }
 
   if (submitted.status === 'done' && submitted.alignment) {
     return {
@@ -298,7 +361,17 @@ export async function resolveAlignment(params: {
     throw new Error(submitted.error || 'Missing jobId from alignment service')
   }
 
-  const done = await pollJob(submitted.jobId, params.signal, params.onStage)
+  const initial = normalizeJobProgress(submitted, 0.01)
+  if (params.onProgress && Object.keys(initial.update).length > 0) {
+    params.onProgress(initial.update)
+  }
+
+  const done = await pollJob(
+    submitted.jobId,
+    params.signal,
+    params.onProgress,
+    initial.nextMaxProgress
+  )
   return {
     status: 'done',
     alignmentTarget: done.cacheKey ? { kind: 'cache', cacheKey: done.cacheKey } : undefined,
@@ -324,7 +397,7 @@ export async function resolveWorkAudioAlignment(params: {
   replaceExisting?: boolean
   repeatMode?: 'auto' | 'take' | 'skip'
   signal?: AbortSignal
-  onStage?: (stage: string) => void
+  onProgress?: (update: AlignmentProgressUpdate) => void
 }): Promise<ResolveAlignmentResult> {
   const health = await checkAlignService()
   if (!health.available) {
@@ -368,7 +441,11 @@ export async function resolveWorkAudioAlignment(params: {
   ) {
     const body = (await jobRes.json().catch(() => null)) as { code?: string; error?: string } | null
     if (body?.code === 'SCORE_REQUIRED') {
-      params.onStage?.('Starting local audio alignment…')
+      params.onProgress?.({
+        stageId: 'starting',
+        stage: 'Starting local audio alignment…',
+        progress: 0.01,
+      })
       await ensureScoreUploaded(params.musicXml, scoreSha256)
       if (params.signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError')
@@ -384,16 +461,7 @@ export async function resolveWorkAudioAlignment(params: {
     throw new Error(`Failed to start local alignment job: ${errText}`)
   }
 
-  const submitted = (await jobRes.json()) as {
-    jobId?: string
-    cacheKey?: string
-    baseSha256?: string
-    audioSha256?: string
-    status: 'queued' | 'running' | 'done' | 'failed'
-    alignment?: AlignmentFile
-    hasOverride?: boolean
-    error?: string
-  }
+  const submitted = (await jobRes.json()) as AlignJobResponse
   const resolvedAudioSha = submitted.audioSha256 ?? params.audioSha256?.toLowerCase()
 
   const buildTarget = (
@@ -424,7 +492,17 @@ export async function resolveWorkAudioAlignment(params: {
     throw new Error(submitted.error || 'Missing jobId from alignment service')
   }
 
-  const done = await pollJob(submitted.jobId, params.signal, params.onStage)
+  const initial = normalizeJobProgress(submitted, 0)
+  if (params.onProgress && Object.keys(initial.update).length > 0) {
+    params.onProgress(initial.update)
+  }
+
+  const done = await pollJob(
+    submitted.jobId,
+    params.signal,
+    params.onProgress,
+    initial.nextMaxProgress
+  )
   return {
     status: 'done',
     alignmentTarget: buildTarget(done.cacheKey, done.baseSha256),

@@ -317,6 +317,29 @@ export type AlignmentSyncState =
   | 'reviewed'
   | 'failed'
 
+export type AlignmentStageId =
+  | 'checking'
+  | 'uploading'
+  | 'queued'
+  | 'starting'
+  | 'parse_score'
+  | 'load_audio'
+  | 'audio_features'
+  | 'align_dtw'
+  | 'finalize'
+  | 'done'
+
+export interface AlignmentProgressUpdate {
+  stageId?: AlignmentStageId
+  stage?: string
+  progress?: number
+  detail?: string
+  startedAt?: number
+  elapsedMs?: number
+  audioDurationSec?: number
+  queuePosition?: number
+}
+
 export interface WorkAudioRef {
   workId: string
   movementId: string
@@ -368,6 +391,13 @@ export interface RecordingSlot {
   audioSha256?: string
   syncState?: AlignmentSyncState
   syncStage?: string
+  syncStageId?: AlignmentStageId
+  syncProgress?: number
+  syncDetail?: string
+  syncStartedAt?: number
+  syncElapsedMs?: number
+  syncAudioDurationSec?: number
+  syncQueuePosition?: number
   syncError?: string
 }
 

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlignmentInputBinding,
   AlignmentPoint,
+  AlignmentProgressUpdate,
   AlignmentSyncState,
   AlignmentTarget,
   AppUIState,
@@ -386,6 +387,17 @@ export const App: React.FC = () => {
     overrideTimerRef.current.set(opKey, timer)
   }
 
+  const CLEAR_SYNC_PROGRESS: Partial<RecordingSlot> = {
+    syncStage: undefined,
+    syncStageId: undefined,
+    syncProgress: undefined,
+    syncDetail: undefined,
+    syncStartedAt: undefined,
+    syncElapsedMs: undefined,
+    syncAudioDurationSec: undefined,
+    syncQueuePosition: undefined,
+  }
+
   const runAutoAlign = async (
     recordingId: string,
     source: AlignAudioSource,
@@ -402,18 +414,47 @@ export const App: React.FC = () => {
     alignAbortRef.current.set(recordingId, ac)
 
     const startEditRev = editRevRef.current.get(recordingId) ?? 0
+    const localStartAt = Date.now()
+    let maxProgress = 0
 
     patchRecording(recordingId, {
+      ...CLEAR_SYNC_PROGRESS,
       syncState: 'aligning',
+      syncStageId: 'checking',
       syncStage: 'Checking alignment…',
+      syncProgress: 0,
+      syncStartedAt: localStartAt,
+      syncElapsedMs: 0,
       syncError: undefined,
     })
 
     try {
-      const onStage = (stage: string) => {
+      const onProgress = (update: AlignmentProgressUpdate) => {
         if (!mountedRef.current || ac.signal.aborted) return
         if (scoreGenRef.current !== expectedScoreGen) return
-        patchRecording(recordingId, { syncStage: stage })
+        if (typeof update.progress === 'number' && Number.isFinite(update.progress)) {
+          maxProgress = Math.max(maxProgress, Math.min(0.99, Math.max(0, update.progress)))
+        }
+        const now = Date.now()
+        const anchoredStart =
+          update.startedAt !== undefined
+            ? update.startedAt
+            : update.elapsedMs !== undefined
+              ? now - update.elapsedMs
+              : undefined
+        patchRecording(recordingId, {
+          ...(update.stageId ? { syncStageId: update.stageId } : {}),
+          ...(update.stage ? { syncStage: update.stage } : {}),
+          syncProgress: maxProgress,
+          ...(update.detail !== undefined ? { syncDetail: update.detail } : {}),
+          ...(anchoredStart !== undefined ? { syncStartedAt: anchoredStart } : {}),
+          ...(update.elapsedMs !== undefined ? { syncElapsedMs: update.elapsedMs } : {}),
+          ...(update.audioDurationSec !== undefined
+            ? { syncAudioDurationSec: update.audioDurationSec }
+            : {}),
+          syncQueuePosition:
+            update.stageId === 'queued' ? update.queuePosition : undefined,
+        })
       }
       const isCanonicalWorkAlign =
         source.kind === 'work-audio' &&
@@ -431,7 +472,7 @@ export const App: React.FC = () => {
               workId: isCanonicalScoreRef.current ? bundleIds?.workId : undefined,
               movementId: isCanonicalScoreRef.current ? bundleIds?.movementId : undefined,
               signal: ac.signal,
-              onStage,
+              onProgress,
             })
           : await resolveWorkAudioAlignment({
               workAudioRef: source.workAudioRef,
@@ -441,7 +482,7 @@ export const App: React.FC = () => {
               label,
               replaceExisting: isCanonicalWorkAlign ? Boolean(opts?.replaceExisting) : false,
               signal: ac.signal,
-              onStage,
+              onProgress,
             })
 
       if (!mountedRef.current || ac.signal.aborted) return
@@ -449,8 +490,8 @@ export const App: React.FC = () => {
 
       if (result.status === 'unavailable') {
         patchRecording(recordingId, {
+          ...CLEAR_SYNC_PROGRESS,
           syncState: 'estimated',
-          syncStage: undefined,
         })
         return
       }
@@ -463,12 +504,12 @@ export const App: React.FC = () => {
         const currentEditRev = editRevRef.current.get(recordingId) ?? 0
         if (currentEditRev !== startEditRev) {
           patchRecording(recordingId, {
+            ...CLEAR_SYNC_PROGRESS,
             alignmentTarget: result.alignmentTarget,
             hasOverride: true,
             scoreSha256: result.scoreSha256,
             audioSha256: result.audioSha256 ?? currentRec.audioSha256,
             syncState: 'reviewed',
-            syncStage: undefined,
             syncError: undefined,
           })
           if (result.alignmentTarget) {
@@ -498,8 +539,8 @@ export const App: React.FC = () => {
         )
         if (normalized.length < 2) {
           patchRecording(recordingId, {
+            ...CLEAR_SYNC_PROGRESS,
             syncState: 'failed',
-            syncStage: undefined,
             syncError: 'Alignment produced fewer than 2 valid anchor points',
           })
           return
@@ -529,6 +570,7 @@ export const App: React.FC = () => {
               rec.id === recordingId
                 ? {
                     ...rec,
+                    ...CLEAR_SYNC_PROGRESS,
                     durationSec: resolvedDurationSec,
                     alignment: normalized,
                     segments: nextSegments,
@@ -541,7 +583,6 @@ export const App: React.FC = () => {
                     scoreSha256: result.scoreSha256,
                     audioSha256: result.audioSha256 ?? rec.audioSha256,
                     syncState: nextState,
-                    syncStage: undefined,
                     syncError: undefined,
                   }
                 : rec
@@ -554,8 +595,8 @@ export const App: React.FC = () => {
       if (!mountedRef.current || ac.signal.aborted) return
       if (scoreGenRef.current !== expectedScoreGen) return
       patchRecording(recordingId, {
+        ...CLEAR_SYNC_PROGRESS,
         syncState: 'failed',
-        syncStage: undefined,
         syncError: err instanceof Error ? err.message : String(err),
       })
     } finally {
@@ -1269,6 +1310,7 @@ export const App: React.FC = () => {
                         ? rec
                         : {
                             ...rec,
+                            ...CLEAR_SYNC_PROGRESS,
                             alignmentTarget: undefined,
                             hasOverride: false,
                             scoreSha256: undefined,
@@ -1323,6 +1365,7 @@ export const App: React.FC = () => {
           const currentUi = uiRef.current
           const nextRecs = (currentUi?.recordings ?? []).map((rec) => ({
             ...rec,
+            ...CLEAR_SYNC_PROGRESS,
             alignment: makeLinearAlignment(rec.durationSec),
             segments: undefined,
             inputBinding: undefined,
@@ -1330,7 +1373,6 @@ export const App: React.FC = () => {
             hasOverride: false,
             scoreSha256: undefined,
             syncState: rec.isDemoClock ? ('bundled' as const) : ('estimated' as const),
-            syncStage: undefined,
             syncError: undefined,
           }))
           const activeNext = nextRecs.find(
