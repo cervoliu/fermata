@@ -35,6 +35,11 @@ from meter import (
 )
 from repeat_structure import load_musicxml_root as parse_musicxml_root
 from repeat_structure import total_segments_ticks, validate_segments
+from score_roster import (
+    extract_score_roster,
+    extract_staff_sounding_intervals,
+    validate_direction_file,
+)
 
 CANONICAL_FAMILIES = {
     "vocal",
@@ -655,6 +660,47 @@ def check_movement(mvt_dir: Path) -> int:
         issues.append(
             f"work.json locales {sorted(declared_locales)} do not match discovered i18n overlays {sorted(discovered_locales)}"
         )
+
+    # Optional curated / agent-authored score direction (`guide/direction.json`, schemaVersion 2)
+    direction_warnings: list[str] = []
+    direction_path = mvt_dir / "guide/direction.json"
+    if direction_path.exists():
+        try:
+            direction_doc = json.loads(direction_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            issues.append(f"direction.json: invalid JSON ({exc})")
+            direction_doc = None
+        if isinstance(direction_doc, dict):
+            dir_schema_errs = validate_against_schema(
+                direction_doc, "guide.schema.json", def_name="DirectionFile"
+            )
+            for err in dir_schema_errs:
+                issues.append(f"schema direction.json: {err}")
+            if not dir_schema_errs and active_grid is not None:
+                truth_root = parse_musicxml_root(truth_score_path)
+                roster = extract_score_roster(truth_root, classify_part)
+                sounding_ivs, _ = extract_staff_sounding_intervals(
+                    truth_root,
+                    roster,
+                    active_grid,
+                    lead_in_bars=lead_in_bars,
+                    has_pickup=has_pickup,
+                )
+                align_segs = align_doc.get("segments") if isinstance(align_doc, dict) else None
+                dir_issues, dir_warns = validate_direction_file(
+                    direction_doc,
+                    roster,
+                    sounding_ivs,
+                    active_grid,
+                    align_segments=align_segs if isinstance(align_segs, list) else None,
+                )
+                issues.extend(dir_issues)
+                direction_warnings.extend(dir_warns)
+
+    if direction_warnings:
+        print(f"[xcheck] {len(direction_warnings)} direction warning(s):")
+        for msg in direction_warnings:
+            print(f"  ! {msg}")
 
     if issues:
         print(f"[xcheck] Found {len(issues)} issue(s):")
