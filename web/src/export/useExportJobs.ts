@@ -16,14 +16,20 @@ import {
 } from './contracts'
 import {
   cancelExportJob,
+  deleteUnsealedSession,
   discardExportJob,
   fetchExportHealth,
   listExportJobs,
   resumeExportJob,
   submitExportJob,
+  submitWorkExportJob,
   type SubmitUploadStage,
 } from './exportClient'
 import { buildRenderSessionSnapshot } from './snapshot'
+import {
+  prepareAndUploadWorkSessions,
+  type WorkExportPreflight,
+} from './workExportPrep'
 
 export type ExportSubmitStage = 'preparing' | SubmitUploadStage | null
 
@@ -43,12 +49,33 @@ export interface StartExportArgs {
   editorial?: ExportEditorialSettings
 }
 
+export interface StartWorkExportArgs {
+  bundle: MovementBundle
+  workBaseUrl: string
+  ui: AppUIState
+  locale: LocaleCode
+  activeRecording: RecordingSlot
+  preflight: WorkExportPreflight
+  resolution: ExportResolution
+  supersample?: boolean
+  fps: ExportFps
+  encoder: ExportEncoder
+  filenameLabel?: string
+  workers?: number
+  scrollFraming?: ScrollFramingMode
+  workEditorial?: ExportEditorialSettings
+}
+
 export function useExportJobs(enabled = true) {
   const [health, setHealth] = useState<ExportHealth | null>(null)
   const [healthLoading, setHealthLoading] = useState(enabled)
   const [jobs, setJobs] = useState<ExportJob[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [uploadStage, setUploadStage] = useState<ExportSubmitStage>(null)
+  const [uploadMovementProgress, setUploadMovementProgress] = useState<{
+    index: number
+    total: number
+  } | null>(null)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [recentCompletedId, setRecentCompletedId] = useState<string | null>(null)
 
@@ -153,6 +180,7 @@ export function useExportJobs(enabled = true) {
       setSubmitting(true)
       setSubmitError(null)
       setUploadStage('preparing')
+      setUploadMovementProgress(null)
       try {
         const built = await buildRenderSessionSnapshot({
           bundle: args.bundle,
@@ -186,6 +214,64 @@ export function useExportJobs(enabled = true) {
       } finally {
         setSubmitting(false)
         setUploadStage(null)
+        setUploadMovementProgress(null)
+      }
+    },
+    []
+  )
+
+  const startWorkExport = useCallback(
+    async (args: StartWorkExportArgs): Promise<ExportJob | null> => {
+      setSubmitting(true)
+      setSubmitError(null)
+      setUploadStage('preparing')
+      setUploadMovementProgress({ index: 1, total: args.preflight.movements.length })
+      let uploadedSessionIds: string[] = []
+      try {
+        const prepared = await prepareAndUploadWorkSessions({
+          activeBundle: args.bundle,
+          workBaseUrl: args.workBaseUrl,
+          ui: args.ui,
+          locale: args.locale,
+          activeRecording: args.activeRecording,
+          preflight: args.preflight,
+          scrollFraming: args.scrollFraming,
+          workEditorial: args.workEditorial,
+          onProgress: ({ movementIndex, totalMovements, stage }) => {
+            setUploadMovementProgress({ index: movementIndex, total: totalMovements })
+            setUploadStage(stage)
+          },
+        })
+        uploadedSessionIds = prepared.uploadedSessionIds
+
+        const created = await submitWorkExportJob({
+          workId: args.preflight.workId,
+          workTitle: prepared.workTitle,
+          artist: prepared.artist,
+          movements: prepared.members,
+          resolution: args.resolution,
+          supersample: args.supersample,
+          fps: args.fps,
+          encoder: args.encoder,
+          filenameLabel: args.filenameLabel,
+          workers: args.workers,
+          onUploadStage: (stage) => setUploadStage(stage),
+        })
+        uploadedSessionIds = [] // now sealed & owned by server
+        mutationEpochRef.current += 1
+        prevStatusesRef.current.set(created.id, created.status)
+        setJobs((prev) => [created, ...prev.filter((j) => j.id !== created.id)])
+        return created
+      } catch (err) {
+        if (uploadedSessionIds.length > 0) {
+          await Promise.all(uploadedSessionIds.map((id) => deleteUnsealedSession(id)))
+        }
+        setSubmitError(err instanceof Error ? err.message : String(err))
+        return null
+      } finally {
+        setSubmitting(false)
+        setUploadStage(null)
+        setUploadMovementProgress(null)
       }
     },
     []
@@ -254,10 +340,12 @@ export function useExportJobs(enabled = true) {
     recentCompleted: recentCompletedId !== null,
     submitting,
     uploadStage,
+    uploadMovementProgress,
     submitError,
     refreshHealth,
     refreshJobs,
     startExport,
+    startWorkExport,
     cancelJob,
     resumeJob,
     discardJob,

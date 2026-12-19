@@ -9,6 +9,7 @@ import {
   type ExportResolution,
   type ExportScope,
   type RenderSessionSnapshot,
+  type WorkExportMemberTarget,
 } from './contracts'
 
 let cachedCsrfToken: string | null = null
@@ -152,23 +153,31 @@ export async function discardExportJob(jobId: string): Promise<ExportJob> {
 
 export type SubmitUploadStage = 'session' | 'score' | 'audio' | 'starting'
 
-export interface SubmitExportParams {
+export interface UploadRenderSessionParams {
   snapshot: RenderSessionSnapshot
   displayXml: string
   audioFile?: File
   workAudioRef?: WorkAudioRef
-  resolution: ExportResolution
-  supersample?: boolean
-  fps: ExportFps
-  encoder: ExportEncoder
-  scope: ExportScope
-  filenameLabel?: string
-  workers?: number
-  onUploadStage?: (stage: SubmitUploadStage) => void
+  onUploadStage?: (stage: Exclude<SubmitUploadStage, 'starting'>) => void
   signal?: AbortSignal
 }
 
-export async function submitExportJob(params: SubmitExportParams): Promise<ExportJob> {
+export async function deleteUnsealedSession(sessionId: string, token?: string): Promise<void> {
+  try {
+    const csrf = token ?? (await ensureCsrfToken())
+    await fetch(`/api/export/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: { 'X-Fermata-Csrf': csrf },
+    })
+  } catch {
+    // best-effort cleanup
+  }
+}
+
+export async function uploadRenderSession(
+  params: UploadRenderSessionParams
+): Promise<{ sessionId: string; token: string }> {
   let token = await ensureCsrfToken()
   let sessionId: string | null = null
 
@@ -247,48 +256,125 @@ export async function submitExportJob(params: SubmitExportParams): Promise<Expor
       }
     }
 
-    params.onUploadStage?.('starting')
-    const idempotencyKey =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `exp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    return { sessionId, token }
+  } catch (err) {
+    if (sessionId) {
+      await deleteUnsealedSession(sessionId, token)
+    }
+    throw err
+  }
+}
 
+export async function enqueueExportJob(
+  reqBody: ExportRequest,
+  signal?: AbortSignal
+): Promise<ExportJob> {
+  const jobAttempt = await fetchMutatingWithCsrfRetry(
+    (csrf) =>
+      fetch('/api/export/jobs', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'X-Fermata-Csrf': csrf,
+        },
+        body: JSON.stringify(reqBody),
+        signal,
+      }),
+    (status) => `Failed to queue export job (${status})`
+  )
+  return (await jobAttempt.res.json()) as ExportJob
+}
+
+function makeIdempotencyKey(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `exp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+export interface SubmitExportParams {
+  snapshot: RenderSessionSnapshot
+  displayXml: string
+  audioFile?: File
+  workAudioRef?: WorkAudioRef
+  resolution: ExportResolution
+  supersample?: boolean
+  fps: ExportFps
+  encoder: ExportEncoder
+  scope: ExportScope
+  filenameLabel?: string
+  workers?: number
+  onUploadStage?: (stage: SubmitUploadStage) => void
+  signal?: AbortSignal
+}
+
+export async function submitExportJob(params: SubmitExportParams): Promise<ExportJob> {
+  const { sessionId, token } = await uploadRenderSession({
+    snapshot: params.snapshot,
+    displayXml: params.displayXml,
+    audioFile: params.audioFile,
+    workAudioRef: params.workAudioRef,
+    onUploadStage: params.onUploadStage,
+    signal: params.signal,
+  })
+
+  try {
+    params.onUploadStage?.('starting')
     const reqBody: ExportRequest = {
       schemaVersion: EXPORT_SCHEMA_VERSION,
-      sessionId,
+      target: {
+        kind: 'movement',
+        sessionId,
+        scope: params.scope,
+      },
       resolution: params.resolution,
       ...(params.supersample ? { supersample: true } : {}),
       fps: params.fps,
       encoder: params.encoder,
-      scope: params.scope,
       filenameLabel: params.filenameLabel,
-      idempotencyKey,
+      idempotencyKey: makeIdempotencyKey(),
       ...(params.workers !== undefined ? { workers: params.workers } : {}),
     }
-
-    const jobAttempt = await fetchMutatingWithCsrfRetry(
-      (csrf) =>
-        fetch('/api/export/jobs', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json; charset=utf-8',
-            'X-Fermata-Csrf': csrf,
-          },
-          body: JSON.stringify(reqBody),
-          signal: params.signal,
-        }),
-      (status) => `Failed to queue export job (${status})`
-    )
-    return (await jobAttempt.res.json()) as ExportJob
+    return await enqueueExportJob(reqBody, params.signal)
   } catch (err) {
-    if (sessionId) {
-      void fetch(`/api/export/sessions/${encodeURIComponent(sessionId)}`, {
-        method: 'DELETE',
-        credentials: 'same-origin',
-        headers: { 'X-Fermata-Csrf': token },
-      }).catch(() => {})
-    }
+    await deleteUnsealedSession(sessionId, token)
     throw err
   }
+}
+
+export interface SubmitWorkExportParams {
+  workId: string
+  workTitle?: string
+  artist?: string
+  movements: WorkExportMemberTarget[]
+  resolution: ExportResolution
+  supersample?: boolean
+  fps: ExportFps
+  encoder: ExportEncoder
+  filenameLabel?: string
+  workers?: number
+  onUploadStage?: (stage: SubmitUploadStage) => void
+  signal?: AbortSignal
+}
+
+export async function submitWorkExportJob(params: SubmitWorkExportParams): Promise<ExportJob> {
+  params.onUploadStage?.('starting')
+  const reqBody: ExportRequest = {
+    schemaVersion: EXPORT_SCHEMA_VERSION,
+    target: {
+      kind: 'work',
+      workId: params.workId,
+      ...(params.workTitle ? { workTitle: params.workTitle } : {}),
+      ...(params.artist ? { artist: params.artist } : {}),
+      movements: params.movements,
+    },
+    resolution: params.resolution,
+    ...(params.supersample ? { supersample: true } : {}),
+    fps: params.fps,
+    encoder: params.encoder,
+    filenameLabel: params.filenameLabel,
+    idempotencyKey: makeIdempotencyKey(),
+    ...(params.workers !== undefined ? { workers: params.workers } : {}),
+  }
+  return enqueueExportJob(reqBody, params.signal)
 }

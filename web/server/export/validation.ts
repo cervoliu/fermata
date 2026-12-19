@@ -158,6 +158,13 @@ export function validateRenderSessionSnapshot(
         return { ok: false, message: 'Invalid editorial.titleCard.durationSec (must be 0.5–15s).' }
       }
       if (
+        ed.titleCard.scope !== undefined &&
+        ed.titleCard.scope !== 'work' &&
+        ed.titleCard.scope !== 'movement'
+      ) {
+        return { ok: false, message: 'Invalid editorial.titleCard.scope (expected "work" or "movement").' }
+      }
+      if (
         ed.titleCard.fadeOutSec !== undefined &&
         !isFiniteInRange(ed.titleCard.fadeOutSec, 0, ed.titleCard.durationSec)
       ) {
@@ -174,10 +181,25 @@ export function validateRenderSessionSnapshot(
           return { ok: false, message: `Invalid editorial.titleCard.${field} (must be string).` }
         }
       }
+      if (ed.titleCard.scope === 'work') {
+        if (typeof ed.titleCard.movementTitle === 'string' && ed.titleCard.movementTitle.trim()) {
+          return { ok: false, message: 'Work-level titleCard must not include movementTitle.' }
+        }
+        if (typeof ed.titleCard.tempoMarking === 'string' && ed.titleCard.tempoMarking.trim()) {
+          return { ok: false, message: 'Work-level titleCard must not include tempoMarking.' }
+        }
+      }
     }
     if (ed.outroCard !== undefined) {
       if (!isRecord(ed.outroCard) || !isFiniteInRange(ed.outroCard.durationSec, 0.5, 15)) {
         return { ok: false, message: 'Invalid editorial.outroCard.durationSec (must be 0.5–15s).' }
+      }
+      if (
+        ed.outroCard.scope !== undefined &&
+        ed.outroCard.scope !== 'work' &&
+        ed.outroCard.scope !== 'movement'
+      ) {
+        return { ok: false, message: 'Invalid editorial.outroCard.scope (expected "work" or "movement").' }
       }
       if (
         ed.outroCard.fadeInSec !== undefined &&
@@ -188,6 +210,11 @@ export function validateRenderSessionSnapshot(
       for (const field of ['workTitle', 'movementTitle', 'recordingCredit'] as const) {
         if (ed.outroCard[field] !== undefined && typeof ed.outroCard[field] !== 'string') {
           return { ok: false, message: `Invalid editorial.outroCard.${field} (must be string).` }
+        }
+      }
+      if (ed.outroCard.scope === 'work') {
+        if (typeof ed.outroCard.movementTitle === 'string' && ed.outroCard.movementTitle.trim()) {
+          return { ok: false, message: 'Work-level outroCard must not include movementTitle.' }
         }
       }
     }
@@ -206,6 +233,33 @@ export function validateRenderSessionSnapshot(
   return { ok: true, snapshot: raw as unknown as RenderSessionSnapshot }
 }
 
+function validateScopeObject(rawScope: unknown): { ok: true } | { ok: false; message: string } {
+  if (!isRecord(rawScope)) {
+    return { ok: false, message: 'Missing export scope.' }
+  }
+  const kind = rawScope.kind
+  if (kind === 'measures') {
+    if (
+      !isIntInRange(rawScope.firstMeasure, -Number.MAX_SAFE_INTEGER) ||
+      !isIntInRange(rawScope.lastMeasure, -Number.MAX_SAFE_INTEGER) ||
+      rawScope.firstMeasure > rawScope.lastMeasure
+    ) {
+      return { ok: false, message: 'Invalid measure range scope.' }
+    }
+    return { ok: true }
+  }
+  if (kind === 'preview') {
+    if (!isFiniteInRange(rawScope.startSec, 0)) {
+      return { ok: false, message: 'Invalid preview startSec.' }
+    }
+    return { ok: true }
+  }
+  if (kind === 'full') {
+    return { ok: true }
+  }
+  return { ok: false, message: 'Unsupported scope kind.' }
+}
+
 export function validateExportRequest(
   raw: unknown
 ): { ok: true; request: ExportRequest } | { ok: false; message: string } {
@@ -215,9 +269,58 @@ export function validateExportRequest(
       message: `ExportRequest must have schemaVersion ${EXPORT_SCHEMA_VERSION}.`,
     }
   }
-  if (typeof raw.sessionId !== 'string' || !isValidSessionId(raw.sessionId)) {
-    return { ok: false, message: 'Invalid sessionId.' }
+  if (!isRecord(raw.target)) {
+    return { ok: false, message: 'Missing export target.' }
   }
+  const target = raw.target
+  if (target.kind === 'movement') {
+    if (typeof target.sessionId !== 'string' || !isValidSessionId(target.sessionId)) {
+      return { ok: false, message: 'Invalid target.sessionId.' }
+    }
+    const scopeCheck = validateScopeObject(target.scope)
+    if (!scopeCheck.ok) return scopeCheck
+  } else if (target.kind === 'work') {
+    if (typeof target.workId !== 'string' || target.workId.trim().length === 0 || target.workId.length > 128) {
+      return { ok: false, message: 'Invalid target.workId.' }
+    }
+    if (target.workTitle !== undefined && (typeof target.workTitle !== 'string' || target.workTitle.length > 240)) {
+      return { ok: false, message: 'Invalid target.workTitle.' }
+    }
+    if (target.artist !== undefined && (typeof target.artist !== 'string' || target.artist.length > 240)) {
+      return { ok: false, message: 'Invalid target.artist.' }
+    }
+    if (!Array.isArray(target.movements) || target.movements.length === 0 || target.movements.length > 64) {
+      return { ok: false, message: 'Work export target requires between 1 and 64 movements.' }
+    }
+    const seenSessionIds = new Set<string>()
+    const seenMovementIds = new Set<string>()
+    for (let i = 0; i < target.movements.length; i++) {
+      const m = target.movements[i]
+      if (!isRecord(m)) {
+        return { ok: false, message: `Invalid target.movements[${i}].` }
+      }
+      if (typeof m.movementId !== 'string' || m.movementId.trim().length === 0 || m.movementId.length > 128) {
+        return { ok: false, message: `Invalid target.movements[${i}].movementId.` }
+      }
+      if (typeof m.sessionId !== 'string' || !isValidSessionId(m.sessionId)) {
+        return { ok: false, message: `Invalid target.movements[${i}].sessionId.` }
+      }
+      if (m.chapterTitle !== undefined && (typeof m.chapterTitle !== 'string' || m.chapterTitle.length > 240)) {
+        return { ok: false, message: `Invalid target.movements[${i}].chapterTitle.` }
+      }
+      if (seenSessionIds.has(m.sessionId)) {
+        return { ok: false, message: `Duplicate sessionId "${m.sessionId}" in work export target.` }
+      }
+      if (seenMovementIds.has(m.movementId)) {
+        return { ok: false, message: `Duplicate movementId "${m.movementId}" in work export target.` }
+      }
+      seenSessionIds.add(m.sessionId)
+      seenMovementIds.add(m.movementId)
+    }
+  } else {
+    return { ok: false, message: 'Unsupported target.kind (expected "movement" or "work").' }
+  }
+
   if (raw.resolution !== '1080p' && raw.resolution !== '4k') {
     return { ok: false, message: 'resolution must be 1080p or 4k.' }
   }
@@ -245,25 +348,6 @@ export function validateExportRequest(
   }
   if (raw.workers !== undefined && !isIntInRange(raw.workers, 1, 16)) {
     return { ok: false, message: 'workers must be an integer between 1 and 16.' }
-  }
-  if (!isRecord(raw.scope)) {
-    return { ok: false, message: 'Missing export scope.' }
-  }
-  const kind = raw.scope.kind
-  if (kind === 'measures') {
-    if (
-      !isIntInRange(raw.scope.firstMeasure, -Number.MAX_SAFE_INTEGER) ||
-      !isIntInRange(raw.scope.lastMeasure, -Number.MAX_SAFE_INTEGER) ||
-      raw.scope.firstMeasure > raw.scope.lastMeasure
-    ) {
-      return { ok: false, message: 'Invalid measure range scope.' }
-    }
-  } else if (kind === 'preview') {
-    if (!isFiniteInRange(raw.scope.startSec, 0)) {
-      return { ok: false, message: 'Invalid preview startSec.' }
-    }
-  } else if (kind !== 'full') {
-    return { ok: false, message: 'Unsupported scope kind.' }
   }
 
   return { ok: true, request: raw as unknown as ExportRequest }
@@ -718,4 +802,43 @@ export async function ffprobeChapters(
       message: `ffprobe chapters failed: ${err instanceof Error ? err.message : String(err)}`,
     }
   }
+}
+
+export async function verifyChapteredMp4Chapters(
+  mp4Path: string,
+  expected: ReadonlyArray<{ title: string; startSec: number; endSec: number }>,
+  fps: number
+): Promise<{ ok: true; chapters: ProbedChapter[] } | { ok: false; message: string }> {
+  const probed = await ffprobeChapters(mp4Path)
+  if (!probed.ok) return probed
+  if (probed.chapters.length !== expected.length) {
+    return {
+      ok: false,
+      message: `Expected ${expected.length} chapter(s), got ${probed.chapters.length}.`,
+    }
+  }
+  const tolSec = Math.max(0.05, 2 / Math.max(1, fps))
+  for (let i = 0; i < expected.length; i++) {
+    const exp = expected[i]
+    const act = probed.chapters[i]
+    if (act.title !== exp.title) {
+      return {
+        ok: false,
+        message: `Chapter ${i} title mismatch: expected "${exp.title}", got "${act.title}".`,
+      }
+    }
+    if (Math.abs(act.startSec - exp.startSec) > tolSec) {
+      return {
+        ok: false,
+        message: `Chapter ${i} startSec mismatch: expected ${exp.startSec.toFixed(3)}s, got ${act.startSec.toFixed(3)}s (tol ${tolSec.toFixed(3)}s).`,
+      }
+    }
+    if (Math.abs(act.endSec - exp.endSec) > tolSec) {
+      return {
+        ok: false,
+        message: `Chapter ${i} endSec mismatch: expected ${exp.endSec.toFixed(3)}s, got ${act.endSec.toFixed(3)}s (tol ${tolSec.toFixed(3)}s).`,
+      }
+    }
+  }
+  return { ok: true, chapters: probed.chapters }
 }

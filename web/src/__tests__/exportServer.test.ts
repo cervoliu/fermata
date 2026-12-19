@@ -159,7 +159,7 @@ function makeMinimalSnapshot(
   audioSha256?: string
 ): RenderSessionSnapshot {
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     locale: 'en',
     movement: {
       work: { workId: 'w', title: 'Test Work', composer: 'Composer' },
@@ -649,9 +649,10 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(silentMux).not.toContain('-shortest')
   })
 
-  it('accepts only schemaVersion 3 snapshots/requests and rejects legacy V1/V2 payloads', () => {
+  it('accepts only schemaVersion 4 snapshots/requests and rejects legacy V1/V2/V3 payloads', () => {
     const validSnap = makeMinimalSnapshot('<score-partwise version="3.1"/>')
     expect(validateRenderSessionSnapshot(validSnap).ok).toBe(true)
+    expect(validateRenderSessionSnapshot({ ...validSnap, schemaVersion: 3 }).ok).toBe(false)
     expect(validateRenderSessionSnapshot({ ...validSnap, schemaVersion: 2 }).ok).toBe(false)
     expect(validateRenderSessionSnapshot({ ...validSnap, schemaVersion: 1 }).ok).toBe(false)
     expect(
@@ -661,18 +662,31 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
       }).ok
     ).toBe(false)
 
-    const baseReq = { resolution: '4k', fps: 60, encoder: 'libx264', scope: { kind: 'full' }, idempotencyKey: 'key-1234' }
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 1, sessionId: 'ses_abc123456789' }).ok).toBe(false)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 2, sessionId: 'ses_abc123456789' }).ok).toBe(false)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: '../bad' }).ok).toBe(false)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: 'ses_abc123456789', workers: 3 }).ok).toBe(true)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: 'ses_abc123456789', workers: 99 }).ok).toBe(false)
+    const baseReq = {
+      resolution: '4k',
+      fps: 60,
+      encoder: 'libx264',
+      idempotencyKey: 'key-1234',
+    }
+    const validMvtTarget = { kind: 'movement', sessionId: 'ses_abc123456789', scope: { kind: 'full' } }
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 1, target: validMvtTarget }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 2, target: validMvtTarget }).ok).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, target: validMvtTarget }).ok).toBe(false)
+    expect(
+      validateExportRequest({
+        ...baseReq,
+        schemaVersion: 4,
+        target: { kind: 'movement', sessionId: '../bad', scope: { kind: 'full' } },
+      }).ok
+    ).toBe(false)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 4, target: validMvtTarget, workers: 3 }).ok).toBe(true)
+    expect(validateExportRequest({ ...baseReq, schemaVersion: 4, target: validMvtTarget, workers: 99 }).ok).toBe(false)
     expect(
       validateExportRequest({
         ...baseReq,
         resolution: '1080p',
-        schemaVersion: 3,
-        sessionId: 'ses_abc123456789',
+        schemaVersion: 4,
+        target: validMvtTarget,
         supersample: true,
       }).ok
     ).toBe(true)
@@ -680,9 +694,38 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
       validateExportRequest({
         ...baseReq,
         resolution: '1080p',
-        schemaVersion: 3,
-        sessionId: 'ses_abc123456789',
+        schemaVersion: 4,
+        target: validMvtTarget,
         supersample: 'yes',
+      }).ok
+    ).toBe(false)
+    // Work target validation
+    expect(
+      validateExportRequest({
+        ...baseReq,
+        schemaVersion: 4,
+        target: {
+          kind: 'work',
+          workId: 'sym3',
+          movements: [
+            { movementId: 'm1', sessionId: 'ses_abc123456781' },
+            { movementId: 'm2', sessionId: 'ses_abc123456782' },
+          ],
+        },
+      }).ok
+    ).toBe(true)
+    expect(
+      validateExportRequest({
+        ...baseReq,
+        schemaVersion: 4,
+        target: {
+          kind: 'work',
+          workId: 'sym3',
+          movements: [
+            { movementId: 'm1', sessionId: 'ses_abc123456781' },
+            { movementId: 'm1', sessionId: 'ses_abc123456782' },
+          ],
+        },
       }).ok
     ).toBe(false)
   })
@@ -702,7 +745,7 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
 
     const store2 = new SessionStore(root)
     const hydrated = store2.loadSealed(rec.sessionId)
-    expect(hydrated?.snapshot.schemaVersion).toBe(3)
+    expect(hydrated?.snapshot.schemaVersion).toBe(4)
     store2.pruneAbandoned(new Set([rec.sessionId]))
     expect(fs.existsSync(rec.dir)).toBe(true)
 
@@ -714,28 +757,45 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(store1.deleteInternal(rec.sessionId)).toBe(true)
   })
 
-  it('reconciles publishing-crash artifacts, enforces 7-day retention, exempts resumable jobs from 40-job cap, and tolerates save errors', () => {
+  it('reconciles publishing-crash artifacts with SHA-256 verification, enforces 7-day retention, exempts resumable jobs from 40-job cap, and tolerates save errors', () => {
     const root = makeTempDir('fermata-jobs-durable-')
     const jobsDir = path.join(root, 'jobs')
     const exportsDir = path.join(root, 'exports')
     fs.mkdirSync(exportsDir, { recursive: true })
-    fs.writeFileSync(path.join(exportsDir, 'reconciled.mp4'), 'valid-mp4-placeholder')
+    const reconciledBytes = Buffer.from('valid-mp4-placeholder')
+    fs.writeFileSync(path.join(exportsDir, 'reconciled.mp4'), reconciledBytes)
+    const reconciledSha = crypto.createHash('sha256').update(reconciledBytes).digest('hex')
 
     const store = new JobStore(jobsDir, exportsDir)
     const dummyPlan = makePlan({ durationSec: 10, fps: 30 })
 
     const publishingRec: DurableJobRecord = {
       recordVersion: DURABLE_JOB_RECORD_VERSION,
+      targetKind: 'movement',
       phase: 'publishing',
-      sessionId: 'ses_published_001',
+      members: [
+        {
+          movementId: 'm1',
+          sessionId: 'ses_published_001',
+          checkpointId: 'exp_pub_crash_1',
+          plan: dummyPlan,
+          chapterTitle: 'I. Test',
+        },
+      ],
       filename: 'reconciled.mp4',
-      plan: dummyPlan,
+      pendingArtifact: {
+        filename: 'reconciled.mp4',
+        bytes: reconciledBytes.length,
+        sha256: reconciledSha,
+        durationSec: 10,
+        totalFrames: 300,
+      },
       job: makeJob({
         id: 'exp_pub_crash_1',
         status: 'finalizing',
         createdAt: '2026-12-16T11:59:59.500Z',
         progress: { totalFrames: 300, capturedFrames: 300, submittedFrames: 300, percentage: 99 },
-        artifact: { filename: 'reconciled.mp4', bytes: 21, durationSec: 10, downloadUrl: '/api/export/jobs/exp_pub_crash_1/download' },
+        artifact: { filename: 'reconciled.mp4', bytes: reconciledBytes.length, durationSec: 10, downloadUrl: '/api/export/jobs/exp_pub_crash_1/download' },
       }),
     }
     store.saveRecordAtomic(publishingRec)
@@ -749,10 +809,18 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     ] as const) {
       store.saveRecordAtomic({
         recordVersion: DURABLE_JOB_RECORD_VERSION,
+        targetKind: 'movement',
         phase: 'terminal',
-        sessionId,
+        members: [
+          {
+            movementId: 'm1',
+            sessionId,
+            checkpointId: id,
+            plan: dummyPlan,
+            chapterTitle: 'I. Test',
+          },
+        ],
         filename: `${id}.mp4`,
-        plan: dummyPlan,
         job: makeJob({ id, status: 'interrupted', resumable: true, createdAt: dt, finishedAt: dt }),
       })
     }
@@ -780,12 +848,27 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     const roRoot = makeTempDir('fermata-jobs-ro-')
     const roExports = path.join(roRoot, 'exports')
     fs.mkdirSync(roExports, { recursive: true })
-    fs.writeFileSync(path.join(roExports, 'symphony.mp4'), 'mp4-bytes')
+    const symBytes = Buffer.from('mp4-bytes')
+    fs.writeFileSync(path.join(roExports, 'symphony.mp4'), symBytes)
+    const symSha = crypto.createHash('sha256').update(symBytes).digest('hex')
     const roStore = new JobStore(path.join(roRoot, 'jobs'), roExports)
-    roStore.saveAtomic({
-      ...publishingRec.job,
-      id: 'exp_reconcile_1',
-      artifact: { filename: 'symphony.mp4', bytes: 9, durationSec: 2, downloadUrl: '/api/export/jobs/exp_reconcile_1/download' },
+    roStore.saveRecordAtomic({
+      recordVersion: DURABLE_JOB_RECORD_VERSION,
+      targetKind: 'movement',
+      phase: 'publishing',
+      filename: 'symphony.mp4',
+      pendingArtifact: {
+        filename: 'symphony.mp4',
+        bytes: symBytes.length,
+        sha256: symSha,
+        durationSec: 2,
+        totalFrames: 60,
+      },
+      job: {
+        ...publishingRec.job,
+        id: 'exp_reconcile_1',
+        artifact: { filename: 'symphony.mp4', bytes: symBytes.length, durationSec: 2, downloadUrl: '/api/export/jobs/exp_reconcile_1/download' },
+      },
     })
     const saveSpy = vi.spyOn(roStore, 'saveAtomic').mockImplementation(() => {
       throw new Error('ENOSPC')
@@ -1339,22 +1422,35 @@ describe('M2.2 ExportJobManager resume() and discard() state transitions', () =>
     const now = new Date().toISOString()
     new JobStore(opts.jobsDir, opts.exportsDir).saveRecordAtomic({
       recordVersion: DURABLE_JOB_RECORD_VERSION,
+      targetKind: 'movement',
       phase: 'terminal',
-      sessionId: opts.sessionId,
+      members: [
+        {
+          movementId: 'm1',
+          sessionId: opts.sessionId,
+          checkpointId: opts.jobId,
+          plan: opts.plan,
+          chapterTitle: 'I. Test',
+          ...(opts.renderFingerprint ? { renderFingerprint: opts.renderFingerprint } : {}),
+        },
+      ],
       filename: opts.filename,
-      plan: opts.plan,
-      ...(opts.renderFingerprint ? { renderFingerprint: opts.renderFingerprint } : {}),
       request: {
-        schemaVersion: 3,
-        sessionId: opts.sessionId,
+        schemaVersion: 4,
+        target: {
+          kind: 'movement',
+          sessionId: opts.sessionId,
+          scope: { kind: 'full' },
+        },
         resolution: '1080p',
         fps: 30,
         encoder: 'libx264',
-        scope: { kind: 'full' },
         idempotencyKey: `idem-${opts.jobId}`,
       },
       job: {
         id: opts.jobId,
+        targetKind: 'movement',
+        movementCount: 1,
         status: 'interrupted',
         resumable: true,
         resolution: '1080p',
@@ -1882,11 +1978,21 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
       path.join(jobsDir, 'exp_cancelling01.json'),
       JSON.stringify({
         recordVersion: DURABLE_JOB_RECORD_VERSION,
+        targetKind: 'movement',
         phase: 'rendering',
-        sessionId: 'ses_cancel_123456',
+        members: [
+          {
+            movementId: 'm1',
+            sessionId: 'ses_cancel_123456',
+            checkpointId: 'exp_cancelling01',
+            plan: makePlan({ durationSec: 2, fps: 30 }),
+            chapterTitle: 'I. Test',
+          },
+        ],
         filename: 'cancel.mp4',
         job: {
           id: 'exp_cancelling01',
+          targetKind: 'movement',
           status: 'cancelling',
           createdAt: '2026-12-16T11:00:00.000Z',
           progress: { totalFrames: 60, capturedFrames: 10, submittedFrames: 10, percentage: 16 },

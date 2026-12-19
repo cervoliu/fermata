@@ -94,7 +94,19 @@ export interface RunExportWorkerParams {
 }
 
 export type ExportWorkerResult =
-  | { ok: true; artifact: ExportArtifact; progress: ExportProgress; sha256?: string }
+  | {
+      ok: true
+      kind: 'published'
+      artifact: ExportArtifact
+      progress: ExportProgress
+      sha256: string
+    }
+  | {
+      ok: true
+      kind: 'checkpoints'
+      progress: ExportProgress
+      chunks: Array<{ path: string; frameCount: number; codecSignature?: string }>
+    }
   | { ok: false; cancelled: true }
   | { ok: false; cancelled: false; failure: ExportFailure }
 
@@ -1011,16 +1023,13 @@ export async function runExportWorker(
     if (params.skipFinalPublish) {
       progress.percentage = 100
       progress.etaSec = 0
-      progress.stageLabel = 'Checkpoints rebuilt'
+      progress.stageLabel = 'Movement chunks ready'
+      const committedList = checkpointStore.listCommittedChunks(jobId)
       return {
         ok: true,
+        kind: 'checkpoints',
         progress: cloneProgress(progress),
-        artifact: {
-          filename,
-          bytes: 0,
-          durationSec: Number(plan.outputDurationSec.toFixed(3)),
-          downloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/download`,
-        },
+        chunks: committedList,
       }
     }
     progress.stageLabel = 'Finalizing MP4 & muxing audio…'
@@ -1101,6 +1110,7 @@ export async function runExportWorker(
 
     return {
       ok: true,
+      kind: 'published',
       progress: cloneProgress(progress),
       artifact,
       sha256: stagedSha256,

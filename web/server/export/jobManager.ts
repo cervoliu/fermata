@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import path from 'node:path'
 import {
   isExportJobActive,
   isExportJobRunning,
@@ -6,9 +7,9 @@ import {
   type ExportJob,
   type ExportProgress,
   type ExportRequest,
-  type FramePlan,
 } from '../../src/export/contracts'
-import { computeFramePlan } from '../../src/export/framePlan'
+import { computeFramePlan, computeWorkChapterFramePlans } from '../../src/export/framePlan'
+import { resolveSharedWorkRecordingCredit } from '../../src/export/presets'
 import type { LocalSecurityContext } from '../localRequest'
 import {
   discoverBrowser,
@@ -23,8 +24,10 @@ import {
   DURABLE_JOB_RECORD_VERSION,
   isValidJobId,
   JobStore,
+  type DurableExportMember,
   type DurableJobPhase,
   type DurableJobRecord,
+  type DurablePendingArtifact,
   type ExportStoreLock,
 } from './jobStore'
 import {
@@ -33,18 +36,28 @@ import {
   isValidExportFilename,
   resolveExportPaths,
   resolveSafeArtifactPath,
+  resolveSafeChaptersPath,
   type ExportPaths,
 } from './outputStore'
 import { SessionStore, type SessionRecord } from './sessionStore'
+import { executeChapteredWorkRender } from './workSynthesizer'
+
+interface HydratedMemberEntry extends DurableExportMember {
+  session?: SessionRecord
+}
 
 interface InternalJobEntry {
   job: ExportJob
-  sessionId?: string
-  session?: SessionRecord
+  targetKind: 'work' | 'movement'
+  members?: HydratedMemberEntry[]
+  workMetadata?: {
+    title: string
+    artist?: string
+    album?: string
+  }
   request?: ExportRequest
-  plan?: FramePlan
   filename?: string
-  renderFingerprint?: string
+  pendingArtifact?: DurablePendingArtifact
   phase: DurableJobPhase
   abortController?: AbortController
 }
@@ -114,49 +127,74 @@ export class ExportJobManager {
       this.jobStore = new JobStore(this.paths.jobsDir, this.paths.exportsDir)
       this.checkpoints = new CheckpointStore(this.paths.checkpointsDir)
 
-      const { records, expiredSessionIds, hadReadErrors } = this.jobStore.loadAndRecoverRecords()
+      const { records, expiredSessionIds, expiredCheckpointIds, hadReadErrors } =
+        this.jobStore.loadAndRecoverRecords()
       for (const expiredId of expiredSessionIds) {
         this.sessions.deleteInternal(expiredId)
+      }
+      for (const expiredCp of expiredCheckpointIds) {
+        this.checkpoints.deleteCheckpoint(expiredCp)
       }
 
       // Hydrate all referenced sealed sessions BEFORE running abandoned-session & checkpoint GC
       const protectedSessionIds = new Set<string>()
-      const protectedJobIds = new Set<string>()
+      const protectedCheckpointIds = new Set<string>()
       for (const rec of records) {
-        let hydratedSession: SessionRecord | undefined
+        let hydratedMembers: HydratedMemberEntry[] | undefined
         let dirty = false
 
         if (rec.job.resumable) {
-          const loaded = rec.sessionId ? this.sessions.loadSealed(rec.sessionId) : null
-          const hasDurableInputs = Boolean(
-            loaded &&
-              rec.sessionId &&
+          const members = rec.members
+          const hasValidMetadata = Boolean(
+            members &&
+              members.length > 0 &&
               rec.request &&
-              rec.plan &&
               isValidExportFilename(rec.filename)
           )
-          if (loaded && rec.sessionId && hasDurableInputs) {
-            hydratedSession = loaded
-            protectedSessionIds.add(rec.sessionId)
-            protectedJobIds.add(rec.job.id)
-            const cpBytes = this.checkpoints.computeCheckpointBytes(rec.job.id)
-            const nextCheckpointBytes = cpBytes > 0 ? cpBytes : undefined
+          const loadedSessions: SessionRecord[] = []
+          if (hasValidMetadata && members) {
+            for (const m of members) {
+              const loaded = this.sessions.loadSealed(m.sessionId)
+              if (!loaded) break
+              loadedSessions.push(loaded)
+            }
+          }
+          if (hasValidMetadata && members && loadedSessions.length === members.length) {
+            hydratedMembers = members.map((m, idx) => ({
+              ...m,
+              session: loadedSessions[idx],
+            }))
+            let totalCpBytes = 0
+            for (const m of members) {
+              protectedSessionIds.add(m.sessionId)
+              protectedCheckpointIds.add(m.checkpointId)
+              totalCpBytes += this.checkpoints.computeCheckpointBytes(m.checkpointId)
+            }
+            const nextCheckpointBytes = totalCpBytes > 0 ? totalCpBytes : undefined
             if (rec.job.checkpointBytes !== nextCheckpointBytes) {
               rec.job.checkpointBytes = nextCheckpointBytes
               dirty = true
             }
           } else {
-            if (rec.sessionId) {
-              this.sessions.deleteInternal(rec.sessionId)
+            if (members) {
+              for (const m of members) {
+                this.sessions.deleteInternal(m.sessionId)
+                this.checkpoints.deleteCheckpoint(m.checkpointId)
+              }
             }
+            this.checkpoints.deleteCheckpoint(rec.job.id)
             rec.job.resumable = false
             rec.job.checkpointBytes = undefined
-            rec.sessionId = undefined
-            this.checkpoints.deleteCheckpoint(rec.job.id)
+            rec.members = undefined
             dirty = true
           }
         } else {
           // Clean checkpoints for completed, reconciled, expired, cancelled, or non-retryable jobs
+          if (rec.members) {
+            for (const m of rec.members) {
+              this.checkpoints.deleteCheckpoint(m.checkpointId)
+            }
+          }
           this.checkpoints.deleteCheckpoint(rec.job.id)
           if (rec.job.checkpointBytes !== undefined) {
             rec.job.checkpointBytes = undefined
@@ -170,12 +208,12 @@ export class ExportJobManager {
 
         this.entries.set(rec.job.id, {
           job: rec.job,
-          sessionId: rec.sessionId,
-          session: hydratedSession,
+          targetKind: rec.targetKind,
+          members: hydratedMembers ?? rec.members?.map((m) => ({ ...m })),
+          workMetadata: rec.workMetadata,
           request: rec.request,
-          plan: rec.plan,
           filename: rec.filename,
-          renderFingerprint: rec.renderFingerprint,
+          pendingArtifact: rec.pendingArtifact,
           phase: rec.phase,
         })
       }
@@ -183,7 +221,7 @@ export class ExportJobManager {
       // Only prune unreferenced sessions/checkpoints when the job inventory was read completely
       if (!hadReadErrors) {
         this.sessions.pruneAbandoned(protectedSessionIds)
-        this.checkpoints.pruneOrphanedCheckpoints(protectedJobIds)
+        this.checkpoints.pruneOrphanedCheckpoints(protectedCheckpointIds)
       }
     } catch (err) {
       process.off('exit', this.onProcessExit)
@@ -200,11 +238,19 @@ export class ExportJobManager {
     return {
       recordVersion: DURABLE_JOB_RECORD_VERSION,
       job: entry.job,
-      sessionId: entry.sessionId,
+      targetKind: entry.targetKind,
+      members: entry.members?.map((m) => ({
+        movementId: m.movementId,
+        sessionId: m.sessionId,
+        checkpointId: m.checkpointId,
+        plan: m.plan,
+        chapterTitle: m.chapterTitle,
+        ...(m.renderFingerprint ? { renderFingerprint: m.renderFingerprint } : {}),
+      })),
+      workMetadata: entry.workMetadata,
       request: entry.request,
-      plan: entry.plan,
       filename: entry.filename,
-      renderFingerprint: entry.renderFingerprint,
+      pendingArtifact: entry.pendingArtifact,
       phase: entry.phase,
     }
   }
@@ -258,6 +304,17 @@ export class ExportJobManager {
     return { filePath: safe, filename: entry.job.artifact.filename }
   }
 
+  public resolveChaptersDownloadPath(jobId: string): { filePath: string; filename: string } | null {
+    const entry = this.entries.get(jobId)
+    const chaptersFilename = entry?.job.artifact?.chaptersFilename
+    if (!entry || entry.job.status !== 'completed' || !chaptersFilename) {
+      return null
+    }
+    const safe = resolveSafeChaptersPath(this.paths.exportsDir, chaptersFilename)
+    if (!safe) return null
+    return { filePath: safe, filename: chaptersFilename }
+  }
+
   public async enqueue(
     req: ExportRequest
   ): Promise<
@@ -309,61 +366,221 @@ export class ExportJobManager {
       }
     }
 
-    const rec = this.sessions.get(req.sessionId)
-    if (!rec) {
-      return { ok: false, status: 404, message: 'Render session not found' }
-    }
-    if (rec.sealed) {
-      return { ok: false, status: 409, message: 'Render session is already sealed by another job' }
-    }
-
-    const planResult = computeFramePlan({
-      meter: rec.snapshot.movement.meter,
-      alignment: rec.snapshot.recording.alignment,
-      segments: rec.snapshot.recording.segments,
-      durationSec: rec.snapshot.recording.durationSec,
-      globalDelayMs: rec.snapshot.recording.globalDelayMs,
-      resolution: req.resolution,
-      supersample: req.supersample,
-      fps: req.fps,
-      scope: req.scope,
-      editorial: rec.snapshot.editorial,
-    })
-    if (!planResult.ok) {
-      return { ok: false, status: 422, message: planResult.message }
-    }
-
-    const sealed = this.sessions.seal(req.sessionId)
-    if (!sealed.ok) {
-      return { ok: false, status: sealed.status, message: sealed.message }
-    }
-
     const jobId = `exp_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`
-    const workTitle = `${rec.snapshot.movement.work.title} · ${rec.snapshot.movement.title}`
+
+    if (req.target.kind === 'movement') {
+      const rec = this.sessions.get(req.target.sessionId)
+      if (!rec) {
+        return { ok: false, status: 404, message: 'Render session not found' }
+      }
+      if (rec.sealed) {
+        return { ok: false, status: 409, message: 'Render session is already sealed by another job' }
+      }
+
+      const planResult = computeFramePlan({
+        meter: rec.snapshot.movement.meter,
+        alignment: rec.snapshot.recording.alignment,
+        segments: rec.snapshot.recording.segments,
+        durationSec: rec.snapshot.recording.durationSec,
+        globalDelayMs: rec.snapshot.recording.globalDelayMs,
+        resolution: req.resolution,
+        supersample: req.supersample,
+        fps: req.fps,
+        scope: req.target.scope,
+        editorial: rec.snapshot.editorial,
+      })
+      if (!planResult.ok) {
+        return { ok: false, status: 422, message: planResult.message }
+      }
+
+      const sealed = this.sessions.seal(req.target.sessionId)
+      if (!sealed.ok) {
+        return { ok: false, status: sealed.status, message: sealed.message }
+      }
+
+      const workTitle = `${rec.snapshot.movement.work.title} · ${rec.snapshot.movement.title}`
+      const filename = buildExportFilename({
+        workTitle,
+        filenameLabel: req.filenameLabel,
+        scope: req.target.scope,
+        resolution: req.resolution,
+        fps: req.fps,
+        jobId,
+      })
+
+      const job: ExportJob = {
+        id: jobId,
+        status: 'queued',
+        targetKind: 'movement',
+        movementCount: 1,
+        resolution: req.resolution,
+        fps: req.fps,
+        encoder: req.encoder,
+        scope: req.target.scope,
+        workTitle,
+        recordingLabel: rec.snapshot.recording.label,
+        createdAt: new Date().toISOString(),
+        queuePosition: this.queue.length + 1,
+        progress: {
+          totalFrames: planResult.plan.frameCount,
+          capturedFrames: 0,
+          submittedFrames: 0,
+          percentage: 0,
+          stageLabel: 'Queued for background render…',
+        },
+      }
+
+      const entry: InternalJobEntry = {
+        job,
+        targetKind: 'movement',
+        members: [
+          {
+            movementId: rec.snapshot.movement.movementId,
+            sessionId: sealed.record.sessionId,
+            session: sealed.record,
+            checkpointId: jobId,
+            plan: planResult.plan,
+            chapterTitle: rec.snapshot.movement.title,
+          },
+        ],
+        request: req,
+        filename,
+        phase: 'queued',
+      }
+
+      if (!this.trySaveEntry(entry)) {
+        this.sessions.unseal(req.target.sessionId)
+        return {
+          ok: false,
+          status: 507,
+          message: 'Could not persist export job metadata (check disk space and permissions).',
+        }
+      }
+
+      this.entries.set(jobId, entry)
+      this.idempotencyIndex.set(req.idempotencyKey, jobId)
+      this.queue.push(jobId)
+      this.refreshQueuePositions()
+
+      this.pumpQueue(browser)
+      return { ok: true, job: this.getJob(jobId)!, deduplicated: false }
+    }
+
+    // Work target: single chaptered full-work MP4 across ordered movements
+    const rawSessions: SessionRecord[] = []
+    for (let i = 0; i < req.target.movements.length; i++) {
+      const mTarget = req.target.movements[i]
+      const rec = this.sessions.get(mTarget.sessionId)
+      if (!rec) {
+        return {
+          ok: false,
+          status: 404,
+          message: `Render session not found for movement "${mTarget.movementId}".`,
+        }
+      }
+      if (rec.sealed) {
+        return {
+          ok: false,
+          status: 409,
+          message: `Render session "${mTarget.sessionId}" is already sealed by another job.`,
+        }
+      }
+      if (rec.snapshot.movement.work.workId !== req.target.workId) {
+        return {
+          ok: false,
+          status: 422,
+          message: `Session "${mTarget.sessionId}" belongs to work "${rec.snapshot.movement.work.workId}", expected "${req.target.workId}".`,
+        }
+      }
+      if (i > 0 && rec.snapshot.locale !== rawSessions[0].snapshot.locale) {
+        return {
+          ok: false,
+          status: 422,
+          message: `All movements in a chaptered work export must share the same locale.`,
+        }
+      }
+      rawSessions.push(rec)
+    }
+
+    const plansRes = computeWorkChapterFramePlans(
+      rawSessions.map((rec) => ({
+        meter: rec.snapshot.movement.meter,
+        alignment: rec.snapshot.recording.alignment,
+        segments: rec.snapshot.recording.segments,
+        durationSec: rec.snapshot.recording.durationSec,
+        globalDelayMs: rec.snapshot.recording.globalDelayMs,
+        resolution: req.resolution,
+        supersample: req.supersample,
+        fps: req.fps,
+        scope: { kind: 'full' as const },
+        editorial: rec.snapshot.editorial,
+      }))
+    )
+    if (!plansRes.ok) {
+      return { ok: false, status: 422, message: plansRes.message }
+    }
+
+    // Seal all sessions atomically; roll back on first failure
+    const sealedSessions: SessionRecord[] = []
+    for (const rec of rawSessions) {
+      const sealed = this.sessions.seal(rec.sessionId)
+      if (!sealed.ok) {
+        for (const already of sealedSessions) {
+          this.sessions.unseal(already.sessionId)
+        }
+        return { ok: false, status: sealed.status, message: sealed.message }
+      }
+      sealedSessions.push(sealed.record)
+    }
+
+    const firstSnap = sealedSessions[0].snapshot
+    const localizedWorkTitle = req.target.workTitle?.trim() || firstSnap.movement.work.title
+    const localizedArtist = req.target.artist?.trim() || firstSnap.movement.work.composer
+    const sharedCredit = resolveSharedWorkRecordingCredit(
+      sealedSessions.map((s) => s.snapshot.recording.label)
+    )
+    const recordingLabel = sharedCredit || `${sealedSessions.length} movements`
     const filename = buildExportFilename({
-      workTitle,
+      workTitle: localizedWorkTitle,
       filenameLabel: req.filenameLabel,
-      scope: req.scope,
+      scope: { kind: 'full' },
+      scopeTagOverride: 'work',
       resolution: req.resolution,
       fps: req.fps,
       jobId,
     })
 
+    const members: HydratedMemberEntry[] = sealedSessions.map((ses, idx) => ({
+      movementId: req.target.kind === 'work' ? req.target.movements[idx].movementId : ses.snapshot.movement.movementId,
+      sessionId: ses.sessionId,
+      session: ses,
+      checkpointId: `${jobId}_m${String(idx).padStart(2, '0')}`,
+      plan: plansRes.plans[idx],
+      chapterTitle:
+        (req.target.kind === 'work' ? req.target.movements[idx].chapterTitle?.trim() : undefined) ||
+        ses.snapshot.movement.title,
+    }))
+
     const job: ExportJob = {
       id: jobId,
       status: 'queued',
+      targetKind: 'work',
+      movementCount: members.length,
       resolution: req.resolution,
       fps: req.fps,
       encoder: req.encoder,
-      scope: req.scope,
-      workTitle,
-      recordingLabel: rec.snapshot.recording.label,
+      scope: { kind: 'full' },
+      workTitle: localizedWorkTitle,
+      recordingLabel,
       createdAt: new Date().toISOString(),
       queuePosition: this.queue.length + 1,
       progress: {
-        totalFrames: planResult.plan.frameCount,
+        totalFrames: plansRes.totalFrames,
         capturedFrames: 0,
         submittedFrames: 0,
+        currentMovementIndex: 1,
+        totalMovements: members.length,
+        currentMovementTitle: members[0].chapterTitle,
         percentage: 0,
         stageLabel: 'Queued for background render…',
       },
@@ -371,17 +588,22 @@ export class ExportJobManager {
 
     const entry: InternalJobEntry = {
       job,
-      sessionId: sealed.record.sessionId,
-      session: sealed.record,
+      targetKind: 'work',
+      members,
+      workMetadata: {
+        title: localizedWorkTitle,
+        artist: localizedArtist,
+        album: localizedWorkTitle,
+      },
       request: req,
-      plan: planResult.plan,
       filename,
       phase: 'queued',
     }
 
-    // Transactional durable persistence before committing to queue
     if (!this.trySaveEntry(entry)) {
-      this.sessions.unseal(req.sessionId)
+      for (const s of sealedSessions) {
+        this.sessions.unseal(s.sessionId)
+      }
       return {
         ok: false,
         status: 507,
@@ -398,15 +620,33 @@ export class ExportJobManager {
     return { ok: true, job: this.getJob(jobId)!, deduplicated: false }
   }
 
-  private clearResumableState(jobId: string, entry: InternalJobEntry, deleteSession = true): void {
-    if (deleteSession && entry.sessionId) {
-      this.sessions.deleteInternal(entry.sessionId)
-      entry.sessionId = undefined
-      entry.session = undefined
+  private computeTotalCheckpointBytes(entry: InternalJobEntry): number {
+    if (!entry.members || entry.members.length === 0) {
+      return this.checkpoints.computeCheckpointBytes(entry.job.id)
     }
+    let total = 0
+    for (const m of entry.members) {
+      total += this.checkpoints.computeCheckpointBytes(m.checkpointId)
+    }
+    return total
+  }
+
+  private clearResumableState(jobId: string, entry: InternalJobEntry, deleteSessions = true): void {
+    if (entry.members) {
+      for (const m of entry.members) {
+        if (deleteSessions) {
+          this.sessions.deleteInternal(m.sessionId)
+        }
+        this.checkpoints.deleteCheckpoint(m.checkpointId)
+      }
+      if (deleteSessions) {
+        entry.members = undefined
+      }
+    }
+    this.checkpoints.deleteCheckpoint(jobId)
     entry.job.resumable = false
     entry.job.checkpointBytes = undefined
-    this.checkpoints.deleteCheckpoint(jobId)
+    entry.pendingArtifact = undefined
     this.trySaveEntry(entry)
   }
 
@@ -441,7 +681,7 @@ export class ExportJobManager {
         message: 'Export job has a missing or invalid filename and cannot be resumed',
       }
     }
-    if (!entry.sessionId || !entry.request || !entry.plan) {
+    if (!entry.members || entry.members.length === 0 || !entry.request) {
       this.clearResumableState(jobId, entry, false)
       return { ok: false, status: 410, message: 'Resumable export inputs are no longer available' }
     }
@@ -483,26 +723,31 @@ export class ExportJobManager {
       }
     }
 
-    const hydrated = this.sessions.loadSealed(current.sessionId!, { verifyDisk: true })
-    if (!hydrated) {
-      this.clearResumableState(jobId, current, true)
-      return {
-        ok: false,
-        status: 410,
-        message: 'Sealed render session is missing or corrupted and cannot be resumed.',
+    const hydratedMembers: HydratedMemberEntry[] = []
+    for (const m of current.members!) {
+      const hydrated = this.sessions.loadSealed(m.sessionId, { verifyDisk: true })
+      if (!hydrated) {
+        this.clearResumableState(jobId, current, true)
+        return {
+          ok: false,
+          status: 410,
+          message: 'Sealed render session is missing or corrupted and cannot be resumed.',
+        }
       }
+      hydratedMembers.push({ ...m, session: hydrated })
     }
 
     const prevJob = cloneJob(current.job)
     const prevPhase = current.phase
-    const prevSession = current.session
+    const prevMembers = current.members
 
-    current.session = hydrated
+    current.members = hydratedMembers
     current.job.status = 'queued'
     current.job.resumable = false
     current.job.error = undefined
     current.job.finishedAt = undefined
     current.job.artifact = undefined
+    current.pendingArtifact = undefined
     current.job.queuePosition = this.queue.length + 1
     current.job.progress = {
       ...current.job.progress,
@@ -517,7 +762,7 @@ export class ExportJobManager {
     if (!this.trySaveEntry(current)) {
       current.job = prevJob
       current.phase = prevPhase
-      current.session = prevSession
+      current.members = prevMembers
       return {
         ok: false,
         status: 507,
@@ -576,10 +821,12 @@ export class ExportJobManager {
       entry.job.finishedAt = new Date().toISOString()
       entry.job.progress.stageLabel = 'Cancelled'
       entry.phase = 'terminal'
-      if (entry.sessionId) {
-        this.sessions.deleteInternal(entry.sessionId)
-        entry.sessionId = undefined
-        entry.session = undefined
+      if (entry.members) {
+        for (const m of entry.members) {
+          this.sessions.deleteInternal(m.sessionId)
+          this.checkpoints.deleteCheckpoint(m.checkpointId)
+        }
+        entry.members = undefined
       }
       this.checkpoints.deleteCheckpoint(jobId)
       this.refreshQueuePositions()
@@ -615,12 +862,20 @@ export class ExportJobManager {
       entry.job.queuePosition = undefined
       entry.job.finishedAt = new Date().toISOString()
       entry.job.resumable = Boolean(
-        entry.sessionId && entry.plan && isValidExportFilename(entry.filename) && entry.request
+        entry.members &&
+          entry.members.length > 0 &&
+          isValidExportFilename(entry.filename) &&
+          entry.request
       )
       if (entry.job.resumable) {
-        const cpBytes = this.checkpoints.computeCheckpointBytes(id)
+        const cpBytes = this.computeTotalCheckpointBytes(entry)
         entry.job.checkpointBytes = cpBytes > 0 ? cpBytes : undefined
       } else {
+        if (entry.members) {
+          for (const m of entry.members) {
+            this.checkpoints.deleteCheckpoint(m.checkpointId)
+          }
+        }
         this.checkpoints.deleteCheckpoint(id)
         entry.job.checkpointBytes = undefined
       }
@@ -696,7 +951,13 @@ export class ExportJobManager {
       this.pumpQueue(preDiscoveredBrowser)
       return
     }
-    if (!entry.session || !entry.plan || !isValidExportFilename(entry.filename)) {
+    const allMembersReady = Boolean(
+      entry.members &&
+        entry.members.length > 0 &&
+        entry.members.every((m) => Boolean(m.session)) &&
+        isValidExportFilename(entry.filename)
+    )
+    if (!allMembersReady) {
       entry.job.status = 'failed'
       entry.job.queuePosition = undefined
       entry.job.resumable = false
@@ -709,10 +970,12 @@ export class ExportJobManager {
         retryable: false,
       }
       entry.phase = 'terminal'
-      if (entry.sessionId) {
-        this.sessions.deleteInternal(entry.sessionId)
-        entry.sessionId = undefined
-        entry.session = undefined
+      if (entry.members) {
+        for (const m of entry.members) {
+          this.sessions.deleteInternal(m.sessionId)
+          this.checkpoints.deleteCheckpoint(m.checkpointId)
+        }
+        entry.members = undefined
       }
       this.checkpoints.deleteCheckpoint(nextId)
       this.trySaveEntry(entry)
@@ -732,9 +995,8 @@ export class ExportJobManager {
     entry.phase = 'rendering'
     this.trySaveEntry(entry)
 
-    const session = entry.session
-    const plan = entry.plan
-    const filename = entry.filename
+    const members = entry.members!
+    const filename = entry.filename!
     const encoder: ExportEncoder = entry.job.encoder
     const requestedWorkers = entry.request?.workers
 
@@ -742,10 +1004,88 @@ export class ExportJobManager {
 
     const workerPromise: Promise<void> = (async () => {
       const browser = preDiscoveredBrowser ?? (await discoverBrowser())
+
+      if (entry.targetKind === 'work') {
+        const assemblyDir = path.join(this.paths.stateDir, 'assembly', nextId)
+        const firstPlan = members[0].plan
+        return executeChapteredWorkRender({
+          jobId: nextId,
+          members: members.map((m) => ({
+            movementId: m.movementId,
+            checkpointId: m.checkpointId,
+            session: m.session!,
+            plan: m.plan,
+            chapterTitle: m.chapterTitle,
+          })),
+          encoder,
+          fps: entry.job.fps,
+          outputWidth: firstPlan.outputWidth,
+          outputHeight: firstPlan.outputHeight,
+          filename,
+          title: entry.workMetadata?.title ?? entry.job.workTitle,
+          artist: entry.workMetadata?.artist,
+          album: entry.workMetadata?.album ?? entry.workMetadata?.title ?? entry.job.workTitle,
+          exportsDir: this.paths.exportsDir,
+          assemblyDir,
+          serverOrigin: this.getServerOrigin(),
+          browser,
+          security: this.security,
+          signal: ac.signal,
+          checkpointStore: this.checkpoints,
+          requestedWorkers,
+          onMemberFingerprint: (idx, fp) => {
+            if (members[idx]) {
+              members[idx].renderFingerprint = fp
+              this.trySaveEntry(entry)
+            }
+          },
+          onCheckpointUpdated: (totalBytes) => {
+            entry.job.checkpointBytes = totalBytes > 0 ? totalBytes : undefined
+            this.trySaveEntry(entry)
+          },
+          onStage: (status, progress) => {
+            if (entry.job.status === 'cancelling') return
+            entry.job.status = status
+            entry.job.progress = progress
+            if (status === 'finalizing') {
+              entry.phase = 'muxing'
+            }
+            this.trySaveEntry(entry)
+            this.lastProgressPersistMs = Date.now()
+          },
+          onProgress: (progress: ExportProgress) => {
+            if (entry.job.status === 'cancelling') return
+            entry.job.progress = progress
+            const now = Date.now()
+            if (now - this.lastProgressPersistMs >= PROGRESS_PERSIST_INTERVAL_MS) {
+              this.lastProgressPersistMs = now
+              this.trySaveEntry(entry)
+            }
+          },
+          onBeforePublish: (pending, artifact) => {
+            entry.job.artifact = artifact
+            entry.pendingArtifact = {
+              filename: pending.filename,
+              bytes: pending.bytes,
+              sha256: pending.sha256,
+              durationSec: pending.durationSec,
+              totalFrames: pending.totalFrames,
+              chapters: pending.chapters,
+              chaptersText: pending.chaptersText,
+              chaptersFilename: pending.chaptersFilename,
+              chapterWarnings: pending.chapterWarnings,
+            }
+            entry.phase = 'publishing'
+            this.jobStore.saveRecordAtomic(this.toDurableRecord(entry))
+          },
+        })
+      }
+
+      const member = members[0]
       return runExportWorker({
-        jobId: nextId,
-        session,
-        plan,
+        jobId: member.checkpointId,
+        session: member.session!,
+        plan: member.plan,
         encoder,
         filename,
         exportsDir: this.paths.exportsDir,
@@ -756,7 +1096,7 @@ export class ExportJobManager {
         checkpointStore: this.checkpoints,
         requestedWorkers,
         onFingerprint: (fingerprint) => {
-          entry.renderFingerprint = fingerprint
+          member.renderFingerprint = fingerprint
           this.trySaveEntry(entry)
         },
         onCheckpointUpdated: (checkpointBytes) => {
@@ -782,10 +1122,15 @@ export class ExportJobManager {
             this.trySaveEntry(entry)
           }
         },
-        onBeforePublish: (artifact) => {
-          // Durably record pending artifact metadata before atomic MP4 publish; throws if disk
-          // cannot store the metadata so we never publish an un-reconcilable file.
+        onBeforePublish: (artifact, stagedSha256) => {
           entry.job.artifact = artifact
+          entry.pendingArtifact = {
+            filename: artifact.filename,
+            bytes: artifact.bytes,
+            sha256: stagedSha256,
+            durationSec: artifact.durationSec,
+            totalFrames: member.plan.frameCount,
+          }
           entry.phase = 'publishing'
           this.jobStore.saveRecordAtomic(this.toDurableRecord(entry))
         },
@@ -794,21 +1139,23 @@ export class ExportJobManager {
       .then((res) => {
         entry.job.finishedAt = new Date().toISOString()
         entry.phase = 'terminal'
-        if (res.ok) {
+        if (res.ok && 'artifact' in res) {
           entry.job.status = 'completed'
           entry.job.resumable = false
           entry.job.checkpointBytes = undefined
           entry.job.progress = res.progress
           entry.job.artifact = res.artifact
+          entry.pendingArtifact = undefined
           if (!this.trySaveEntry(entry) && !this.trySaveEntry(entry)) {
             console.warn(
               `[fermata-export] Terminal completed metadata save failed for ${nextId}; artifact metadata was pre-persisted for restart reconciliation.`
             )
           }
-        } else if (res.cancelled) {
+        } else if (!res.ok && res.cancelled) {
           const interruptedByShutdown = this.shuttingDown && entry.job.status !== 'cancelling'
           entry.job.status = interruptedByShutdown ? 'interrupted' : 'cancelled'
           entry.job.artifact = undefined
+          entry.pendingArtifact = undefined
           entry.job.progress.stageLabel = interruptedByShutdown ? 'Interrupted' : 'Cancelled'
           if (interruptedByShutdown) {
             keepSessionForResume = true
@@ -823,12 +1170,20 @@ export class ExportJobManager {
           }
           this.trySaveEntry(entry)
         } else {
+          const failure = !res.ok
+            ? res.failure
+            : {
+                code: 'INTERNAL_ERROR' as const,
+                message: 'Export worker returned unexpected checkpoint-only result.',
+                retryable: true,
+              }
           entry.job.status = 'failed'
           entry.job.artifact = undefined
-          entry.job.error = res.failure
+          entry.pendingArtifact = undefined
+          entry.job.error = failure
           entry.job.progress.stageLabel = 'Failed'
-          keepSessionForResume = res.failure.retryable
-          entry.job.resumable = res.failure.retryable
+          keepSessionForResume = failure.retryable
+          entry.job.resumable = failure.retryable
           this.trySaveEntry(entry)
         }
       })
@@ -837,6 +1192,7 @@ export class ExportJobManager {
         entry.phase = 'terminal'
         entry.job.status = 'failed'
         entry.job.artifact = undefined
+        entry.pendingArtifact = undefined
         entry.job.resumable = true
         keepSessionForResume = true
         entry.job.error = {
@@ -849,14 +1205,16 @@ export class ExportJobManager {
       })
       .finally(() => {
         if (!keepSessionForResume) {
-          this.sessions.deleteInternal(session.sessionId)
+          for (const m of members) {
+            this.sessions.deleteInternal(m.sessionId)
+            this.checkpoints.deleteCheckpoint(m.checkpointId)
+          }
           this.checkpoints.deleteCheckpoint(nextId)
-          entry.sessionId = undefined
-          entry.session = undefined
+          entry.members = undefined
           entry.job.checkpointBytes = undefined
           this.trySaveEntry(entry)
         } else {
-          const cpBytes = this.checkpoints.computeCheckpointBytes(nextId)
+          const cpBytes = this.computeTotalCheckpointBytes(entry)
           entry.job.checkpointBytes = cpBytes > 0 ? cpBytes : undefined
           this.trySaveEntry(entry)
         }

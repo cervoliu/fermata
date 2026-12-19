@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Download, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react'
+import { Check, Copy, Download, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react'
 import { useFermata } from '../core/context'
 import { formatTime, minMeasureOf } from '../core/tickMapper'
 import {
@@ -17,12 +17,19 @@ import {
   formatExportEtaRange,
 } from '../export/framePlan'
 import {
+  buildEditorialSettingsForExport,
   DEFAULT_OUTRO_CARD_DURATION_SEC,
   DEFAULT_OUTRO_CARD_FADEIN_SEC,
   DEFAULT_TITLE_CARD_DURATION_SEC,
   DEFAULT_TITLE_CARD_FADEOUT_SEC,
+  resolveDefaultEditorialPolicy,
 } from '../export/presets'
 import type { UseExportJobsState } from '../export/useExportJobs'
+import {
+  getAudioStemFromFileName,
+  preflightWorkExport,
+  type WorkExportPreflight,
+} from '../export/workExportPrep'
 import { useLocale } from '../i18n/context'
 import { AlignProgress } from './AlignProgress'
 import { SegmentedRadio } from './SegmentedRadio'
@@ -51,6 +58,7 @@ function formatBytes(bytes: number): string {
 }
 
 type WorkersChoice = 'auto' | '1' | '2' | '4'
+type ScopeMode = 'work' | ExportScope['kind']
 
 export const ExportPanel: React.FC<ExportPanelProps> = ({
   open,
@@ -58,7 +66,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   triggerRef,
   exportState,
 }) => {
-  const { bundle, controller, ui, scoreBridge, actions } = useFermata()
+  const { bundle, catalog, controller, ui, scoreBridge, actions } = useFermata()
   const { locale, locales, t } = useLocale()
   const panelRef = useRef<HTMLDivElement | null>(null)
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -66,23 +74,52 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
 
   const minMeasure = minMeasureOf(bundle.meter)
   const maxMeasure = bundle.meter.totalMeasures
+  const canExportWork = !bundle.isExternalImport && bundle.work.movements.length > 1
+  const workBaseUrl = useMemo(() => {
+    const entry = catalog.find((c) => c.workId === bundle.work.workId)
+    return entry?.baseUrl ?? `/works/${encodeURIComponent(bundle.work.workId)}`
+  }, [catalog, bundle.work.workId])
 
   const [resolution, setResolution] = useState<ExportResolution>('1080p')
   const [supersample, setSupersample] = useState(false)
   const [fps, setFps] = useState<ExportFps>(60)
   const [encoder, setEncoder] = useState<ExportEncoder>('libx264')
   const [workersChoice, setWorkersChoice] = useState<WorkersChoice>('auto')
-  const [cardsChoice, setCardsChoice] = useState<'none' | 'title-outro'>('none')
-  const [scopeKind, setScopeKind] = useState<ExportScope['kind']>('full')
+  const [scopeMode, setScopeMode] = useState<ScopeMode>(() => (canExportWork ? 'work' : 'full'))
+  const [titleCardOverride, setTitleCardOverride] = useState<boolean | null>(null)
+  const [outroCardOverride, setOutroCardOverride] = useState<boolean | null>(null)
   const [firstMeasure, setFirstMeasure] = useState<number>(minMeasure)
   const [lastMeasure, setLastMeasure] = useState<number>(Math.min(maxMeasure, minMeasure + 15))
   const [previewStartSec, setPreviewStartSec] = useState<number>(0)
   const [confirmUnverified, setConfirmUnverified] = useState(false)
   const [busyJobIds, setBusyJobIds] = useState<Record<string, boolean>>({})
+  const [copiedJobId, setCopiedJobId] = useState<string | null>(null)
+  const [selectedStemsByMovement, setSelectedStemsByMovement] = useState<Record<string, string>>({})
+  const [workPreflight, setWorkPreflight] = useState<WorkExportPreflight | null>(null)
+  const [workPreflightLoading, setWorkPreflightLoading] = useState(false)
 
   const activeRecording = actions.getActiveRecording()
-  const { health, healthLoading, jobs, submitting, uploadStage, submitError } = exportState
+  const {
+    health,
+    healthLoading,
+    jobs,
+    submitting,
+    uploadStage,
+    uploadMovementProgress,
+    submitError,
+  } = exportState
   const workerBudget = health?.workers && health.workers.maxWorkers > 1 ? health.workers : null
+
+  const defaultPolicy = useMemo(
+    () =>
+      resolveDefaultEditorialPolicy({
+        targetKind: scopeMode === 'work' ? 'work' : 'movement',
+        scopeKind: scopeMode === 'work' ? 'full' : scopeMode,
+      }),
+    [scopeMode]
+  )
+  const includeTitleCard = titleCardOverride ?? defaultPolicy.titleCard
+  const includeOutroCard = outroCardOverride ?? defaultPolicy.outroCard
 
   const workerOptions = useMemo(() => {
     if (!workerBudget) return []
@@ -101,6 +138,13 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     ]
   }, [workerBudget, t])
 
+  // Default to full-work chaptered scope whenever switching to a multi-movement work
+  useEffect(() => {
+    setScopeMode(canExportWork ? 'work' : 'full')
+    setSelectedStemsByMovement({})
+    setWorkPreflight(null)
+  }, [bundle.work.workId, canExportWork])
+
   // Sync measure bounds, refresh job list & playhead snapshot whenever panel opens or movement changes
   useEffect(() => {
     if (!open) return
@@ -115,6 +159,38 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     void exportState.refreshJobs()
     closeBtnRef.current?.focus()
   }, [open, minMeasure, maxMeasure, controller, exportState.clearRecentCompleted, exportState.refreshJobs])
+
+  // Preflight multi-movement recordings when Full Work scope is active
+  useEffect(() => {
+    if (!open || scopeMode !== 'work' || !canExportWork) return
+    let cancelled = false
+    setWorkPreflightLoading(true)
+    void preflightWorkExport({
+      workId: bundle.work.workId,
+      movements: bundle.work.movements,
+      activeMovementId: bundle.movementId,
+      activeRecording,
+      selectedStemsByMovement,
+    })
+      .then((res) => {
+        if (!cancelled) setWorkPreflight(res)
+      })
+      .finally(() => {
+        if (!cancelled) setWorkPreflightLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    open,
+    scopeMode,
+    canExportWork,
+    bundle.work.workId,
+    bundle.work.movements,
+    bundle.movementId,
+    activeRecording,
+    selectedStemsByMovement,
+  ])
 
   // Reset unverified-alignment consent whenever the active recording, its sync state, or the movement changes
   useEffect(() => {
@@ -169,34 +245,35 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     }
   }, [open, onClose, triggerRef])
 
-  const scope: ExportScope = useMemo(() => {
-    if (scopeKind === 'measures') {
+  const movementScope: ExportScope = useMemo(() => {
+    if (scopeMode === 'measures') {
       return { kind: 'measures', firstMeasure, lastMeasure }
     }
-    if (scopeKind === 'preview') {
+    if (scopeMode === 'preview') {
       return { kind: 'preview', startSec: previewStartSec }
     }
     return { kind: 'full' }
-  }, [scopeKind, firstMeasure, lastMeasure, previewStartSec])
+  }, [scopeMode, firstMeasure, lastMeasure, previewStartSec])
 
-  const editorial: ExportEditorialSettings | undefined = useMemo(() => {
-    if (cardsChoice === 'none') return undefined
-    return {
-      presetId: 'workbench-current',
-      titleCard: {
-        durationSec: DEFAULT_TITLE_CARD_DURATION_SEC,
-        fadeOutSec: DEFAULT_TITLE_CARD_FADEOUT_SEC,
-      },
-      outroCard: {
-        durationSec: DEFAULT_OUTRO_CARD_DURATION_SEC,
-        fadeInSec: DEFAULT_OUTRO_CARD_FADEIN_SEC,
-      },
-    }
-  }, [cardsChoice])
+  const editorial: ExportEditorialSettings | undefined = useMemo(
+    () =>
+      buildEditorialSettingsForExport({
+        targetKind: scopeMode === 'work' ? 'work' : 'movement',
+        scopeKind: scopeMode === 'work' ? 'full' : scopeMode,
+        presetId: 'workbench-current',
+        titleCard: includeTitleCard,
+        outroCard: includeOutroCard,
+        ...(scopeMode === 'work' && workPreflight
+          ? { recordingCredit: workPreflight.sharedRecordingCredit }
+          : {}),
+      }),
+    [scopeMode, includeTitleCard, includeOutroCard, workPreflight]
+  )
 
   const effectiveSupersample = resolution === '1080p' && supersample
 
   const planEstimate = useMemo(() => {
+    if (scopeMode === 'work') return null
     if (!activeRecording) return null
     return computeFramePlan({
       meter: bundle.meter,
@@ -207,10 +284,36 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       resolution,
       supersample: effectiveSupersample,
       fps,
-      scope,
+      scope: movementScope,
       editorial,
     })
-  }, [activeRecording, bundle.meter, resolution, effectiveSupersample, fps, scope, editorial])
+  }, [scopeMode, activeRecording, bundle.meter, resolution, effectiveSupersample, fps, movementScope, editorial])
+
+  const workPlanSummary = useMemo(() => {
+    if (scopeMode !== 'work' || !workPreflight || !workPreflight.ready) return null
+    const introFrames = includeTitleCard ? Math.round(DEFAULT_TITLE_CARD_DURATION_SEC * fps) : 0
+    const introFadeOutFrames = includeTitleCard
+      ? Math.round(DEFAULT_TITLE_CARD_FADEOUT_SEC * fps)
+      : 0
+    const outroFrames = includeOutroCard ? Math.round(DEFAULT_OUTRO_CARD_DURATION_SEC * fps) : 0
+    const outroFadeInFrames = includeOutroCard
+      ? Math.round(DEFAULT_OUTRO_CARD_FADEIN_SEC * fps)
+      : 0
+    const scoreFrames = Math.max(1, Math.ceil(workPreflight.totalDurationSec * fps))
+    const frameCount = introFrames + scoreFrames + outroFrames
+    return {
+      frameCount,
+      scoreFrames,
+      introFrames,
+      outroFrames,
+      introFadeOutFrames,
+      outroFadeInFrames,
+      fps,
+      deviceScaleFactor: (resolution === '4k' || effectiveSupersample ? 2 : 1) as 1 | 2,
+      outputWidth: (resolution === '4k' ? 3840 : 1920) as 1920 | 3840,
+      outputDurationSec: frameCount / fps,
+    }
+  }, [scopeMode, workPreflight, includeTitleCard, includeOutroCard, fps, resolution, effectiveSupersample])
 
   if (!open) return null
 
@@ -221,26 +324,34 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     workerBudget && workersChoice !== 'auto'
       ? Number.parseInt(workersChoice, 10)
       : (workerBudget?.defaultWorkers ?? 1)
-  const etaEstimate =
-    planEstimate && planEstimate.ok
-      ? estimateExportRenderTime({
-          plan: planEstimate.plan,
-          encoder,
-          workers: resolvedWorkersForEta,
-          edition: activeEdition,
-          mode: ui.scrollMode,
-        })
-      : null
+  const etaPlan =
+    scopeMode === 'work'
+      ? workPlanSummary
+      : planEstimate && planEstimate.ok
+        ? planEstimate.plan
+        : null
+  const etaEstimate = etaPlan
+    ? estimateExportRenderTime({
+        plan: etaPlan,
+        encoder,
+        workers: resolvedWorkersForEta,
+        edition: activeEdition,
+        mode: ui.scrollMode,
+      })
+    : null
   const localeName = locales.find((l) => l.code === locale)?.nativeName ?? locale
   const isAligning = activeRecording?.syncState === 'aligning'
   const isUnverified =
     !activeRecording?.isDemoClock &&
     (activeRecording?.syncState === 'estimated' || activeRecording?.syncState === 'failed')
-  const isSilent = Boolean(
-    !activeRecording ||
-      activeRecording.isDemoClock ||
-      (!activeRecording.sourceFile && !activeRecording.workAudioRef)
-  )
+  const isSilent =
+    scopeMode === 'work'
+      ? Boolean(workPreflight?.hasSilent)
+      : Boolean(
+          !activeRecording ||
+            activeRecording.isDemoClock ||
+            (!activeRecording.sourceFile && !activeRecording.workAudioRef)
+        )
   const availableEncoders = health?.ffmpeg.encoders ?? []
   const encoderLabel = (enc: ExportEncoder): string => {
     switch (enc) {
@@ -276,12 +387,33 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     !isAligning &&
     !missingWorkBase &&
     (!isUnverified || confirmUnverified) &&
-    Boolean(planEstimate?.ok)
+    (scopeMode === 'work'
+      ? Boolean(workPreflight?.ready) && !workPreflightLoading
+      : Boolean(planEstimate?.ok))
 
   const handleSubmit = async () => {
     if (!canSubmit || !activeRecording) return
     const workers =
       workerBudget && workersChoice !== 'auto' ? Number.parseInt(workersChoice, 10) : undefined
+    const effectiveFraming = ui.scrollMode === 'scroll' ? ui.scrollFraming : 'overview'
+    if (scopeMode === 'work' && workPreflight) {
+      await exportState.startWorkExport({
+        bundle,
+        workBaseUrl,
+        ui,
+        locale,
+        activeRecording,
+        preflight: workPreflight,
+        resolution,
+        supersample: effectiveSupersample || undefined,
+        fps,
+        encoder,
+        workers,
+        scrollFraming: effectiveFraming,
+        workEditorial: editorial,
+      })
+      return
+    }
     await exportState.startExport({
       bundle,
       ui,
@@ -291,11 +423,23 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       supersample: effectiveSupersample || undefined,
       fps,
       encoder,
-      scope,
+      scope: movementScope,
       workers,
-      scrollFraming: ui.scrollMode === 'scroll' ? ui.scrollFraming : 'overview',
+      scrollFraming: effectiveFraming,
       editorial,
     })
+  }
+
+  const handleCopyChapters = async (jobId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedJobId(jobId)
+      window.setTimeout(() => {
+        setCopiedJobId((prev) => (prev === jobId ? null : prev))
+      }, 2000)
+    } catch {
+      // Clipboard API unavailable
+    }
   }
 
   const handleJobAction = async (jobId: string, action: (id: string) => Promise<void>) => {
@@ -311,7 +455,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     }
   }
 
-  const uploadStageText =
+  const uploadStageBase =
     uploadStage === 'preparing'
       ? t('export.stagePreparing')
       : uploadStage === 'session'
@@ -323,6 +467,10 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             : uploadStage === 'starting'
               ? t('export.stageStarting')
               : null
+  const uploadStageText =
+    uploadStageBase && uploadMovementProgress && uploadStage !== 'starting'
+      ? `[${uploadMovementProgress.index}/${uploadMovementProgress.total}] ${uploadStageBase}`
+      : uploadStageBase
 
   const renderStatusLabel = (job: ExportJob): string => {
     switch (job.status) {
@@ -579,32 +727,52 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             </div>
           )}
 
-          <div className="flex min-h-[30px] items-center justify-between gap-2">
-            <span className="shrink-0 text-[var(--fm-ink-secondary)]">{t('export.cards')}</span>
-            <SegmentedRadio
-              name={t('export.cards')}
-              value={cardsChoice}
-              options={[
-                { value: 'none', label: t('export.cardsNone') },
-                { value: 'title-outro', label: t('export.cardsTitleOutro') },
-              ]}
-              onChange={setCardsChoice}
-              disabled={submitting}
-            />
+          <div className="space-y-1">
+            <div className="flex min-h-[30px] items-center justify-between gap-2">
+              <span className="shrink-0 text-[var(--fm-ink-secondary)]">{t('export.cards')}</span>
+              <div className="flex items-center gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--fm-ink)]">
+                  <input
+                    type="checkbox"
+                    checked={includeTitleCard}
+                    disabled={submitting}
+                    onChange={(e) => setTitleCardOverride(e.target.checked)}
+                    className="h-3.5 w-3.5 cursor-pointer accent-[var(--fm-accent)]"
+                  />
+                  <span>{t('export.cardsTitle')}</span>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--fm-ink)]">
+                  <input
+                    type="checkbox"
+                    checked={includeOutroCard}
+                    disabled={submitting}
+                    onChange={(e) => setOutroCardOverride(e.target.checked)}
+                    className="h-3.5 w-3.5 cursor-pointer accent-[var(--fm-accent)]"
+                  />
+                  <span>{t('export.cardsOutro')}</span>
+                </label>
+              </div>
+            </div>
+            {scopeMode === 'work' && (includeTitleCard || includeOutroCard) && (
+              <div className="text-right text-[10.5px] leading-snug text-[var(--fm-ink-muted)]">
+                {t('export.cardsWorkHint')}
+              </div>
+            )}
           </div>
 
           <div className="flex min-h-[30px] items-center justify-between gap-2">
-            <span className="text-[var(--fm-ink-secondary)]">{t('export.scope')}</span>
+            <span className="shrink-0 text-[var(--fm-ink-secondary)]">{t('export.scope')}</span>
             <SegmentedRadio
               name={t('export.scope')}
-              value={scopeKind}
+              value={scopeMode}
               options={[
-                { value: 'full', label: t('export.scopeFull') },
-                { value: 'measures', label: t('export.scopeMeasures') },
-                { value: 'preview', label: t('export.scopePreview') },
+                ...(canExportWork ? [{ value: 'work' as const, label: t('export.scopeWork') }] : []),
+                { value: 'full' as const, label: t('export.scopeFull') },
+                { value: 'measures' as const, label: t('export.scopeMeasures') },
+                { value: 'preview' as const, label: t('export.scopePreview') },
               ]}
               onChange={(next) => {
-                setScopeKind(next)
+                setScopeMode(next)
                 if (next === 'preview') {
                   setPreviewStartSec(Number(controller.getFrame().timeSec.toFixed(2)))
                 }
@@ -613,7 +781,72 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             />
           </div>
 
-          {scopeKind === 'measures' && (
+          {scopeMode === 'work' && (
+            <div className="space-y-1.5 rounded border border-[var(--fm-hairline)] bg-[var(--fm-paper)] px-2.5 py-2 text-[11px]">
+              {workPreflightLoading && !workPreflight ? (
+                <div className="text-[var(--fm-ink-muted)]">{t('export.workChecking')}</div>
+              ) : workPreflight ? (
+                <>
+                  <div className="font-medium text-[var(--fm-ink)]">
+                    {t('export.workSummary', { count: workPreflight.movements.length })}
+                  </div>
+                  <div className="space-y-1">
+                    {workPreflight.movements.map((m) => (
+                      <div key={m.movementId} className="flex items-center justify-between gap-2 text-[10.5px]">
+                        <span className="truncate text-[var(--fm-ink-secondary)]" title={m.title}>
+                          {m.title}
+                        </span>
+                        {m.status === 'ready' ? (
+                          <span className="font-mono-tabular shrink-0 text-[var(--fm-ink-muted)]">
+                            {m.selectedLabel || m.selectedStem}
+                            {m.durationSec ? ` · ${formatTime(m.durationSec)}` : ''}
+                          </span>
+                        ) : m.status === 'ambiguous' && m.candidates ? (
+                          <select
+                            aria-label={m.title}
+                            value={selectedStemsByMovement[m.movementId] ?? ''}
+                            onChange={(e) =>
+                              setSelectedStemsByMovement((prev) => ({
+                                ...prev,
+                                [m.movementId]: e.target.value,
+                              }))
+                            }
+                            className="max-w-[160px] cursor-pointer rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper-elevated)] px-1.5 py-0.5 text-[10.5px] text-[var(--fm-ink)]"
+                          >
+                            <option value="">{t('export.workSelectRecording')}</option>
+                            {m.candidates.map((c) => {
+                              const stem = getAudioStemFromFileName(c.fileName)
+                              return (
+                                <option key={stem} value={stem}>
+                                  {c.label || stem}
+                                </option>
+                              )
+                            })}
+                          </select>
+                        ) : (
+                          <span className="shrink-0 text-[#9e432e]" title={m.reason}>
+                            {m.reason}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  {workPreflight.hasFallback && (
+                    <div className="text-[10.5px] text-[#7a5818]">
+                      {t('export.workFallbackNotice')}
+                    </div>
+                  )}
+                  {!workPreflight.ready && (
+                    <div className="text-[10.5px] text-[#9e432e]">
+                      {t('export.workBlockedHint')}
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
+          )}
+
+          {scopeMode === 'measures' && (
             <div className="flex items-center justify-between gap-2 rounded border border-[var(--fm-hairline)] bg-[var(--fm-paper)] px-2.5 py-1.5 text-[11px]">
               <div className="flex items-center gap-1.5">
                 <label className="text-[var(--fm-ink-muted)]" htmlFor="fm-exp-m1">
@@ -653,14 +886,31 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
             </div>
           )}
 
-          {scopeKind === 'preview' && (
+          {scopeMode === 'preview' && (
             <div className="text-[11px] text-[var(--fm-ink-muted)]">
               {t('export.previewFrom', { time: formatTime(previewStartSec) })}
             </div>
           )}
 
           {/* Estimate / range error */}
-          {planEstimate && (
+          {scopeMode === 'work' && workPlanSummary ? (
+            <div className="font-mono-tabular space-y-0.5 text-[11px] text-[var(--fm-ink-muted)]">
+              <div>
+                {t('export.estimateSummary', {
+                  duration: formatTime(workPlanSummary.outputDurationSec),
+                  frames: workPlanSummary.frameCount.toLocaleString(),
+                })}
+              </div>
+              {etaEstimate && (
+                <div className="text-[var(--fm-ink-secondary)]">
+                  {t('export.estimateEta', {
+                    eta: formatExportEtaRange(etaEstimate.minSec, etaEstimate.maxSec, locale),
+                    workers: etaEstimate.effectiveWorkers,
+                  })}
+                </div>
+              )}
+            </div>
+          ) : planEstimate ? (
             <div
               className={`font-mono-tabular space-y-0.5 text-[11px] ${
                 planEstimate.ok ? 'text-[var(--fm-ink-muted)]' : 'text-[#9e432e]'
@@ -683,7 +933,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
                 </div>
               )}
             </div>
-          )}
+          ) : null}
 
           {/* Contextual warnings */}
           {isAligning && activeRecording && (
@@ -822,19 +1072,58 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
                       )}
 
                       {job.status === 'completed' && job.artifact && (
-                        <a
-                          href={job.artifact.downloadUrl}
-                          download={job.artifact.filename}
-                          className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--fm-accent)] bg-[var(--fm-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fm-accent)] hover:opacity-85"
-                        >
-                          <Download className="h-2.5 w-2.5" />
-                          {t('export.downloadMp4')}
-                        </a>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {job.artifact.chaptersText && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyChapters(job.id, job.artifact!.chaptersText!)}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper-elevated)] px-2 py-0.5 text-[10.5px] text-[var(--fm-ink-secondary)] hover:border-[var(--fm-accent)] hover:text-[var(--fm-accent)]"
+                            >
+                              {copiedJobId === job.id ? (
+                                <Check className="h-2.5 w-2.5" />
+                              ) : (
+                                <Copy className="h-2.5 w-2.5" />
+                              )}
+                              {copiedJobId === job.id
+                                ? t('export.chaptersCopied')
+                                : t('export.copyChapters')}
+                            </button>
+                          )}
+                          {job.artifact.chaptersDownloadUrl && job.artifact.chaptersFilename && (
+                            <a
+                              href={job.artifact.chaptersDownloadUrl}
+                              download={job.artifact.chaptersFilename}
+                              className="inline-flex items-center rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--fm-ink-secondary)] hover:border-[var(--fm-accent)] hover:text-[var(--fm-accent)]"
+                              title={job.artifact.chaptersFilename}
+                            >
+                              {t('export.chaptersFile')}
+                            </a>
+                          )}
+                          <a
+                            href={job.artifact.downloadUrl}
+                            download={job.artifact.filename}
+                            className="inline-flex items-center gap-1 rounded border border-[var(--fm-accent)] bg-[var(--fm-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fm-accent)] hover:opacity-85"
+                          >
+                            <Download className="h-2.5 w-2.5" />
+                            {t('export.downloadMp4')}
+                          </a>
+                        </div>
                       )}
                     </div>
 
                     {isActive && (
                       <div className="mt-1.5">
+                        {job.progress.totalMovements && job.progress.totalMovements > 1 && (
+                          <div className="mb-1 truncate text-[10px] text-[var(--fm-ink-secondary)]">
+                            {t('export.movementProgress', {
+                              current: job.progress.currentMovementIndex ?? 1,
+                              total: job.progress.totalMovements,
+                            })}
+                            {job.progress.currentMovementTitle
+                              ? ` · ${job.progress.currentMovementTitle}`
+                              : ''}
+                          </div>
+                        )}
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--fm-hairline)]">
                           <div
                             className="h-full bg-[var(--fm-accent)] transition-all duration-300"
@@ -884,11 +1173,23 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
                       )}
 
                     {job.status === 'completed' && job.artifact && (
-                      <div className="font-mono-tabular mt-1 truncate text-[10px] text-[var(--fm-ink-muted)]">
-                        {job.artifact.filename} ·{' '}
-                        {t('export.sizeMb', {
-                          mb: (job.artifact.bytes / (1024 * 1024)).toFixed(1),
-                        })}
+                      <div className="mt-1 space-y-1">
+                        <div className="font-mono-tabular truncate text-[10px] text-[var(--fm-ink-muted)]">
+                          {job.artifact.filename} ·{' '}
+                          {t('export.sizeMb', {
+                            mb: (job.artifact.bytes / (1024 * 1024)).toFixed(1),
+                          })}
+                        </div>
+                        {job.artifact.chaptersText && (
+                          <pre className="font-mono-tabular max-h-[84px] overflow-y-auto whitespace-pre-wrap rounded border border-[var(--fm-hairline)] bg-[var(--fm-paper-elevated)] px-2 py-1 text-[10px] leading-snug text-[var(--fm-ink-secondary)]">
+                            {job.artifact.chaptersText}
+                          </pre>
+                        )}
+                        {job.artifact.chapterWarnings && job.artifact.chapterWarnings.length > 0 && (
+                          <div className="text-[10px] leading-snug text-[#7a5818]">
+                            {job.artifact.chapterWarnings.join(' ')}
+                          </div>
+                        )}
                       </div>
                     )}
 

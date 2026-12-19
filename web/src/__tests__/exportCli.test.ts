@@ -87,7 +87,7 @@ afterEach(() => {
 
 function makeSnapshot(xml: string, audioSha?: string): RenderSessionSnapshot {
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     locale: 'en',
     movement: {
       work: { workId: 'sym-test', title: 'Test Symphony', composer: 'Test Composer' },
@@ -280,7 +280,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
       })
       expect(snapRes.status).toBe(200)
       const snapBody = (await snapRes.json()) as RenderSessionSnapshot
-      expect(snapBody.schemaVersion).toBe(3)
+      expect(snapBody.schemaVersion).toBe(4)
 
       const scoreRes = await fetch(`${server.origin}/api/export/render/${sealed.sessionId}/score`, {
         headers: { 'X-Fermata-Worker-Token': token },
@@ -313,6 +313,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         outDir: path.join(tmp, 'out'),
+        outputMode: 'split',
         resolution: '1080p',
         fps: 30,
         encoder: 'libx264',
@@ -329,7 +330,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
               presetId: 'study-commentary',
               scope: { kind: 'measures', firstMeasure: 1, lastMeasure: 8 },
               recordingLabel: 'Abbado',
-              explicitChapterTitle: true,
+              chapterTitleOverride: 'I. Allegro',
             },
             status: 'pending',
           },
@@ -341,7 +342,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
       expect(loaded.items[0].jobId).toBe(jobId)
       expect(loaded.items[0].prepSpec.locale).toBe('zh-CN')
       expect(loaded.items[0].prepSpec.presetId).toBe('study-commentary')
-      expect(loaded.items[0].prepSpec.explicitChapterTitle).toBe(true)
+      expect(loaded.items[0].prepSpec.chapterTitleOverride).toBe('I. Allegro')
       expect(fs.existsSync(paths.reportPath)).toBe(true)
 
       // Multi-recording batch filenames never collide across item indices
@@ -432,6 +433,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         outDir,
+        outputMode: 'split',
         resolution: '1080p',
         fps: 30,
         encoder: 'libx264',
@@ -466,6 +468,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         outDir,
+        outputMode: 'split',
         resolution: '1080p',
         fps: 30,
         encoder: 'libx264',

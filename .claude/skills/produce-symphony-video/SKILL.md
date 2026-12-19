@@ -186,25 +186,25 @@ cd web && npm run dev
 
 ---
 
-## Stage 8：全乐章后台导出（默认分 P）与按需整曲合成
+## Stage 8：整曲单视频章节化后台导出（默认）与按需分 P
 
-确认 15 秒预览满意后，按乐章批量正式出片（默认**逐乐章分 P 输出独立 MP4**）：
-1. **逐乐章分 P 导出（工作台或 agent-facing CLI）**：
-   - 工作台：导出范围切回 `全乐章`，推荐默认参数：`1080p`（或发布精修用 `4K`）+ `60 fps`（连续卷轴）/ `30 fps`（翻页）+ `libx264`（CRF 16）+ 并发数 `自动`；
-   - CLI（agent-facing，确定性零猜测）：先 `inspect` 检查各乐章音频与对齐就绪度，再一键分 P 导出全部乐章：
+确认 15 秒预览满意后，正式导出整部作品（默认**整部作品输出为单个带章节 MP4**，适配 YouTube / B 站单视频分段看点，天然保留乐章间的连贯 *attacca* 演奏，且**仅在整部作品首尾生成一次整曲级片头 / 片尾**，乐章之间不插入独立片头片尾）：
+
+1. **整曲单视频章节化导出（默认，工作台或 agent-facing CLI）**：
+   - 工作台：多乐章作品打开导出面板时，导出范围默认选中 **`整曲章节`**、默认开启整曲级 **`片头` + `片尾`**；推荐参数 `1080p`（或精修 `4K`）+ `60 fps`（连续卷轴）/ `30 fps`（翻页）+ `libx264`（CRF 16）+ 并发数 `自动`。完成后可直接下载 MP4，并一键「复制章节」或下载 `.chapters.txt` 粘贴至 YouTube 简介 / B 站章节分段；
+   - CLI（agent-facing，确定性零猜测）：先 `inspect` 检查各乐章音频与对齐就绪度，再一键导出单视频全曲章节成片：
      ```bash
      node web/dist-cli/fermata-export.mjs inspect --work <work-id>
      node web/dist-cli/fermata-export.mjs batch --work <work-id> --movements all --json
      ```
-     （不传音频参数时默认等价 `--recording auto`，仅当乐章内恰有 1 版已对齐且无冲突的录音时自动选中；多版本时需显式指定 `--recording <stem>`，0 版或未对齐直接快速报错；确实需要无声演示时钟导出时必须显式传 `--silent`。）
-   - 长乐章自动按 ~10s 分片并行渲染并落盘检查点，支持中断后**断点续传**；成片默认输出到 `recordings/exports/`（或 `FERMATA_EXPORTS_DIR`）。
-2. **按需无损拼合成整部交响曲长片**：
-   - 只要各乐章使用完全一致的导出参数（同分辨率、同帧率、同编码器），可在检查所有乐章成片均通过后用 FFmpeg concat 无损秒拼：
+     - 默认直接合成**单个**内嵌 `FFMETADATA1` 章节与连续 48 kHz 无缝音频的完整 MP4，并伴生 `<成片名>.chapters.txt`（零散乐章 MP4 不会污染输出目录）；可用 `--output <full.mp4>` 指定输出文件名，用 `--no-cards` / `--no-title-card` / `--no-outro-card` 关闭默认整曲片头/片尾；
+     - 不传音频参数时默认等价 `--recording auto`（仅当乐章内恰有 1 版已对齐且无冲突的录音时自动选中；多版本时需显式指定 `--recording <stem>`，0 版或未对齐直接快速报错；确实需要无声演示时钟导出时必须显式传 `--silent`）；
+     - 长作品按 ~10s 分片并行渲染并落盘每乐章检查点，支持中断后**断点续传**（`resume --run <runId>`）；成片默认输出到 `recordings/exports/`（或 `FERMATA_EXPORTS_DIR`）。
+2. **按需逐乐章分 P 导出（显式 opt-in）**：
+   - 如确需为每个乐章输出独立 MP4（且各自附带乐章级片头/片尾），在 CLI 传入 `--split-movements`（或在工作台将导出范围切换为 `当前乐章`）：
      ```bash
-     printf "file '%s'\n" mvt1.mp4 mvt2.mp4 mvt3.mp4 mvt4.mp4 > concat.txt
-     ffmpeg -f concat -safe 0 -i concat.txt -c copy -movflags +faststart symphony_full.mp4
+     node web/dist-cli/fermata-export.mjs batch --work <work-id> --movements all --split-movements --json
      ```
-   - 如需在乐章之间留 2–3 秒黑场/标题卡，先生成同规格（同分辨率/帧率/48 kHz 立体声静音）的短过渡片再一起 concat。
 
 ---
 

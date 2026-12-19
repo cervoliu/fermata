@@ -219,7 +219,7 @@ describe('PerformanceTimeline & repeat/volta support', () => {
 
     // Snapshot validation accepts valid segments and rejects out-of-range segments
     const baseSnap = {
-      schemaVersion: 3,
+      schemaVersion: 4,
       locale: 'en',
       movement: {
         work: { workId: 'brahms-sym3', title: 'Sym 3', composer: 'Brahms', movements: [] },

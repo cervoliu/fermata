@@ -207,14 +207,16 @@ export function buildExportFilename(params: {
   resolution: ExportResolution
   fps: ExportFps
   jobId: string
+  scopeTagOverride?: string
 }): string {
   const baseTitle = sanitizeSlugSegment(params.filenameLabel || params.workTitle, 'fermata-score', 52)
   const scopeTag =
-    params.scope.kind === 'full'
+    params.scopeTagOverride ??
+    (params.scope.kind === 'full'
       ? 'full'
       : params.scope.kind === 'preview'
         ? `preview-${Math.floor(params.scope.startSec)}s`
-        : `m${params.scope.firstMeasure}-${params.scope.lastMeasure}`
+        : `m${params.scope.firstMeasure}-${params.scope.lastMeasure}`)
   const rawId = sanitizeSlugSegment(params.jobId.replace(/^exp_/, ''), 'render', 48)
   // Preserve full run + item suffix (e.g. mxqq2us8_b2677d6a_i000) without lossy prefix truncation
   const shortId =
@@ -287,6 +289,34 @@ export function publishMp4Atomically(partPath: string, finalPath: string): void 
       return
     }
     throw err
+  }
+}
+
+export function isValidChaptersFilename(filename: unknown): filename is string {
+  return (
+    typeof filename === 'string' &&
+    filename.length > 0 &&
+    filename !== '.' &&
+    filename !== '..' &&
+    !/[/\\\u0000-\u001f\u007f]/.test(filename) &&
+    filename.toLowerCase().endsWith('.chapters.txt')
+  )
+}
+
+export function resolveSafeChaptersPath(exportsDir: string, filename: string): string | null {
+  if (!isValidChaptersFilename(filename)) {
+    return null
+  }
+  const candidate = path.resolve(exportsDir, filename)
+  try {
+    const realRoot = fs.realpathSync(exportsDir)
+    const realTarget = fs.realpathSync(candidate)
+    if (!realTarget.startsWith(realRoot + path.sep)) return null
+    const stat = fs.lstatSync(candidate)
+    if (stat.isSymbolicLink() || !stat.isFile()) return null
+    return realTarget
+  } catch {
+    return null
   }
 }
 

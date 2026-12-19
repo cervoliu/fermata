@@ -13,7 +13,7 @@ import type { LocaleCode } from '../i18n/types'
 
 export type { ScrollFramingMode } from '../core/types'
 
-export const EXPORT_SCHEMA_VERSION = 3 as const
+export const EXPORT_SCHEMA_VERSION = 4 as const
 export const EXPORT_PREVIEW_DURATION_SEC = 15
 export const EXPORT_AUDIO_SAMPLE_RATE = 48_000
 export const EXPORT_MAX_DURATION_SEC = 4 * 3600
@@ -25,7 +25,10 @@ export type ExportPresetId =
   | 'study-commentary'
   | 'clean-paged'
 
+export type EditorialCardScope = 'work' | 'movement'
+
 export interface TitleCardSpec {
+  scope?: EditorialCardScope
   durationSec: number
   fadeOutSec?: number
   composer?: string
@@ -36,6 +39,7 @@ export interface TitleCardSpec {
 }
 
 export interface OutroCardSpec {
+  scope?: EditorialCardScope
   durationSec: number
   fadeInSec?: number
   workTitle?: string
@@ -113,7 +117,7 @@ export interface FrozenScore {
 }
 
 export interface RenderSessionSnapshot {
-  schemaVersion: 3
+  schemaVersion: 4
   locale: LocaleCode
   movement: FrozenMovement
   score: FrozenScore
@@ -175,15 +179,34 @@ export type ExportScope =
   | { kind: 'measures'; firstMeasure: number; lastMeasure: number }
   | { kind: 'preview'; startSec: number }
 
-export interface ExportRequest {
-  schemaVersion: 3
+export interface WorkExportMemberTarget {
+  movementId: string
   sessionId: string
+  chapterTitle?: string
+}
+
+export type ExportTarget =
+  | {
+      kind: 'movement'
+      sessionId: string
+      scope: ExportScope
+    }
+  | {
+      kind: 'work'
+      workId: string
+      workTitle?: string
+      artist?: string
+      movements: WorkExportMemberTarget[]
+    }
+
+export interface ExportRequest {
+  schemaVersion: 4
+  target: ExportTarget
   resolution: ExportResolution
   /** Optional 2x Retina supersampling for 1080p (captures 3840x2160 and Lanczos-downscales to 1920x1080). */
   supersample?: boolean
   fps: ExportFps
   encoder: ExportEncoder
-  scope: ExportScope
   filenameLabel?: string
   idempotencyKey: string
   workers?: number
@@ -194,6 +217,8 @@ export type CapturePhase = 'title' | 'score' | 'outro'
 export interface FramePlan {
   startSec: number
   endSec: number
+  /** Sub-frame offset (in seconds, within [-0.5/fps, +0.5/fps]) carrying cumulative 48 kHz attacca timing across movements. */
+  scoreStartOffsetSec?: number
   fps: ExportFps
   introFrames: number
   scoreFrames: number
@@ -243,6 +268,9 @@ export interface ExportProgress {
   encodedFrames?: number
   currentMeasure?: number
   currentMediaTimeSec?: number
+  currentMovementIndex?: number
+  totalMovements?: number
+  currentMovementTitle?: string
   renderedFps?: number
   etaSec?: number
   percentage: number
@@ -284,16 +312,30 @@ export interface ExportFailure {
   page?: number
 }
 
+export interface ExportChapterSummary {
+  title: string
+  startSec: number
+  endSec: number
+  youtubeTimestamp: string
+}
+
 export interface ExportArtifact {
   filename: string
   bytes: number
   durationSec: number
   downloadUrl: string
+  chapters?: ExportChapterSummary[]
+  chaptersText?: string
+  chaptersFilename?: string
+  chaptersDownloadUrl?: string
+  chapterWarnings?: string[]
 }
 
 export interface ExportJob {
   id: string
   status: ExportJobStatus
+  targetKind: 'work' | 'movement'
+  movementCount?: number
   resolution: ExportResolution
   fps: ExportFps
   encoder: ExportEncoder
