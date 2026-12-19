@@ -69,6 +69,15 @@ import {
   MeasureInkTable,
 } from './placementSolver'
 import {
+  allocateBlockInkProfiles,
+  buildCoarseBlockProjections,
+  normalizeStaffDependencies,
+  stampBlockInkRange,
+  stampRefinedStaffInk,
+  type SceneInkGeometry,
+  type StaffDependency,
+} from './staffInkProfiles'
+import {
   buildOccurrencePassageModel,
   extractScoreRosterFromXml,
   OccurrencePassageModel,
@@ -84,6 +93,7 @@ import {
   applyCondensationToMeasure,
   applyCondensationToMotifItem,
   applyCondensationToSystem,
+  attachCrossMeasureBarlineTextGaps,
   indexMeasureCondenseBinding,
   indexSystemCondenseBinding,
   MeasureCondenseBinding,
@@ -346,6 +356,7 @@ interface WorldScene {
   measureStaffNoteIds: Map<number, string[][]>
   staffGeoms: StaffGeom[]
   inkTable: MeasureInkTable
+  inkGeometry: SceneInkGeometry
   rosterHash: string
   systemBinding: SystemCondenseBinding
   condenseLayout: FrameLayout
@@ -821,8 +832,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
         if (scrollFraming === 'directed' && scene.directedPlan) {
           const sampled = samplePresentationPlan(scene.directedPlan, effectiveTimeSec)
-          scene.condenseVersion += 1
-          scene.condenseLayout = sampled.layout
+          // Exact reference check preserves 100% history-independent determinism on transition frames
+          // while skipping redundant vertical re-application across stationary shot bodies.
+          if (sampled.layout !== scene.condenseLayout) {
+            scene.condenseVersion += 1
+            scene.condenseLayout = sampled.layout
+          }
           directedOmissions = sampled.omissions
           const tx = sampled.playheadX - worldX * sampled.scale
           projection = {
@@ -1252,6 +1267,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         blocks: passageModel.roster.blocks,
         measureGeoms: scene.measureGeoms,
         inkTable: scene.inkTable,
+        inkGeometry: scene.inkGeometry,
+        familyByBlock: passageModel.roster.familyByBlock,
         medianStaffHeight: scene.medianStaffHeight,
         origWorldTopY: scene.origWorldTopY,
         origWorldBottomY: scene.origWorldBottomY,
@@ -1879,6 +1896,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       measureStaffNoteIds.set(mNum, perStaffNotes)
     })
 
+    attachCrossMeasureBarlineTextGaps(
+      measures.map((m) => m.binding),
+      staffGeoms
+    )
+
     const systemBinding = indexSystemCondenseBinding(
       systemEl,
       staffGeoms,
@@ -1887,10 +1909,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       staffToBlockIdx
     )
 
-    // Single-pass 2D per-occurrence ink table with X-interval spanner stamping (handles slurs/dynamics
-    // extending up to 5 bars ahead and dir text extending 1 bar behind) + local topPinnedHeight.
+    // Single-pass 2D per-occurrence ink table + fine horizontal block profiles + local cross-staff
+    // dependencies built ONCE per engraving generation (zero getBBox() calls on resize or playback).
     const M = measures.length
     const S = staffGeoms.length
+    const B = stageRoster.blocks.length
     const inkTable: MeasureInkTable = {
       measureCount: M,
       staffCount: S,
@@ -1898,6 +1921,13 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       bottomPad: new Float32Array(M * S),
       topPinnedHeight: new Float32Array(M),
     }
+    const { xOrigin, binWidth, binCount, profiles: blockProfiles } = allocateBlockInkProfiles(
+      stageRoster.blocks,
+      measures.map((item) => item.geom),
+      medianStaffHeight
+    )
+    const rawDependencies: StaffDependency[] = []
+
     const staffOfRef = (id?: string | null) => {
       const clean = id?.trim().replace(/^#/, '')
       return clean ? (noteToStaffIdx.get(clean) ?? restToStaffIdx.get(clean) ?? null) : null
@@ -1954,6 +1984,13 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         const box = mapBBoxForEl(el)
         if (!box || !Number.isFinite(box.top) || !Number.isFinite(box.bottom)) continue
         stampCellInk(seq, staffIdx, box.top, box.bottom, box.left, box.right, false)
+        const bId = staffIdx < staffToBlockIdx.length ? staffToBlockIdx[staffIdx] : -1
+        if (bId >= 0 && bId < B) {
+          const blk = stageRoster.blocks[bId]
+          const bTopY = staffGeoms[blk.startStaff]?.topY ?? 0
+          const bBotY = staffGeoms[blk.endStaff]?.bottomY ?? 0
+          stampRefinedStaffInk(el, box, blockProfiles[bId], bTopY, bBotY, mapBBoxForEl)
+        }
         if (staffUpperInkTopY && box.top < staffUpperInkTopY[staffIdx]) {
           staffUpperInkTopY[staffIdx] = box.top
         }
@@ -1963,27 +2000,113 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         const s0 = staffOfRef(el.getAttribute('data-startid'))
         const s1 = staffOfRef(el.getAttribute('data-endid'))
         const isCrossStaff = s0 !== null && s1 !== null && s0 !== s1
-        const sameGrandBlock =
-          isCrossStaff &&
-          s0 < staffToBlockIdx.length &&
-          s1 < staffToBlockIdx.length &&
-          staffToBlockIdx[s0] === staffToBlockIdx[s1]
-        if (isCrossStaff && !sameGrandBlock) continue
+        const b0 = s0 !== null && s0 < staffToBlockIdx.length ? staffToBlockIdx[s0] : -1
+        const b1 = s1 !== null && s1 < staffToBlockIdx.length ? staffToBlockIdx[s1] : -1
+        const sameGrandBlock = isCrossStaff && b0 >= 0 && b0 === b1
 
         const box = mapBBoxForEl(el)
         if (!box || !Number.isFinite(box.top) || !Number.isFinite(box.bottom)) continue
+
+        if (isCrossStaff && !sameGrandBlock) {
+          if (b0 >= 0 && b1 >= 0 && b0 !== b1 && Number.isFinite(box.left) && Number.isFinite(box.right)) {
+            const firstBlock = Math.min(b0, b1)
+            const lastBlock = Math.max(b0, b1)
+            const cls = (el.getAttribute('class') ?? '').trim().split(/\s+/)[0] ?? ''
+            const kind: StaffDependency['kind'] =
+              cls === 'slur' ? 'slur' : cls === 'tie' ? 'tie' : cls === 'hairpin' ? 'hairpin' : 'other'
+            rawDependencies.push({
+              firstBlock,
+              lastBlock,
+              xLeft: box.left,
+              xRight: box.right,
+              kind,
+            })
+            // Also stamp outer vertical excursion onto the outer blocks of the dependency span
+            const topBlk = stageRoster.blocks[firstBlock]
+            const botBlk = stageRoster.blocks[lastBlock]
+            const topBlkTopY = staffGeoms[topBlk.startStaff]?.topY ?? 0
+            const topBlkBotY = staffGeoms[topBlk.endStaff]?.bottomY ?? 0
+            const botBlkTopY = staffGeoms[botBlk.startStaff]?.topY ?? 0
+            const botBlkBotY = staffGeoms[botBlk.endStaff]?.bottomY ?? 0
+            stampBlockInkRange(
+              blockProfiles[firstBlock],
+              topBlkTopY,
+              topBlkBotY,
+              box.top,
+              topBlkBotY,
+              box.left,
+              box.right
+            )
+            stampBlockInkRange(
+              blockProfiles[lastBlock],
+              botBlkTopY,
+              botBlkBotY,
+              botBlkTopY,
+              box.bottom,
+              box.left,
+              box.right
+            )
+          }
+          continue
+        }
+
         if (sameGrandBlock && s0 !== null && s1 !== null) {
           const topS = Math.min(s0, s1)
           const botS = Math.max(s0, s1)
           stampCellInk(seq, topS, box.top, staffGeoms[topS].bottomY, box.left, box.right, true)
           stampCellInk(seq, botS, staffGeoms[botS].topY, box.bottom, box.left, box.right, true)
+          const blk = stageRoster.blocks[b0]
+          stampBlockInkRange(
+            blockProfiles[b0],
+            staffGeoms[blk.startStaff]?.topY ?? 0,
+            staffGeoms[blk.endStaff]?.bottomY ?? 0,
+            box.top,
+            box.bottom,
+            box.left,
+            box.right
+          )
         } else {
           stampCellInk(seq, staffIdx, box.top, box.bottom, box.left, box.right, true)
+          const bId = staffIdx < staffToBlockIdx.length ? staffToBlockIdx[staffIdx] : -1
+          if (bId >= 0 && bId < B) {
+            const blk = stageRoster.blocks[bId]
+            stampBlockInkRange(
+              blockProfiles[bId],
+              staffGeoms[blk.startStaff]?.topY ?? 0,
+              staffGeoms[blk.endStaff]?.bottomY ?? 0,
+              box.top,
+              box.bottom,
+              box.left,
+              box.right
+            )
+          }
         }
         if (staffUpperInkTopY && box.top < staffUpperInkTopY[staffIdx]) {
           staffUpperInkTopY[staffIdx] = box.top
         }
       }
+    }
+
+    const { blockTopPad, blockBotPad, blockSpanH } = buildCoarseBlockProjections(
+      staffGeoms,
+      stageRoster.blocks,
+      inkTable
+    )
+    const inkGeometry: SceneInkGeometry = {
+      generation: 1,
+      staffCount: S,
+      blockCount: B,
+      measureCount: Math.max(1, M),
+      coarse: inkTable,
+      xOrigin,
+      binWidth,
+      binCount,
+      profiles: blockProfiles,
+      dependencies: normalizeStaffDependencies(rawDependencies),
+      familyByBlock: stageRoster.familyByBlock,
+      blockTopPad,
+      blockBotPad,
+      blockSpanH,
     }
 
     // 3. Extract onset anchor median notehead X in world space & fit PCHIP scroll camera
@@ -2126,6 +2249,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       measureStaffNoteIds,
       staffGeoms,
       inkTable,
+      inkGeometry,
       rosterHash: engravedRosterHashRef.current,
       systemBinding,
       condenseLayout: initialCondenseLayout,

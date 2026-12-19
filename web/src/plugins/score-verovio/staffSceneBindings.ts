@@ -35,6 +35,22 @@ export interface BarLineBlockSpan {
   readonly botBaseNative: number
 }
 
+/** Inter-staff expression/dynamic text box intersecting a vertical barline column (in native Y). */
+export interface BarLineTextGap {
+  readonly staffIdx: number
+  readonly topNative: number
+  readonly botNative: number
+}
+
+/** World-space single-staff text box collected during indexing for cross-measure barline gap checks. */
+export interface MeasureTextBox {
+  readonly staffIdx: number
+  readonly left: number
+  readonly right: number
+  readonly top: number
+  readonly bottom: number
+}
+
 export interface BarLineSegmentBinding {
   pathEl: SVGPathElement
   origD: string
@@ -44,8 +60,15 @@ export interface BarLineSegmentBinding {
   startStaffIdx: number
   endStaffIdx: number
   nativeScaleY: number
+  /** World X & top World Y captured at index time for cross-measure text-gap binding. */
+  worldX?: number
+  worldY1?: number
   /** Pre-partitioned contiguous rigid blocks covering [startStaffIdx .. endStaffIdx]. */
   blocks: BarLineBlockSpan[]
+  /** Single-staff text boxes crossing this barline X column (barlines split cleanly around them). */
+  textGaps?: BarLineTextGap[]
+  /** Original top/bottom native Y per spanned staff (prevents text gaps from splitting inside a staff). */
+  staffBoundsNative?: ReadonlyArray<{ readonly staffIdx: number; readonly topNative: number; readonly botNative: number }>
 }
 
 export interface MeasureCondenseBinding {
@@ -59,6 +82,8 @@ export interface MeasureCondenseBinding {
   staffHasRequiredNotation: boolean[]
   /** Any cross-staff endpoint pairs discovered (e.g. cross-staff slur/tie) */
   coupledPairs: Array<[number, number]>
+  /** World-space single-staff text boxes owned by this measure (used for cross-measure barline gaps). */
+  textBoxes?: MeasureTextBox[]
   appliedVersion: number
 }
 
@@ -236,7 +261,9 @@ export function indexMeasureCondenseBinding(
   noteToStaffIdx: ReadonlyMap<string, number>,
   restToStaffIdx: ReadonlyMap<string, number>,
   mapPoint: (el: Element, x: number, y: number) => { x: number; y: number },
-  mapBBox: (el: SVGGraphicsElement) => { top: number; bottom: number; centerY: number } | null,
+  mapBBox: (
+    el: SVGGraphicsElement
+  ) => { left?: number; right?: number; top: number; bottom: number; centerY: number } | null,
   staffToBlockIdx?: Int32Array
 ): MeasureCondenseBinding {
   const staffCount = staffGeoms.length
@@ -244,6 +271,14 @@ export function indexMeasureCondenseBinding(
   const attachedEls: AttachedElementBinding[] = []
   const topPinnedEls: TopPinnedElementBinding[] = []
   const barLineSegments: BarLineSegmentBinding[] = []
+  const barLineMeta: Array<{ worldX: number; worldY1: number }> = []
+  const textBoxes: Array<{
+    staffIdx: number
+    left: number
+    right: number
+    top: number
+    bottom: number
+  }> = []
   const staffHasRequiredNotation = new Array<boolean>(staffCount).fill(false)
   const coupledPairs: Array<[number, number]> = []
 
@@ -294,6 +329,8 @@ export function indexMeasureCondenseBinding(
               startStaffIdx,
               endStaffIdx,
               nativeScaleY,
+              worldX: pTop.x,
+              worldY1: pTop.y,
               blocks: buildBarLineBlockSpans(
                 startStaffIdx,
                 endStaffIdx,
@@ -304,6 +341,7 @@ export function indexMeasureCondenseBinding(
                 staffToBlockIdx
               ),
             })
+            barLineMeta.push({ worldX: pTop.x, worldY1: pTop.y })
             continue
           }
         }
@@ -366,10 +404,17 @@ export function indexMeasureCondenseBinding(
     if (ownerIdx === null) {
       ownerIdx = startStaff ?? endStaff
     }
+    let measuredBox: {
+      left?: number
+      right?: number
+      top: number
+      bottom: number
+      centerY: number
+    } | null = null
     if (ownerIdx === null) {
-      const box = mapBBox(gEl)
-      if (box) {
-        ownerIdx = findNearestStaffIdx(box.centerY, staffGeoms)
+      measuredBox = mapBBox(gEl)
+      if (measuredBox) {
+        ownerIdx = findNearestStaffIdx(measuredBox.centerY, staffGeoms)
       }
     }
 
@@ -380,6 +425,32 @@ export function indexMeasureCondenseBinding(
         baseTransform: gEl.getAttribute('transform') ?? '',
         nativeScaleY: computeNativeScaleY(gEl, mapPoint),
       })
+      // Collect single-staff text controls for barline text-gap avoidance (prevents barlines striking words)
+      if (
+        (cls === 'dir' || cls === 'dynam' || cls === 'tempo') &&
+        gEl.querySelector('text') !== null
+      ) {
+        const tb = measuredBox ?? mapBBox(gEl)
+        if (
+          tb &&
+          tb.left !== undefined &&
+          tb.right !== undefined &&
+          Number.isFinite(tb.left) &&
+          Number.isFinite(tb.right) &&
+          Number.isFinite(tb.top) &&
+          Number.isFinite(tb.bottom) &&
+          tb.right > tb.left &&
+          tb.bottom > tb.top
+        ) {
+          textBoxes.push({
+            staffIdx: ownerIdx,
+            left: tb.left - 42,
+            right: tb.right + 42,
+            top: tb.top - 40,
+            bottom: tb.bottom + 40,
+          })
+        }
+      }
       // M11: Count meaningful staff-attached notation as activity for that staff
       if (
         cls === 'dynam' ||
@@ -395,6 +466,43 @@ export function indexMeasureCondenseBinding(
     }
   }
 
+  // Bind intersecting inter-staff text boxes onto each vertical barline segment in native Y coordinates
+  if (textBoxes.length > 0 && barLineSegments.length > 0) {
+    for (let bi = 0; bi < barLineSegments.length; bi++) {
+      const seg = barLineSegments[bi]
+      const meta = barLineMeta[bi]
+      if (!meta || seg.endStaffIdx <= seg.startStaffIdx) continue
+      const gaps: BarLineTextGap[] = []
+      for (let ti = 0; ti < textBoxes.length; ti++) {
+        const tb = textBoxes[ti]
+        if (
+          tb.left < meta.worldX &&
+          tb.right > meta.worldX &&
+          tb.staffIdx >= seg.startStaffIdx &&
+          tb.staffIdx <= seg.endStaffIdx
+        ) {
+          gaps.push({
+            staffIdx: tb.staffIdx,
+            topNative: seg.origY1 + (tb.top - meta.worldY1) * seg.nativeScaleY,
+            botNative: seg.origY1 + (tb.bottom - meta.worldY1) * seg.nativeScaleY,
+          })
+        }
+      }
+      if (gaps.length > 0) {
+        seg.textGaps = gaps
+        const bounds: Array<{ staffIdx: number; topNative: number; botNative: number }> = []
+        for (let s = seg.startStaffIdx; s <= seg.endStaffIdx; s++) {
+          bounds.push({
+            staffIdx: s,
+            topNative: seg.origY1 + (staffGeoms[s].topY - meta.worldY1) * seg.nativeScaleY,
+            botNative: seg.origY1 + (staffGeoms[s].bottomY - meta.worldY1) * seg.nativeScaleY,
+          })
+        }
+        seg.staffBoundsNative = bounds
+      }
+    }
+  }
+
   return {
     staves,
     attachedEls,
@@ -402,7 +510,76 @@ export function indexMeasureCondenseBinding(
     barLineSegments,
     staffHasRequiredNotation,
     coupledPairs,
+    textBoxes: textBoxes.length > 0 ? textBoxes : undefined,
     appliedVersion: -1,
+  }
+}
+
+/**
+ * Associate single-staff expression/dynamic text boxes that extend horizontally across a neighboring
+ * measure's barline (e.g. a direction in measure `m` protruding leftward across measure `m - 1`'s
+ * terminating barline, or long text extending rightward into `m + 1`).
+ * Runs once per engraving generation in O(M + T) via local horizontal sweep.
+ */
+export function attachCrossMeasureBarlineTextGaps(
+  bindings: readonly MeasureCondenseBinding[],
+  staffGeoms: readonly StaffGeom[]
+): void {
+  const n = bindings.length
+  if (n <= 1) return
+
+  for (let m = 0; m < n; m++) {
+    const boxes = bindings[m].textBoxes
+    if (!boxes || boxes.length === 0) continue
+
+    for (let ti = 0; ti < boxes.length; ti++) {
+      const tb = boxes[ti]
+      // Check neighboring measures on both sides whose barlines fall inside [tb.left, tb.right]
+      for (const dir of [-1, 1] as const) {
+        for (let step = 1; step <= 4; step++) {
+          const nb = m + dir * step
+          if (nb < 0 || nb >= n) break
+          const segs = bindings[nb].barLineSegments
+          let anyInRange = false
+          for (let bi = 0; bi < segs.length; bi++) {
+            const seg = segs[bi]
+            if (
+              seg.endStaffIdx <= seg.startStaffIdx ||
+              seg.worldX === undefined ||
+              seg.worldY1 === undefined
+            ) {
+              continue
+            }
+            if (
+              tb.left < seg.worldX &&
+              tb.right > seg.worldX &&
+              tb.staffIdx >= seg.startStaffIdx &&
+              tb.staffIdx <= seg.endStaffIdx
+            ) {
+              anyInRange = true
+              if (!seg.textGaps) seg.textGaps = []
+              seg.textGaps.push({
+                staffIdx: tb.staffIdx,
+                topNative: seg.origY1 + (tb.top - seg.worldY1) * seg.nativeScaleY,
+                botNative: seg.origY1 + (tb.bottom - seg.worldY1) * seg.nativeScaleY,
+              })
+              if (!seg.staffBoundsNative) {
+                const bounds: Array<{ staffIdx: number; topNative: number; botNative: number }> = []
+                for (let s = seg.startStaffIdx; s <= seg.endStaffIdx; s++) {
+                  bounds.push({
+                    staffIdx: s,
+                    topNative: seg.origY1 + (staffGeoms[s].topY - seg.worldY1) * seg.nativeScaleY,
+                    botNative: seg.origY1 + (staffGeoms[s].bottomY - seg.worldY1) * seg.nativeScaleY,
+                  })
+                }
+                seg.staffBoundsNative = bounds
+              }
+            }
+          }
+          if (!anyInRange && step > 1) break
+        }
+      }
+    }
   }
 }
 
@@ -579,8 +756,79 @@ function updateBarLineSegment(seg: BarLineSegmentBinding, layout: FrameLayout): 
 
   const newY1 = topSum / topWSum
   const newY2 = botSum / botWSum
-  const nextD = `M${seg.x.toFixed(1)} ${newY1.toFixed(1)} L${seg.x.toFixed(1)} ${newY2.toFixed(1)}`
-  seg.pathEl.setAttribute('d', nextD)
+  const xStr = seg.x.toFixed(1)
+
+  if (!seg.textGaps || seg.textGaps.length === 0 || newY2 <= newY1) {
+    seg.pathEl.setAttribute('d', `M${xStr} ${newY1.toFixed(1)} L${xStr} ${newY2.toFixed(1)}`)
+    return
+  }
+
+  // Split inter-staff barline bridges around intersecting expression/dynamic text boxes while
+  // clipping padded gaps strictly outside every visible staff's 5 lines (so padding grazing a staff
+  // line never suppresses a real inter-staff text split!).
+  const activeGaps: Array<[number, number]> = []
+  const staffBounds = seg.staffBoundsNative
+  for (let i = 0; i < seg.textGaps.length; i++) {
+    const g = seg.textGaps[i]
+    const op = layout.visible[g.staffIdx] ? (layout.opacity[g.staffIdx] ?? 0) : 0
+    if (op <= 0.05) continue
+    const shift = layout.deltaY[g.staffIdx] * seg.nativeScaleY
+    const lo = Math.max(newY1, g.topNative + shift)
+    const hi = Math.min(newY2, g.botNative + shift)
+    if (hi <= lo) continue
+
+    // Subtract any overlapping visible staff intervals from [lo, hi]
+    let pieces: Array<[number, number]> = [[lo, hi]]
+    if (staffBounds) {
+      for (let sb = 0; sb < staffBounds.length && pieces.length > 0; sb++) {
+        const st = staffBounds[sb]
+        if (!layout.visible[st.staffIdx] || (layout.opacity[st.staffIdx] ?? 0) <= 0.05) continue
+        const sShift = layout.deltaY[st.staffIdx] * seg.nativeScaleY
+        const sTop = st.topNative + sShift
+        const sBot = st.botNative + sShift
+        const nextPieces: Array<[number, number]> = []
+        for (let p = 0; p < pieces.length; p++) {
+          const [a, b] = pieces[p]
+          if (b <= sTop || a >= sBot) {
+            nextPieces.push([a, b])
+          } else {
+            if (a < sTop) nextPieces.push([a, sTop])
+            if (b > sBot) nextPieces.push([sBot, b])
+          }
+        }
+        pieces = nextPieces
+      }
+    }
+    for (let p = 0; p < pieces.length; p++) {
+      if (pieces[p][1] - pieces[p][0] > 4) {
+        activeGaps.push(pieces[p])
+      }
+    }
+  }
+
+  if (activeGaps.length === 0) {
+    seg.pathEl.setAttribute('d', `M${xStr} ${newY1.toFixed(1)} L${xStr} ${newY2.toFixed(1)}`)
+    return
+  }
+
+  activeGaps.sort((a, b) => a[0] - b[0])
+  let cursor = newY1
+  let d = ''
+  for (let i = 0; i < activeGaps.length; i++) {
+    const [lo, hi] = activeGaps[i]
+    if (lo > cursor) {
+      d += `${d ? ' ' : ''}M${xStr} ${cursor.toFixed(1)} L${xStr} ${Math.min(lo, newY2).toFixed(1)}`
+    }
+    if (hi > cursor) cursor = hi
+    if (cursor >= newY2) break
+  }
+  if (cursor < newY2) {
+    d += `${d ? ' ' : ''}M${xStr} ${cursor.toFixed(1)} L${xStr} ${newY2.toFixed(1)}`
+  }
+  seg.pathEl.setAttribute(
+    'd',
+    d || `M${xStr} ${newY1.toFixed(1)} L${xStr} ${newY2.toFixed(1)}`
+  )
 }
 
 /**

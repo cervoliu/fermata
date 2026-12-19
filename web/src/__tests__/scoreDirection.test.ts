@@ -433,16 +433,16 @@ describe('Directed Score v3 four-layer architecture', () => {
       origWorldBottomY: staffGeoms[3].bottomY + 800,
       direction: dir,
     })
-    expect(plan.shots[1].transition.kind).toBe('fade-cut')
+    // Disjoint non-silent boundary uses clean direct cut (zero blank-paper flash at midpoint!)
+    expect(plan.shots[1].transition.kind).toBe('cut')
 
-    const tr = plan.shots[1].transition
-    const f25 = samplePresentationPlan(plan, tr.startSec + (tr.endSec - tr.startSec) * 0.25)
-    const f75 = samplePresentationPlan(plan, tr.startSec + (tr.endSec - tr.startSec) * 0.75)
-    expect(f25.layout.opacity[0]).toBeGreaterThan(0.4)
-    expect(f25.layout.visible[2]).toBe(0)
-    expect(f75.layout.opacity[2]).toBeGreaterThan(0.4)
-    expect(f75.layout.visible[0]).toBe(0)
-    expect(frameLayoutsDiffer(f25.layout, f75.layout)).toBe(true)
+    const beforeCut = samplePresentationPlan(plan, plan.shots[1].startSec - 0.02)
+    const atCut = samplePresentationPlan(plan, plan.shots[1].startSec)
+    expect(beforeCut.layout.opacity[0]).toBe(1)
+    expect(beforeCut.layout.visible[2]).toBe(0)
+    expect(atCut.layout.opacity[2]).toBe(1)
+    expect(atCut.layout.visible[0]).toBe(0)
+    expect(frameLayoutsDiffer(beforeCut.layout, atCut.layout)).toBe(true)
 
     const svgNs = 'http://www.w3.org/2000/svg'
     const sysEl = document.createElementNS(svgNs, 'g')
@@ -481,8 +481,8 @@ describe('Directed Score v3 four-layer architecture', () => {
     expect(mBind.topPinnedEls).toHaveLength(0)
     expect(mBind.attachedEls.some((a) => a.el === midTempo && a.staffIdx === 2)).toBe(true)
 
-    applyCondensationToMeasure(mBind, f25.layout, 1)
-    applyCondensationToSystem(sBind, f25.layout, 1)
+    applyCondensationToMeasure(mBind, beforeCut.layout, 1)
+    applyCondensationToSystem(sBind, beforeCut.layout, 1)
     const dAttr = blPath.getAttribute('d') ?? ''
     const match = /M[\d.]+ ([\d.]+) L[\d.]+ ([\d.]+)/.exec(dAttr)
     expect(match).not.toBeNull()
