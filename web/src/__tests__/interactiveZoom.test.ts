@@ -514,11 +514,13 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
   it('keeps row Y placement exact every frame while bounding getComputedTextLength calls across a 72-frame zoom ramp', () => {
     const { stageEl, staffGeoms, gutter, getTextLenSpy } = makeGutterFixture(6)
     const centerYs = Float32Array.from(staffGeoms.map((g) => g.centerY))
-    const weights = new Float32Array(staffGeoms.length).fill(1)
+    const deltaY = new Float32Array(staffGeoms.length)
+    const opacity = new Float32Array(staffGeoms.length).fill(1)
+    const visible = new Uint8Array(staffGeoms.length).fill(1)
 
     const startScale = 0.06
     const endScale = 0.035
-    gutter.updateLayout(192, 900, startScale, 100, centerYs, weights)
+    gutter.updateLayout(192, 900, startScale, 100, { deltaY, opacity, visible })
     getTextLenSpy.mockClear()
 
     const frames = 72
@@ -530,7 +532,7 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
         scale,
         offsetY,
         900,
-        { compactedCenterY: centerYs, weights },
+        { deltaY, opacity, visible },
         { exactMetrics: false }
       )
 
@@ -558,7 +560,7 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
       endScale,
       180,
       900,
-      { compactedCenterY: centerYs, weights },
+      { deltaY, opacity, visible },
       { exactMetrics: true }
     )
     expect(getTextLenSpy.mock.calls.length).toBe(0)
@@ -568,11 +570,12 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
 
   it('refits immediately when a hidden row becomes visible and drifted >= 8%', () => {
     const { stageEl, staffGeoms, gutter, getTextLenSpy } = makeGutterFixture(3)
-    const centerYs = Float32Array.from(staffGeoms.map((g) => g.centerY))
-    const weights = Float32Array.from([1, 0, 1])
+    const deltaY = new Float32Array(staffGeoms.length)
+    const opacity = Float32Array.from([1, 0, 1])
+    const visible = Uint8Array.from([1, 0, 1])
 
-    // Initial layout fits all rows at 0.06; row 1 is hidden (weight 0)
-    gutter.updateLayout(192, 900, 0.06, 100, centerYs, weights)
+    // Initial layout fits all rows at 0.06; row 1 is hidden (opacity 0)
+    gutter.updateLayout(192, 900, 0.06, 100, { deltaY, opacity, visible })
     expect(gutter.rows[1].rowGroup.style.display).toBe('none')
     getTextLenSpy.mockClear()
 
@@ -582,7 +585,7 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
       driftedScale,
       110,
       900,
-      { compactedCenterY: centerYs, weights },
+      { deltaY, opacity, visible },
       { exactMetrics: false }
     )
     // Only the 2 visible rows should be refitted
@@ -590,12 +593,13 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
 
     // Now reveal row 1 at the same driftedScale -> row 1 drifted >= 8% from 0.06, so it must fit immediately
     getTextLenSpy.mockClear()
-    const allVisible = Float32Array.from([1, 1, 1])
+    const allOpacity = Float32Array.from([1, 1, 1])
+    const allVisible = Uint8Array.from([1, 1, 1])
     gutter.updateScaleAndPlacement(
       driftedScale,
       110,
       900,
-      { compactedCenterY: centerYs, weights: allVisible },
+      { deltaY, opacity: allOpacity, visible: allVisible },
       { exactMetrics: false }
     )
     expect(gutter.rows[1].rowGroup.style.display).toBe('')
@@ -606,17 +610,18 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
 
   it('deterministic default (exactMetrics: true) refits every visible row on every scale change', () => {
     const { stageEl, staffGeoms, gutter, getTextLenSpy } = makeGutterFixture(4)
-    const centerYs = Float32Array.from(staffGeoms.map((g) => g.centerY))
-    const weights = new Float32Array(staffGeoms.length).fill(1)
+    const deltaY = new Float32Array(staffGeoms.length)
+    const opacity = new Float32Array(staffGeoms.length).fill(1)
+    const visible = new Uint8Array(staffGeoms.length).fill(1)
 
-    gutter.updateLayout(192, 900, 0.06, 100, centerYs, weights)
+    gutter.updateLayout(192, 900, 0.06, 100, { deltaY, opacity, visible })
     getTextLenSpy.mockClear()
 
     // Even a tiny 0.5% scale change refits all 4 rows when exactMetrics is omitted (defaults to true)
-    gutter.updateScaleAndPlacement(0.0597, 102, 900, { compactedCenterY: centerYs, weights })
+    gutter.updateScaleAndPlacement(0.0597, 102, 900, { deltaY, opacity, visible })
     expect(getTextLenSpy.mock.calls.length).toBe(4)
 
-    gutter.updateScaleAndPlacement(0.0594, 104, 900, { compactedCenterY: centerYs, weights })
+    gutter.updateScaleAndPlacement(0.0594, 104, 900, { deltaY, opacity, visible })
     expect(getTextLenSpy.mock.calls.length).toBe(8)
 
     stageEl.remove()

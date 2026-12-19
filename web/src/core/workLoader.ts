@@ -408,21 +408,36 @@ export async function loadMovementBundle(
         : Promise.resolve({ lines: [] }),
     ])
 
-  // Optional curated/agent-authored score direction (`guide/direction.json`): never fail loading if absent
+  // Optional curated/agent-authored score direction (`guide/direction.json`, schemaVersion 2).
+  // Distinguish absent (404 -> undefined) from present-but-invalid (warn loudly and ignore).
   const direction: DirectionFile | undefined = await fetch(`${mvtBase}/guide/direction.json`)
-    .then((r) => (r.ok ? r.json() : null))
-    .then((raw: unknown) => {
+    .then(async (r) => {
+      if (r.status === 404) return undefined
+      if (!r.ok) {
+        console.warn(`[workLoader] Failed to fetch guide/direction.json (HTTP ${r.status})`)
+        return undefined
+      }
+      const raw: unknown = await r.json()
       if (
         raw &&
         typeof raw === 'object' &&
-        (raw as DirectionFile).schemaVersion === 1 &&
-        Array.isArray((raw as DirectionFile).shots)
+        (raw as DirectionFile).schemaVersion === 2 &&
+        typeof (raw as DirectionFile).staffRosterHash === 'string' &&
+        /^[0-9a-f]{16}$/.test((raw as DirectionFile).staffRosterHash) &&
+        Array.isArray((raw as DirectionFile).shots) &&
+        (raw as DirectionFile).shots.length > 0
       ) {
         return raw as DirectionFile
       }
+      console.warn(
+        `[workLoader] Ignoring invalid guide/direction.json (expected schemaVersion: 2 with 16-hex staffRosterHash and non-empty shots)`
+      )
       return undefined
     })
-    .catch(() => undefined)
+    .catch((err) => {
+      console.warn('[workLoader] Error reading guide/direction.json:', err)
+      return undefined
+    })
 
   // Optional reduction-map timing metadata: never fail Study loading if absent or invalid
   const reductionMap: ReductionMapMeta | undefined = mvt.paths.reductionMap

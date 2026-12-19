@@ -6,8 +6,8 @@ import {
   resolveStaffVisual,
 } from '../../core/instrumentAssets'
 import { findLastIndexAtOrBefore } from './timemapIndex'
-import type { CompactedVerticalLayout } from './staffCondensation'
-import type { OmittedStaffGap } from './scoreDirection'
+import type { FrameLayout } from './placementSolver'
+import type { OmittedStaffGap } from './trajectorySampler'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const XLINK_NS = 'http://www.w3.org/1999/xlink'
@@ -79,23 +79,14 @@ export interface StaffGutterController {
     svgHeight: number,
     scale: number,
     offsetY: number,
-    compactedCenterYs?: Float32Array,
-    weights?: Float32Array
+    layout?: Pick<FrameLayout, 'deltaY' | 'opacity' | 'visible'>
   ) => void
-  /** Fast zero-reflow placement update for 60-120fps adaptive condensation animation (M6). */
-  updatePlacement: (
-    svgHeight: number,
-    scale: number,
-    offsetY: number,
-    compactedCenterYs: Float32Array,
-    weights: Float32Array
-  ) => void
-  /** Scale-aware placement update for dynamic adaptive-zoom and vertical-follow capture frames. */
+  /** Scale-aware placement update for dynamic directed playback and capture frames. */
   updateScaleAndPlacement: (
     scale: number,
     offsetY: number,
     svgH: number,
-    layout: Pick<CompactedVerticalLayout, 'compactedCenterY' | 'weights' | 'opacities'>,
+    layout: Pick<FrameLayout, 'deltaY' | 'opacity' | 'visible'>,
     opts?: { exactMetrics?: boolean }
   ) => void
   /** Force exact icon/label/signature metrics on visible rows once interactive zoom settles. */
@@ -106,7 +97,7 @@ export interface StaffGutterController {
     scale: number,
     offsetY: number,
     svgH: number,
-    layout: Pick<CompactedVerticalLayout, 'compactedTopY' | 'compactedBottomY'>
+    layout: Pick<FrameLayout, 'deltaY'>
   ) => void
   updateLabels: (labels: readonly string[]) => void
   updateForTick: (tick: number) => void
@@ -1060,23 +1051,23 @@ export function createStaffGutterController(
   const applyRowPlacement = (
     scale: number,
     offsetY: number,
-    compactedCenterYs?: Float32Array,
-    weights?: Float32Array
+    layout?: Pick<FrameLayout, 'deltaY' | 'opacity' | 'visible'>
   ) => {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]
-      const w = weights ? (weights[i] ?? 1) : 1
-      if (w <= 0.002) {
+      const vis = layout ? layout.visible[i] > 0 : true
+      const op = layout ? (layout.opacity[i] ?? 1) : 1
+      if (!vis || op <= 0.002) {
         if (row.rowGroup.style.display !== 'none') row.rowGroup.style.display = 'none'
         continue
       }
       if (row.rowGroup.style.display === 'none') row.rowGroup.style.display = ''
-      if (w >= 0.998) {
+      if (op >= 0.998) {
         if (row.rowGroup.style.opacity !== '') row.rowGroup.style.opacity = ''
       } else {
-        row.rowGroup.style.opacity = w.toFixed(3)
+        row.rowGroup.style.opacity = op.toFixed(3)
       }
-      const centerY = compactedCenterYs ? compactedCenterYs[i] : row.geom.centerY
+      const centerY = row.geom.centerY + (layout ? (layout.deltaY[i] ?? 0) : 0)
       const cy = centerY * scale + offsetY
       row.rowGroup.setAttribute('transform', `translate(0, ${cy.toFixed(2)})`)
     }
@@ -1098,8 +1089,7 @@ export function createStaffGutterController(
     svgHeight: number,
     scale: number,
     offsetY: number,
-    compactedCenterYs?: Float32Array,
-    weights?: Float32Array
+    layout?: Pick<FrameLayout, 'deltaY' | 'opacity' | 'visible'>
   ) => {
     curGutterW = gutterWidth
     curScale = scale
@@ -1121,7 +1111,7 @@ export function createStaffGutterController(
     fadeDiv.style.left = `${gutterWidth}px`
     fadeDiv.style.height = `${svgHeight}px`
 
-    applyRowPlacement(scale, offsetY, compactedCenterYs, weights)
+    applyRowPlacement(scale, offsetY, layout)
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]
@@ -1132,27 +1122,15 @@ export function createStaffGutterController(
     allRowsFittedAtCurScale = true
   }
 
-  const updatePlacement = (
-    svgHeight: number,
-    scale: number,
-    offsetY: number,
-    compactedCenterYs: Float32Array,
-    weights: Float32Array
-  ) => {
-    syncGutterHeight(svgHeight)
-    applyRowPlacement(scale, offsetY, compactedCenterYs, weights)
-    syncScaleMetricsIfNeeded(scale, true)
-  }
-
   const updateScaleAndPlacement = (
     scale: number,
     offsetY: number,
     svgH: number,
-    layout: Pick<CompactedVerticalLayout, 'compactedCenterY' | 'weights' | 'opacities'>,
+    layout: Pick<FrameLayout, 'deltaY' | 'opacity' | 'visible'>,
     opts?: { exactMetrics?: boolean }
   ) => {
     syncGutterHeight(svgH)
-    applyRowPlacement(scale, offsetY, layout.compactedCenterY, layout.opacities ?? layout.weights)
+    applyRowPlacement(scale, offsetY, layout)
     syncScaleMetricsIfNeeded(scale, opts?.exactMetrics ?? true)
   }
 
@@ -1166,7 +1144,7 @@ export function createStaffGutterController(
     scale: number,
     offsetY: number,
     svgH: number,
-    layout: Pick<CompactedVerticalLayout, 'compactedTopY' | 'compactedBottomY'>
+    layout: Pick<FrameLayout, 'deltaY'>
   ) => {
     if (!omissions || omissions.length === 0) {
       if (lastOmissionKey !== '') {
@@ -1186,16 +1164,30 @@ export function createStaffGutterController(
       if (
         gap.position === 'between' &&
         gap.prevVisibleStaffIdx >= 0 &&
-        gap.nextVisibleStaffIdx >= 0
+        gap.prevVisibleStaffIdx < rows.length &&
+        gap.nextVisibleStaffIdx >= 0 &&
+        gap.nextVisibleStaffIdx < rows.length
       ) {
-        const prevBotPx = layout.compactedBottomY[gap.prevVisibleStaffIdx] * scale + offsetY
-        const nextTopPx = layout.compactedTopY[gap.nextVisibleStaffIdx] * scale + offsetY
+        const prevRow = rows[gap.prevVisibleStaffIdx]
+        const nextRow = rows[gap.nextVisibleStaffIdx]
+        const prevBotPx = (prevRow.geom.bottomY + (layout.deltaY[gap.prevVisibleStaffIdx] ?? 0)) * scale + offsetY
+        const nextTopPx = (nextRow.geom.topY + (layout.deltaY[gap.nextVisibleStaffIdx] ?? 0)) * scale + offsetY
         y = (prevBotPx + nextTopPx) * 0.5
-      } else if (gap.position === 'above' && gap.nextVisibleStaffIdx >= 0) {
-        const nextTopPx = layout.compactedTopY[gap.nextVisibleStaffIdx] * scale + offsetY
+      } else if (
+        gap.position === 'above' &&
+        gap.nextVisibleStaffIdx >= 0 &&
+        gap.nextVisibleStaffIdx < rows.length
+      ) {
+        const nextRow = rows[gap.nextVisibleStaffIdx]
+        const nextTopPx = (nextRow.geom.topY + (layout.deltaY[gap.nextVisibleStaffIdx] ?? 0)) * scale + offsetY
         y = Math.max(10, nextTopPx - 14)
-      } else if (gap.position === 'below' && gap.prevVisibleStaffIdx >= 0) {
-        const prevBotPx = layout.compactedBottomY[gap.prevVisibleStaffIdx] * scale + offsetY
+      } else if (
+        gap.position === 'below' &&
+        gap.prevVisibleStaffIdx >= 0 &&
+        gap.prevVisibleStaffIdx < rows.length
+      ) {
+        const prevRow = rows[gap.prevVisibleStaffIdx]
+        const prevBotPx = (prevRow.geom.bottomY + (layout.deltaY[gap.prevVisibleStaffIdx] ?? 0)) * scale + offsetY
         y = Math.min(svgH - 8, prevBotPx + 14)
       } else {
         continue
@@ -1290,7 +1282,6 @@ export function createStaffGutterController(
     rows,
     extraSignatureWidth,
     updateLayout,
-    updatePlacement,
     updateScaleAndPlacement,
     settleScaleMetrics,
     updateOmissions,

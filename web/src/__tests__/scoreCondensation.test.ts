@@ -34,8 +34,11 @@ import {
   findVisibleMeasureRange,
 } from '../plugins/score-verovio/staffActivity'
 import {
-  computeCompactedVerticalLayout,
-} from '../plugins/score-verovio/staffCondensation'
+  buildDefaultMeasureInkTable,
+  buildIdentityFrameLayout,
+  createPlacementSolver,
+  type RigidBlock,
+} from '../plugins/score-verovio/placementSolver'
 import {
   applyCondensationToMeasure,
   indexMeasureCondenseBinding,
@@ -847,61 +850,48 @@ describe('Scroll-mode adaptive staff condensation (H5, H7, M4, M7, M8, M9, M11)'
     expect(Array.from(index.measureActivity[2])).toEqual([1, 0, 0, 0])
   })
 
-  it('preserves exact identity when all weights are 1 and compacts smoothly when staves hide', () => {
-    const ones = new Float32Array([1, 1, 1, 1])
-    const idLayout = computeCompactedVerticalLayout(sampleStaffGeoms, 480, 7740, ones)
+  it('preserves exact identity for overview and places rigid grand staves with local clearance', () => {
+    const idLayout = buildIdentityFrameLayout(4, 480, 7740)
     expect(idLayout.isIdentity).toBe(true)
     expect(Array.from(idLayout.deltaY)).toEqual([0, 0, 0, 0])
     expect(idLayout.worldTopY).toBe(480)
     expect(idLayout.worldBottomY).toBe(7740)
 
-    const violinOnly = new Float32Array([0, 0, 0, 1])
-    const compact = computeCompactedVerticalLayout(sampleStaffGeoms, 480, 7740, violinOnly)
-    expect(compact.isIdentity).toBe(false)
-    expect(compact.compactedTopY[3]).toBe(1000)
-    expect(compact.deltaY[3]).toBe(-5500)
-    expect(compact.worldBottomY).toBeLessThan(3000)
+    const blocks: RigidBlock[] = [
+      { id: 0, startStaff: 0, endStaff: 0, topology: 'single', partId: 'P1', canonicalRef: 'P1' },
+      { id: 1, startStaff: 1, endStaff: 2, topology: 'grand', partId: 'P2', canonicalRef: 'P2' },
+      { id: 2, startStaff: 3, endStaff: 3, topology: 'single', partId: 'P3', canonicalRef: 'P3' },
+    ]
+    const solver = createPlacementSolver({
+      staffGeoms: sampleStaffGeoms,
+      blocks,
+      measureGeoms: [],
+      inkTable: buildDefaultMeasureInkTable(sampleStaffGeoms, 4),
+      medianStaffHeight: 720,
+      origWorldTopY: 480,
+      origWorldBottomY: 7740,
+      hostW: 1600,
+      hostH: 720,
+      gutterWidth: 160,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 200,
+    })
 
-    // M-04: Coupled grand-staff (staves 1 & 2, orig gap = 4500 - 3720 = 780) stays 100% rigid even when Flute hides
-    const staffToGroup = new Int32Array([0, 1, 1, 2])
-    const harpVisible = new Float32Array([0, 1, 1, 1])
-    const rigidLayout = computeCompactedVerticalLayout(
-      sampleStaffGeoms,
-      480,
-      7740,
-      harpVisible,
-      undefined,
-      staffToGroup
-    )
-    const harpGap = rigidLayout.compactedTopY[2] - rigidLayout.compactedBottomY[1]
+    const violinOnly = solver.fit(0, 3, [2], { allowBelowMin: true })!
+    expect(violinOnly.layout.isIdentity).toBe(false)
+    expect(sampleStaffGeoms[3].topY + violinOnly.layout.deltaY[3]).toBe(1000)
+    expect(violinOnly.layout.deltaY[3]).toBe(-5500)
+    expect(violinOnly.layout.worldBottomY).toBeLessThan(3000)
+
+    // Coupled grand-staff (staves 1 & 2, orig gap = 4500 - 3720 = 780) stays 100% rigid when Flute hides
+    const harpPlacement = solver.fit(0, 3, [1, 2], { allowBelowMin: true })!
+    const harpGap =
+      sampleStaffGeoms[2].topY +
+      harpPlacement.layout.deltaY[2] -
+      (sampleStaffGeoms[1].bottomY + harpPlacement.layout.deltaY[1])
     expect(harpGap).toBeCloseTo(780, 4)
-
-    // M-R4: Coupled grand-staff (staves 1 & 2, orig gap = 780) stays 100% rigid across ALL intermediate weights!
-    for (const w of [0.25, 0.5, 0.75, 1.0]) {
-      const midLayout = computeCompactedVerticalLayout(
-        sampleStaffGeoms,
-        480,
-        7740,
-        new Float32Array([0, w, w, 1]),
-        undefined,
-        staffToGroup
-      )
-      const midHarpGap = midLayout.compactedTopY[2] - midLayout.compactedBottomY[1]
-      expect(midHarpGap).toBeCloseTo(780, 4)
-      expect(midLayout.deltaY[1]).toBeCloseTo(midLayout.deltaY[2], 4)
-    }
-
-    // M-04: Continuous transition approaching identity (w=0.999 -> w=1.0) has no discontinuous vertical jump
-    const nearlyAll = new Float32Array([0.999, 1, 1, 1])
-    const nearLayout = computeCompactedVerticalLayout(
-      sampleStaffGeoms,
-      480,
-      7740,
-      nearlyAll,
-      undefined,
-      staffToGroup
-    )
-    expect(Math.abs(nearLayout.compactedTopY[3] - sampleStaffGeoms[3].topY)).toBeLessThan(10)
+    expect(harpPlacement.layout.deltaY[1]).toBeCloseTo(harpPlacement.layout.deltaY[2], 4)
   })
 
   it('resolves tie ownership by startid, preserves post-collision dir transforms, and updates barlines (H5, M8, M9)', () => {
@@ -956,13 +946,31 @@ describe('Scroll-mode adaptive staff condensation (H5, H7, M4, M7, M8, M9, M11)'
       fakeBBox
     )
 
-    // Apply Violin I only layout
-    const layout = computeCompactedVerticalLayout(
-      sampleStaffGeoms,
-      480,
-      7740,
-      new Float32Array([0, 0, 0, 1])
-    )
+    // Apply Violin I only layout via v3 PlacementSolver
+    const singleBlocks: RigidBlock[] = sampleStaffGeoms.map((_, idx) => ({
+      id: idx,
+      startStaff: idx,
+      endStaff: idx,
+      topology: 'single',
+      partId: `P${idx + 1}`,
+      canonicalRef: `P${idx + 1}`,
+    }))
+    const solver = createPlacementSolver({
+      staffGeoms: sampleStaffGeoms,
+      blocks: singleBlocks,
+      measureGeoms: [],
+      inkTable: buildDefaultMeasureInkTable(sampleStaffGeoms, 4),
+      medianStaffHeight: 720,
+      origWorldTopY: 480,
+      origWorldBottomY: 7740,
+      hostW: 1600,
+      hostH: 720,
+      gutterWidth: 160,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 200,
+    })
+    const layout = solver.fit(0, 3, [3], { allowBelowMin: true })!.layout
     applyCondensationToMeasure(binding, layout, 1)
 
     // Tie moved with staff 3 (Violin I) via startid, NOT hidden with staff 0!
@@ -980,12 +988,7 @@ describe('Scroll-mode adaptive staff condensation (H5, H7, M4, M7, M8, M9, M11)'
     expect(binding.staves[3].el.style.display).not.toBe('none')
 
     // Restoring identity restores original barline path and post-collision dir transform!
-    const idLayout = computeCompactedVerticalLayout(
-      sampleStaffGeoms,
-      480,
-      7740,
-      new Float32Array([1, 1, 1, 1])
-    )
+    const idLayout = buildIdentityFrameLayout(4, 480, 7740)
     applyCondensationToMeasure(binding, idLayout, 2)
     expect(blPath.getAttribute('d')).toBe('M5000 1000 L5000 7220')
     expect(dirEl.getAttribute('transform')).toBe('translate(0, -185)')

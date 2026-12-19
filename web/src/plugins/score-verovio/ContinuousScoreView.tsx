@@ -18,7 +18,6 @@ import {
 import { formatPassBadge, type PerformanceTimeline } from '../../core/performanceTimeline'
 import {
   buildPartStaffMap,
-  extractStaffGroups,
   findLastIndexAtOrBefore,
   resolveTargetStaffIndices,
   TimemapTables,
@@ -51,33 +50,35 @@ import {
   isValidCoord,
   resolveDirCollisions,
 } from './verovioToolkit'
+import { sha256Text } from '../../core/alignClient'
 import {
-  buildStaffActivityIndex,
-  StaffActivityIndex,
-} from './staffActivity'
-import {
-  CompactedVerticalLayout,
+  buildIdentityFrameLayout,
   computeCenteredOffsetY,
-  computeCompactedVerticalLayout,
   computePlayheadXForScale,
-  StaffInkEnvelope,
-} from './staffCondensation'
+  createPlacementSolver,
+  FrameLayout,
+  frameLayoutsDiffer,
+  MeasureInkTable,
+} from './placementSolver'
+import {
+  buildOccurrencePassageModel,
+  extractScoreRosterFromXml,
+} from './occurrencePassageModel'
+import { planDirectedPresentation } from './directorPlanner'
+import {
+  OmittedStaffGap,
+  PresentationPlan,
+  samplePresentationPlan,
+} from './trajectorySampler'
 import {
   applyCondensationToMeasure,
   applyCondensationToMotifItem,
   applyCondensationToSystem,
-  buildDefaultInkEnvelopes,
   indexMeasureCondenseBinding,
   indexSystemCondenseBinding,
   MeasureCondenseBinding,
   SystemCondenseBinding,
 } from './staffSceneBindings'
-import {
-  buildDirectedPresentationPlan,
-  DirectedPresentationPlan,
-  OmittedStaffGap,
-  sampleDirectedPresentation,
-} from './scoreDirection'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -334,13 +335,12 @@ interface WorldScene {
   measureByNum: Map<number, MeasureGeom>
   measureStaffNoteIds: Map<number, string[][]>
   staffGeoms: StaffGeom[]
-  inkEnvelopes: StaffInkEnvelope[]
-  activityIndex: StaffActivityIndex
-  realNoteMeasureActivity: readonly Uint8Array[]
+  inkTable: MeasureInkTable
+  rosterHash: string
   systemBinding: SystemCondenseBinding
-  condenseLayout: CompactedVerticalLayout
+  condenseLayout: FrameLayout
   condenseVersion: number
-  directedPlan: DirectedPresentationPlan | null
+  directedPlan: PresentationPlan | null
   noteToStaffIdx: Map<string, number>
   baseScale: number
   basePlayheadX: number
@@ -487,14 +487,6 @@ export interface ContinuousScoreViewProps extends PluginProps {
   onEngraveError?: (failedMusicXml: string, message: string) => void
 }
 
-function weightsDiffer(a: Float32Array, b: Float32Array): boolean {
-  if (a.length !== b.length) return true
-  for (let i = 0; i < a.length; i++) {
-    if (Math.abs(a[i] - b[i]) > 1e-6) return true
-  }
-  return false
-}
-
 export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.memo(({
   bundle,
   ui,
@@ -557,6 +549,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     segmentsKey: string
   } | null>(null)
   const mountedVersionRef = useRef(0)
+  const engravedRosterHashRef = useRef('')
   const sceneRef = useRef<WorldScene | null>(null)
   const playheadBadgeRef = useRef<HTMLDivElement | null>(null)
   const engraveGenRef = useRef(0)
@@ -580,7 +573,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const [sceneVersion, setSceneVersion] = useState(0)
 
   const partStaffMap = useMemo(() => buildPartStaffMap(musicXml), [musicXml])
-  const staffGroups = useMemo(() => extractStaffGroups(musicXml), [musicXml])
   const fallbackLabels = useMemo(() => extractFallbackStaffLabels(musicXml), [musicXml])
   const focusMetaRef = useRef({
     commentary: bundle.commentary,
@@ -800,7 +792,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         }
 
         if (scrollFraming === 'directed' && scene.directedPlan) {
-          const sampled = sampleDirectedPresentation(scene.directedPlan, effectiveTimeSec)
+          const sampled = samplePresentationPlan(scene.directedPlan, effectiveTimeSec)
           scene.condenseVersion += 1
           scene.condenseLayout = sampled.layout
           directedOmissions = sampled.omissions
@@ -817,15 +809,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           }
         } else {
           if (!scene.condenseLayout.isIdentity) {
-            const allOne = new Float32Array(scene.staffGeoms.length).fill(1)
             scene.condenseVersion += 1
-            scene.condenseLayout = computeCompactedVerticalLayout(
-              scene.staffGeoms,
+            scene.condenseLayout = buildIdentityFrameLayout(
+              scene.staffGeoms.length,
               scene.origWorldTopY,
-              scene.origWorldBottomY,
-              allOne,
-              scene.inkEnvelopes,
-              scene.activityIndex.staffToGroupIdx
+              scene.origWorldBottomY
             )
           }
           const scale = scene.baseScale
@@ -945,12 +933,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         } else {
           const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
           let condenseChanged = false
-          const sampled = sampleDirectedPresentation(scene.directedPlan, effectiveTimeSec)
+          const sampled = samplePresentationPlan(scene.directedPlan, effectiveTimeSec)
           const directedOmissions = sampled.omissions
-          if (
-            weightsDiffer(sampled.weights, scene.condenseLayout.weights) ||
-            weightsDiffer(sampled.layout.opacities, scene.condenseLayout.opacities)
-          ) {
+          if (frameLayoutsDiffer(sampled.layout, scene.condenseLayout)) {
             scene.condenseVersion += 1
             scene.condenseLayout = sampled.layout
             condenseChanged = true
@@ -1178,35 +1163,54 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     if (scrollFraming === 'directed' && planAlignment) {
       const focusMeta = focusMetaRef.current
-      const directedPlan = buildDirectedPresentationPlan({
+      const passageModel = buildOccurrencePassageModel({
+        projection: scene.projection,
         staffGeoms: scene.staffGeoms,
         measureGeoms: scene.measureGeoms,
-        activityIndex: scene.activityIndex,
+        inkTable: scene.inkTable,
         alignment: planAlignment,
         durationSec: planDurationSec,
         globalDelayMs: planGlobalDelayMs,
+        meter: bundle.meter,
+        rosterHash: scene.rosterHash,
+        partStaffMap: focusMeta.partStaffMap,
+        motifs: focusMeta.motifs,
+        commentary: focusMeta.commentary,
+        soundingStates: scene.timemap.soundingStates,
+        noteToStaffIdx: scene.noteToStaffIdx,
+      })
+      const solver = createPlacementSolver({
+        staffGeoms: scene.staffGeoms,
+        blocks: passageModel.roster.blocks,
+        measureGeoms: scene.measureGeoms,
+        inkTable: scene.inkTable,
+        medianStaffHeight: scene.medianStaffHeight,
+        origWorldTopY: scene.origWorldTopY,
+        origWorldBottomY: scene.origWorldBottomY,
         hostW,
         hostH,
         gutterWidth,
         topPadPx: PLAYHEAD_TOP_PAD_PX,
         bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
         openingHeaderUnits: scene.openingHeaderUnits,
-        medianStaffHeight: scene.medianStaffHeight,
+      })
+      const directedPlan = planDirectedPresentation({
+        model: passageModel,
+        solver,
+        meter: bundle.meter,
+        hostW,
+        hostH,
+        topPadPx: PLAYHEAD_TOP_PAD_PX,
+        bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
         origWorldTopY: scene.origWorldTopY,
         origWorldBottomY: scene.origWorldBottomY,
-        inkEnvelopes: scene.inkEnvelopes,
-        meter: bundle.meter,
-        timeline: controller.getTimeline(),
-        direction: bundle.direction,
         form: bundle.form,
-        motifs: focusMeta.motifs,
-        commentary: focusMeta.commentary,
-        partStaffMap: focusMeta.partStaffMap,
-        realNoteMeasureActivity: scene.realNoteMeasureActivity,
-        soundingStates: scene.timemap.soundingStates,
-        noteToStaffIdx: scene.noteToStaffIdx,
+        direction: bundle.direction,
       })
-      const initialSample = sampleDirectedPresentation(directedPlan, controller.getFrame().timeSec)
+      for (const diag of directedPlan.diagnostics) {
+        console.warn(`[ScoreDirector:${diag.code}] ${diag.message}`)
+      }
+      const initialSample = samplePresentationPlan(directedPlan, controller.getFrame().timeSec)
       scene.directedPlan = directedPlan
       scene.condenseVersion += 1
       scene.condenseLayout = initialSample.layout
@@ -1219,15 +1223,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     } else {
       scene.directedPlan = null
       if (!scene.condenseLayout.isIdentity) {
-        const allOne = new Float32Array(scene.staffGeoms.length).fill(1)
         scene.condenseVersion += 1
-        scene.condenseLayout = computeCompactedVerticalLayout(
-          scene.staffGeoms,
+        scene.condenseLayout = buildIdentityFrameLayout(
+          scene.staffGeoms.length,
           scene.origWorldTopY,
-          scene.origWorldBottomY,
-          allOne,
-          scene.inkEnvelopes,
-          scene.activityIndex.staffToGroupIdx
+          scene.origWorldBottomY
         )
       }
       if (overviewStaffPx !== null && Number.isFinite(overviewStaffPx)) {
@@ -1306,8 +1306,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       svgH,
       scale,
       offsetY,
-      scene.condenseLayout.compactedCenterY,
-      scene.condenseLayout.weights
+      scene.condenseLayout
     )
 
     geometryRevisionRef.current += 1
@@ -1377,8 +1376,19 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         const result = await engraveContinuousScore(projection.musicXml, projection.meter)
 
         if (!result || cancelled || engraveGenRef.current !== gen) return
+        let rosterHash = ''
+        if (bundle.direction && typeof crypto !== 'undefined' && crypto.subtle) {
+          try {
+            const rosterCanonical = extractScoreRosterFromXml(projection.musicXml).canonicalText
+            rosterHash = (await sha256Text(rosterCanonical)).slice(0, 16)
+          } catch {
+            rosterHash = ''
+          }
+        }
+        if (cancelled || engraveGenRef.current !== gen) return
         engravedRef.current = result
         engravedProjectionRef.current = projection
+        engravedRosterHashRef.current = rosterHash
         engravedScoreRef.current = { sourceMusicXml: musicXml, sourceMeterKey, segmentsKey: projection.segmentsKey }
         setLoading(false)
         setEngraveVersion((v) => v + 1)
@@ -1647,12 +1657,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const noteToStaffIdx = new Map<string, number>()
     const restToStaffIdx = new Map<string, number>()
     const measureStaffNoteIds = new Map<number, string[][]>()
-    const perMeasureStaffHasNotes: boolean[][] = []
-    const perMeasureStaffHasNotation: boolean[][] = []
-    const extraCoupledPairs: Array<[number, number]> = []
     const measures: MeasureCullItem[] = []
     const measureByNum = new Map<number, MeasureGeom>()
     const canonicalNums: number[] = []
+    const stageRoster = extractScoreRosterFromXml(projection.musicXml, staffGeoms)
+    const staffToBlockIdx = stageRoster.staffToBlockIdx
 
     const hasPickup = hasPickupMeasure(projection.meter)
     const INK_OVERSCAN = 1200
@@ -1741,7 +1750,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     })
 
     measurePreData.forEach((pre, seqIdx) => {
-      const { mEl, mNum, printedLabel, svgId, staffEls, perStaffNotes, staffHasNotes } = pre
+      const { mEl, mNum, printedLabel, svgId, staffEls, perStaffNotes } = pre
       let { musicalLeft, musicalRight } = pre
 
       const binding = indexMeasureCondenseBinding(
@@ -1750,13 +1759,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         noteToStaffIdx,
         restToStaffIdx,
         mapPtForEl,
-        mapBBoxForEl
+        mapBBoxForEl,
+        staffToBlockIdx
       )
-      perMeasureStaffHasNotes.push(staffHasNotes)
-      perMeasureStaffHasNotation.push(binding.staffHasRequiredNotation)
-      for (const pair of binding.coupledPairs) {
-        extraCoupledPairs.push(pair)
-      }
 
       const needFallbackBounds =
         !Number.isFinite(musicalLeft) ||
@@ -1813,50 +1818,106 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       measureStaffNoteIds.set(mNum, perStaffNotes)
     })
 
-    const systemBinding = indexSystemCondenseBinding(systemEl, staffGeoms, mapPtForEl, mapBBoxForEl)
-    const inkEnvelopes = buildDefaultInkEnvelopes(staffGeoms)
-    // Measure actual per-staff ink envelopes before virtualization detaches measures (H1)
-    const extendEnvelope = (staffIdx: number, el: SVGGraphicsElement) => {
-      const env = inkEnvelopes[staffIdx]
-      const sg = staffGeoms[staffIdx]
-      if (!env || !sg) return
-      const box = mapBBoxForEl(el)
-      if (!box || !Number.isFinite(box.top) || !Number.isFinite(box.bottom)) return
-      env.topPad = Math.max(env.topPad, Math.ceil(sg.topY - box.top))
-      env.bottomPad = Math.max(env.bottomPad, Math.ceil(box.bottom - sg.bottomY))
+    const systemBinding = indexSystemCondenseBinding(
+      systemEl,
+      staffGeoms,
+      mapPtForEl,
+      mapBBoxForEl,
+      staffToBlockIdx
+    )
+
+    // Single-pass 2D per-occurrence ink table with X-interval spanner stamping (handles slurs/dynamics
+    // extending up to 5 bars ahead and dir text extending 1 bar behind) + local topPinnedHeight.
+    const M = measures.length
+    const S = staffGeoms.length
+    const inkTable: MeasureInkTable = {
+      measureCount: M,
+      staffCount: S,
+      topPad: new Float32Array(M * S),
+      bottomPad: new Float32Array(M * S),
+      topPinnedHeight: new Float32Array(M),
     }
     const staffOfRef = (id?: string | null) => {
       const clean = id?.trim().replace(/^#/, '')
       return clean ? (noteToStaffIdx.get(clean) ?? restToStaffIdx.get(clean) ?? null) : null
     }
-    for (const { binding } of measures) {
-      for (const { staffIdx, el } of binding.staves) extendEnvelope(staffIdx, el)
+    const stampCellInk = (
+      seq: number,
+      staffIdx: number,
+      boxTop: number,
+      boxBottom: number,
+      boxLeft: number,
+      boxRight: number,
+      stampAcrossMeasures: boolean
+    ) => {
+      const sg = staffGeoms[staffIdx]
+      if (!sg) return
+      const topEx = Math.max(0, Math.ceil(sg.topY - boxTop))
+      const botEx = Math.max(0, Math.ceil(boxBottom - sg.bottomY))
+      if (topEx <= 0 && botEx <= 0) return
+
+      let qFirst = seq
+      let qLast = seq
+      if (stampAcrossMeasures && Number.isFinite(boxLeft) && Number.isFinite(boxRight)) {
+        while (qFirst > 0 && measures[qFirst - 1].geom.right > boxLeft + 1) qFirst--
+        while (qLast + 1 < M && measures[qLast + 1].geom.left < boxRight - 1) qLast++
+      }
+      for (let q = qFirst; q <= qLast; q++) {
+        const idx = q * S + staffIdx
+        if (topEx > inkTable.topPad[idx]) inkTable.topPad[idx] = topEx
+        if (botEx > inkTable.bottomPad[idx]) inkTable.bottomPad[idx] = botEx
+      }
+    }
+
+    for (let seq = 0; seq < M; seq++) {
+      const { binding } = measures[seq]
+      let staffUpperInkTopY: Float32Array | undefined
+      if (binding.topPinnedEls.length > 0 && S > 0) {
+        let maxPinH = 0
+        for (const p of binding.topPinnedEls) {
+          if (p.origHeight !== undefined && p.origHeight > maxPinH) maxPinH = p.origHeight
+        }
+        inkTable.topPinnedHeight[seq] = Math.ceil(maxPinH)
+        staffUpperInkTopY = new Float32Array(S)
+        for (let s = 0; s < S; s++) staffUpperInkTopY[s] = staffGeoms[s].topY
+        binding.staffUpperInkTopY = staffUpperInkTopY
+      }
+
+      for (const { staffIdx, el } of binding.staves) {
+        const box = mapBBoxForEl(el)
+        if (!box || !Number.isFinite(box.top) || !Number.isFinite(box.bottom)) continue
+        stampCellInk(seq, staffIdx, box.top, box.bottom, box.left, box.right, false)
+        if (staffUpperInkTopY && box.top < staffUpperInkTopY[staffIdx]) {
+          staffUpperInkTopY[staffIdx] = box.top
+        }
+      }
+
       for (const { staffIdx, el } of binding.attachedEls) {
         const s0 = staffOfRef(el.getAttribute('data-startid'))
         const s1 = staffOfRef(el.getAttribute('data-endid'))
-        if (s0 !== null && s1 !== null && s0 !== s1) continue
-        extendEnvelope(staffIdx, el)
-      }
-    }
-    const activityIndex = buildStaffActivityIndex(
-      staffGeoms.length,
-      measures.length,
-      staffGroups,
-      perMeasureStaffHasNotes,
-      perMeasureStaffHasNotation,
-      extraCoupledPairs
-    )
-    const realNoteMeasureActivity: Uint8Array[] = perMeasureStaffHasNotes.map((row) => {
-      const mask = new Uint8Array(staffGeoms.length)
-      for (let s = 0; s < staffGeoms.length; s++) {
-        if (row[s]) {
-          for (const member of activityIndex.staffGroups[activityIndex.staffToGroupIdx[s]]) {
-            mask[member] = 1
-          }
+        const isCrossStaff = s0 !== null && s1 !== null && s0 !== s1
+        const sameGrandBlock =
+          isCrossStaff &&
+          s0 < staffToBlockIdx.length &&
+          s1 < staffToBlockIdx.length &&
+          staffToBlockIdx[s0] === staffToBlockIdx[s1]
+        if (isCrossStaff && !sameGrandBlock) continue
+
+        const box = mapBBoxForEl(el)
+        if (!box || !Number.isFinite(box.top) || !Number.isFinite(box.bottom)) continue
+        if (sameGrandBlock && s0 !== null && s1 !== null) {
+          const topS = Math.min(s0, s1)
+          const botS = Math.max(s0, s1)
+          stampCellInk(seq, topS, box.top, staffGeoms[topS].bottomY, box.left, box.right, true)
+          stampCellInk(seq, botS, staffGeoms[botS].topY, box.bottom, box.left, box.right, true)
+        } else {
+          stampCellInk(seq, staffIdx, box.top, box.bottom, box.left, box.right, true)
+        }
+        if (staffUpperInkTopY && box.top < staffUpperInkTopY[staffIdx]) {
+          staffUpperInkTopY[staffIdx] = box.top
         }
       }
-      return mask
-    })
+    }
 
     // 3. Extract onset anchor median notehead X in world space & fit PCHIP scroll camera
     // Sample up to 5 evenly-distributed non-grace attacks per simultaneous Tutti column to keep
@@ -1934,13 +1995,10 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const origWorldTopY = sysBox ? Math.min(sysBox.top - 160, firstTop) : firstTop
     const origWorldBottomY = sysBox ? Math.max(sysBox.bottom + 160, lastBot) : lastBot
 
-    const initialCondenseLayout = computeCompactedVerticalLayout(
-      staffGeoms,
+    const initialCondenseLayout = buildIdentityFrameLayout(
+      staffGeoms.length,
       origWorldTopY,
-      origWorldBottomY,
-      new Float32Array(staffGeoms.length).fill(1),
-      inkEnvelopes,
-      activityIndex.staffToGroupIdx
+      origWorldBottomY
     )
 
     const openingHeaderUnits =
@@ -2000,9 +2058,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       measureByNum,
       measureStaffNoteIds,
       staffGeoms,
-      inkEnvelopes,
-      activityIndex,
-      realNoteMeasureActivity,
+      inkTable,
+      rosterHash: engravedRosterHashRef.current,
       systemBinding,
       condenseLayout: initialCondenseLayout,
       condenseVersion: 0,
@@ -2042,7 +2099,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     mountedVersionRef.current = engraveVersion
     setSceneVersion((v) => v + 1)
-  }, [active, engraveVersion, musicXml, fallbackLabels, staffGroups, instanceId])
+  }, [active, engraveVersion, musicXml, fallbackLabels, instanceId])
 
   // Update pinned left-gutter staff names immediately on i18n locale toggle (zero re-engraving)
   useEffect(() => {

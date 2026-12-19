@@ -403,23 +403,46 @@ export interface RecordingSlot {
 }
 
 export type DirectionShotIntent = 'focus' | 'overview'
+export type DirectionFillPolicy = 'none' | 'auto'
+export type DirectionTransitionPolicy = 'auto' | 'cut'
 
-export interface DirectionShotSpec {
+/** Exact MusicXML part/staff reference (`P12` or `P12#2` for 1-based divisi staff). */
+export type StaffRef = string
+
+export interface DirectionShotBase {
   id: string
   start: ScoreAnchor
   end: ScoreAnchor
-  /** Required musical subject staves (by full-score part/staff label or MusicXML part ID). */
-  primary: string[]
-  /** Optional priority-ordered supporting/context staves added while readability budget allows. */
-  context?: string[]
-  intent?: DirectionShotIntent
-  /** Optional lead time in seconds to complete transition ahead of `start` (default 0.05s finish, 0.70s span). */
-  transitionLeadSec?: number
+  /** Optional 1-based Urtext repeat pass index (`ScoreOccurrence.passIndex`). Omitted = all passes. */
+  pass?: number
+  /** Incoming boundary transition policy (`'auto'` default, or forced `'cut'`). */
+  transition?: DirectionTransitionPolicy
+  /** Internal editorial rationale (not rendered to users or localized). */
   note?: string
 }
 
+export interface DirectionFocusShotSpec extends DirectionShotBase {
+  intent?: 'focus'
+  /** Hard required MusicXML StaffRefs (never silently dropped). */
+  primary: StaffRef[]
+  /** Priority-ordered optional MusicXML StaffRefs admitted while >= 24px readability holds. */
+  context?: StaffRef[]
+  /** Optional auto-completion after primary + context (`'none'` default). */
+  fill?: DirectionFillPolicy
+  /** Explicitly permits a completely silent primary ref over `[start, end)` (requires nonblank `note`). */
+  allowSilent?: boolean
+}
+
+export interface DirectionOverviewShotSpec extends DirectionShotBase {
+  intent: 'overview'
+}
+
+export type DirectionShotSpec = DirectionFocusShotSpec | DirectionOverviewShotSpec
+
 export interface DirectionFile {
-  schemaVersion: 1
+  schemaVersion: 2
+  /** 16-hex structural fingerprint of the authoritative full.mxl staff roster. */
+  staffRosterHash: string
   shots: DirectionShotSpec[]
 }
 

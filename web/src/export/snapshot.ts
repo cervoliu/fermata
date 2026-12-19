@@ -102,13 +102,22 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
       ? {
           direction: {
             schemaVersion: bundle.direction.schemaVersion,
-            shots: bundle.direction.shots.map((sh) => ({
-              ...sh,
-              start: { ...sh.start },
-              end: { ...sh.end },
-              primary: [...sh.primary],
-              ...(sh.context ? { context: [...sh.context] } : {}),
-            })),
+            staffRosterHash: bundle.direction.staffRosterHash,
+            shots: bundle.direction.shots.map((sh) =>
+              sh.intent === 'overview'
+                ? {
+                    ...sh,
+                    start: { ...sh.start },
+                    end: { ...sh.end },
+                  }
+                : {
+                    ...sh,
+                    start: { ...sh.start },
+                    end: { ...sh.end },
+                    primary: [...sh.primary],
+                    ...(sh.context ? { context: [...sh.context] } : {}),
+                  }
+            ),
           },
         }
       : {}),

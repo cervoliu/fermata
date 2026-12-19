@@ -1,40 +1,87 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
-import type { AlignmentPoint, DirectionFile, MeasureSegment, MeterSpec } from '../core/types'
-import { barBeatToTick } from '../core/tickMapper'
-import { buildPerformanceTimeline } from '../core/performanceTimeline'
-import { buildStaffActivityIndex } from '../plugins/score-verovio/staffActivity'
-import { buildDefaultInkEnvelopes } from '../plugins/score-verovio/staffSceneBindings'
+import type { AlignmentPoint, DirectionFile, MeterSpec, MotifDef } from '../core/types'
+import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
+import { buildPartStaffMap } from '../plugins/score-verovio/timemapIndex'
+import {
+  buildDefaultMeasureInkTable,
+  createPlacementSolver,
+  DIRECTED_MIN_STAFF_PX,
+  frameLayoutsDiffer,
+  type MeasureInkTable,
+} from '../plugins/score-verovio/placementSolver'
+import {
+  buildOccurrencePassageModel,
+  computeStaffDoublingSimilarity,
+  extractScoreRosterFromXml,
+} from '../plugins/score-verovio/occurrencePassageModel'
+import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
+import { samplePresentationPlan } from '../plugins/score-verovio/trajectorySampler'
+import {
+  applyCondensationToMeasure,
+  applyCondensationToSystem,
+  indexMeasureCondenseBinding,
+  indexSystemCondenseBinding,
+} from '../plugins/score-verovio/staffSceneBindings'
 import type { StaffGeom } from '../plugins/score-verovio/staffGutter'
 import type { MeasureGeom } from '../plugins/score-verovio/scrollCamera'
-import {
-  buildDirectedPresentationPlan,
-  DIRECTED_MAX_FOCUS_STAFF_PX,
-  DIRECTED_MIN_FOCUS_STAFF_PX,
-  sampleDirectedPresentation,
-} from '../plugins/score-verovio/scoreDirection'
-import { computeLayoutRequiredWorldH } from '../plugins/score-verovio/staffCondensation'
 
-const LABELS = [
-  'Flute 1',
-  'Flute 2',
-  'Oboe 1',
-  'Oboe 2',
-  'Bb Clarinet 1',
-  'Bb Clarinet 2',
-  'Bassoon 1',
-  'Bassoon 2',
-  'C Horn 1',
-  'C Horn 2',
-  'Violin 1',
-  'Violin 2',
-  'Viola',
-  'Violoncello',
-  'Contrabass',
-]
+interface PartSpec {
+  id: string
+  name: string
+  midiProgram?: number
+  transposeChromatic?: number
+  staves?: number
+  barBuilder: (m: number) => string
+}
 
-function makeStaffGeoms(): StaffGeom[] {
-  return LABELS.map((label, idx) => {
-    const topY = 1000 + idx * 1720
+function buildScoreXml(totalBars: number, parts: readonly PartSpec[]): string {
+  const partList = parts
+    .map((p) => {
+      const midi = p.midiProgram
+        ? `<midi-instrument id="${p.id}-I1"><midi-program>${p.midiProgram}</midi-program></midi-instrument>`
+        : ''
+      return `    <score-part id="${p.id}"><part-name>${p.name}</part-name>${midi}</score-part>`
+    })
+    .join('\n')
+
+  const partsXml = parts
+    .map((p) => {
+      const measures: string[] = []
+      for (let m = 1; m <= totalBars; m++) {
+        const attrs =
+          m === 1
+            ? `<attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time>${
+                p.staves && p.staves > 1 ? `<staves>${p.staves}</staves>` : ''
+              }${
+                p.transposeChromatic
+                  ? `<transpose><diatonic>0</diatonic><chromatic>${p.transposeChromatic}</chromatic></transpose>`
+                  : ''
+              }</attributes>`
+            : ''
+        measures.push(`    <measure number="${m}">${attrs}${p.barBuilder(m)}</measure>`)
+      }
+      return `  <part id="${p.id}">\n${measures.join('\n')}\n  </part>`
+    })
+    .join('\n')
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<score-partwise version="3.1">\n  <part-list>\n${partList}\n  </part-list>\n${partsXml}\n</score-partwise>`
+}
+
+const noteXml = (step: string, oct: number, dur: number, alter = 0, staff?: number) =>
+  `<note><pitch><step>${step}</step>${alter ? `<alter>${alter}</alter>` : ''}<octave>${oct}</octave></pitch><duration>${dur}</duration>${
+    staff ? `<staff>${staff}</staff>` : ''
+  }</note>`
+
+const unpitchedXml = (dur: number) =>
+  `<note><unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched><duration>${dur}</duration></note>`
+
+const restXml = (dur = 16, staff?: number) =>
+  `<note><rest/><duration>${dur}</duration>${staff ? `<staff>${staff}</staff>` : ''}</note>`
+
+function makeStaffGeoms(labels: readonly string[], gap = 1500): StaffGeom[] {
+  return labels.map((label, idx) => {
+    const topY = 1000 + idx * (720 + gap)
     return {
       staffIdx: idx,
       label,
@@ -47,431 +94,400 @@ function makeStaffGeoms(): StaffGeom[] {
   })
 }
 
-function makeMeter(totalMeasures = 20): MeterSpec {
-  return { numerator: 3, denominator: 8, totalMeasures }
-}
-
-function makeMeasures(totalMeasures: number): MeasureGeom[] {
-  return Array.from({ length: totalMeasures }, (_, i) => ({
-    mNum: i + 1,
-    printedLabel: String(i + 1),
-    svgId: `m-${i + 1}`,
-    left: i * 1600,
-    contentLeft: i * 1600 + 80,
-    right: (i + 1) * 1600,
-    inkLeft: i * 1600,
-    inkRight: (i + 1) * 1600,
+function makeMeasureGeoms(count: number, barW = 4000): MeasureGeom[] {
+  return Array.from({ length: count }, (_, seq) => ({
+    mNum: seq + 1,
+    printedLabel: String(seq + 1),
+    svgId: `m-${seq + 1}`,
+    left: seq * barW,
+    contentLeft: seq * barW + 200,
+    right: (seq + 1) * barW,
+    inkLeft: seq * barW - 200,
+    inkRight: (seq + 1) * barW + 200,
   }))
 }
 
-function makeAlignment(meter: MeterSpec, secPerBar = 2.0): AlignmentPoint[] {
+function makeLinearAlignment(totalBars: number, secPerBar: number): AlignmentPoint[] {
   const pts: AlignmentPoint[] = []
-  for (let m = 1; m <= meter.totalMeasures + 1; m++) {
-    pts.push({
-      m,
-      beat: 1,
-      tick: barBeatToTick(m, 1, meter),
-      timeSec: (m - 1) * secPerBar,
-    })
+  for (let m = 0; m <= totalBars; m++) {
+    pts.push({ tick: m * 1920, timeSec: m * secPerBar })
   }
   return pts
 }
 
-describe('scoreDirection prototype planner & stateless sampler', () => {
-  it('holds constant weights, scale, and offsetY throughout a shot body and reports sounding omissions', () => {
-    const meter = makeMeter(20)
-    const staffGeoms = makeStaffGeoms()
-    const measureGeoms = makeMeasures(20)
-    // All 15 parts sound across all 20 bars so omitted middle staves count as sounding omissions
-    const allActive = Array.from({ length: 20 }, () => new Array<boolean>(15).fill(true))
-    const activityIndex = buildStaffActivityIndex(15, 20, undefined, allActive)
-    const inkEnvelopes = buildDefaultInkEnvelopes(staffGeoms)
-    const alignment = makeAlignment(meter, 2.0)
+describe('Directed Score v3 four-layer architecture', () => {
+  it('Layer 2: local 2-bar sliding clearance isolates distant movement extremes and expands capacity', () => {
+    const labels = Array.from({ length: 10 }, (_, i) => `Staff ${i + 1}`)
+    const staffGeoms = makeStaffGeoms(labels, 2400)
+    const measureGeoms = makeMeasureGeoms(20, 5000)
+    const roster = extractScoreRosterFromXml('', staffGeoms)
 
-    const direction: DirectionFile = {
-      schemaVersion: 1,
+    const inkTable: MeasureInkTable = {
+      measureCount: 20,
+      staffCount: 10,
+      topPad: new Float32Array(20 * 10).fill(250),
+      bottomPad: new Float32Array(20 * 10).fill(250),
+      topPinnedHeight: new Float32Array(20),
+    }
+    for (let s = 0; s < 10; s++) {
+      inkTable.topPad[18 * 10 + s] = 2800
+      inkTable.bottomPad[18 * 10 + s] = 2200
+    }
+    inkTable.topPinnedHeight[18] = 600
+
+    const solver = createPlacementSolver({
+      staffGeoms,
+      blocks: roster.blocks,
+      measureGeoms,
+      inkTable,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[9].bottomY + 1200,
+      hostW: 1920,
+      hostH: 700,
+      gutterWidth: 180,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 200,
+    })
+
+    const calm8 = solver.fit(0, 3, [0, 1, 2, 3, 4, 5, 6, 7], { targetStaffPx: 24 })
+    expect(calm8).not.toBeNull()
+    expect(calm8!.staffPx).toBeGreaterThanOrEqual(DIRECTED_MIN_STAFF_PX - 0.01)
+
+    const climaxH = solver.measureBlocksHeight(16, 19, [0, 1, 2, 3, 4, 5, 6, 7])
+    const calmH = solver.measureBlocksHeight(0, 5, [0, 1, 2, 3, 4, 5, 6, 7])
+    expect(climaxH).toBeGreaterThan(calmH * 2.5)
+  })
+
+  it('Layer 1: detects concert-pitch transposing doublings, separates grand staves from divisi, and suppresses ostinatos & unpitched percussion', () => {
+    const xml = buildScoreXml(8, [
+      {
+        id: 'P1',
+        name: 'Flute 1',
+        midiProgram: 74,
+        barBuilder: (m) =>
+          m % 2 === 1
+            ? noteXml('C', 5, 8) + noteXml('D', 5, 8)
+            : noteXml('E', 5, 8) + noteXml('G', 5, 8),
+      },
+      {
+        id: 'P2',
+        name: 'Bb Clarinet 1',
+        midiProgram: 72,
+        transposeChromatic: -2,
+        barBuilder: (m) =>
+          m % 2 === 1
+            ? noteXml('D', 5, 8) + noteXml('E', 5, 8)
+            : noteXml('F', 5, 8, 1) + noteXml('A', 5, 8),
+      },
+      {
+        id: 'P3',
+        name: 'Harp',
+        midiProgram: 47,
+        staves: 2,
+        barBuilder: () =>
+          Array.from({ length: 4 }, () =>
+            noteXml('C', 4, 1, 0, 1) +
+            noteXml('E', 4, 1, 0, 1) +
+            noteXml('G', 4, 1, 0, 1) +
+            noteXml('E', 4, 1, 0, 1)
+          ).join('') + `<backup><duration>16</duration></backup>` + noteXml('C', 3, 16, 0, 2),
+      },
+      {
+        id: 'P4',
+        name: 'Horn 1-4 in F',
+        midiProgram: 61,
+        transposeChromatic: -7,
+        staves: 2,
+        barBuilder: () =>
+          noteXml('G', 4, 16, 0, 1) + `<backup><duration>16</duration></backup>` + restXml(16, 2),
+      },
+      {
+        id: 'P5',
+        name: 'Triangle',
+        barBuilder: () => unpitchedXml(4) + unpitchedXml(4) + unpitchedXml(4) + unpitchedXml(4),
+      },
+      {
+        id: 'P6',
+        name: 'Contrabass',
+        midiProgram: 44,
+        transposeChromatic: -12,
+        barBuilder: () => noteXml('C', 3, 16),
+      },
+    ])
+
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 8 }
+    const projection = buildContinuousScoreProjection({ musicXml: xml, meter })
+    const staffGeoms = makeStaffGeoms([
+      'Flute 1',
+      'Bb Clarinet 1',
+      'Harp (1)',
+      'Harp (2)',
+      'Horn 1-4 (1)',
+      'Horn 1-4 (2)',
+      'Triangle',
+      'Contrabass',
+    ])
+    const model = buildOccurrencePassageModel({
+      projection,
+      staffGeoms,
+      measureGeoms: makeMeasureGeoms(8),
+      inkTable: buildDefaultMeasureInkTable(staffGeoms, 8),
+      alignment: makeLinearAlignment(8, 3),
+      durationSec: 24,
+      globalDelayMs: 0,
+      meter,
+    })
+
+    expect(model.roster.blocks).toHaveLength(7)
+    expect(model.roster.blocks[2]).toMatchObject({ topology: 'grand', startStaff: 2, endStaff: 3, canonicalRef: 'P3' })
+    expect(model.roster.blocks[3]).toMatchObject({ topology: 'divisi', startStaff: 4, endStaff: 4, canonicalRef: 'P4#1' })
+    expect(model.roster.blocks[4]).toMatchObject({ topology: 'divisi', startStaff: 5, endStaff: 5, canonicalRef: 'P4#2' })
+
+    const sim = computeStaffDoublingSimilarity(model, 2, 0, 1)
+    expect(sim).toBeGreaterThan(0.95)
+
+    const fluteQ = model.melodicScore[3 * model.staffCount + 0]
+    const harpOstinatoQ = model.melodicScore[3 * model.staffCount + 2]
+    const triQ = model.melodicScore[3 * model.staffCount + 6]
+    expect(fluteQ).toBeGreaterThan(harpOstinatoQ)
+    expect(fluteQ).toBeGreaterThan(triQ * 2)
+
+    expect(model.lowerContourFrac[3 * model.staffCount + 7]).toBeCloseTo(1, 2)
+    expect(model.upperContourFrac[3 * model.staffCount + 0]).toBeCloseTo(1, 2)
+  })
+
+  it('Layer 3: enforces per-instrument motif requirements, bass outer contour, sparse direction.json v2 overrides, and repeat unfolding', () => {
+    const xml = buildScoreXml(10, [
+      { id: 'P1', name: 'Flute 1', midiProgram: 74, barBuilder: (m) => (m <= 4 ? noteXml('G', 5, 8) + noteXml('A', 5, 8) : restXml()) },
+      { id: 'P2', name: 'Horn 1', midiProgram: 61, transposeChromatic: -7, barBuilder: (m) => (m === 5 || m === 6 ? noteXml('C', 5, 16) : restXml()) },
+      { id: 'P3', name: 'Violin 1', midiProgram: 41, barBuilder: (m) => (m !== 6 ? noteXml('E', 5, 8) + noteXml('F', 5, 8) : restXml()) },
+      { id: 'P4', name: 'Violin 2', midiProgram: 41, barBuilder: (m) => (m === 6 ? noteXml('B', 4, 8) + noteXml('C', 5, 8) : restXml()) },
+      { id: 'P5', name: 'Violoncello', midiProgram: 43, barBuilder: () => noteXml('C', 3, 16) },
+      { id: 'P6', name: 'Contrabass', midiProgram: 44, transposeChromatic: -12, barBuilder: () => noteXml('C', 3, 16) },
+    ])
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 10 }
+    const segments: Array<[number, number]> = [
+      [1, 8],
+      [1, 8],
+      [9, 10],
+    ]
+    const projection = buildContinuousScoreProjection({ musicXml: xml, meter, segments })
+    expect(projection.occurrences).toHaveLength(18)
+
+    const staffGeoms = makeStaffGeoms(['Flute 1', 'Horn 1', 'Violin 1', 'Violin 2', 'Violoncello', 'Contrabass'])
+    const measureGeoms = makeMeasureGeoms(18)
+    const inkTable = buildDefaultMeasureInkTable(staffGeoms, 18)
+    const partStaffMap = buildPartStaffMap(projection.musicXml)
+
+    const motifs: MotifDef[] = [
+      {
+        id: 'M4',
+        code: 'M4',
+        name: 'Horn Call',
+        color: '#b45309',
+        description: 'Horn + Cello motif',
+        occurrences: [
+          {
+            id: 'M4-1',
+            start: { m: 5, beat: 1 },
+            end: { m: 7, beat: 1 },
+            target: { families: ['brass', 'strings_low'], instruments: ['horn', 'cello'] },
+            role: 'exposition',
+          },
+        ],
+      },
+    ]
+
+    const model = buildOccurrencePassageModel({
+      projection,
+      staffGeoms,
+      measureGeoms,
+      inkTable,
+      alignment: makeLinearAlignment(18, 4),
+      durationSec: 72,
+      globalDelayMs: 0,
+      meter,
+      rosterHash: 'abcdef0123456789',
+      partStaffMap,
+      motifs,
+    })
+
+    const solver = createPlacementSolver({
+      staffGeoms,
+      blocks: model.roster.blocks,
+      measureGeoms,
+      inkTable,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[5].bottomY + 800,
+      hostW: 1920,
+      hostH: 700,
+      gutterWidth: 180,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 200,
+    })
+
+    const sparseDir: DirectionFile = {
+      schemaVersion: 2,
+      staffRosterHash: 'abcdef0123456789',
       shots: [
         {
-          id: 'non-contiguous-dialogue',
-          start: { m: 1, beat: 1 },
-          end: { m: 11, beat: 1 },
-          primary: ['Flute 1', 'Flute 2', 'Violin 1', 'Violin 2', 'Viola', 'Violoncello'],
-          intent: 'focus',
-        },
-        {
-          id: 'horn-solo',
-          start: { m: 11, beat: 1 },
-          end: { m: 21, beat: 1 },
-          primary: ['Flute 1', 'Flute 2', 'C Horn 1', 'Violin 1', 'Violin 2', 'Viola', 'Violoncello', 'Contrabass'],
-          intent: 'focus',
+          id: 'pass2-horn-closeup',
+          start: { m: 5, beat: 1 },
+          end: { m: 7, beat: 1 },
+          pass: 2,
+          primary: ['P2', 'P4'],
+          fill: 'none',
+          transition: 'cut',
+          note: 'Pass 2 closeup on Horn 1 + Violin 2 only',
         },
       ],
     }
 
-    const plan = buildDirectedPresentationPlan({
-      staffGeoms,
-      measureGeoms,
-      activityIndex,
-      alignment,
-      durationSec: 40,
-      globalDelayMs: 0,
+    const plan = planDirectedPresentation({
+      model,
+      solver,
+      meter,
       hostW: 1920,
-      hostH: 950,
-      gutterWidth: 192,
+      hostH: 700,
       topPadPx: 8,
       bottomPadPx: 12,
-      openingHeaderUnits: 1200,
-      medianStaffHeight: 720,
       origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[14].bottomY + 600,
-      inkEnvelopes,
-      meter,
-      direction,
+      origWorldBottomY: staffGeoms[5].bottomY + 800,
+      direction: sparseDir,
     })
 
     expect(plan.authored).toBe(true)
-    expect(plan.shots).toHaveLength(2)
+    expect(plan.diagnostics).toEqual([])
 
-    // Shot 1 body: strictly stationary across t = 1s..18s
-    const sA = sampleDirectedPresentation(plan, 2.0)
-    const sB = sampleDirectedPresentation(plan, 15.0)
-    expect(sA.activeShotId).toBe('non-contiguous-dialogue')
-    expect(sA.inTransition).toBe(false)
-    expect(sA.scale).toBe(sB.scale)
-    expect(sA.offsetY).toBe(sB.offsetY)
-    expect(Array.from(sA.weights)).toEqual(Array.from(sB.weights))
+    const pass1Mid = samplePresentationPlan(plan, 21)
+    expect(pass1Mid.layout.visible[1]).toBe(1)
+    expect(pass1Mid.layout.visible[4]).toBe(1)
+    expect(pass1Mid.layout.visible[5]).toBe(1)
 
-    // Readability budget respected (25..44px per 5-line staff)
-    const staffPx = sA.scale * 720
-    expect(staffPx).toBeGreaterThanOrEqual(DIRECTED_MIN_FOCUS_STAFF_PX - 0.1)
-    expect(staffPx).toBeLessThanOrEqual(DIRECTED_MAX_FOCUS_STAFF_PX + 0.1)
-
-    // Omission markers disclose BOTH the middle gap (8 sounding staves: Ob1..Hn2) and Contrabass below (1)
-    expect(sA.omissions.length).toBe(2)
-    const midGap = sA.omissions.find((g) => g.position === 'between')
-    expect(midGap?.soundingCount).toBe(8)
-    expect(midGap?.prevVisibleStaffIdx).toBe(1) // Flute 2
-    expect(midGap?.nextVisibleStaffIdx).toBe(10) // Violin 1
-    const botGap = sA.omissions.find((g) => g.position === 'below')
-    expect(botGap?.soundingCount).toBe(1)
-
-    // Transition into shot 2 completes BEFORE m.11 (t=20.0s) and never clips ink on any intermediate frame
-    const availH = 950 - 20
-    for (let t = 19.0; t <= 20.5; t += 0.05) {
-      const fr = sampleDirectedPresentation(plan, t)
-      const reqH = computeLayoutRequiredWorldH(fr.layout)
-      expect(reqH * fr.scale).toBeLessThanOrEqual(availH + 1)
-    }
-
-    // Random-access determinism: sampling out of order produces bit-identical output
-    const firstRead = sampleDirectedPresentation(plan, 19.62)
-    sampleDirectedPresentation(plan, 3.0)
-    sampleDirectedPresentation(plan, 35.0)
-    const secondRead = sampleDirectedPresentation(plan, 19.62)
-    expect(secondRead.scale).toBe(firstRead.scale)
-    expect(secondRead.offsetY).toBe(firstRead.offsetY)
-    expect(Array.from(secondRead.weights)).toEqual(Array.from(firstRead.weights))
+    const pass2Mid = samplePresentationPlan(plan, 53)
+    expect(pass2Mid.activeShotId).toBe('pass2-horn-closeup')
+    expect(Array.from(pass2Mid.layout.visible)).toEqual([0, 1, 0, 1, 0, 0])
   })
 
-  it('produces a valid automatic fallback plan when no authored direction file is provided', () => {
-    const meter = makeMeter(16)
-    const staffGeoms = makeStaffGeoms()
-    const measureGeoms = makeMeasures(16)
-    const activity = Array.from({ length: 16 }, (_, m) =>
-      LABELS.map((_, s) => (m < 8 ? s >= 10 : s <= 7))
-    )
-    const activityIndex = buildStaffActivityIndex(15, 16, undefined, activity)
-    const alignment = makeAlignment(meter, 2.0)
-
-    const plan = buildDirectedPresentationPlan({
+  it('Layer 4 & bindings: zero blank frames on disjoint fade-cut, maxOp barlines, and data-staff>1 tempo attachment', () => {
+    const staffGeoms = makeStaffGeoms(['Flute', 'Oboe', 'Violin 1', 'Violin 2'])
+    const measureGeoms = makeMeasureGeoms(8)
+    const inkTable = buildDefaultMeasureInkTable(staffGeoms, 8)
+    const xml = buildScoreXml(8, [
+      { id: 'P1', name: 'Flute', barBuilder: (m) => (m <= 4 ? noteXml('C', 5, 16) : restXml()) },
+      { id: 'P2', name: 'Oboe', barBuilder: (m) => (m <= 4 ? noteXml('A', 4, 16) : restXml()) },
+      { id: 'P3', name: 'Violin 1', barBuilder: (m) => (m >= 5 ? noteXml('E', 5, 16) : restXml()) },
+      { id: 'P4', name: 'Violin 2', barBuilder: (m) => (m >= 5 ? noteXml('C', 5, 16) : restXml()) },
+    ])
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 8 }
+    const projection = buildContinuousScoreProjection({ musicXml: xml, meter })
+    const model = buildOccurrencePassageModel({
+      projection,
       staffGeoms,
       measureGeoms,
-      activityIndex,
-      alignment,
-      durationSec: 32,
+      inkTable,
+      alignment: makeLinearAlignment(8, 3),
+      durationSec: 24,
       globalDelayMs: 0,
-      hostW: 1920,
-      hostH: 950,
-      gutterWidth: 192,
-      topPadPx: 8,
-      bottomPadPx: 12,
-      openingHeaderUnits: 1200,
-      medianStaffHeight: 720,
-      origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[14].bottomY + 600,
       meter,
+      rosterHash: '1111222233334444',
     })
-
-    expect(plan.authored).toBe(false)
-    expect(plan.shots.length).toBeGreaterThanOrEqual(2)
-    const fr = sampleDirectedPresentation(plan, 4.0)
-    expect(fr.weights[10]).toBe(1) // Violin 1 active in bars 1-8
-    expect(fr.weights[0]).toBe(0) // Flute 1 silent in bars 1-8
-  })
-
-  it('protects readability on a 31-staff Mahler-scale tutti without collapsing to microscopic overview', () => {
-    const labels31 = [
-      'Piccolo', 'Flute 1', 'Flute 2', 'Oboe 1', 'Oboe 2', 'English Horn',
-      'Eb Clarinet', 'Bb Clarinet 1', 'Bb Clarinet 2', 'Bass Clarinet',
-      'Bassoon 1', 'Bassoon 2', 'Contrabassoon',
-      'Horn 1', 'Horn 2', 'Horn 3', 'Horn 4',
-      'Trumpet 1', 'Trumpet 2', 'Trumpet 3',
-      'Trombone 1', 'Trombone 2', 'Trombone 3', 'Tuba',
-      'Timpani', 'Harp',
-      'Violin 1', 'Violin 2', 'Viola', 'Violoncello', 'Contrabass',
-    ]
-    const staffGeoms: StaffGeom[] = labels31.map((label, idx) => {
-      const topY = 1000 + idx * 1720
-      return { staffIdx: idx, label, topY, bottomY: topY + 720, centerY: topY + 360, height: 720, lineCount: 5 }
-    })
-    const meter = makeMeter(24)
-    const measureGeoms = makeMeasures(24)
-    // Full 31-staff tutti across all 24 measures
-    const allTutti = Array.from({ length: 24 }, () => new Array<boolean>(31).fill(true))
-    const activityIndex = buildStaffActivityIndex(31, 24, undefined, allTutti)
-    const alignment = makeAlignment(meter, 2.0)
-
-    const plan = buildDirectedPresentationPlan({
+    const solver = createPlacementSolver({
       staffGeoms,
+      blocks: model.roster.blocks,
       measureGeoms,
-      activityIndex,
-      alignment,
-      durationSec: 48,
-      globalDelayMs: 0,
-      hostW: 1920,
-      hostH: 950,
-      gutterWidth: 192,
-      topPadPx: 8,
-      bottomPadPx: 12,
-      openingHeaderUnits: 1200,
+      inkTable,
       medianStaffHeight: 720,
       origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[30].bottomY + 600,
-      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
-      meter,
+      origWorldBottomY: staffGeoms[3].bottomY + 800,
+      hostW: 1920,
+      hostH: 700,
+      gutterWidth: 180,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 200,
     })
 
-    expect(plan.authored).toBe(false)
-    // Identical orchestration merges into a single calm shot
-    expect(plan.shots).toHaveLength(1)
-    const fr = sampleDirectedPresentation(plan, 12.0)
-    expect(fr.intent).toBe('focus')
-    // Staves stay crisply legible (>= 25px) instead of shrinking to ~12px
-    expect(fr.scale * 720).toBeGreaterThanOrEqual(DIRECTED_MIN_FOCUS_STAFF_PX - 0.5)
-    // Principal lead chairs (e.g. Violin 1, Flute 1) are prioritized over 2nd/3rd doubled chairs
-    expect(fr.weights[26]).toBe(1) // Violin 1
-    expect(fr.weights[1]).toBe(1) // Flute 1
-    // Omitted sounding staves are explicitly disclosed
-    expect(fr.omissions.length).toBeGreaterThan(0)
-  })
-
-  it('decouples opacity from layout compaction during transitions so exiting staves dissolve in place before space collapses', () => {
-    const meter = makeMeter(16)
-    const staffGeoms = makeStaffGeoms()
-    const measureGeoms = makeMeasures(16)
-    const allActive = Array.from({ length: 16 }, () => new Array<boolean>(15).fill(true))
-    const activityIndex = buildStaffActivityIndex(15, 16, undefined, allActive)
-    const alignment = makeAlignment(meter, 2.0)
-
-    const direction: DirectionFile = {
-      schemaVersion: 1,
+    const dir: DirectionFile = {
+      schemaVersion: 2,
+      staffRosterHash: '1111222233334444',
       shots: [
-        {
-          id: 'shot-a',
-          start: { m: 1, beat: 1 },
-          end: { m: 9, beat: 1 },
-          primary: ['Oboe 1', 'C Horn 1', 'Violin 1', 'Violoncello'],
-          intent: 'focus',
-        },
-        {
-          id: 'shot-b',
-          start: { m: 9, beat: 1 },
-          end: { m: 17, beat: 1 },
-          primary: ['Flute 1', 'Violin 1', 'Viola', 'Violoncello'],
-          intent: 'focus',
-        },
+        { id: 'winds', start: { m: 1 }, end: { m: 5 }, primary: ['P1', 'P2'], fill: 'none' },
+        { id: 'strings', start: { m: 5 }, end: { m: 9 }, primary: ['P3', 'P4'], fill: 'none' },
       ],
     }
-
-    const plan = buildDirectedPresentationPlan({
-      staffGeoms,
-      measureGeoms,
-      activityIndex,
-      alignment,
-      durationSec: 32,
-      globalDelayMs: 0,
+    const plan = planDirectedPresentation({
+      model,
+      solver,
+      meter,
       hostW: 1920,
-      hostH: 950,
-      gutterWidth: 192,
+      hostH: 700,
       topPadPx: 8,
       bottomPadPx: 12,
-      openingHeaderUnits: 1200,
-      medianStaffHeight: 720,
       origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[14].bottomY + 600,
-      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
-      meter,
-      direction,
+      origWorldBottomY: staffGeoms[3].bottomY + 800,
+      direction: dir,
     })
+    expect(plan.shots[1].transition.kind).toBe('fade-cut')
 
-    const sh2 = plan.shots[1]
-    const span = sh2.transitionEndSec - sh2.transitionStartSec
-    expect(span).toBeGreaterThan(0.5)
+    const tr = plan.shots[1].transition
+    const f25 = samplePresentationPlan(plan, tr.startSec + (tr.endSec - tr.startSec) * 0.25)
+    const f75 = samplePresentationPlan(plan, tr.startSec + (tr.endSec - tr.startSec) * 0.75)
+    expect(f25.layout.opacity[0]).toBeGreaterThan(0.4)
+    expect(f25.layout.visible[2]).toBe(0)
+    expect(f75.layout.opacity[2]).toBeGreaterThan(0.4)
+    expect(f75.layout.visible[0]).toBe(0)
+    expect(frameLayoutsDiffer(f25.layout, f75.layout)).toBe(true)
 
-    // Phase 1 (u = 0.25): exiting Horn (staff 8) is mostly faded out while its layout space hasn't collapsed yet;
-    // entering Flute 1 (staff 0) remains completely invisible (opacity = 0) so zero overlapping ghosts occur!
-    const early = sampleDirectedPresentation(plan, sh2.transitionStartSec + span * 0.25)
-    expect(early.layout.opacities[8]).toBeLessThan(0.25)
-    expect(early.layout.weights[8]).toBeGreaterThan(0.9)
-    expect(early.layout.opacities[0]).toBe(0)
+    const svgNs = 'http://www.w3.org/2000/svg'
+    const sysEl = document.createElementNS(svgNs, 'g')
+    const grpBracket = document.createElementNS(svgNs, 'g')
+    grpBracket.setAttribute('class', 'grpSym')
+    sysEl.appendChild(grpBracket)
 
-    // Phase 2 (u = 0.50): both exiting Horn and entering Flute are invisible while retained Violin 1 glides smoothly
-    const mid = sampleDirectedPresentation(plan, sh2.transitionStartSec + span * 0.5)
-    expect(mid.layout.opacities[8]).toBe(0)
-    expect(mid.layout.opacities[0]).toBe(0)
-    expect(mid.layout.opacities[10]).toBe(1) // retained Violin 1 stays crisp at full opacity
-
-    // Phase 3 (u = 0.85): layout space is already ~100% open while entering Flute 1 gently materializes in place
-    const late = sampleDirectedPresentation(plan, sh2.transitionStartSec + span * 0.85)
-    expect(late.layout.weights[0]).toBeGreaterThan(0.98)
-    expect(late.layout.opacities[0]).toBeGreaterThan(0.5)
-    expect(late.layout.opacities[8]).toBe(0)
-  })
-
-  it('never isolates 1-bar micro-shots on slow Adagios where a single measure exceeds MIN_AUTO_SHOT_SEC', () => {
-    const meter = makeMeter(12)
-    const staffGeoms = makeStaffGeoms()
-    const measureGeoms = makeMeasures(12)
-    // Slow Adagio: 10 seconds per measure! Strings play every bar except a 1-bar brass interruption at m.6
-    const slowActivity = Array.from({ length: 12 }, (_, m) =>
-      LABELS.map((_, s) => (m === 5 ? s === 8 || s === 9 || s === 11 : s >= 10))
-    )
-    const activityIndex = buildStaffActivityIndex(15, 12, undefined, slowActivity)
-    const alignment = makeAlignment(meter, 10.0)
-
-    const plan = buildDirectedPresentationPlan({
-      staffGeoms,
-      measureGeoms,
-      activityIndex,
-      alignment,
-      durationSec: 120,
-      globalDelayMs: 0,
-      hostW: 1920,
-      hostH: 950,
-      gutterWidth: 192,
-      topPadPx: 8,
-      bottomPadPx: 12,
-      openingHeaderUnits: 1200,
-      medianStaffHeight: 720,
-      origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[14].bottomY + 600,
-      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
-      meter,
-    })
-
-    // No shot should be a single 1-bar micro-shot
-    for (const sh of plan.shots) {
-      expect(sh.mEnd - sh.mStart + 1).toBeGreaterThanOrEqual(3)
+    const mEl = document.createElementNS(svgNs, 'g')
+    for (let s = 0; s < 4; s++) {
+      const st = document.createElementNS(svgNs, 'g')
+      st.setAttribute('class', 'staff')
+      st.setAttribute('data-n', String(s + 1))
+      mEl.appendChild(st)
     }
-  })
+    const midTempo = document.createElementNS(svgNs, 'g')
+    midTempo.setAttribute('class', 'tempo')
+    midTempo.setAttribute('data-staff', '3')
+    mEl.appendChild(midTempo)
 
-  it('unfolds shots identically across Pass 1 and Pass 2 of a repeated exposition and resolves post-repeat measures accurately', () => {
-    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 12 }
-    const segments: MeasureSegment[] = [
-      [1, 6],
-      [1, 6],
-      [7, 12],
-    ]
-    const timeline = buildPerformanceTimeline(meter, segments)
-    const staffGeoms = makeStaffGeoms()
-    // 18 unfolded measures: [m1..6 (Pass 1), m1..6 (Pass 2), m7..12 (Dev)]
-    const measureGeoms = makeMeasures(18)
-    // m1..3: Flutes (0,1); m4..6: Strings (10..13); m7..12: Horns (8,9)
-    const barRow = (m: number) =>
-      LABELS.map((_, s) => (m <= 3 ? s <= 1 : m <= 6 ? s >= 10 && s <= 13 : s === 8 || s === 9))
-    const unfoldedNotes = [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(barRow)
-    const activityIndex = buildStaffActivityIndex(15, 18, undefined, unfoldedNotes)
+    const blG = document.createElementNS(svgNs, 'g')
+    blG.setAttribute('class', 'barLine')
+    const blPath = document.createElementNS(svgNs, 'path')
+    blPath.setAttribute('d', `M2000 ${staffGeoms[0].topY} L2000 ${staffGeoms[3].bottomY}`)
+    blG.appendChild(blPath)
+    mEl.appendChild(blG)
 
-    // 2s per bar across 18 unfolded bars -> 36s total
-    const alignment: AlignmentPoint[] = [
-      { m: 1, beat: 1, tick: 0, timeSec: 0 },
-      { m: 13, beat: 1, tick: timeline.totalPerfTicks, timeSec: 36 },
-    ]
+    const idPt = (_el: Element, x: number, y: number) => ({ x, y })
+    const bbox = (el: SVGGraphicsElement) =>
+      el === grpBracket
+        ? { top: staffGeoms[0].topY, bottom: staffGeoms[3].bottomY, centerY: 4000 }
+        : { top: staffGeoms[2].topY - 200, bottom: staffGeoms[2].topY - 50, centerY: staffGeoms[2].topY - 125 }
 
-    const direction: DirectionFile = {
-      schemaVersion: 1,
-      shots: [
-        { id: 'expo-a', start: { m: 1, beat: 1 }, end: { m: 4, beat: 1 }, primary: ['Flute 1', 'Flute 2'], intent: 'focus' },
-        { id: 'expo-b', start: { m: 4, beat: 1 }, end: { m: 7, beat: 1 }, primary: ['Violin 1', 'Violin 2', 'Viola', 'Violoncello'], intent: 'focus' },
-        { id: 'dev', start: { m: 7, beat: 1 }, end: { m: 13, beat: 1 }, primary: ['C Horn 1', 'C Horn 2'], intent: 'focus' },
-      ],
-    }
+    const mBind = indexMeasureCondenseBinding(mEl, staffGeoms, new Map(), new Map(), idPt, bbox, model.roster.staffToBlockIdx)
+    const sBind = indexSystemCondenseBinding(sysEl, staffGeoms, idPt, bbox, model.roster.staffToBlockIdx)
 
-    const plan = buildDirectedPresentationPlan({
-      staffGeoms,
-      measureGeoms,
-      activityIndex,
-      alignment,
-      durationSec: 36,
-      globalDelayMs: 0,
-      hostW: 1920,
-      hostH: 950,
-      gutterWidth: 192,
-      topPadPx: 8,
-      bottomPadPx: 12,
-      openingHeaderUnits: 1200,
-      medianStaffHeight: 720,
-      origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[14].bottomY + 600,
-      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
-      meter,
-      timeline,
-      direction,
-    })
+    expect(mBind.topPinnedEls).toHaveLength(0)
+    expect(mBind.attachedEls.some((a) => a.el === midTempo && a.staffIdx === 2)).toBe(true)
 
-    // Expect 5 unfolded shots: expo-a (Pass 1), expo-b (Pass 1), expo-a (Pass 2), expo-b (Pass 2), dev
-    expect(plan.shots).toHaveLength(5)
-    // Pass 1 expo-a (t=2s) and Pass 2 expo-a (t=14s) must show identical Flutes
-    const p1a = sampleDirectedPresentation(plan, 2.0)
-    const p2a = sampleDirectedPresentation(plan, 14.0)
-    expect(Array.from(p1a.weights)).toEqual(Array.from(p2a.weights))
-    expect(p2a.weights[0]).toBe(1)
-    expect(p2a.weights[10]).toBe(0)
-
-    // Pass 1 expo-b (t=8s) and Pass 2 expo-b (t=20s) must show identical Strings
-    const p1b = sampleDirectedPresentation(plan, 8.0)
-    const p2b = sampleDirectedPresentation(plan, 20.0)
-    expect(Array.from(p1b.weights)).toEqual(Array.from(p2b.weights))
-    expect(p2b.weights[10]).toBe(1)
-    expect(p2b.weights[0]).toBe(0)
-
-    // Development after repeat (t=30s) shows Horns cleanly
-    const dev = sampleDirectedPresentation(plan, 30.0)
-    expect(dev.weights[8]).toBe(1)
-    expect(dev.weights[10]).toBe(0)
-
-    // Also verify automatic planner (no direction.json) unfolds Pass 2 & reads post-repeat activity cleanly
-    const autoPlan = buildDirectedPresentationPlan({
-      staffGeoms,
-      measureGeoms,
-      activityIndex,
-      alignment,
-      durationSec: 36,
-      globalDelayMs: 0,
-      hostW: 1920,
-      hostH: 950,
-      gutterWidth: 192,
-      topPadPx: 8,
-      bottomPadPx: 12,
-      openingHeaderUnits: 1200,
-      medianStaffHeight: 720,
-      origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[14].bottomY + 600,
-      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
-      meter,
-      timeline,
-    })
-    expect(sampleDirectedPresentation(autoPlan, 30.0).weights[8]).toBe(1) // post-repeat Horns!
-    expect(sampleDirectedPresentation(autoPlan, 30.0).weights[10]).toBe(0)
+    applyCondensationToMeasure(mBind, f25.layout, 1)
+    applyCondensationToSystem(sBind, f25.layout, 1)
+    const dAttr = blPath.getAttribute('d') ?? ''
+    const match = /M[\d.]+ ([\d.]+) L[\d.]+ ([\d.]+)/.exec(dAttr)
+    expect(match).not.toBeNull()
+    const y1 = Number.parseFloat(match![1])
+    const y2 = Number.parseFloat(match![2])
+    expect(y2 - y1).toBeGreaterThan(720 * 1.5)
+    expect(grpBracket.style.display).toBe('none')
   })
 })

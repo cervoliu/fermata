@@ -1,5 +1,5 @@
 import type { StaffGeom } from './staffGutter'
-import type { CompactedVerticalLayout, StaffInkEnvelope } from './staffCondensation'
+import type { FrameLayout } from './placementSolver'
 
 export interface AttachedElementBinding {
   el: SVGGElement
@@ -10,12 +10,27 @@ export interface AttachedElementBinding {
   nativeScaleY: number
 }
 
+export interface GrpSymBinding extends AttachedElementBinding {
+  endStaffIdx: number
+  /** True only when [staffIdx..endStaffIdx] belongs to a single rigid grand-staff block (e.g. Harp/Piano). */
+  isRigidGrandBrace: boolean
+}
+
 export interface TopPinnedElementBinding {
   el: SVGGElement
   baseTransform: string
   nativeScaleY: number
   /** Original uncondensed world-space bottom Y of this top-pinned element (for collision clearance). */
   origBottomY?: number
+  /** Original uncondensed world-space height of this top-pinned element (for local headroom budget). */
+  origHeight?: number
+}
+
+export interface BarLineBlockSpan {
+  readonly start: number
+  readonly end: number
+  readonly topBaseNative: number
+  readonly botBaseNative: number
 }
 
 export interface BarLineSegmentBinding {
@@ -27,10 +42,8 @@ export interface BarLineSegmentBinding {
   startStaffIdx: number
   endStaffIdx: number
   nativeScaleY: number
-  /** Top offset relative to staffGeoms[startStaffIdx].topY in native units */
-  topOffsetNative: number
-  /** Bottom offset relative to staffGeoms[endStaffIdx].bottomY in native units */
-  botOffsetNative: number
+  /** Pre-partitioned contiguous rigid blocks covering [startStaffIdx .. endStaffIdx]. */
+  blocks: BarLineBlockSpan[]
 }
 
 export interface MeasureCondenseBinding {
@@ -49,7 +62,7 @@ export interface MeasureCondenseBinding {
 
 export interface SystemCondenseBinding {
   leadingPath: BarLineSegmentBinding | null
-  grpSyms: AttachedElementBinding[]
+  grpSyms: GrpSymBinding[]
   topPinnedEls: TopPinnedElementBinding[]
   appliedVersion: number
 }
@@ -180,6 +193,36 @@ function applyVisibilityOpacity(el: SVGElement, weight: number): void {
   }
 }
 
+function buildBarLineBlockSpans(
+  startStaffIdx: number,
+  endStaffIdx: number,
+  origY1: number,
+  origY2: number,
+  nativeScaleY: number,
+  staffGeoms: readonly StaffGeom[],
+  staffToBlockIdx?: Int32Array
+): BarLineBlockSpan[] {
+  const spans: BarLineBlockSpan[] = []
+  let s = startStaffIdx
+  while (s <= endStaffIdx) {
+    const bStart = s
+    let bEnd = s
+    if (staffToBlockIdx && staffToBlockIdx.length > bStart) {
+      const bId = staffToBlockIdx[bStart]
+      while (bEnd + 1 <= endStaffIdx && staffToBlockIdx[bEnd + 1] === bId) {
+        bEnd++
+      }
+    }
+    const topBaseNative =
+      origY1 + (staffGeoms[bStart].topY - staffGeoms[startStaffIdx].topY) * nativeScaleY
+    const botBaseNative =
+      origY2 + (staffGeoms[bEnd].bottomY - staffGeoms[endStaffIdx].bottomY) * nativeScaleY
+    spans.push({ start: bStart, end: bEnd, topBaseNative, botBaseNative })
+    s = bEnd + 1
+  }
+  return spans
+}
+
 /**
  * Index all condensable SVG bindings inside a single `<g class="measure">`.
  * MUST be called AFTER `resolveDirCollisions(worldEl)` so `baseTransform` captures
@@ -191,7 +234,8 @@ export function indexMeasureCondenseBinding(
   noteToStaffIdx: ReadonlyMap<string, number>,
   restToStaffIdx: ReadonlyMap<string, number>,
   mapPoint: (el: Element, x: number, y: number) => { x: number; y: number },
-  mapBBox: (el: SVGGraphicsElement) => { top: number; bottom: number; centerY: number } | null
+  mapBBox: (el: SVGGraphicsElement) => { top: number; bottom: number; centerY: number } | null,
+  staffToBlockIdx?: Int32Array
 ): MeasureCondenseBinding {
   const staffCount = staffGeoms.length
   const staves: MeasureCondenseBinding['staves'] = []
@@ -248,8 +292,15 @@ export function indexMeasureCondenseBinding(
               startStaffIdx,
               endStaffIdx,
               nativeScaleY,
-              topOffsetNative: (pTop.y - staffGeoms[startStaffIdx].topY) * nativeScaleY,
-              botOffsetNative: (pBot.y - staffGeoms[endStaffIdx].bottomY) * nativeScaleY,
+              blocks: buildBarLineBlockSpans(
+                startStaffIdx,
+                endStaffIdx,
+                parsed.y1,
+                parsed.y2,
+                nativeScaleY,
+                staffGeoms,
+                staffToBlockIdx
+              ),
             })
             continue
           }
@@ -271,13 +322,21 @@ export function indexMeasureCondenseBinding(
       continue
     }
 
-    if (TOP_PINNED_CLASSES.has(cls)) {
+    // Only top-system markings (data-staff unset or data-staff="1") are top-pinned; mid-score
+    // tempos (e.g. Mahler 9 m3 seq 109 <g class="tempo" data-staff="43">) attach to their own staff.
+    const explicitStaffRef = parseFirstStaffNumber(gEl.getAttribute('data-staff'), staffCount)
+    if (TOP_PINNED_CLASSES.has(cls) && (explicitStaffRef === null || explicitStaffRef === 0)) {
       const box = mapBBox(gEl)
+      const origHeight =
+        box && Number.isFinite(box.top) && Number.isFinite(box.bottom)
+          ? Math.max(0, box.bottom - box.top)
+          : undefined
       topPinnedEls.push({
         el: gEl,
         baseTransform: gEl.getAttribute('transform') ?? '',
         nativeScaleY: computeNativeScaleY(gEl, mapPoint),
         origBottomY: box && Number.isFinite(box.bottom) ? box.bottom : undefined,
+        origHeight,
       })
       continue
     }
@@ -333,32 +392,11 @@ export function indexMeasureCondenseBinding(
     }
   }
 
-  let staffUpperInkTopY: Float32Array | undefined
-  if (topPinnedEls.length > 0 && staffCount > 0) {
-    staffUpperInkTopY = new Float32Array(staffCount)
-    for (let i = 0; i < staffCount; i++) {
-      staffUpperInkTopY[i] = staffGeoms[i].topY
-    }
-    for (const s of staves) {
-      const box = mapBBox(s.el)
-      if (box && Number.isFinite(box.top)) {
-        staffUpperInkTopY[s.staffIdx] = Math.min(staffUpperInkTopY[s.staffIdx], box.top)
-      }
-    }
-    for (const att of attachedEls) {
-      const box = mapBBox(att.el)
-      if (box && Number.isFinite(box.top)) {
-        staffUpperInkTopY[att.staffIdx] = Math.min(staffUpperInkTopY[att.staffIdx], box.top)
-      }
-    }
-  }
-
   return {
     staves,
     attachedEls,
     topPinnedEls,
     barLineSegments,
-    ...(staffUpperInkTopY ? { staffUpperInkTopY } : {}),
     staffHasRequiredNotation,
     coupledPairs,
     appliedVersion: -1,
@@ -372,9 +410,10 @@ export function indexSystemCondenseBinding(
   systemEl: SVGGElement | null,
   staffGeoms: readonly StaffGeom[],
   mapPoint: (el: Element, x: number, y: number) => { x: number; y: number },
-  mapBBox: (el: SVGGraphicsElement) => { top: number; bottom: number; centerY: number } | null
+  mapBBox: (el: SVGGraphicsElement) => { top: number; bottom: number; centerY: number } | null,
+  staffToBlockIdx?: Int32Array
 ): SystemCondenseBinding {
-  const grpSyms: AttachedElementBinding[] = []
+  const grpSyms: GrpSymBinding[] = []
   const topPinnedEls: TopPinnedElementBinding[] = []
   let leadingPath: BarLineSegmentBinding | null = null
   if (!systemEl || staffGeoms.length === 0) {
@@ -401,8 +440,15 @@ export function indexSystemCondenseBinding(
           startStaffIdx,
           endStaffIdx,
           nativeScaleY,
-          topOffsetNative: (pTop.y - staffGeoms[startStaffIdx].topY) * nativeScaleY,
-          botOffsetNative: (pBot.y - staffGeoms[endStaffIdx].bottomY) * nativeScaleY,
+          blocks: buildBarLineBlockSpans(
+            startStaffIdx,
+            endStaffIdx,
+            parsed.y1,
+            parsed.y2,
+            nativeScaleY,
+            staffGeoms,
+            staffToBlockIdx
+          ),
         }
       }
       continue
@@ -412,10 +458,30 @@ export function indexSystemCondenseBinding(
       const gEl = child as SVGGElement
       const box = mapBBox(gEl)
       if (box) {
-        const { startStaffIdx } = findStaffRangeForWorldY(box.top, box.bottom, staffGeoms)
+        const { startStaffIdx, endStaffIdx } = findStaffRangeForWorldY(box.top, box.bottom, staffGeoms)
+        // Only a symbol whose entire span belongs to ONE rigid grand-staff block stays visible
+        // in directed mode; multi-staff orchestral section brackets are hidden to avoid slashing
+        // across recomposed non-contiguous subsets.
+        let isRigidGrandBrace = false
+        if (
+          staffToBlockIdx &&
+          endStaffIdx > startStaffIdx &&
+          endStaffIdx < staffToBlockIdx.length
+        ) {
+          const bId = staffToBlockIdx[startStaffIdx]
+          isRigidGrandBrace = true
+          for (let s = startStaffIdx + 1; s <= endStaffIdx; s++) {
+            if (staffToBlockIdx[s] !== bId) {
+              isRigidGrandBrace = false
+              break
+            }
+          }
+        }
         grpSyms.push({
           el: gEl,
           staffIdx: startStaffIdx,
+          endStaffIdx,
+          isRigidGrandBrace,
           baseTransform: gEl.getAttribute('transform') ?? '',
           nativeScaleY: computeNativeScaleY(gEl, mapPoint),
         })
@@ -437,23 +503,7 @@ export function indexSystemCondenseBinding(
   return { leadingPath, grpSyms, topPinnedEls, appliedVersion: -1 }
 }
 
-/**
- * Estimate conservative per-staff ink headroom/footroom envelopes (M7) from native staff height.
- */
-export function buildDefaultInkEnvelopes(staffGeoms: readonly StaffGeom[]): StaffInkEnvelope[] {
-  return staffGeoms.map((sg) => {
-    const h = Math.max(360, sg.height)
-    return {
-      topPad: Math.round(h * 0.72),
-      bottomPad: Math.round(h * 0.72),
-    }
-  })
-}
-
-function updateBarLineSegment(
-  seg: BarLineSegmentBinding,
-  layout: CompactedVerticalLayout
-): void {
+function updateBarLineSegment(seg: BarLineSegmentBinding, layout: FrameLayout): void {
   if (layout.isIdentity) {
     if (seg.pathEl.style.display === 'none') seg.pathEl.style.display = ''
     if (seg.pathEl.style.opacity !== '') seg.pathEl.style.opacity = ''
@@ -463,30 +513,18 @@ function updateBarLineSegment(
     return
   }
 
-  // Partition [seg.startStaffIdx .. seg.endStaffIdx] into contiguous coupled blocks so a coupled
-  // grand staff (e.g. piano/harp) is interpolated as ONE rigid block rather than collapsing into
-  // the empty gap between its two staves at fractional weights.
-  const blockIds = layout.staffToBlockIdx
-  const segBlocks: Array<{ start: number; end: number; weight: number }> = []
+  const segBlocks = seg.blocks
   let maxW = 0
-  let s = seg.startStaffIdx
-  while (s <= seg.endStaffIdx) {
-    const bStart = s
-    let bEnd = s
-    if (blockIds && blockIds.length > bStart) {
-      const bId = blockIds[bStart]
-      while (bEnd + 1 <= seg.endStaffIdx && blockIds[bEnd + 1] === bId) {
-        bEnd++
-      }
-    }
+  const bWeights = new Float32Array(segBlocks.length)
+  for (let bi = 0; bi < segBlocks.length; bi++) {
+    const blk = segBlocks[bi]
     let bw = 0
-    for (let k = bStart; k <= bEnd; k++) {
-      const w = Math.max(0, Math.min(1, layout.opacities[k] ?? layout.weights[k] ?? 0))
+    for (let k = blk.start; k <= blk.end; k++) {
+      const w = layout.visible[k] ? Math.max(0, Math.min(1, layout.opacity[k] ?? 0)) : 0
       if (w > bw) bw = w
     }
+    bWeights[bi] = bw
     if (bw > maxW) maxW = bw
-    segBlocks.push({ start: bStart, end: bEnd, weight: bw })
-    s = bEnd + 1
   }
 
   if (maxW <= 0.002) {
@@ -501,46 +539,34 @@ function updateBarLineSegment(
     seg.pathEl.style.opacity = maxW.toFixed(3)
   }
 
-  // Smoothly interpolated native-space endpoints across coupled blocks (M8): preserves exact outer
-  // endpoints for a single active coupled block at any fractional weight while smoothly blending
-  // outer endpoints across multiple active blocks.
-  const origStartTopWorld =
-    layout.compactedTopY[seg.startStaffIdx] - layout.deltaY[seg.startStaffIdx]
-  const origEndBotWorld =
-    layout.compactedBottomY[seg.endStaffIdx] - layout.deltaY[seg.endStaffIdx]
-
-  let remTop = 1
+  // Normalize endpoint share budget to `maxW` (not 1) so full-group fade-outs (`fade-cut`) keep
+  // exact outer barline height instead of collapsing onto the middle staff.
+  let remTop = maxW
   let topSum = 0
   let topWSum = 0
-  for (let bi = 0; bi < segBlocks.length && remTop > 0; bi++) {
+  for (let bi = 0; bi < segBlocks.length && remTop > 1e-6; bi++) {
+    const bw = bWeights[bi]
+    if (bw <= 0) continue
+    const share = Math.min(remTop, bw)
     const blk = segBlocks[bi]
-    const share = Math.min(remTop, blk.weight)
-    if (share > 0) {
-      const y1Native =
-        blk.start === seg.startStaffIdx
-          ? seg.origY1 + layout.deltaY[blk.start] * seg.nativeScaleY
-          : seg.origY1 + (layout.compactedTopY[blk.start] - origStartTopWorld) * seg.nativeScaleY
-      topSum += y1Native * share
-      topWSum += share
-      remTop -= share
-    }
+    const y1Native = blk.topBaseNative + layout.deltaY[blk.start] * seg.nativeScaleY
+    topSum += y1Native * share
+    topWSum += share
+    remTop -= share
   }
 
-  let remBot = 1
+  let remBot = maxW
   let botSum = 0
   let botWSum = 0
-  for (let bi = segBlocks.length - 1; bi >= 0 && remBot > 0; bi--) {
+  for (let bi = segBlocks.length - 1; bi >= 0 && remBot > 1e-6; bi--) {
+    const bw = bWeights[bi]
+    if (bw <= 0) continue
+    const share = Math.min(remBot, bw)
     const blk = segBlocks[bi]
-    const share = Math.min(remBot, blk.weight)
-    if (share > 0) {
-      const y2Native =
-        blk.end === seg.endStaffIdx
-          ? seg.origY2 + layout.deltaY[blk.end] * seg.nativeScaleY
-          : seg.origY2 + (layout.compactedBottomY[blk.end] - origEndBotWorld) * seg.nativeScaleY
-      botSum += y2Native * share
-      botWSum += share
-      remBot -= share
-    }
+    const y2Native = blk.botBaseNative + layout.deltaY[blk.end] * seg.nativeScaleY
+    botSum += y2Native * share
+    botWSum += share
+    remBot -= share
   }
 
   if (topWSum <= 0 || botWSum <= 0) {
@@ -550,24 +576,23 @@ function updateBarLineSegment(
 
   const newY1 = topSum / topWSum
   const newY2 = botSum / botWSum
-
   const nextD = `M${seg.x.toFixed(1)} ${newY1.toFixed(1)} L${seg.x.toFixed(1)} ${newY2.toFixed(1)}`
   seg.pathEl.setAttribute('d', nextD)
 }
 
 /**
- * Apply compacted vertical placement to one visible measure (zero DOM layout reads).
+ * Apply vertical FrameLayout to one visible measure (zero DOM layout reads).
  */
 export function applyCondensationToMeasure(
   binding: MeasureCondenseBinding,
-  layout: CompactedVerticalLayout,
+  layout: FrameLayout,
   version: number
 ): void {
   if (binding.appliedVersion === version) return
   binding.appliedVersion = version
 
   for (const s of binding.staves) {
-    const op = layout.opacities[s.staffIdx] ?? layout.weights[s.staffIdx] ?? 1
+    const op = layout.visible[s.staffIdx] ? (layout.opacity[s.staffIdx] ?? 1) : 0
     applyVisibilityOpacity(s.el, op)
     if (op > 0.002) {
       applyTranslateY(s.el, s.baseTransform, layout.deltaY[s.staffIdx] * s.nativeScaleY)
@@ -575,7 +600,7 @@ export function applyCondensationToMeasure(
   }
 
   for (const att of binding.attachedEls) {
-    const op = layout.opacities[att.staffIdx] ?? layout.weights[att.staffIdx] ?? 1
+    const op = layout.visible[att.staffIdx] ? (layout.opacity[att.staffIdx] ?? 1) : 0
     applyVisibilityOpacity(att.el, op)
     if (op > 0.002) {
       applyTranslateY(att.el, att.baseTransform, layout.deltaY[att.staffIdx] * att.nativeScaleY)
@@ -583,22 +608,29 @@ export function applyCondensationToMeasure(
   }
 
   const TOP_PINNED_CLEARANCE_WORLD = 160
+  let maxOp = 0
+  for (let s = 0; s < layout.opacity.length; s++) {
+    const op = layout.visible[s] ? layout.opacity[s] : 0
+    if (op > maxOp) maxOp = op
+  }
+
   for (const pinned of binding.topPinnedEls) {
     let topDeltaY = layout.topAnchorDeltaY
     if (
       !layout.isIdentity &&
+      maxOp > 0.002 &&
       pinned.origBottomY !== undefined &&
       binding.staffUpperInkTopY &&
-      binding.staffUpperInkTopY.length === layout.weights.length
+      binding.staffUpperInkTopY.length === layout.opacity.length
     ) {
-      // Smoothly lift top-pinned tempo/rehearsal markings above the topmost visible staff's
-      // actual local upper ink (beams, ledger lines, above-staff dir text) in this measure.
-      let remaining = 1
+      // Lift top-pinned tempo/rehearsal markings above the topmost visible staff's local upper ink,
+      // normalizing share budget to `maxOp` so full-group fades remain stationary.
+      let remaining = maxOp
       let liftSum = 0
       let liftWeightSum = 0
       const placedBottomY = pinned.origBottomY + layout.topAnchorDeltaY
-      for (let s = 0; s < layout.weights.length && remaining > 1e-6; s++) {
-        const w = layout.weights[s]
+      for (let s = 0; s < layout.opacity.length && remaining > 1e-6; s++) {
+        const w = layout.visible[s] ? layout.opacity[s] : 0
         if (w <= 0) continue
         const share = Math.min(remaining, w)
         const staffInkTopY = binding.staffUpperInkTopY[s] + layout.deltaY[s]
@@ -623,11 +655,11 @@ export function applyCondensationToMeasure(
 }
 
 /**
- * Apply compacted vertical placement to system-level leading line and grand-staff braces.
+ * Apply vertical FrameLayout to system-level leading line and grand-staff braces.
  */
 export function applyCondensationToSystem(
   sysBinding: SystemCondenseBinding,
-  layout: CompactedVerticalLayout,
+  layout: FrameLayout,
   version: number
 ): void {
   if (sysBinding.appliedVersion === version) return
@@ -637,7 +669,16 @@ export function applyCondensationToSystem(
     updateBarLineSegment(sysBinding.leadingPath, layout)
   }
   for (const gs of sysBinding.grpSyms) {
-    const op = layout.opacities[gs.staffIdx] ?? layout.weights[gs.staffIdx] ?? 1
+    if (layout.isIdentity) {
+      applyVisibilityOpacity(gs.el, 1)
+      applyTranslateY(gs.el, gs.baseTransform, 0)
+      continue
+    }
+    if (!gs.isRigidGrandBrace) {
+      applyVisibilityOpacity(gs.el, 0)
+      continue
+    }
+    const op = layout.visible[gs.staffIdx] ? (layout.opacity[gs.staffIdx] ?? 1) : 0
     applyVisibilityOpacity(gs.el, op)
     if (op > 0.002) {
       applyTranslateY(gs.el, gs.baseTransform, layout.deltaY[gs.staffIdx] * gs.nativeScaleY)
@@ -649,17 +690,17 @@ export function applyCondensationToSystem(
 }
 
 /**
- * Apply compacted vertical placement to one motif background band rect.
+ * Apply vertical FrameLayout to one motif background band rect.
  */
 export function applyCondensationToMotifItem(
   item: MotifCondenseItem,
-  layout: CompactedVerticalLayout,
+  layout: FrameLayout,
   version: number
 ): void {
   if (item.appliedVersion === version) return
   item.appliedVersion = version
 
-  const op = layout.opacities[item.staffIdx] ?? layout.weights[item.staffIdx] ?? 1
+  const op = layout.visible[item.staffIdx] ? (layout.opacity[item.staffIdx] ?? 1) : 0
   applyVisibilityOpacity(item.el, op)
   if (op > 0.002) {
     const dy = layout.deltaY[item.staffIdx] ?? 0
