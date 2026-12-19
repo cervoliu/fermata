@@ -361,7 +361,6 @@ interface WorldScene {
   origWorldBottomY: number
   typicalRefWorldH: number
   openingHeaderUnits: number
-  exactCamera: ScrollCamera
   worldCamera: ScrollCamera
   timemap: TimemapTables
   noteIndex: ChordNoteIndex
@@ -2242,11 +2241,22 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       projection.meter
     )
     const exactCamera = createPchipScrollCamera(knots)
-    // Tighter 0.35-bar Gaussian smoothing keeps scroll velocity silky while tracking active noteheads
-    // closely under the rock-solid fixed playhead (zero horizontal playhead jitter).
+    const attackTicks = new Set<number>()
+    for (const o of rawOnsets) {
+      if (o.hasRealAttack && o.x !== null && Number.isFinite(o.x)) {
+        attackTicks.add(o.tick)
+      }
+    }
+    // Zero-phase 0.35-bar Gaussian smoothing constrained by real attack columns keeps scroll
+    // velocity silky across synthetic rest/barline gaps while tightly anchoring every notehead
+    // (including dense 32nd-note ornaments after long sustains) under the fixed playhead.
     const worldCamera = createSmoothScrollCamera(
       exactCamera,
-      0.35 * projection.nominalSmoothingBarTicks
+      0.35 * projection.nominalSmoothingBarTicks,
+      {
+        attacks: knots.filter((k) => attackTicks.has(k.tick)),
+        maxSpacingFraction: 0.15,
+      }
     )
 
     // Compute world vertical bounds (from system ink + comfortable staff padding)
@@ -2280,7 +2290,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     const openingHeaderUnits =
       measures.length > 0
-        ? Math.max(0, exactCamera.xAtTick(0) - measures[0].geom.left)
+        ? Math.max(0, worldCamera.xAtTick(0) - measures[0].geom.left)
         : 0
 
     // 4. Build isolated pinned left staff gutter using active edition's MusicXML signature timelines (M12)
@@ -2353,7 +2363,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       origWorldBottomY,
       typicalRefWorldH,
       openingHeaderUnits,
-      exactCamera,
       worldCamera,
       timemap: engraved.timemap,
       noteIndex: { noteMap, noteToChord, chordToNoteIds },

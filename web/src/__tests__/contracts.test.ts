@@ -789,6 +789,97 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
     expect(shortSmooth.xAtTick(360)).toBeLessThanOrEqual(900)
   })
 
+  it('keeps constrained createSmoothScrollCamera tightly anchored to dense 32nd-note ornaments after a long sustained note', () => {
+    // Models Mahler 9 IV m.1–2: beat-1 synthetic rest, sustained Ab4 (840 ticks), four 32nd-note
+    // grupetto attacks (60 ticks each) with wide accidental spacing (Bbb4, Ab4, Gnat4, Ab4),
+    // followed by m.2 downbeat Cb5 and a 1200-tick sustain + synthetic empty-bar jump.
+    const knots = [
+      { tick: 0, x: 1000, mNum: 1 },     // synthetic leading-rest bar start
+      { tick: 480, x: 1400, mNum: 1 },   // m.1 b2 Ab3 (real attack)
+      { tick: 840, x: 1800, mNum: 1 },   // m.1 b2.75 Ab4 840-tick sustain (real attack)
+      { tick: 1680, x: 2400, mNum: 1 },  // m.1 b4.5 grupetto #1 Bbb4 (wide double-flat)
+      { tick: 1740, x: 2850, mNum: 1 },  // m.1 b4.625 grupetto #2 Ab4
+      { tick: 1800, x: 3250, mNum: 1 },  // m.1 b4.75 grupetto #3 Gnat4
+      { tick: 1860, x: 3650, mNum: 1 },  // m.1 b4.875 grupetto #4 Ab4
+      { tick: 1920, x: 4200, mNum: 2 },  // m.2 b1 Cb5 (1200-tick sustain)
+      { tick: 3120, x: 5000, mNum: 2 },  // m.2 b3.5 Bbb4
+      { tick: 3840, x: 5900, mNum: 3 },  // synthetic empty barline jump (unconstrained)
+      { tick: 4800, x: 6500, mNum: 3 },  // m.3 b3 real attack
+      { tick: 5760, x: 7400, mNum: 4 },  // terminal boundary
+    ]
+    const syntheticTicks = new Set([0, 3840, 5760])
+    const realAttacks = knots.filter((k) => !syntheticTicks.has(k.tick))
+
+    const exact = createPchipScrollCamera(knots)
+    const sigma = 0.35 * 1920
+    const unconstrained = createSmoothScrollCamera(exact, sigma)
+    const constrained = createSmoothScrollCamera(exact, sigma, {
+      attacks: realAttacks,
+      maxSpacingFraction: 0.15,
+    })
+
+    // Confirm the unconstrained Gaussian reproduces the >1 notehead (>600 world units) drift at grupetto entry
+    expect(Math.abs(unconstrained.xAtTick(1680) - 2400)).toBeGreaterThan(500)
+    expect(Math.abs(unconstrained.xAtTick(1920) - 4200)).toBeGreaterThan(500)
+
+    // Constrained camera must keep EVERY real attack (especially each 32nd-note grupetto notehead)
+    // strictly within <= 15% of its tighter adjacent attack spacing (never 1–2 noteheads ahead/behind)
+    const fullAnchors = [knots[0], ...realAttacks, knots[knots.length - 1]]
+    for (let i = 1; i < fullAnchors.length - 1; i++) {
+      const k = fullAnchors[i]
+      const minGap = Math.min(k.x - fullAnchors[i - 1].x, fullAnchors[i + 1].x - k.x)
+      const err = Math.abs(constrained.xAtTick(k.tick) - k.x)
+      expect(err, `tick=${k.tick}`).toBeLessThanOrEqual(0.15 * minGap + 1e-6)
+    }
+
+    // Exact endpoints, strict monotonicity on fine 10-tick grid, and random-order determinism
+    expect(constrained.xAtTick(0)).toBe(1000)
+    expect(constrained.xAtTick(5760)).toBe(7400)
+    let prevX = -Infinity
+    const sampleTicks: number[] = []
+    for (let t = 0; t <= 5760; t += 10) {
+      const x = constrained.xAtTick(t)
+      expect(x).toBeGreaterThanOrEqual(prevX)
+      prevX = x
+      sampleTicks.push(t)
+    }
+    for (let i = sampleTicks.length - 1; i >= 0; i -= 17) {
+      const t = sampleTicks[i]
+      expect(constrained.xAtTick(t)).toBe(constrained.xAtTick(t))
+    }
+
+    // Unconstrained synthetic barline jump at tick 3840 stays smoothly blended (lower RMS acceleration than exact)
+    const rmsWindow = (cam: typeof exact, tStart: number, tEnd: number) => {
+      const dt = 20
+      const xs: number[] = []
+      for (let t = tStart; t <= tEnd; t += dt) xs.push(cam.xAtTick(t))
+      let s = 0
+      for (let i = 1; i < xs.length - 1; i++) {
+        const a = (xs[i + 1] - 2 * xs[i] + xs[i - 1]) / (dt * dt)
+        s += a * a
+      }
+      return Math.sqrt(s / (xs.length - 2))
+    }
+    expect(rmsWindow(constrained, 3200, 4700)).toBeLessThan(rmsWindow(exact, 3200, 4700))
+
+    // Equal-X plateau under constraints preserves exact plateau & tickAtX earliest/latest bias
+    const plateauKnots = [
+      { tick: 0, x: 100, mNum: 1 },
+      { tick: 480, x: 500, mNum: 1 },
+      { tick: 960, x: 500, mNum: 1 },
+      { tick: 1920, x: 1400, mNum: 2 },
+    ]
+    const plateauCam = createSmoothScrollCamera(createPchipScrollCamera(plateauKnots), 300, {
+      attacks: plateauKnots.slice(1, 3),
+      maxSpacingFraction: 0.15,
+    })
+    expect(plateauCam.xAtTick(480)).toBe(500)
+    expect(plateauCam.xAtTick(720)).toBe(500)
+    expect(plateauCam.xAtTick(960)).toBe(500)
+    expect(plateauCam.tickAtX(500, 'earliest')).toBe(480)
+    expect(plateauCam.tickAtX(500, 'latest')).toBe(960)
+  })
+
   it('interpolates live audio smoothly via PLL without breaking deterministic window.__renderAt', async () => {
     const rafQueue: Array<(now: number) => void> = []
     const origRaf = globalThis.requestAnimationFrame
