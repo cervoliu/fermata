@@ -6,6 +6,9 @@ import {
   AlignmentSyncState,
   AlignmentTarget,
   AppUIState,
+  BEATMAP_HEIGHT_DEFAULT,
+  BEATMAP_HEIGHT_MAX,
+  BEATMAP_HEIGHT_MIN,
   BeatMapColorBy,
   DiscoveredWorkRecording,
   MeasureSegment,
@@ -956,7 +959,12 @@ export const App: React.FC = () => {
           sidebarOpen: true,
           sidebarWidth: readStoredNum('fermata.sidebarWidth', 360, 240, 580),
           beatmapOpen: false,
-          beatmapHeight: readStoredNum('fermata.beatmapHeight', 68, 48, 180),
+          beatmapHeight: readStoredNum(
+            'fermata.beatmapHeight',
+            BEATMAP_HEIGHT_DEFAULT,
+            BEATMAP_HEIGHT_MIN,
+            BEATMAP_HEIGHT_MAX
+          ),
           beatmapColorBy: readStoredBeatmapColorBy(),
           commentaryFontScale: readStoredNum('fermata.commentaryFontScale', 1.0, 0.85, 1.5),
           calibratorOpen: false,
@@ -1331,7 +1339,9 @@ export const App: React.FC = () => {
       toggleBeatmap: () =>
         setUi((p) => (p ? { ...p, beatmapOpen: !p.beatmapOpen } : p)),
       setBeatmapHeight: (heightPx) => {
-        const clamped = Math.round(Math.max(48, Math.min(180, heightPx)))
+        const clamped = Math.round(
+          Math.max(BEATMAP_HEIGHT_MIN, Math.min(BEATMAP_HEIGHT_MAX, heightPx))
+        )
         writeStoredNum('fermata.beatmapHeight', clamped)
         setUi((p) => (p ? { ...p, beatmapHeight: clamped } : p))
       },
@@ -2173,7 +2183,12 @@ export const App: React.FC = () => {
         sidebarOpen: true,
         sidebarWidth: readStoredNum('fermata.sidebarWidth', 360, 240, 580),
         beatmapOpen: false,
-        beatmapHeight: readStoredNum('fermata.beatmapHeight', 68, 48, 180),
+        beatmapHeight: readStoredNum(
+          'fermata.beatmapHeight',
+          BEATMAP_HEIGHT_DEFAULT,
+          BEATMAP_HEIGHT_MIN,
+          BEATMAP_HEIGHT_MAX
+        ),
         beatmapColorBy: readStoredBeatmapColorBy(),
         commentaryFontScale: readStoredNum('fermata.commentaryFontScale', 1.0, 0.85, 1.5),
         calibratorOpen: false,

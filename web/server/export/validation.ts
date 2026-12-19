@@ -125,7 +125,7 @@ export function validateRenderSessionSnapshot(
   if (!isFiniteInRange(s.sidebarWidth, 200, 700)) {
     return { ok: false, message: 'Invalid settings.sidebarWidth.' }
   }
-  if (!isFiniteInRange(s.beatmapHeight, 32, 300)) {
+  if (!isFiniteInRange(s.beatmapHeight, 15, 80)) {
     return { ok: false, message: 'Invalid settings.beatmapHeight.' }
   }
   if (!isFiniteInRange(s.commentaryFontScale, 0.7, 2.0)) {

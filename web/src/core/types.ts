@@ -497,6 +497,10 @@ export interface RenderFrame {
   recordingId: string
 }
 
+export const BEATMAP_HEIGHT_MIN = 15
+export const BEATMAP_HEIGHT_MAX = 80
+export const BEATMAP_HEIGHT_DEFAULT = 40
+
 export interface AppUIState {
   mode: AppMode
   scrollMode: ScoreScrollMode
