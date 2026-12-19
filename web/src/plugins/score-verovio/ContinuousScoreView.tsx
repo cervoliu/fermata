@@ -55,6 +55,7 @@ import {
   engraveContinuousScore,
   extractFallbackStaffLabels,
   isValidCoord,
+  measureControlVisualBBox,
   resolveDirCollisions,
 } from './verovioToolkit'
 import { sha256Text } from '../../core/alignClient'
@@ -431,20 +432,29 @@ function mapPointToWorld(
   }
 }
 
+function getLocalVisualBBox(el: SVGGraphicsElement): { x: number; y: number; width: number; height: number } | null {
+  const cls = (el.getAttribute('class') ?? '').trim().split(/\s+/)[0] ?? ''
+  if (cls === 'tempo' || cls === 'dynam' || cls === 'dir' || cls === 'reh') {
+    return measureControlVisualBBox(el)
+  }
+  try {
+    const b = el.getBBox()
+    if (!isValidCoord(b.x) || !isValidCoord(b.y) || (b.width === 0 && b.height === 0)) {
+      return null
+    }
+    return { x: b.x, y: b.y, width: b.width, height: b.height }
+  } catch {
+    return null
+  }
+}
+
 function mapBBoxToWorld(
   el: SVGGraphicsElement,
   world: SVGGElement,
   fallbackOffset: { x: number; y: number }
 ): { left: number; right: number; top: number; bottom: number; centerX: number; centerY: number } | null {
-  let b: DOMRect
-  try {
-    b = el.getBBox()
-  } catch {
-    return null
-  }
-  if (!isValidCoord(b.x) || !isValidCoord(b.y) || (b.width === 0 && b.height === 0)) {
-    return null
-  }
+  const b = getLocalVisualBBox(el)
+  if (!b) return null
   const m = getToWorldMatrix(el, world, fallbackOffset)
   if (!m) {
     const left = b.x + fallbackOffset.x
@@ -1622,15 +1632,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     const mapBBoxForEl = (el: SVGGraphicsElement) => {
       if (systemMatrix && !hasTransformBeforeSystem(el)) {
-        let b: DOMRect
-        try {
-          b = el.getBBox()
-        } catch {
-          return null
-        }
-        if (!isValidCoord(b.x) || !isValidCoord(b.y) || (b.width === 0 && b.height === 0)) {
-          return null
-        }
+        const b = getLocalVisualBBox(el)
+        if (!b) return null
         const x0 = b.x
         const y0 = b.y
         const x1 = b.x + b.width
@@ -1932,10 +1935,16 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       let staffUpperInkTopY: Float32Array | undefined
       if (binding.topPinnedEls.length > 0 && S > 0) {
         let maxPinH = 0
+        let minTop = Number.POSITIVE_INFINITY
+        let maxBot = Number.NEGATIVE_INFINITY
         for (const p of binding.topPinnedEls) {
           if (p.origHeight !== undefined && p.origHeight > maxPinH) maxPinH = p.origHeight
+          if (p.origTopY !== undefined && p.origTopY < minTop) minTop = p.origTopY
+          if (p.origBottomY !== undefined && p.origBottomY > maxBot) maxBot = p.origBottomY
         }
-        inkTable.topPinnedHeight[seq] = Math.ceil(maxPinH)
+        const unionSpan =
+          Number.isFinite(minTop) && Number.isFinite(maxBot) ? Math.max(0, maxBot - minTop) : 0
+        inkTable.topPinnedHeight[seq] = Math.ceil(Math.max(maxPinH, unionSpan))
         staffUpperInkTopY = new Float32Array(S)
         for (let s = 0; s < S; s++) staffUpperInkTopY[s] = staffGeoms[s].topY
         binding.staffUpperInkTopY = staffUpperInkTopY
