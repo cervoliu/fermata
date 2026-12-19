@@ -3,7 +3,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { ScoreEdition, ScoreScrollMode } from '../../src/core/types'
 import type {
-  CondensationTransitionMode,
   ExportEditorialSettings,
   ExportEncoder,
   ExportFps,
@@ -36,7 +35,6 @@ export interface CliRunItemPrepSpec {
   editionOverride?: ScoreEdition
   modeOverride?: ScoreScrollMode
   scrollFramingOverride?: ScrollFramingMode
-  condensationOverride?: CondensationTransitionMode
   editorial?: ExportEditorialSettings
   recordingLabel?: string
   filenameLabel?: string

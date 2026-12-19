@@ -116,7 +116,7 @@ function formatHelp(): string {
     '  --preset <id>          concert-score | study-commentary | clean-paged (default: concert-score)',
     '  --edition <ed>         study | full',
     '  --mode <mode>          scroll | paged',
-    '  --framing <mode>       fit-peak | adaptive-zoom | vertical-follow',
+    '  --framing <mode>       overview | directed',
     '  --scope <spec>         full | preview[:startSec] | m1-m16 (default: full)',
     '  --resolution <res>     1080p | 4k (default: 1080p)',
     '  --supersample          Render 1080p at 2x Retina DPR and Lanczos-downscale (slower, 4K memory budget)',
@@ -296,9 +296,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
   const modeOverride: ScoreScrollMode | undefined =
     values.mode === 'scroll' || values.mode === 'paged' ? values.mode : undefined
   const scrollFramingOverride: ScrollFramingMode | undefined =
-    values.framing === 'fit-peak' ||
-    values.framing === 'adaptive-zoom' ||
-    values.framing === 'vertical-follow'
+    values.framing === 'overview' || values.framing === 'directed'
       ? values.framing
       : undefined
 

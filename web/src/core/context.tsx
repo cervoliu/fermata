@@ -22,9 +22,9 @@ export interface FermataActions {
   setScrollMode: (scrollMode: ScoreScrollMode) => void
   toggleScrollMode: () => void
   setScrollFraming: (framing: ScrollFramingMode) => void
+  setOverviewStaffPx: (staffPx: number | null) => void
   setScoreEdition: (edition: ScoreEdition) => void
   toggleScoreEdition: () => void
-  toggleAdaptiveCondense: () => void
   toggleCommentaryLevel: () => void
   setCommentaryLevel: (level: CommentaryLevel) => void
   setActiveMotifId: (motifId: string | null) => void

@@ -117,13 +117,13 @@ function writeStoredScrollMode(mode: 'scroll' | 'paged'): void {
 function readStoredScrollFraming(): ScrollFramingMode {
   try {
     const raw = window.localStorage.getItem('fermata.scrollFraming')
-    if (raw === 'fit-peak' || raw === 'adaptive-zoom' || raw === 'vertical-follow') {
+    if (raw === 'overview' || raw === 'directed') {
       return raw
     }
   } catch {
     // Restricted storage
   }
-  return 'fit-peak'
+  return 'directed'
 }
 
 function writeStoredScrollFraming(framing: ScrollFramingMode): void {
@@ -134,20 +134,23 @@ function writeStoredScrollFraming(framing: ScrollFramingMode): void {
   }
 }
 
-function readStoredAdaptiveCondense(): boolean {
+function readStoredOverviewStaffPx(): number | null {
   try {
-    const raw = window.localStorage.getItem('fermata.adaptiveCondense')
-    if (raw === '0' || raw === 'false') return false
-    if (raw === '1' || raw === 'true') return true
+    const raw = window.localStorage.getItem('fermata.overviewStaffPx')
+    if (!raw || raw === 'fit') return null
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 12 && parsed <= 48) {
+      return Math.round(parsed)
+    }
   } catch {
     // Restricted storage
   }
-  return true
+  return null
 }
 
-function writeStoredAdaptiveCondense(enabled: boolean): void {
+function writeStoredOverviewStaffPx(px: number | null): void {
   try {
-    window.localStorage.setItem('fermata.adaptiveCondense', enabled ? '1' : '0')
+    window.localStorage.setItem('fermata.overviewStaffPx', px === null ? 'fit' : String(Math.round(px)))
   } catch {
     // Restricted storage
   }
@@ -286,9 +289,9 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (ui) {
-      writeStoredAdaptiveCondense(ui.adaptiveCondense)
+      writeStoredOverviewStaffPx(ui.overviewStaffPx)
     }
-  }, [ui?.adaptiveCondense])
+  }, [ui?.overviewStaffPx])
 
   // Fetch work catalog from local external/bundled works service (falls back silently on static builds)
   useEffect(() => {
@@ -945,8 +948,8 @@ export const App: React.FC = () => {
           mode: 'workbench',
           scrollMode: readStoredScrollMode(),
           scrollFraming: readStoredScrollFraming(),
+          overviewStaffPx: readStoredOverviewStaffPx(),
           scoreEditionByMode: { scroll: 'study', paged: 'full' },
-          adaptiveCondense: readStoredAdaptiveCondense(),
           commentaryLevel: 'beginner',
           activeMotifId: null,
           showMotifOverlay: true,
@@ -1265,6 +1268,18 @@ export const App: React.FC = () => {
         ),
       setScrollFraming: (scrollFraming) =>
         setUi((p) => (p ? { ...p, scrollFraming } : p)),
+      setOverviewStaffPx: (overviewStaffPx) =>
+        setUi((p) =>
+          p
+            ? {
+                ...p,
+                overviewStaffPx:
+                  overviewStaffPx === null
+                    ? null
+                    : Math.max(12, Math.min(48, Math.round(overviewStaffPx))),
+              }
+            : p
+        ),
       setScoreEdition: (edition) =>
         setUi((p) =>
           p
@@ -1290,8 +1305,6 @@ export const App: React.FC = () => {
               }
             : p
         ),
-      toggleAdaptiveCondense: () =>
-        setUi((p) => (p ? { ...p, adaptiveCondense: !p.adaptiveCondense } : p)),
       toggleCommentaryLevel: () =>
         setUi((p) =>
           p
@@ -2152,8 +2165,8 @@ export const App: React.FC = () => {
         mode: 'workbench',
         scrollMode: readStoredScrollMode(),
         scrollFraming: readStoredScrollFraming(),
+        overviewStaffPx: readStoredOverviewStaffPx(),
         scoreEditionByMode: { scroll: 'study', paged: 'full' },
-        adaptiveCondense: readStoredAdaptiveCondense(),
         commentaryLevel: 'beginner',
         activeMotifId: null,
         showMotifOverlay: true,

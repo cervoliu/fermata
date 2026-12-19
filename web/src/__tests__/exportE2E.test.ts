@@ -185,8 +185,7 @@ function makeSnapshotV2(opts: {
   audioSha256?: string
   totalMeasures?: number
   partLabels?: Record<string, string>
-  adaptiveCondense?: boolean
-  condensationTransition?: 'snap' | 'smooth'
+  overviewStaffPx?: number | null
   scrollFraming?: ScrollFramingMode
   commentary?: RenderSessionSnapshot['movement']['commentary']
 }): RenderSessionSnapshot {
@@ -223,10 +222,10 @@ function makeSnapshotV2(opts: {
           : { kind: 'silence' },
     },
     settings: {
-      adaptiveCondense: opts.adaptiveCondense ?? true, commentaryLevel: 'beginner', activeMotifId: null,
+      overviewStaffPx: opts.overviewStaffPx ?? null, commentaryLevel: 'beginner', activeMotifId: null,
       showMotifOverlay: false, sidebarOpen: false, sidebarWidth: 360, beatmapOpen: false, beatmapHeight: 68,
       beatmapColorBy: 'family', commentaryFontScale: 1, lyricsOpen: false,
-      condensationTransition: opts.condensationTransition ?? 'smooth', scrollFraming: opts.scrollFraming ?? 'fit-peak',
+      scrollFraming: opts.scrollFraming ?? 'directed',
     },
     createdAt: new Date().toISOString(),
   }
@@ -716,49 +715,7 @@ describe.runIf(RUN_E2E)('Phase 2F deterministic E2E export harness', () => {
     expect(validated.ok, validated.ok ? '' : validated.message).toBe(true)
   }, 180_000)
 
-  it('produces strict 0-pixel diff across 1-vs-3 workers during mid-transition smooth condensation across chunk boundaries', async () => {
-    const browser = await requireTools()
-    const multiStaff = buildSixStaffCondensationFixture()
-    const makeCondenseSession = (condensationTransition: 'smooth' | 'snap') =>
-      createSealedSession(
-        makeSnapshotV2({
-          xml: multiStaff.xml,
-          mode: 'scroll',
-          durationSec: 10.0,
-          totalMeasures: multiStaff.totalMeasures,
-          partLabels: multiStaff.partLabels,
-          adaptiveCondense: true,
-          condensationTransition,
-        }),
-        multiStaff.xml
-      )
-
-    const plan = makePlan(0, 3.0, 30)
-    expect(partitionFramePlan(plan, fastThreeChunkOpts).map((c) => c.frameCount)).toEqual([30, 30, 30])
-
-    const smoothSession = makeCondenseSession('smooth')
-    const frames1 = await runWorkerCapture({ session: smoothSession, plan, tag: 'smooth_condense', requestedWorkers: 1, browser })
-    const frames3 = await runWorkerCapture({ session: smoothSession, plan, tag: 'smooth_condense', requestedWorkers: 3, browser })
-    const snapFrames = await runWorkerCapture({
-      session: makeCondenseSession('snap'),
-      plan,
-      tag: 'snap_condense',
-      requestedWorkers: 1,
-      browser,
-    })
-
-    expect(diffPngPixels(frames1.get(0)!, frames1.get(30)!).diffPixels).toBeGreaterThan(0)
-    expect(diffPngPixels(frames1.get(30)!, frames1.get(60)!).diffPixels).toBeGreaterThan(0)
-
-    let smoothVsSnapDiffFrames = 0
-    for (let i = 0; i < plan.frameCount; i++) {
-      if (diffPngPixels(frames1.get(i)!, snapFrames.get(i)!).diffPixels > 0) smoothVsSnapDiffFrames++
-    }
-    expect(smoothVsSnapDiffFrames).toBeGreaterThanOrEqual(3)
-    expect(collectPixelMismatches(frames1, frames3, plan.frameCount)).toEqual([])
-  }, 300_000)
-
-  it('produces strict 0-pixel diff across 1-vs-3 workers for adaptive-zoom and vertical-follow on a 24-staff score', async () => {
+  it('produces strict 0-pixel diff across 1-vs-3 workers for overview and directed framing on a 24-staff score', async () => {
     const browser = await requireTools()
     const orchestral = buildOrchestral24StaffFixture()
     const makeFramingSession = (scrollFraming: ScrollFramingMode) =>
@@ -770,8 +727,6 @@ describe.runIf(RUN_E2E)('Phase 2F deterministic E2E export harness', () => {
           totalMeasures: orchestral.totalMeasures,
           partLabels: orchestral.partLabels,
           commentary: orchestral.commentary,
-          adaptiveCondense: true,
-          condensationTransition: 'smooth',
           scrollFraming,
         }),
         orchestral.xml
@@ -780,39 +735,22 @@ describe.runIf(RUN_E2E)('Phase 2F deterministic E2E export harness', () => {
     const plan = makePlan(1.0, 3.0, 30)
     expect(partitionFramePlan(plan, fastThreeChunkOpts).map((c) => c.frameCount)).toEqual([30, 30, 30])
 
-    const fitPeakFrames = await runWorkerCapture({
-      session: makeFramingSession('fit-peak'),
+    const overviewFrames = await runWorkerCapture({
+      session: makeFramingSession('overview'),
       plan,
-      tag: 'framing_fit_peak',
+      tag: 'framing_overview',
       requestedWorkers: 1,
       browser,
     })
-    const azSession = makeFramingSession('adaptive-zoom')
-    const azFrames1 = await runWorkerCapture({ session: azSession, plan, tag: 'framing_az', requestedWorkers: 1, browser })
-    const azFrames3 = await runWorkerCapture({ session: azSession, plan, tag: 'framing_az', requestedWorkers: 3, browser })
+    const directedSession = makeFramingSession('directed')
+    const directedFrames1 = await runWorkerCapture({ session: directedSession, plan, tag: 'framing_directed', requestedWorkers: 1, browser })
+    const directedFrames3 = await runWorkerCapture({ session: directedSession, plan, tag: 'framing_directed', requestedWorkers: 3, browser })
 
-    const vfSession = makeFramingSession('vertical-follow')
-    const vfFrames1 = await runWorkerCapture({ session: vfSession, plan, tag: 'framing_vf', requestedWorkers: 1, browser })
-    const vfFrames3 = await runWorkerCapture({ session: vfSession, plan, tag: 'framing_vf', requestedWorkers: 3, browser })
-
-    let azVsFitPeak = 0
-    let vfVsFitPeak = 0
+    let directedVsOverview = 0
     for (let i = 0; i < plan.frameCount; i++) {
-      if (diffPngPixels(azFrames1.get(i)!, fitPeakFrames.get(i)!).diffPixels > 0) azVsFitPeak++
-      if (diffPngPixels(vfFrames1.get(i)!, fitPeakFrames.get(i)!).diffPixels > 0) vfVsFitPeak++
+      if (diffPngPixels(directedFrames1.get(i)!, overviewFrames.get(i)!).diffPixels > 0) directedVsOverview++
     }
-    expect(azVsFitPeak).toBeGreaterThanOrEqual(5)
-    expect(vfVsFitPeak).toBeGreaterThanOrEqual(5)
-
-    // Verify dynamic zoom/pan transitions visibly shift the pinned left gutter (x < 140) across chunks
-    expect(diffPngPixels(azFrames1.get(0)!, azFrames1.get(30)!, 140).diffPixels).toBeGreaterThan(0)
-    expect(diffPngPixels(azFrames1.get(30)!, azFrames1.get(89)!, 140).diffPixels).toBeGreaterThan(0)
-    expect(diffPngPixels(vfFrames1.get(0)!, vfFrames1.get(60)!, 140).diffPixels).toBeGreaterThan(0)
-    expect(diffPngPixels(vfFrames1.get(60)!, vfFrames1.get(89)!, 140).diffPixels).toBeGreaterThan(0)
-
-    expect({
-      adaptiveZoom: collectPixelMismatches(azFrames1, azFrames3, plan.frameCount),
-      verticalFollow: collectPixelMismatches(vfFrames1, vfFrames3, plan.frameCount),
-    }).toEqual({ adaptiveZoom: [], verticalFollow: [] })
+    expect(directedVsOverview).toBeGreaterThanOrEqual(5)
+    expect(collectPixelMismatches(directedFrames1, directedFrames3, plan.frameCount)).toEqual([])
   }, 360_000)
 })

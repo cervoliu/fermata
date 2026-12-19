@@ -7,7 +7,14 @@ from pathlib import Path
 
 from invariants import SCHEMAS_DIR, validate_against_schema
 from reduce_study_score import FAMILY_SPECS
-from xcheck_cards import CANONICAL_FAMILIES, check_movement, validate_mvt_overlay
+from score_roster import extract_score_roster
+from xcheck_cards import (
+    CANONICAL_FAMILIES,
+    check_movement,
+    classify_part,
+    parse_musicxml_root,
+    validate_mvt_overlay,
+)
 
 
 def _build_synthetic_movement(tmp_path: Path) -> Path:
@@ -271,3 +278,64 @@ def test_overlay_allowlist_rejects_structural_keys_orphans_and_bad_types(tmp_pat
     assert "forbidden/unexpected key 'mStart'" in joined
     assert "forbidden key 'color'" in joined
     assert "orphan lyricId 'ghost'" in joined
+
+
+def test_direction_v2_schema_and_xcheck(tmp_path: Path) -> None:
+    mvt_dir = _build_synthetic_movement(tmp_path)
+    root = parse_musicxml_root(mvt_dir / "score/study.musicxml")
+    roster = extract_score_roster(root, classify_part)
+
+    # 1. Valid sparse v2 direction file (focus + overview + touching boundary + terminal sentinel)
+    valid_doc = {
+        "schemaVersion": 2,
+        "staffRosterHash": roster.roster_hash,
+        "shots": [
+            {
+                "id": "open-focus",
+                "start": {"m": 0, "beat": 1},
+                "end": {"m": 3},
+                "primary": ["P2"],
+                "context": ["P1"],
+                "fill": "auto",
+            },
+            {
+                "id": "cadence-overview",
+                "start": {"m": 3},
+                "end": {"m": 5},
+                "intent": "overview",
+                "transition": "cut",
+            },
+        ],
+    }
+    assert validate_against_schema(valid_doc, "guide.schema.json", def_name="DirectionFile") == []
+    (mvt_dir / "guide/direction.json").write_text(json.dumps(valid_doc), encoding="utf-8")
+    assert check_movement(mvt_dir) == 0
+
+    # 2. Schema rejects overview carrying focus-only `primary`
+    bad_overview = {
+        "schemaVersion": 2,
+        "staffRosterHash": roster.roster_hash,
+        "shots": [
+            {
+                "id": "bad-ovw",
+                "start": {"m": 1},
+                "end": {"m": 3},
+                "intent": "overview",
+                "primary": ["P1"],
+            }
+        ],
+    }
+    assert validate_against_schema(bad_overview, "guide.schema.json", def_name="DirectionFile") != []
+
+    # 3. xcheck rejects roster hash mismatch & overlapping compatible passes
+    bad_hash_and_overlap = {
+        "schemaVersion": 2,
+        "staffRosterHash": "0" * 16,
+        "shots": [
+            {"id": "a", "start": {"m": 1}, "end": {"m": 4}, "primary": ["P1"]},
+            {"id": "b", "start": {"m": 3}, "end": {"m": 5}, "pass": 1, "primary": ["P2"]},
+        ],
+    }
+    (mvt_dir / "guide/direction.json").write_text(json.dumps(bad_hash_and_overlap), encoding="utf-8")
+    assert check_movement(mvt_dir) == 1
+

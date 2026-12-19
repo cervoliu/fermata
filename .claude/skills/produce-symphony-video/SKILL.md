@@ -75,6 +75,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
         form.json                  # Stage 6 曲式分段
         motifs.json                # Stage 6 动机标注（Schema v2）
         commentary.json            # Stage 6 分级导赏
+        direction.json             # 可选：Stage 6/7 精确导播分镜覆盖（Schema v2，绑定 staffRosterHash）
         lyrics.json                # 可选：声乐/合唱乐章歌词
       i18n/zh-CN.json              # 可选：乐章级中文纯文本覆盖
       alignments/
@@ -139,16 +140,16 @@ uv --directory pipeline run --frozen python align_audio.py \
 
 ---
 
-## Stage 6：编写总谱驱动的导赏包（逐乐章）
+## Stage 6：编写总谱驱动的导赏包与可选分镜（逐乐章）
 
 对每个乐章调用 **`author-movement-guide`**，严格按以下闭环执行：
-1. **提取客观总谱事实**（严禁凭记忆猜小节号或声部进入点）：
+1. **提取客观总谱事实**（严禁凭记忆猜小节号、声部进入点或 XML `partId`）：
    ```bash
    uv --directory pipeline run --frozen python inspect_score_facts.py \
      <mvt_dir>/score/full.mxl \
-     --reduction-map <mvt_dir>/score/study.reduction-map.json
+     --reduction-map <mvt_dir>/score/study.reduction-map.json --json
    ```
-2. 编写规范英文 `guide/form.json`、`guide/motifs.json`（Schema v2 语义寻址）、`guide/commentary.json`（`beginner` + `advanced` 双轨）及可选 `guide/lyrics.json`。若该乐章计划在完整总谱滚动模式下使用 **`vertical-follow`（纵向跟随）**导出，需重点校核每条导赏的 `focus` 与动机 `target` 声部——导出镜头按「导赏焦点声部 → 活跃动机 → 发声密度中心」依次追踪。
+2. 编写规范英文 `guide/form.json`、`guide/motifs.json`（Schema v2 语义寻址）、`guide/commentary.json`（`beginner` + `advanced` 双轨）及可选 `guide/lyrics.json`。完整总谱在 **`directed`（导播聚焦）**模式下会直接把 `motifs.json` 的每件目标乐器当作一等硬需求、并自动保护实音外声部与局部无碰撞行距；若某几个关键乐段需要导演级定制构图（如锁死指定席位、强切全奏全景或反复第二遍换镜），可同步编写稀疏 `guide/direction.json`（Schema v2，精确 `StaffRef` + `staffRosterHash`）。
 3. 若 `work.json` 声明了 `"zh-CN"`，同步补齐 `<work_dir>/i18n/zh-CN.json` 与 `<mvt_dir>/i18n/zh-CN.json`（严格纯文本白名单，无结构字段、无孤立键）。
 4. **硬门禁校验（必过，退出码为 0）**：
    ```bash
@@ -167,20 +168,19 @@ cd web && npm run dev
 
 1. **锁定成片视觉呈现**（导出快照会原样冻结当前 UI 状态）：
    - 视图模式：`连续卷轴`（推荐配合 60 fps）或 `翻页`；
-   - 谱面版本：`完整总谱`（可开自适应缩谱）或 `缩编谱`；
+   - 谱面版本：`完整总谱` 或 `缩编谱`；
    - 辅助面板：导赏侧栏（开关、入门/进阶、宽度）、BeatMap（开关、高度、着色模式）、歌词栏、界面语言。
-2. **选定滚动取景方式（`scrollFraming`，仅连续卷轴模式生效，翻页模式固定 `fit-peak`）**：
+2. **选定滚动取景方式（`scrollFraming`，仅连续卷轴模式生效，翻页模式固定全景）**：
 
-   | 曲目 / 谱面特征 | 推荐模式 | 核心权衡与前提 |
+   | 曲目 / 谱面特征 | 推荐模式 | 核心说明 |
    | --- | --- | --- |
-   | 缩编谱（4–6 行）、室内乐、古典小编制（海顿/莫扎特，峰值 ≤ 10–12 行） | **`fit-peak`（全景定焦，默认）** | 全程定焦零晃动，单行已足够清晰 |
-   | 中编制全总谱（贝多芬/勃拉姆斯/柴可夫斯基，峰值约 12–18 行），强弱与声部稀疏/全奏对比明显 | **`adaptive-zoom`（动态缩放）** | 稀疏段自动放大、全奏平滑拉远不裁声部；**必须开启工作台“自适应缩谱”**，否则退化为 `fit-peak` |
-   | 超大编制全总谱（马勒/理查·施特劳斯/瓦格纳/斯特拉文斯基，峰值 ≥ 18–20 行），或主打手机/小屏观看 | **`vertical-follow`（纵向跟随）** | 保底单行 ≥ 22px 可读性，镜头按「导赏焦点 → 活跃动机 → 发声密度中心」上下平滑跟随（高度依赖 Stage 6 的 `focus` 标注质量） |
+   | 完整总谱（12–54 行，勃拉姆斯 / 马勒 / 浪漫派及现代交响曲），或需要突出主声部与动机聚焦 | **`directed`（导播聚焦，默认）** | 局部 2 小节滑窗无碰撞排版 + ≥24px 可读底线 + 导赏动机一等覆盖 + `⋮ +N` 省略诚实标记；有 `guide/direction.json`（v2）时严格服从导演覆盖并自动填补空白段 |
+   | 缩编谱（4–6 行）、室内乐、古典小编制，或明确需要纵览整编制原生 Verovio 排版 | **`overview`（全景总谱）** | 保留 Verovio 原生 identity 排版，支持「适应全屏」或固定焦距（`overviewStaffPx`，14–44px） |
 
 3. **先导「15 秒预览」做视觉与同步验收**：
-   - 将播放头移至**稀疏段落切入全奏高潮的交界处**，导出面板选择 `15 秒预览`；若取景方式拿不准，可在同一 15 秒片段上分别导出候选模式对比定型；
+   - 将播放头移至**稀疏段落切入全奏高潮或独奏进入的交界处**，导出面板或 CLI（`--scope m61-m65` / `preview`）导出短片验收；
    - 实看生成的 MP4，确认：
-     - **取景方式**与自适应缩谱过渡（默认 `smooth`）自然、无过小或频繁晃动感；
+     - **取景构图与转场**（`move` / `fade-cut` / `cut`）自然顺滑、无文字/音符碰撞、无关键独奏或低音丢失；若个别段落想微调主角，直接在 `guide/direction.json` 补 1–2 个稀疏 shot（`fill: "auto"` 或 `"none"`）过 `xcheck_cards.py` 重验；
      - 导赏排版、字号、高亮配色与乐谱清晰度满足目标屏幕（桌面/手机）；
      - 音画同步严丝合缝，且成片时长与预览时长一致。
 

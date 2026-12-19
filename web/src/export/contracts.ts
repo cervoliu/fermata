@@ -19,8 +19,6 @@ export const EXPORT_AUDIO_SAMPLE_RATE = 48_000
 export const EXPORT_MAX_DURATION_SEC = 4 * 3600
 export const EXPORT_MIN_DURATION_SEC = 0.25
 
-export type CondensationTransitionMode = 'smooth' | 'snap'
-
 export type ExportPresetId =
   | 'workbench-current'
   | 'concert-score'
@@ -63,7 +61,7 @@ export interface ExportEditorialSettings {
  */
 export type ExportVisualSettings = Pick<
   AppUIState,
-  | 'adaptiveCondense'
+  | 'overviewStaffPx'
   | 'commentaryLevel'
   | 'activeMotifId'
   | 'showMotifOverlay'
@@ -75,7 +73,6 @@ export type ExportVisualSettings = Pick<
   | 'commentaryFontScale'
   | 'lyricsOpen'
 > & {
-  condensationTransition: CondensationTransitionMode
   scrollFraming: ScrollFramingMode
 }
 
@@ -129,8 +126,8 @@ export interface RenderSessionSnapshot {
 export interface CaptureSettings {
   edition: ScoreEdition
   mode: ScoreScrollMode
-  condensationTransition: CondensationTransitionMode
   scrollFraming: ScrollFramingMode
+  overviewStaffPx: number | null
 }
 
 export function resolveCaptureSettingsFromSnapshot(
@@ -139,8 +136,8 @@ export function resolveCaptureSettingsFromSnapshot(
   return {
     edition: snapshot.score.edition,
     mode: snapshot.score.mode,
-    condensationTransition: snapshot.settings.condensationTransition,
     scrollFraming: snapshot.settings.scrollFraming,
+    overviewStaffPx: snapshot.settings.overviewStaffPx,
   }
 }
 
@@ -431,7 +428,6 @@ export interface CliPrepBuildInput {
   editionOverride?: ScoreEdition
   modeOverride?: ScoreScrollMode
   scrollFramingOverride?: ScrollFramingMode
-  condensationOverride?: CondensationTransitionMode
   editorial?: ExportEditorialSettings
   recordingOverride?: {
     id: string

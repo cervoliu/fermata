@@ -4,7 +4,6 @@ import type { LocaleCode } from '../i18n/types'
 import {
   isExportJobActive,
   isExportJobRunning,
-  type CondensationTransitionMode,
   type ExportEditorialSettings,
   type ExportEncoder,
   type ExportFps,
@@ -41,7 +40,6 @@ export interface StartExportArgs {
   filenameLabel?: string
   workers?: number
   scrollFraming?: ScrollFramingMode
-  condensationTransition?: CondensationTransitionMode
   editorial?: ExportEditorialSettings
 }
 
@@ -162,7 +160,6 @@ export function useExportJobs(enabled = true) {
           locale: args.locale,
           activeRecording: args.activeRecording,
           scrollFraming: args.scrollFraming,
-          condensationTransition: args.condensationTransition,
           editorial: args.editorial,
         })
         const created = await submitExportJob({

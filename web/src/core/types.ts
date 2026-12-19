@@ -6,7 +6,7 @@ export type AppMode = 'workbench' | 'broadcast'
 export type PresentationSurface = 'interactive' | 'capture'
 export type CommentaryLevel = 'beginner' | 'advanced'
 export type ScoreScrollMode = 'scroll' | 'paged'
-export type ScrollFramingMode = 'fit-peak' | 'adaptive-zoom' | 'vertical-follow'
+export type ScrollFramingMode = 'overview' | 'directed'
 export type ScoreEdition = 'study' | 'full'
 export type BeatMapColorBy = 'family' | 'motif'
 
@@ -402,6 +402,50 @@ export interface RecordingSlot {
   syncError?: string
 }
 
+export type DirectionShotIntent = 'focus' | 'overview'
+export type DirectionFillPolicy = 'none' | 'auto'
+export type DirectionTransitionPolicy = 'auto' | 'cut'
+
+/** Exact MusicXML part/staff reference (`P12` or `P12#2` for 1-based divisi staff). */
+export type StaffRef = string
+
+export interface DirectionShotBase {
+  id: string
+  start: ScoreAnchor
+  end: ScoreAnchor
+  /** Optional 1-based Urtext repeat pass index (`ScoreOccurrence.passIndex`). Omitted = all passes. */
+  pass?: number
+  /** Incoming boundary transition policy (`'auto'` default, or forced `'cut'`). */
+  transition?: DirectionTransitionPolicy
+  /** Internal editorial rationale (not rendered to users or localized). */
+  note?: string
+}
+
+export interface DirectionFocusShotSpec extends DirectionShotBase {
+  intent?: 'focus'
+  /** Hard required MusicXML StaffRefs (never silently dropped). */
+  primary: StaffRef[]
+  /** Priority-ordered optional MusicXML StaffRefs admitted while >= 24px readability holds. */
+  context?: StaffRef[]
+  /** Optional auto-completion after primary + context (`'none'` default). */
+  fill?: DirectionFillPolicy
+  /** Explicitly permits a completely silent primary ref over `[start, end)` (requires nonblank `note`). */
+  allowSilent?: boolean
+}
+
+export interface DirectionOverviewShotSpec extends DirectionShotBase {
+  intent: 'overview'
+}
+
+export type DirectionShotSpec = DirectionFocusShotSpec | DirectionOverviewShotSpec
+
+export interface DirectionFile {
+  schemaVersion: 2
+  /** 16-hex structural fingerprint of the authoritative full.mxl staff roster. */
+  staffRosterHash: string
+  shots: DirectionShotSpec[]
+}
+
 export interface MovementBundle {
   work: WorkManifest
   movementId: string
@@ -430,6 +474,8 @@ export interface MovementBundle {
   beatmapFamilies: BeatMapFamily[]
   beatmapEvents: BeatMapEvent[]
   lyrics: LyricLine[]
+  /** Optional curated or agent-authored score direction timeline (`guide/direction.json`). */
+  direction?: DirectionFile
   defaultAlignment: AlignmentFile
 }
 
@@ -455,8 +501,9 @@ export interface AppUIState {
   mode: AppMode
   scrollMode: ScoreScrollMode
   scrollFraming: ScrollFramingMode
+  /** Overview mode focal length: null = fit full orchestra on screen, or fixed 5-line staff height in CSS px (12–48). */
+  overviewStaffPx: number | null
   scoreEditionByMode: ScoreEditionByMode
-  adaptiveCondense: boolean
   commentaryLevel: CommentaryLevel
   activeMotifId: string | null
   showMotifOverlay: boolean

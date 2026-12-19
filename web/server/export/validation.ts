@@ -15,8 +15,7 @@ import { isValidSessionId } from './sessionStore'
 
 const execFileAsync = promisify(execFile)
 const DISALLOWED_FORMATS = new Set(['hls', 'applehttp', 'concat', 'm3u8', 'dash'])
-const VALID_CONDENSATION_TRANSITIONS = new Set(['smooth', 'snap'])
-const VALID_SCROLL_FRAMING_MODES = new Set(['fit-peak', 'adaptive-zoom', 'vertical-follow'])
+const VALID_SCROLL_FRAMING_MODES = new Set(['overview', 'directed'])
 const VALID_PRESET_IDS = new Set([
   'workbench-current',
   'concert-score',
@@ -133,10 +132,11 @@ export function validateRenderSessionSnapshot(
     return { ok: false, message: 'Invalid settings.commentaryFontScale.' }
   }
   if (
-    typeof s.condensationTransition !== 'string' ||
-    !VALID_CONDENSATION_TRANSITIONS.has(s.condensationTransition)
+    s.overviewStaffPx !== null &&
+    s.overviewStaffPx !== undefined &&
+    !isFiniteInRange(s.overviewStaffPx, 12, 48)
   ) {
-    return { ok: false, message: 'Invalid settings.condensationTransition.' }
+    return { ok: false, message: 'Invalid settings.overviewStaffPx.' }
   }
   if (typeof s.scrollFraming !== 'string' || !VALID_SCROLL_FRAMING_MODES.has(s.scrollFraming)) {
     return { ok: false, message: 'Invalid settings.scrollFraming.' }

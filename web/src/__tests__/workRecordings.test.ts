@@ -142,7 +142,7 @@ function makeSnapshot(audioSha256: string | null, xmlBuf: Buffer): RenderSession
       syncState: 'bundled',
     },
     settings: {
-      adaptiveCondense: false,
+      overviewStaffPx: null,
       commentaryLevel: 'beginner',
       activeMotifId: null,
       showMotifOverlay: true,
@@ -153,8 +153,7 @@ function makeSnapshot(audioSha256: string | null, xmlBuf: Buffer): RenderSession
       beatmapColorBy: 'family',
       commentaryFontScale: 1,
       lyricsOpen: false,
-      condensationTransition: 'smooth',
-      scrollFraming: 'fit-peak',
+      scrollFraming: 'overview',
     },
     createdAt: new Date().toISOString(),
   }

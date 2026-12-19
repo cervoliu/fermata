@@ -202,7 +202,7 @@ function makeMinimalSnapshot(
           : { kind: 'silence' },
     },
     settings: {
-      adaptiveCondense: true,
+      overviewStaffPx: null,
       commentaryLevel: 'beginner',
       activeMotifId: null,
       showMotifOverlay: true,
@@ -213,8 +213,7 @@ function makeMinimalSnapshot(
       beatmapColorBy: 'family',
       commentaryFontScale: 1,
       lyricsOpen: false,
-      condensationTransition: 'smooth',
-      scrollFraming: 'fit-peak',
+      scrollFraming: 'directed',
     },
     createdAt: new Date().toISOString(),
   }

@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from typing import Iterable
 
+from score_roster import extract_score_roster
 from xcheck_cards import classify_part, parse_musicxml_root
 
 FIFTHS_MAJOR = {
@@ -62,16 +63,15 @@ def inspect_score(
     max_gap: int = 1,
 ) -> dict:
     root = parse_musicxml_root(score_path)
-    parts_meta: list[tuple[str, str, str | None, str]] = []
-    for sp in root.findall("./part-list/score-part"):
-        pid = sp.attrib.get("id", "")
-        pname = sp.findtext("part-name", "").strip()
-        inst, fam = classify_part(pname)
-        parts_meta.append((pid, pname, inst, fam))
+    roster = extract_score_roster(root, classify_part)
+    parts_meta: list[tuple[str, str, str | None, str]] = [
+        (p.part_id, p.label, p.instrument, p.family) for p in roster.parts
+    ]
 
     meta_by_pid = {pid: (pname, inst, fam) for pid, pname, inst, fam in parts_meta}
     active_by_inst: dict[str, set[int]] = {}
     active_by_fam: dict[str, set[int]] = {}
+    active_by_staff: list[set[int]] = [set() for _ in roster.staves]
     rehearsal_marks: dict[int, list[str]] = {}
     key_changes: dict[int, str] = {}
     time_changes: dict[int, str] = {}
@@ -83,6 +83,7 @@ def inspect_score(
     for part_idx, part_el in enumerate(root.findall("./part")):
         pid = part_el.attrib.get("id", "")
         _, inst, fam = meta_by_pid.get(pid, ("", None, "ensemble"))
+        p_info = roster.part_by_id.get(pid)
         for idx, m_el in enumerate(part_el.findall("./measure")):
             if idx < lead_in_bars:
                 continue
@@ -93,7 +94,20 @@ def inspect_score(
             if max_m is None or cm > max_m:
                 max_m = cm
 
-            has_note = any(n.find("rest") is None for n in m_el.findall("./note"))
+            has_note = False
+            for n in m_el.findall("./note"):
+                if n.find("rest") is not None or n.find("grace") is not None:
+                    continue
+                has_note = True
+                if p_info is not None:
+                    st_txt = n.findtext("staff")
+                    st_num = 1
+                    if st_txt:
+                        try:
+                            st_num = max(1, min(p_info.staff_count, int(st_txt.strip())))
+                        except ValueError:
+                            st_num = 1
+                    active_by_staff[p_info.first_staff_index + (st_num - 1)].add(cm)
             if has_note:
                 if inst:
                     active_by_inst.setdefault(inst, set()).add(cm)
@@ -133,11 +147,27 @@ def inspect_score(
     return {
         "score": score_path.name,
         "canonicalRange": [min_m, max_m],
+        "terminalEndAnchor": {"m": (max_m + 1) if max_m is not None else 1, "beat": 1},
         "leadInBarsTrimmed": lead_in_bars,
         "hasPickup": has_pickup,
+        "staffRosterHash": roster.roster_hash,
+        "staffRoster": [
+            {
+                "ref": entry.ref,
+                "partId": entry.part_id,
+                "staff": entry.staff,
+                "label": entry.label,
+                "instrument": entry.instrument,
+                "family": entry.family,
+                "topology": entry.topology,
+                "rigidGroup": entry.rigid_group,
+                "exactActiveRuns": compress_runs(active_by_staff[entry.flat_index], max_gap=0),
+            }
+            for entry in roster.staves
+        ],
         "parts": [
-            {"name": pname, "instrument": inst, "family": fam}
-            for _, pname, inst, fam in parts_meta
+            {"id": pid, "name": pname, "instrument": inst, "family": fam}
+            for pid, pname, inst, fam in parts_meta
         ],
         "timeChanges": [{"m": m, "time": t} for m, t in sorted(time_changes.items())],
         "keyChanges": [{"m": m, "key": k} for m, k in sorted(key_changes.items())],
@@ -159,8 +189,9 @@ def render_markdown(facts: dict) -> str:
     lines = [
         f"# Score Fact Sheet: `{facts['score']}`",
         f"- Canonical measures: `m.{lo}–{hi}` (pickup={facts['hasPickup']}, trimmedLeadInBars={facts['leadInBarsTrimmed']})",
+        f"- `staffRosterHash`: `{facts['staffRosterHash']}` ({len(facts['staffRoster'])} staves)",
         f"- Parts ({len(facts['parts'])}): "
-        + ", ".join(f"{p['name']} [{p['instrument'] or p['family']}]" for p in facts["parts"]),
+        + ", ".join(f"{p['id']}:{p['name']} [{p['instrument'] or p['family']}]" for p in facts["parts"]),
     ]
     if facts["timeChanges"]:
         lines.append(

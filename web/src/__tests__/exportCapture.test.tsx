@@ -69,9 +69,9 @@ function makeUi(slot: RecordingSlot): AppUIState {
   return {
     mode: 'workbench',
     scrollMode: 'scroll',
-    scrollFraming: 'fit-peak',
+    scrollFraming: 'directed',
+    overviewStaffPx: null,
     scoreEditionByMode: { scroll: 'study', paged: 'full' },
-    adaptiveCondense: true,
     commentaryLevel: 'beginner',
     activeMotifId: null,
     showMotifOverlay: true,
@@ -120,13 +120,13 @@ describe('export/snapshot & CaptureCoordinator', () => {
     })
 
     expect(built.snapshot.schemaVersion).toBe(3)
-    expect(built.snapshot.settings.condensationTransition).toBe('smooth')
-    expect(built.snapshot.settings.scrollFraming).toBe('fit-peak')
+    expect(built.snapshot.settings.scrollFraming).toBe('directed')
+    expect(built.snapshot.settings.overviewStaffPx).toBeNull()
     expect(resolveCaptureSettingsFromSnapshot(built.snapshot)).toEqual({
       edition: 'study',
       mode: 'scroll',
-      condensationTransition: 'smooth',
-      scrollFraming: 'fit-peak',
+      scrollFraming: 'directed',
+      overviewStaffPx: null,
     })
     expect(built.snapshot.locale).toBe('zh-CN')
     expect(built.snapshot.score.edition).toBe('study')
@@ -164,14 +164,15 @@ describe('export/snapshot & CaptureCoordinator', () => {
     })
     expect(cliBuilt.snapshot.recording.globalDelayMs).toBe(-40)
 
-    // Snapshot inherits preview ui.scrollFraming in scroll mode and clamps to fit-peak in paged mode
+    // Snapshot inherits preview ui.scrollFraming in scroll mode and clamps to overview in paged mode
     const inheritedScroll = await buildRenderSessionSnapshot({
       bundle,
-      ui: { ...makeUi(demoSlot), scrollFraming: 'vertical-follow' },
+      ui: { ...makeUi(demoSlot), scrollFraming: 'overview', overviewStaffPx: 28 },
       locale: 'en',
       activeRecording: demoSlot,
     })
-    expect(inheritedScroll.snapshot.settings.scrollFraming).toBe('vertical-follow')
+    expect(inheritedScroll.snapshot.settings.scrollFraming).toBe('overview')
+    expect(inheritedScroll.snapshot.settings.overviewStaffPx).toBe(28)
 
     const clampedPaged = await buildRenderSessionSnapshot({
       bundle,
@@ -179,12 +180,12 @@ describe('export/snapshot & CaptureCoordinator', () => {
         ...makeUi(demoSlot),
         scrollMode: 'paged',
         scoreEditionByMode: { scroll: 'study', paged: 'study' },
-        scrollFraming: 'adaptive-zoom',
+        scrollFraming: 'directed',
       },
       locale: 'en',
       activeRecording: demoSlot,
     })
-    expect(clampedPaged.snapshot.settings.scrollFraming).toBe('fit-peak')
+    expect(clampedPaged.snapshot.settings.scrollFraming).toBe('overview')
   })
 
   it('CaptureCoordinator enforces monotonic sequences, waits for React + Score acks, and rejects on error', async () => {

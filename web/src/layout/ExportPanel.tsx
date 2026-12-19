@@ -293,7 +293,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       encoder,
       scope,
       workers,
-      scrollFraming: ui.scrollMode === 'scroll' ? ui.scrollFraming : 'fit-peak',
+      scrollFraming: ui.scrollMode === 'scroll' ? ui.scrollFraming : 'overview',
       editorial,
     })
   }
@@ -570,9 +570,8 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
                 name={t('export.scrollFraming')}
                 value={ui.scrollFraming}
                 options={[
-                  { value: 'fit-peak', label: t('export.framingFitPeak') },
-                  { value: 'adaptive-zoom', label: t('export.framingAdaptiveZoom') },
-                  { value: 'vertical-follow', label: t('export.framingVerticalFollow') },
+                  { value: 'overview', label: t('export.framingOverview') },
+                  { value: 'directed', label: t('export.framingDirected') },
                 ]}
                 onChange={actions.setScrollFraming}
                 disabled={submitting}

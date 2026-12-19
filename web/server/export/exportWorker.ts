@@ -134,7 +134,7 @@ function isDiskFullError(err: unknown): boolean {
 
 export function computeRenderFingerprint(params: ComputeRenderFingerprintParams): string {
   const payload = {
-    fingerprintVersion: 3,
+    fingerprintVersion: 4,
     rendererPipelineVersion: params.rendererPipelineVersion ?? RENDERER_PIPELINE_VERSION,
     snapshot: {
       schemaVersion: params.snapshot.schemaVersion,

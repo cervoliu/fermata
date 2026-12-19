@@ -1,0 +1,493 @@
+// @vitest-environment jsdom
+import { describe, expect, it } from 'vitest'
+import type { AlignmentPoint, DirectionFile, MeterSpec, MotifDef } from '../core/types'
+import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
+import { buildPartStaffMap } from '../plugins/score-verovio/timemapIndex'
+import {
+  buildDefaultMeasureInkTable,
+  createPlacementSolver,
+  DIRECTED_MIN_STAFF_PX,
+  frameLayoutsDiffer,
+  type MeasureInkTable,
+} from '../plugins/score-verovio/placementSolver'
+import {
+  buildOccurrencePassageModel,
+  computeStaffDoublingSimilarity,
+  extractScoreRosterFromXml,
+} from '../plugins/score-verovio/occurrencePassageModel'
+import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
+import { samplePresentationPlan } from '../plugins/score-verovio/trajectorySampler'
+import {
+  applyCondensationToMeasure,
+  applyCondensationToSystem,
+  indexMeasureCondenseBinding,
+  indexSystemCondenseBinding,
+} from '../plugins/score-verovio/staffSceneBindings'
+import type { StaffGeom } from '../plugins/score-verovio/staffGutter'
+import type { MeasureGeom } from '../plugins/score-verovio/scrollCamera'
+
+interface PartSpec {
+  id: string
+  name: string
+  midiProgram?: number
+  transposeChromatic?: number
+  staves?: number
+  barBuilder: (m: number) => string
+}
+
+function buildScoreXml(totalBars: number, parts: readonly PartSpec[]): string {
+  const partList = parts
+    .map((p) => {
+      const midi = p.midiProgram
+        ? `<midi-instrument id="${p.id}-I1"><midi-program>${p.midiProgram}</midi-program></midi-instrument>`
+        : ''
+      return `    <score-part id="${p.id}"><part-name>${p.name}</part-name>${midi}</score-part>`
+    })
+    .join('\n')
+
+  const partsXml = parts
+    .map((p) => {
+      const measures: string[] = []
+      for (let m = 1; m <= totalBars; m++) {
+        const attrs =
+          m === 1
+            ? `<attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time>${
+                p.staves && p.staves > 1 ? `<staves>${p.staves}</staves>` : ''
+              }${
+                p.transposeChromatic
+                  ? `<transpose><diatonic>0</diatonic><chromatic>${p.transposeChromatic}</chromatic></transpose>`
+                  : ''
+              }</attributes>`
+            : ''
+        measures.push(`    <measure number="${m}">${attrs}${p.barBuilder(m)}</measure>`)
+      }
+      return `  <part id="${p.id}">\n${measures.join('\n')}\n  </part>`
+    })
+    .join('\n')
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<score-partwise version="3.1">\n  <part-list>\n${partList}\n  </part-list>\n${partsXml}\n</score-partwise>`
+}
+
+const noteXml = (step: string, oct: number, dur: number, alter = 0, staff?: number) =>
+  `<note><pitch><step>${step}</step>${alter ? `<alter>${alter}</alter>` : ''}<octave>${oct}</octave></pitch><duration>${dur}</duration>${
+    staff ? `<staff>${staff}</staff>` : ''
+  }</note>`
+
+const unpitchedXml = (dur: number) =>
+  `<note><unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched><duration>${dur}</duration></note>`
+
+const restXml = (dur = 16, staff?: number) =>
+  `<note><rest/><duration>${dur}</duration>${staff ? `<staff>${staff}</staff>` : ''}</note>`
+
+function makeStaffGeoms(labels: readonly string[], gap = 1500): StaffGeom[] {
+  return labels.map((label, idx) => {
+    const topY = 1000 + idx * (720 + gap)
+    return {
+      staffIdx: idx,
+      label,
+      topY,
+      bottomY: topY + 720,
+      centerY: topY + 360,
+      height: 720,
+      lineCount: 5,
+    }
+  })
+}
+
+function makeMeasureGeoms(count: number, barW = 4000): MeasureGeom[] {
+  return Array.from({ length: count }, (_, seq) => ({
+    mNum: seq + 1,
+    printedLabel: String(seq + 1),
+    svgId: `m-${seq + 1}`,
+    left: seq * barW,
+    contentLeft: seq * barW + 200,
+    right: (seq + 1) * barW,
+    inkLeft: seq * barW - 200,
+    inkRight: (seq + 1) * barW + 200,
+  }))
+}
+
+function makeLinearAlignment(totalBars: number, secPerBar: number): AlignmentPoint[] {
+  const pts: AlignmentPoint[] = []
+  for (let m = 0; m <= totalBars; m++) {
+    pts.push({ tick: m * 1920, timeSec: m * secPerBar })
+  }
+  return pts
+}
+
+describe('Directed Score v3 four-layer architecture', () => {
+  it('Layer 2: local 2-bar sliding clearance isolates distant movement extremes and expands capacity', () => {
+    const labels = Array.from({ length: 10 }, (_, i) => `Staff ${i + 1}`)
+    const staffGeoms = makeStaffGeoms(labels, 2400)
+    const measureGeoms = makeMeasureGeoms(20, 5000)
+    const roster = extractScoreRosterFromXml('', staffGeoms)
+
+    const inkTable: MeasureInkTable = {
+      measureCount: 20,
+      staffCount: 10,
+      topPad: new Float32Array(20 * 10).fill(250),
+      bottomPad: new Float32Array(20 * 10).fill(250),
+      topPinnedHeight: new Float32Array(20),
+    }
+    for (let s = 0; s < 10; s++) {
+      inkTable.topPad[18 * 10 + s] = 2800
+      inkTable.bottomPad[18 * 10 + s] = 2200
+    }
+    inkTable.topPinnedHeight[18] = 600
+
+    const solver = createPlacementSolver({
+      staffGeoms,
+      blocks: roster.blocks,
+      measureGeoms,
+      inkTable,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[9].bottomY + 1200,
+      hostW: 1920,
+      hostH: 700,
+      gutterWidth: 180,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 200,
+    })
+
+    const calm8 = solver.fit(0, 3, [0, 1, 2, 3, 4, 5, 6, 7], { targetStaffPx: 24 })
+    expect(calm8).not.toBeNull()
+    expect(calm8!.staffPx).toBeGreaterThanOrEqual(DIRECTED_MIN_STAFF_PX - 0.01)
+
+    const climaxH = solver.measureBlocksHeight(16, 19, [0, 1, 2, 3, 4, 5, 6, 7])
+    const calmH = solver.measureBlocksHeight(0, 5, [0, 1, 2, 3, 4, 5, 6, 7])
+    expect(climaxH).toBeGreaterThan(calmH * 2.5)
+  })
+
+  it('Layer 1: detects concert-pitch transposing doublings, separates grand staves from divisi, and suppresses ostinatos & unpitched percussion', () => {
+    const xml = buildScoreXml(8, [
+      {
+        id: 'P1',
+        name: 'Flute 1',
+        midiProgram: 74,
+        barBuilder: (m) =>
+          m % 2 === 1
+            ? noteXml('C', 5, 8) + noteXml('D', 5, 8)
+            : noteXml('E', 5, 8) + noteXml('G', 5, 8),
+      },
+      {
+        id: 'P2',
+        name: 'Bb Clarinet 1',
+        midiProgram: 72,
+        transposeChromatic: -2,
+        barBuilder: (m) =>
+          m % 2 === 1
+            ? noteXml('D', 5, 8) + noteXml('E', 5, 8)
+            : noteXml('F', 5, 8, 1) + noteXml('A', 5, 8),
+      },
+      {
+        id: 'P3',
+        name: 'Harp',
+        midiProgram: 47,
+        staves: 2,
+        barBuilder: () =>
+          Array.from({ length: 4 }, () =>
+            noteXml('C', 4, 1, 0, 1) +
+            noteXml('E', 4, 1, 0, 1) +
+            noteXml('G', 4, 1, 0, 1) +
+            noteXml('E', 4, 1, 0, 1)
+          ).join('') + `<backup><duration>16</duration></backup>` + noteXml('C', 3, 16, 0, 2),
+      },
+      {
+        id: 'P4',
+        name: 'Horn 1-4 in F',
+        midiProgram: 61,
+        transposeChromatic: -7,
+        staves: 2,
+        barBuilder: () =>
+          noteXml('G', 4, 16, 0, 1) + `<backup><duration>16</duration></backup>` + restXml(16, 2),
+      },
+      {
+        id: 'P5',
+        name: 'Triangle',
+        barBuilder: () => unpitchedXml(4) + unpitchedXml(4) + unpitchedXml(4) + unpitchedXml(4),
+      },
+      {
+        id: 'P6',
+        name: 'Contrabass',
+        midiProgram: 44,
+        transposeChromatic: -12,
+        barBuilder: () => noteXml('C', 3, 16),
+      },
+    ])
+
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 8 }
+    const projection = buildContinuousScoreProjection({ musicXml: xml, meter })
+    const staffGeoms = makeStaffGeoms([
+      'Flute 1',
+      'Bb Clarinet 1',
+      'Harp (1)',
+      'Harp (2)',
+      'Horn 1-4 (1)',
+      'Horn 1-4 (2)',
+      'Triangle',
+      'Contrabass',
+    ])
+    const model = buildOccurrencePassageModel({
+      projection,
+      staffGeoms,
+      measureGeoms: makeMeasureGeoms(8),
+      inkTable: buildDefaultMeasureInkTable(staffGeoms, 8),
+      alignment: makeLinearAlignment(8, 3),
+      durationSec: 24,
+      globalDelayMs: 0,
+      meter,
+    })
+
+    expect(model.roster.blocks).toHaveLength(7)
+    expect(model.roster.blocks[2]).toMatchObject({ topology: 'grand', startStaff: 2, endStaff: 3, canonicalRef: 'P3' })
+    expect(model.roster.blocks[3]).toMatchObject({ topology: 'divisi', startStaff: 4, endStaff: 4, canonicalRef: 'P4#1' })
+    expect(model.roster.blocks[4]).toMatchObject({ topology: 'divisi', startStaff: 5, endStaff: 5, canonicalRef: 'P4#2' })
+
+    const sim = computeStaffDoublingSimilarity(model, 2, 0, 1)
+    expect(sim).toBeGreaterThan(0.95)
+
+    const fluteQ = model.melodicScore[3 * model.staffCount + 0]
+    const harpOstinatoQ = model.melodicScore[3 * model.staffCount + 2]
+    const triQ = model.melodicScore[3 * model.staffCount + 6]
+    expect(fluteQ).toBeGreaterThan(harpOstinatoQ)
+    expect(fluteQ).toBeGreaterThan(triQ * 2)
+
+    expect(model.lowerContourFrac[3 * model.staffCount + 7]).toBeCloseTo(1, 2)
+    expect(model.upperContourFrac[3 * model.staffCount + 0]).toBeCloseTo(1, 2)
+  })
+
+  it('Layer 3: enforces per-instrument motif requirements, bass outer contour, sparse direction.json v2 overrides, and repeat unfolding', () => {
+    const xml = buildScoreXml(10, [
+      { id: 'P1', name: 'Flute 1', midiProgram: 74, barBuilder: (m) => (m <= 4 ? noteXml('G', 5, 8) + noteXml('A', 5, 8) : restXml()) },
+      { id: 'P2', name: 'Horn 1', midiProgram: 61, transposeChromatic: -7, barBuilder: (m) => (m === 5 || m === 6 ? noteXml('C', 5, 16) : restXml()) },
+      { id: 'P3', name: 'Violin 1', midiProgram: 41, barBuilder: (m) => (m !== 6 ? noteXml('E', 5, 8) + noteXml('F', 5, 8) : restXml()) },
+      { id: 'P4', name: 'Violin 2', midiProgram: 41, barBuilder: (m) => (m === 6 ? noteXml('B', 4, 8) + noteXml('C', 5, 8) : restXml()) },
+      { id: 'P5', name: 'Violoncello', midiProgram: 43, barBuilder: () => noteXml('C', 3, 16) },
+      { id: 'P6', name: 'Contrabass', midiProgram: 44, transposeChromatic: -12, barBuilder: () => noteXml('C', 3, 16) },
+    ])
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 10 }
+    const segments: Array<[number, number]> = [
+      [1, 8],
+      [1, 8],
+      [9, 10],
+    ]
+    const projection = buildContinuousScoreProjection({ musicXml: xml, meter, segments })
+    expect(projection.occurrences).toHaveLength(18)
+
+    const staffGeoms = makeStaffGeoms(['Flute 1', 'Horn 1', 'Violin 1', 'Violin 2', 'Violoncello', 'Contrabass'])
+    const measureGeoms = makeMeasureGeoms(18)
+    const inkTable = buildDefaultMeasureInkTable(staffGeoms, 18)
+    const partStaffMap = buildPartStaffMap(projection.musicXml)
+
+    const motifs: MotifDef[] = [
+      {
+        id: 'M4',
+        code: 'M4',
+        name: 'Horn Call',
+        color: '#b45309',
+        description: 'Horn + Cello motif',
+        occurrences: [
+          {
+            id: 'M4-1',
+            start: { m: 5, beat: 1 },
+            end: { m: 7, beat: 1 },
+            target: { families: ['brass', 'strings_low'], instruments: ['horn', 'cello'] },
+            role: 'exposition',
+          },
+        ],
+      },
+    ]
+
+    const model = buildOccurrencePassageModel({
+      projection,
+      staffGeoms,
+      measureGeoms,
+      inkTable,
+      alignment: makeLinearAlignment(18, 4),
+      durationSec: 72,
+      globalDelayMs: 0,
+      meter,
+      rosterHash: 'abcdef0123456789',
+      partStaffMap,
+      motifs,
+    })
+
+    const solver = createPlacementSolver({
+      staffGeoms,
+      blocks: model.roster.blocks,
+      measureGeoms,
+      inkTable,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[5].bottomY + 800,
+      hostW: 1920,
+      hostH: 700,
+      gutterWidth: 180,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 200,
+    })
+
+    const sparseDir: DirectionFile = {
+      schemaVersion: 2,
+      staffRosterHash: 'abcdef0123456789',
+      shots: [
+        {
+          id: 'pass2-horn-closeup',
+          start: { m: 5, beat: 1 },
+          end: { m: 7, beat: 1 },
+          pass: 2,
+          primary: ['P2', 'P4'],
+          fill: 'none',
+          transition: 'cut',
+          note: 'Pass 2 closeup on Horn 1 + Violin 2 only',
+        },
+      ],
+    }
+
+    const plan = planDirectedPresentation({
+      model,
+      solver,
+      meter,
+      hostW: 1920,
+      hostH: 700,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[5].bottomY + 800,
+      direction: sparseDir,
+    })
+
+    expect(plan.authored).toBe(true)
+    expect(plan.diagnostics).toEqual([])
+
+    const pass1Mid = samplePresentationPlan(plan, 21)
+    expect(pass1Mid.layout.visible[1]).toBe(1)
+    expect(pass1Mid.layout.visible[4]).toBe(1)
+    expect(pass1Mid.layout.visible[5]).toBe(1)
+
+    const pass2Mid = samplePresentationPlan(plan, 53)
+    expect(pass2Mid.activeShotId).toBe('pass2-horn-closeup')
+    expect(Array.from(pass2Mid.layout.visible)).toEqual([0, 1, 0, 1, 0, 0])
+  })
+
+  it('Layer 4 & bindings: zero blank frames on disjoint fade-cut, maxOp barlines, and data-staff>1 tempo attachment', () => {
+    const staffGeoms = makeStaffGeoms(['Flute', 'Oboe', 'Violin 1', 'Violin 2'])
+    const measureGeoms = makeMeasureGeoms(8)
+    const inkTable = buildDefaultMeasureInkTable(staffGeoms, 8)
+    const xml = buildScoreXml(8, [
+      { id: 'P1', name: 'Flute', barBuilder: (m) => (m <= 4 ? noteXml('C', 5, 16) : restXml()) },
+      { id: 'P2', name: 'Oboe', barBuilder: (m) => (m <= 4 ? noteXml('A', 4, 16) : restXml()) },
+      { id: 'P3', name: 'Violin 1', barBuilder: (m) => (m >= 5 ? noteXml('E', 5, 16) : restXml()) },
+      { id: 'P4', name: 'Violin 2', barBuilder: (m) => (m >= 5 ? noteXml('C', 5, 16) : restXml()) },
+    ])
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 8 }
+    const projection = buildContinuousScoreProjection({ musicXml: xml, meter })
+    const model = buildOccurrencePassageModel({
+      projection,
+      staffGeoms,
+      measureGeoms,
+      inkTable,
+      alignment: makeLinearAlignment(8, 3),
+      durationSec: 24,
+      globalDelayMs: 0,
+      meter,
+      rosterHash: '1111222233334444',
+    })
+    const solver = createPlacementSolver({
+      staffGeoms,
+      blocks: model.roster.blocks,
+      measureGeoms,
+      inkTable,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[3].bottomY + 800,
+      hostW: 1920,
+      hostH: 700,
+      gutterWidth: 180,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 200,
+    })
+
+    const dir: DirectionFile = {
+      schemaVersion: 2,
+      staffRosterHash: '1111222233334444',
+      shots: [
+        { id: 'winds', start: { m: 1 }, end: { m: 5 }, primary: ['P1', 'P2'], fill: 'none' },
+        { id: 'strings', start: { m: 5 }, end: { m: 9 }, primary: ['P3', 'P4'], fill: 'none' },
+      ],
+    }
+    const plan = planDirectedPresentation({
+      model,
+      solver,
+      meter,
+      hostW: 1920,
+      hostH: 700,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[3].bottomY + 800,
+      direction: dir,
+    })
+    expect(plan.shots[1].transition.kind).toBe('fade-cut')
+
+    const tr = plan.shots[1].transition
+    const f25 = samplePresentationPlan(plan, tr.startSec + (tr.endSec - tr.startSec) * 0.25)
+    const f75 = samplePresentationPlan(plan, tr.startSec + (tr.endSec - tr.startSec) * 0.75)
+    expect(f25.layout.opacity[0]).toBeGreaterThan(0.4)
+    expect(f25.layout.visible[2]).toBe(0)
+    expect(f75.layout.opacity[2]).toBeGreaterThan(0.4)
+    expect(f75.layout.visible[0]).toBe(0)
+    expect(frameLayoutsDiffer(f25.layout, f75.layout)).toBe(true)
+
+    const svgNs = 'http://www.w3.org/2000/svg'
+    const sysEl = document.createElementNS(svgNs, 'g')
+    const grpBracket = document.createElementNS(svgNs, 'g')
+    grpBracket.setAttribute('class', 'grpSym')
+    sysEl.appendChild(grpBracket)
+
+    const mEl = document.createElementNS(svgNs, 'g')
+    for (let s = 0; s < 4; s++) {
+      const st = document.createElementNS(svgNs, 'g')
+      st.setAttribute('class', 'staff')
+      st.setAttribute('data-n', String(s + 1))
+      mEl.appendChild(st)
+    }
+    const midTempo = document.createElementNS(svgNs, 'g')
+    midTempo.setAttribute('class', 'tempo')
+    midTempo.setAttribute('data-staff', '3')
+    mEl.appendChild(midTempo)
+
+    const blG = document.createElementNS(svgNs, 'g')
+    blG.setAttribute('class', 'barLine')
+    const blPath = document.createElementNS(svgNs, 'path')
+    blPath.setAttribute('d', `M2000 ${staffGeoms[0].topY} L2000 ${staffGeoms[3].bottomY}`)
+    blG.appendChild(blPath)
+    mEl.appendChild(blG)
+
+    const idPt = (_el: Element, x: number, y: number) => ({ x, y })
+    const bbox = (el: SVGGraphicsElement) =>
+      el === grpBracket
+        ? { top: staffGeoms[0].topY, bottom: staffGeoms[3].bottomY, centerY: 4000 }
+        : { top: staffGeoms[2].topY - 200, bottom: staffGeoms[2].topY - 50, centerY: staffGeoms[2].topY - 125 }
+
+    const mBind = indexMeasureCondenseBinding(mEl, staffGeoms, new Map(), new Map(), idPt, bbox, model.roster.staffToBlockIdx)
+    const sBind = indexSystemCondenseBinding(sysEl, staffGeoms, idPt, bbox, model.roster.staffToBlockIdx)
+
+    expect(mBind.topPinnedEls).toHaveLength(0)
+    expect(mBind.attachedEls.some((a) => a.el === midTempo && a.staffIdx === 2)).toBe(true)
+
+    applyCondensationToMeasure(mBind, f25.layout, 1)
+    applyCondensationToSystem(sBind, f25.layout, 1)
+    const dAttr = blPath.getAttribute('d') ?? ''
+    const match = /M[\d.]+ ([\d.]+) L[\d.]+ ([\d.]+)/.exec(dAttr)
+    expect(match).not.toBeNull()
+    const y1 = Number.parseFloat(match![1])
+    const y2 = Number.parseFloat(match![2])
+    expect(y2 - y1).toBeGreaterThan(720 * 1.5)
+    expect(grpBracket.style.display).toBe('none')
+  })
+})
