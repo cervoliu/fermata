@@ -3,7 +3,6 @@ import path from 'node:path'
 import type { ScoreEdition, ScoreScrollMode } from '../../src/core/types'
 import {
   isKnownExportEncoder,
-  type CondensationTransitionMode,
   type ExportEditorialSettings,
   type ExportEncoderChoice,
   type ExportFps,
@@ -70,7 +69,6 @@ export interface BatchItemSpec {
   editionOverride?: ScoreEdition
   modeOverride?: ScoreScrollMode
   scrollFramingOverride?: ScrollFramingMode
-  condensationOverride?: CondensationTransitionMode
   editorial?: ExportEditorialSettings
   scope?: ExportScope
 }
@@ -576,7 +574,6 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
               editionOverride: spec.editionOverride,
               modeOverride: spec.modeOverride,
               scrollFramingOverride: spec.scrollFramingOverride,
-              condensationOverride: spec.condensationOverride,
               editorial: spec.editorial ?? params.editorial,
               recordingLabel: spec.recordingLabel,
               filenameLabel: spec.filenameLabel ?? bundleRecipe?.filenameLabel,
@@ -681,7 +678,6 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
                 editionOverride: prepSpec.editionOverride,
                 modeOverride: prepSpec.modeOverride,
                 scrollFramingOverride: prepSpec.scrollFramingOverride,
-                condensationOverride: prepSpec.condensationOverride,
                 editorial: prepSpec.editorial,
                 audioPath: item.audioPath,
                 alignmentPath: item.alignmentPath,

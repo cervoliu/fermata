@@ -6,7 +6,7 @@ export type AppMode = 'workbench' | 'broadcast'
 export type PresentationSurface = 'interactive' | 'capture'
 export type CommentaryLevel = 'beginner' | 'advanced'
 export type ScoreScrollMode = 'scroll' | 'paged'
-export type ScrollFramingMode = 'fit-peak' | 'adaptive-zoom' | 'vertical-follow' | 'directed'
+export type ScrollFramingMode = 'overview' | 'directed'
 export type ScoreEdition = 'study' | 'full'
 export type BeatMapColorBy = 'family' | 'motif'
 
@@ -478,8 +478,9 @@ export interface AppUIState {
   mode: AppMode
   scrollMode: ScoreScrollMode
   scrollFraming: ScrollFramingMode
+  /** Overview mode focal length: null = fit full orchestra on screen, or fixed 5-line staff height in CSS px (12–48). */
+  overviewStaffPx: number | null
   scoreEditionByMode: ScoreEditionByMode
-  adaptiveCondense: boolean
   commentaryLevel: CommentaryLevel
   activeMotifId: string | null
   showMotifOverlay: boolean

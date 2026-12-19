@@ -11,7 +11,6 @@ import type {
 import type { LocaleCode } from '../i18n/types'
 import {
   EXPORT_SCHEMA_VERSION,
-  type CondensationTransitionMode,
   type ExportEditorialSettings,
   type ExportVisualSettings,
   type FrozenAudio,
@@ -119,7 +118,7 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
 function freezeVisualSettings(
   ui: Pick<
     AppUIState,
-    | 'adaptiveCondense'
+    | 'overviewStaffPx'
     | 'commentaryLevel'
     | 'activeMotifId'
     | 'showMotifOverlay'
@@ -132,12 +131,11 @@ function freezeVisualSettings(
     | 'lyricsOpen'
   >,
   opts?: {
-    condensationTransition?: CondensationTransitionMode
     scrollFraming?: ScrollFramingMode
   }
 ): ExportVisualSettings {
   return {
-    adaptiveCondense: ui.adaptiveCondense,
+    overviewStaffPx: ui.overviewStaffPx,
     commentaryLevel: ui.commentaryLevel,
     activeMotifId: ui.activeMotifId,
     showMotifOverlay: ui.showMotifOverlay,
@@ -148,8 +146,7 @@ function freezeVisualSettings(
     beatmapColorBy: ui.beatmapColorBy,
     commentaryFontScale: ui.commentaryFontScale,
     lyricsOpen: ui.lyricsOpen,
-    condensationTransition: opts?.condensationTransition ?? 'smooth',
-    scrollFraming: opts?.scrollFraming ?? 'fit-peak',
+    scrollFraming: opts?.scrollFraming ?? 'directed',
   }
 }
 
@@ -213,8 +210,7 @@ export interface BuildSnapshotFromPreparedParams {
   mode: ScoreScrollMode
   requestedEdition: ScoreEdition
   recording: PreparedRecording
-  visualSettings: Omit<ExportVisualSettings, 'condensationTransition' | 'scrollFraming'>
-  condensationTransition?: CondensationTransitionMode
+  visualSettings: Omit<ExportVisualSettings, 'scrollFraming'>
   scrollFraming?: ScrollFramingMode
   editorial?: ExportEditorialSettings
   signal?: AbortSignal
@@ -239,7 +235,6 @@ export async function buildRenderSessionSnapshotFromPrepared(
     requestedEdition,
     recording,
     visualSettings,
-    condensationTransition,
     scrollFraming,
     editorial,
     signal,
@@ -302,7 +297,7 @@ export async function buildRenderSessionSnapshotFromPrepared(
     movement: freezeMovement(bundle),
     score: frozenScore,
     recording: frozenRecording,
-    settings: freezeVisualSettings(visualSettings, { condensationTransition, scrollFraming }),
+    settings: freezeVisualSettings(visualSettings, { scrollFraming }),
     ...(resolvedEditorial ? { editorial: resolvedEditorial } : {}),
     createdAt: new Date().toISOString(),
   }
@@ -318,7 +313,6 @@ export interface BuildSnapshotParams {
   ui: AppUIState
   locale: LocaleCode
   activeRecording: RecordingSlot
-  condensationTransition?: CondensationTransitionMode
   scrollFraming?: ScrollFramingMode
   editorial?: ExportEditorialSettings
   signal?: AbortSignal
@@ -335,8 +329,7 @@ export interface BuiltRenderSession extends BuiltPreparedSession {
 export async function buildRenderSessionSnapshot(
   params: BuildSnapshotParams
 ): Promise<BuiltRenderSession> {
-  const { bundle, ui, locale, activeRecording, condensationTransition, scrollFraming, editorial, signal } =
-    params
+  const { bundle, ui, locale, activeRecording, scrollFraming, editorial, signal } = params
   const { recording, audioFile, workAudioRef } = await prepareRecordingFromSlot(activeRecording)
   const built = await buildRenderSessionSnapshotFromPrepared({
     bundle,
@@ -345,8 +338,7 @@ export async function buildRenderSessionSnapshot(
     requestedEdition: ui.scoreEditionByMode[ui.scrollMode],
     recording,
     visualSettings: ui,
-    condensationTransition,
-    scrollFraming: scrollFraming ?? (ui.scrollMode === 'scroll' ? ui.scrollFraming : 'fit-peak'),
+    scrollFraming: scrollFraming ?? (ui.scrollMode === 'scroll' ? ui.scrollFraming : 'overview'),
     editorial,
     signal,
   })

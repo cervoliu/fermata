@@ -11,7 +11,7 @@ import {
   DIRECTED_MIN_FOCUS_STAFF_PX,
   sampleDirectedPresentation,
 } from '../plugins/score-verovio/scoreDirection'
-import { computeLayoutRequiredWorldH } from '../plugins/score-verovio/scrollFraming'
+import { computeLayoutRequiredWorldH } from '../plugins/score-verovio/staffCondensation'
 
 const LABELS = [
   'Flute 1',
@@ -206,5 +206,61 @@ describe('scoreDirection prototype planner & stateless sampler', () => {
     const fr = sampleDirectedPresentation(plan, 4.0)
     expect(fr.weights[10]).toBe(1) // Violin 1 active in bars 1-8
     expect(fr.weights[0]).toBe(0) // Flute 1 silent in bars 1-8
+  })
+
+  it('protects readability on a 31-staff Mahler-scale tutti without collapsing to microscopic overview', () => {
+    const labels31 = [
+      'Piccolo', 'Flute 1', 'Flute 2', 'Oboe 1', 'Oboe 2', 'English Horn',
+      'Eb Clarinet', 'Bb Clarinet 1', 'Bb Clarinet 2', 'Bass Clarinet',
+      'Bassoon 1', 'Bassoon 2', 'Contrabassoon',
+      'Horn 1', 'Horn 2', 'Horn 3', 'Horn 4',
+      'Trumpet 1', 'Trumpet 2', 'Trumpet 3',
+      'Trombone 1', 'Trombone 2', 'Trombone 3', 'Tuba',
+      'Timpani', 'Harp',
+      'Violin 1', 'Violin 2', 'Viola', 'Violoncello', 'Contrabass',
+    ]
+    const staffGeoms: StaffGeom[] = labels31.map((label, idx) => {
+      const topY = 1000 + idx * 1720
+      return { staffIdx: idx, label, topY, bottomY: topY + 720, centerY: topY + 360, height: 720, lineCount: 5 }
+    })
+    const meter = makeMeter(24)
+    const measureGeoms = makeMeasures(24)
+    // Full 31-staff tutti across all 24 measures
+    const allTutti = Array.from({ length: 24 }, () => new Array<boolean>(31).fill(true))
+    const activityIndex = buildStaffActivityIndex(31, 24, undefined, allTutti)
+    const alignment = makeAlignment(meter, 2.0)
+
+    const plan = buildDirectedPresentationPlan({
+      staffGeoms,
+      measureGeoms,
+      activityIndex,
+      alignment,
+      durationSec: 48,
+      globalDelayMs: 0,
+      hostW: 1920,
+      hostH: 950,
+      gutterWidth: 192,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 1200,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[30].bottomY + 600,
+      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
+      meter,
+    })
+
+    expect(plan.authored).toBe(false)
+    // Identical orchestration merges into a single calm shot
+    expect(plan.shots).toHaveLength(1)
+    const fr = sampleDirectedPresentation(plan, 12.0)
+    expect(fr.intent).toBe('focus')
+    // Staves stay crisply legible (>= 25px) instead of shrinking to ~12px
+    expect(fr.scale * 720).toBeGreaterThanOrEqual(DIRECTED_MIN_FOCUS_STAFF_PX - 0.5)
+    // Principal lead chairs (e.g. Violin 1, Flute 1) are prioritized over 2nd/3rd doubled chairs
+    expect(fr.weights[26]).toBe(1) // Violin 1
+    expect(fr.weights[1]).toBe(1) // Flute 1
+    // Omitted sounding staves are explicitly disclosed
+    expect(fr.omissions.length).toBeGreaterThan(0)
   })
 })

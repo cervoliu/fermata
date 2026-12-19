@@ -249,24 +249,47 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   name={t('export.scrollFraming')}
                   value={ui.scrollFraming}
                   options={[
-                    { value: 'fit-peak', label: t('export.framingFitPeak') },
-                    { value: 'adaptive-zoom', label: t('export.framingAdaptiveZoom') },
-                    { value: 'vertical-follow', label: t('export.framingVerticalFollow') },
+                    { value: 'overview', label: t('export.framingOverview') },
                     { value: 'directed', label: t('export.framingDirected') },
                   ]}
                   onChange={(next) => actions.setScrollFraming(next)}
                 />
               </div>
 
-              <label className="mt-2 flex min-h-[30px] cursor-pointer items-center justify-between gap-3">
-                <span className="text-[var(--fm-ink-secondary)]">{t('score.adaptiveCondense')}</span>
-                <input
-                  type="checkbox"
-                  checked={ui.adaptiveCondense}
-                  onChange={actions.toggleAdaptiveCondense}
-                  className="h-3.5 w-3.5 cursor-pointer accent-[var(--fm-accent)]"
-                />
-              </label>
+              {ui.scrollFraming === 'overview' && (
+                <div className="mt-2 flex min-h-[30px] items-center justify-between gap-2">
+                  <span className="shrink-0 text-[var(--fm-ink-secondary)]">
+                    {t('score.overviewZoom')}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => actions.setOverviewStaffPx(null)}
+                      aria-pressed={ui.overviewStaffPx === null}
+                      className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10.5px] transition-colors ${
+                        ui.overviewStaffPx === null
+                          ? 'border-[var(--fm-accent)] bg-[var(--fm-accent-soft)] text-[var(--fm-accent)] font-medium'
+                          : 'border-[var(--fm-hairline-strong)] text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink)]'
+                      }`}
+                    >
+                      {t('score.overviewZoomFit')}
+                    </button>
+                    <input
+                      type="range"
+                      min={14}
+                      max={44}
+                      step={2}
+                      value={ui.overviewStaffPx ?? 24}
+                      onChange={(e) => actions.setOverviewStaffPx(Number(e.target.value))}
+                      aria-label={t('score.overviewZoom')}
+                      className="w-[88px] cursor-pointer accent-[var(--fm-accent)]"
+                    />
+                    <span className="w-[34px] text-right font-mono text-[10.5px] text-[var(--fm-ink-muted)] tabular-nums">
+                      {ui.overviewStaffPx === null ? t('score.overviewZoomAuto') : `${ui.overviewStaffPx}px`}
+                    </span>
+                  </div>
+                </div>
+              )}
             </>
           )}
 

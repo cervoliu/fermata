@@ -66,9 +66,7 @@ export const CliPrepApp: React.FC = () => {
         const scrollFraming =
           mode === 'scroll'
             ? (input.scrollFramingOverride ?? preset.visualSettings.scrollFraming)
-            : 'fit-peak'
-        const condensationTransition =
-          input.condensationOverride ?? preset.visualSettings.condensationTransition
+            : 'overview'
 
         let recording: PreparedRecording
         if (input.recordingOverride) {
@@ -117,7 +115,6 @@ export const CliPrepApp: React.FC = () => {
           requestedEdition,
           recording,
           visualSettings: preset.visualSettings,
-          condensationTransition,
           scrollFraming,
           editorial,
         })

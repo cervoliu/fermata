@@ -10,10 +10,8 @@ import { barBeatToTick, measureEndTick } from '../core/tickMapper'
 import { PlaybackController } from '../core/playbackController'
 import { normalizeAlignmentPoints } from '../core/workLoader'
 import { computeFramePlan } from '../export/framePlan'
-import { buildDeterministicCondensationPlan, sampleDeterministicCondensation } from '../plugins/score-verovio/staffCondensation'
 import { validateRenderSessionSnapshot } from '../../server/export/validation'
 import type { BeatMapEvent, FormSection, MeasureSegment, MeterSpec, RecordingSlot } from '../core/types'
-import type { StaffActivityIndex } from '../plugins/score-verovio/staffActivity'
 
 const BRAHMS3_M1_METER: MeterSpec = {
   numerator: 6,
@@ -245,12 +243,12 @@ describe('PerformanceTimeline & repeat/volta support', () => {
         audio: { kind: 'silence' },
       },
       settings: {
+        overviewStaffPx: null,
         commentaryLevel: 'beginner',
         sidebarWidth: 360,
         beatmapHeight: 80,
         commentaryFontScale: 1,
-        condensationTransition: 'smooth',
-        scrollFraming: 'fit-peak',
+        scrollFraming: 'directed',
       },
       createdAt: new Date().toISOString(),
     }
@@ -261,113 +259,6 @@ describe('PerformanceTimeline & repeat/volta support', () => {
         recording: { ...baseSnap.recording, segments: [[1, 300]] },
       }).ok
     ).toBe(false)
-  })
-
-  it('produces identical smooth condensation on Pass 1 and Pass 2 of a repeated region', () => {
-    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 6 }
-    const segs: MeasureSegment[] = [
-      [1, 3],
-      [1, 3],
-      [4, 6],
-    ]
-    const timeline = buildPerformanceTimeline(meter, segs)
-    const staffGeoms = [
-      { staffIdx: 0, topY: 0, bottomY: 80, centerY: 40, height: 80, label: 'WW' },
-      { staffIdx: 1, topY: 160, bottomY: 240, centerY: 200, height: 80, label: 'Str' },
-    ]
-    const measureGeoms = Array.from({ length: 9 }, (_, i) => ({
-      mNum: i + 1,
-      left: i * 100,
-      right: (i + 1) * 100,
-      contentLeft: i * 100 + 10,
-      width: 100,
-    }))
-    // Unfold m.1–3 twice, followed by m.4–6.
-    const measureActivity = [1, 2, 3, 1, 2, 3, 4, 5, 6].map(m =>
-      new Uint8Array(m <= 3 ? [1, 0] : [0, 1])
-    )
-    const activityIndex: StaffActivityIndex = {
-      staffCount: 2,
-      measureCount: 9,
-      staffGroups: [[0], [1]],
-      staffToGroupIdx: new Int32Array([0, 1]),
-      measureActivity,
-    }
-    const alignment = [
-      { tick: 0, m: 1, beat: 1, timeSec: 0, isPin: true },
-      { tick: timeline.totalPerfTicks, m: 7, beat: 1, timeSec: 18, isPin: true },
-    ]
-    const plan = buildDeterministicCondensationPlan({
-      staffGeoms,
-      measureGeoms,
-      activityIndex,
-      alignment,
-      durationSec: 18,
-      globalDelayMs: 0,
-      worldXAtTick: (perfTick) => (perfTick / 1920) * 100,
-      leftMarginWorld: 40,
-      rightMarginWorld: 40,
-      origWorldTopY: -40,
-      origWorldBottomY: 280,
-    })
-
-    // m.1 (index 0) is visible twice: around t=0..2 (Pass 1) and t=6..8 (Pass 2)
-    expect(plan.measureVisibleIntervals[0]).toHaveLength(1)
-    expect(plan.measureVisibleIntervals[3]).toHaveLength(1)
-    expect(plan.measureVisibleIntervals[0][0].endSec).toBeCloseTo(2.8)
-    expect(plan.measureVisibleIntervals[3][0].startSec).toBeCloseTo(5.2)
-    const wPass1 = sampleDeterministicCondensation(plan, 1.0)
-    const wPass2 = sampleDeterministicCondensation(plan, 7.0)
-    expect(wPass1[0]).toBeCloseTo(1, 3)
-    expect(wPass2[0]).toBeCloseTo(1, 3)
-
-    // Non-exact duration ratio (11,520 ticks over 25s on [[1,2],[1,4]]) must never drop Pass 2 m.1
-    const m4: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 4 }
-    const tl25 = buildPerformanceTimeline(m4, [
-      [1, 2],
-      [1, 4],
-    ])
-    const plan25 = buildDeterministicCondensationPlan({
-      staffGeoms,
-      measureGeoms: measureGeoms.slice(0, 6),
-      activityIndex: {
-        ...activityIndex,
-        measureCount: 6,
-        measureActivity: [1, 2, 1, 2, 3, 4].map(m => new Uint8Array(m === 1 ? [1, 0] : [0, 1])),
-      },
-      alignment: [
-        { tick: 0, m: 1, beat: 1, timeSec: 0, isPin: true },
-        { tick: tl25.totalPerfTicks, m: 5, beat: 1, timeSec: 25, isPin: true },
-      ],
-      durationSec: 25,
-      globalDelayMs: 0,
-      worldXAtTick: (perfTick) => (perfTick / 1920) * 100,
-      leftMarginWorld: 10,
-      rightMarginWorld: 10,
-      origWorldTopY: -40,
-      origWorldBottomY: 280,
-    })
-    expect(plan25.measureVisibleIntervals[0]).toHaveLength(1)
-    expect(plan25.measureVisibleIntervals[2]).toHaveLength(1)
-    expect(plan25.measureVisibleIntervals[2][0].startSec).toBeCloseTo(1.9 * 25 / 6)
-    expect(sampleDeterministicCondensation(plan25, 25 / 3 + 0.1)[0]).toBeCloseTo(1, 3)
-
-    // Non-zero globalDelayMs keeps opening/closing staves pinned at weight 1 at t=0 and t=durationSec
-    const planNegDelay = buildDeterministicCondensationPlan({
-      staffGeoms,
-      measureGeoms,
-      activityIndex,
-      alignment,
-      durationSec: 18,
-      globalDelayMs: -500,
-      worldXAtTick: (perfTick) => (perfTick / 1920) * 100,
-      leftMarginWorld: 40,
-      rightMarginWorld: 40,
-      origWorldTopY: -40,
-      origWorldBottomY: 280,
-    })
-    expect(sampleDeterministicCondensation(planNegDelay, 0)[0]).toBeCloseTo(1, 3)
-    expect(sampleDeterministicCondensation(planNegDelay, 18)[1]).toBeCloseTo(1, 3)
   })
 
   it('resolves missing ticks via perfTick & pass in normalizeAlignmentPoints and guards malformed segments in computeFramePlan', () => {

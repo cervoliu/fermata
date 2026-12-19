@@ -5,7 +5,6 @@ import type {
   CliPrepBuildInput,
   CliPrepBuildResult,
   CliPrepInspectResult,
-  CondensationTransitionMode,
   ExportEditorialSettings,
   ExportPresetId,
   FermataCliPrepBridge,
@@ -39,7 +38,6 @@ export interface PrepareMovementSessionParams {
   editionOverride?: ScoreEdition
   modeOverride?: ScoreScrollMode
   scrollFramingOverride?: ScrollFramingMode
-  condensationOverride?: CondensationTransitionMode
   editorial?: ExportEditorialSettings
   audioPath?: string
   alignmentPath?: string
@@ -278,7 +276,6 @@ export async function prepareMovementSessionViaBrowser(
       editionOverride: params.editionOverride,
       modeOverride: params.modeOverride,
       scrollFramingOverride: params.scrollFramingOverride,
-      condensationOverride: params.condensationOverride,
       editorial: params.editorial,
       recordingOverride,
     }

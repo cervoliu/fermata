@@ -414,7 +414,6 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
             bundle={bundle}
             ui={ui}
             musicXml={bundle.musicXml}
-            adaptiveCondense={ui.adaptiveCondense}
             active={showScrollStudy}
             onEngraveError={handleScrollEngraveError}
           />
@@ -430,7 +429,6 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
             bundle={bundle}
             ui={ui}
             musicXml={readyFullXml}
-            adaptiveCondense={ui.adaptiveCondense}
             active={showScrollFull}
             onEngraveError={handleScrollEngraveError}
           />

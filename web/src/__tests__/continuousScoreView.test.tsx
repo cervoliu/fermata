@@ -51,8 +51,13 @@ it('unfolds fit-peak, seeks pass two and rejects incompatible frames during reco
   } as unknown as ReturnType<typeof useFermata>)
   const bundle = { meter, defaultAlignment: { segments: taken }, motifs: [] } as unknown as MovementBundle
   const render = () => act(async () => {
-    const ui = { scrollFraming: 'fit-peak', activeRecordingId: recording.id, recordings: [recording] } as AppUIState
-    root.render(<ContinuousScoreView {...{ bundle, ui, musicXml, onEngraveError }} active adaptiveCondense={false} />)
+    const ui = {
+      scrollFraming: 'overview',
+      overviewStaffPx: null,
+      activeRecordingId: recording.id,
+      recordings: [recording],
+    } as AppUIState
+    root.render(<ContinuousScoreView {...{ bundle, ui, musicXml, onEngraveError }} active />)
   })
   const badge = () => host.querySelector('.fm-playhead-badge')?.textContent
   const stage = () => host.querySelector('.fm-score-stage')!
@@ -129,7 +134,7 @@ it('seeks the next performed motif and wraps after pass two', async () => {
     work: { workId: 'test' }, movementId: '1', musicXml, meter,
     motifs: [{ id: 'theme', occurrences: [{ tickStart: 480, tickEnd: 960 }] }],
   } as unknown as MovementBundle
-  const ui = { scrollFraming: 'fit-peak', scrollMode: 'scroll' } as AppUIState
+  const ui = { scrollFraming: 'overview', overviewStaffPx: null, scrollMode: 'scroll' } as AppUIState
   try {
     await act(async () => root.render(<ScoreVerovioPlugin bundle={bundle} ui={ui} />))
     const button = host.querySelector('button')!

@@ -280,12 +280,12 @@ describe('segmented MeterSpec & tickMapper', () => {
         audio: { kind: 'silence' },
       },
       settings: {
+        overviewStaffPx: null,
         commentaryLevel: 'beginner',
         sidebarWidth: 360,
         beatmapHeight: 80,
         commentaryFontScale: 1,
-        condensationTransition: 'smooth',
-        scrollFraming: 'fit-peak',
+        scrollFraming: 'directed',
       },
       createdAt: new Date().toISOString(),
     }

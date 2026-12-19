@@ -127,9 +127,8 @@ function makeSnapshot(xml: string, audioSha?: string): RenderSessionSnapshot {
       audio: audioSha ? { kind: 'uploaded', sha256: audioSha } : { kind: 'silence' },
     },
     settings: {
-      adaptiveCondense: true,
-      condensationTransition: 'smooth',
-      scrollFraming: 'fit-peak',
+      overviewStaffPx: null,
+      scrollFraming: 'directed',
       commentaryLevel: 'beginner',
       activeMotifId: null,
       showMotifOverlay: true,

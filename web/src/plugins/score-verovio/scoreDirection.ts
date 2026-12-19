@@ -1,5 +1,6 @@
 import type {
   AlignmentPoint,
+  CommentaryEntry,
   DirectionFile,
   DirectionShotIntent,
   DirectionShotSpec,
@@ -13,21 +14,19 @@ import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
 import { queryActiveStavesInRange, type StaffActivityIndex } from './staffActivity'
 import {
+  computeCenteredOffsetY,
   computeCompactedVerticalLayout,
+  computeLayoutRequiredWorldH,
+  computePlayheadXForScale,
   type CompactedVerticalLayout,
   type StaffInkEnvelope,
 } from './staffCondensation'
 import {
-  computeCenteredOffsetY,
-  computeLayoutRequiredWorldH,
-  computePlayheadXForScale,
-} from './scrollFraming'
-import {
   findLastIndexAtOrBefore,
-  resolveTargetStaffIndices,
   type PartStaffMap,
   type SoundingStateEntry,
 } from './timemapIndex'
+import { planAutomaticDirection } from './autoDirectionPlanner'
 
 /** Visual ergonomics targets (5-line staff height in CSS px at 1x viewport scale). */
 export const DIRECTED_MIN_FOCUS_STAFF_PX = 25
@@ -128,7 +127,9 @@ export interface BuildDirectedPresentationPlanInput {
   readonly direction?: DirectionFile
   readonly form?: readonly FormSection[]
   readonly motifs?: readonly MotifDef[]
+  readonly commentary?: readonly CommentaryEntry[]
   readonly partStaffMap?: PartStaffMap
+  readonly realNoteMeasureActivity?: readonly Uint8Array[]
   readonly soundingStates?: readonly SoundingStateEntry[]
   readonly noteToStaffIdx?: ReadonlyMap<string, number>
 }
@@ -335,74 +336,10 @@ function clampOffsetYToInkBounds(
   return computeCenteredOffsetY(layout, scale, svgH, topPadPx, bottomPadPx)
 }
 
-function buildAutomaticFallbackSpecs(input: BuildDirectedPresentationPlanInput): DirectionShotSpec[] {
-  const { meter, form, motifs, partStaffMap, staffGeoms, activityIndex } = input
-  const minM = minMeasureOf(meter)
-  const maxM = meter.totalMeasures
-
-  // Derive phrase spans from form subsections if present, otherwise 8-bar blocks
-  const spans: Array<{ id: string; mStart: number; mEnd: number }> = []
-  if (form && form.length > 0) {
-    for (const sec of form) {
-      if (sec.subs && sec.subs.length > 0) {
-        for (const sub of sec.subs) {
-          spans.push({ id: sub.id, mStart: sub.mStart, mEnd: sub.mEnd })
-        }
-      } else {
-        spans.push({ id: sec.id, mStart: sec.mStart, mEnd: sec.mEnd })
-      }
-    }
-  } else {
-    for (let m = minM; m <= maxM; m += 8) {
-      spans.push({ id: `auto-${m}`, mStart: m, mEnd: Math.min(maxM, m + 7) })
-    }
-  }
-
-  return spans.map((sp) => {
-    const firstSeq = clamp(sp.mStart - minM, 0, Math.max(0, activityIndex.measureCount - 1))
-    const lastSeq = clamp(sp.mEnd - minM, firstSeq, Math.max(0, activityIndex.measureCount - 1))
-    const activeMask = queryActiveStavesInRange(activityIndex, firstSeq, lastSeq)
-
-    const primarySet = new Set<number>()
-    if (partStaffMap && motifs) {
-      for (const motif of motifs) {
-        for (const occ of motif.occurrences) {
-          if (occ.end.m < sp.mStart || occ.start.m > sp.mEnd) continue
-          for (const s of resolveTargetStaffIndices(occ.target, partStaffMap)) {
-            if (activeMask[s]) primarySet.add(s)
-          }
-        }
-      }
-    }
-
-    const activeLabels: string[] = []
-    for (let s = 0; s < staffGeoms.length; s++) {
-      if (activeMask[s]) activeLabels.push(staffGeoms[s].label)
-    }
-
-    const primaryLabels =
-      primarySet.size > 0
-        ? Array.from(primarySet)
-            .sort((a, b) => a - b)
-            .map((s) => staffGeoms[s].label)
-        : activeLabels.slice(0, 6)
-    const contextLabels = activeLabels.filter((l) => !primaryLabels.includes(l))
-
-    return {
-      id: sp.id,
-      start: { m: sp.mStart, beat: 1 },
-      end: { m: sp.mEnd + 1, beat: 1 },
-      primary: primaryLabels.length > 0 ? primaryLabels : staffGeoms.map((sg) => sg.label),
-      context: contextLabels,
-      intent: 'focus' as const,
-    }
-  })
-}
-
 /**
  * Compile an immutable, stateless, phrase-directed presentation plan over `[0, durationSec]`.
  * Combines selective staff visibility, readability-budget scale reuse, primary-staff vertical
- * anchoring, staggered safe transitions, and explicit sounding-omission markers.
+ * anchoring, smooth safe transitions, and explicit sounding-omission markers.
  */
 export function buildDirectedPresentationPlan(
   input: BuildDirectedPresentationPlanInput
@@ -424,7 +361,25 @@ export function buildDirectedPresentationPlan(
   const hasAuthored = Boolean(input.direction && input.direction.shots.length > 0)
   const rawSpecs: readonly DirectionShotSpec[] = hasAuthored
     ? input.direction!.shots
-    : buildAutomaticFallbackSpecs(input)
+    : planAutomaticDirection({
+        staffGeoms: input.staffGeoms,
+        activityIndex: input.activityIndex,
+        realNoteMeasureActivity: input.realNoteMeasureActivity,
+        alignment: input.alignment,
+        durationSec: safeDuration,
+        globalDelayMs: input.globalDelayMs,
+        availH,
+        medianStaffHeight: safeMedianStaffH,
+        origWorldTopY: input.origWorldTopY,
+        origWorldBottomY: input.origWorldBottomY,
+        inkEnvelopes: input.inkEnvelopes,
+        meter: input.meter,
+        timeline: input.timeline,
+        form: input.form,
+        motifs: input.motifs,
+        commentary: input.commentary,
+        partStaffMap: input.partStaffMap,
+      })
 
   const evalLayout = (weights: Float32Array): CompactedVerticalLayout =>
     computeCompactedVerticalLayout(
