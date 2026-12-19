@@ -974,12 +974,24 @@ function stripAnalyticalLyrics(doc: Document): void {
   }
 }
 
-const PUNCTUATION_ONLY_WORDS_RE = /^[.,\-_•·]+$/
+const PUNCTUATION_ONLY_WORDS_RE = /^[\s.,\-_•·]+$/
+
+function isPunctuationOrPuaOnly(text: string): boolean {
+  if (PUNCTUATION_ONLY_WORDS_RE.test(text)) return true
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    const isPua = code >= 0xe000 && code <= 0xf8ff
+    if (!isPua && !PUNCTUATION_ONLY_WORDS_RE.test(text[i])) return false
+  }
+  return text.length > 0
+}
 
 /**
- * Strip hidden `<direction print-object="no">` elements and MuseScore playback-tempo hack
+ * Strip hidden `<direction print-object="no">` elements, MuseScore playback-tempo hack
  * directions whose only visual text is isolated punctuation (e.g. `<words>.</words>` paired
- * with `<sound tempo="15"/>`), which Verovio would otherwise engrave as stray bold dots.
+ * with `<sound tempo="15"/>`), and MuseScore standalone SMuFL Private Use Area layout hacks
+ * (e.g. `<words font-family="Leland Text" font-size="99"></words>` fake braces/brackets/clefs
+ * that render as missing-glyph tofu boxes on top of dynamics in browsers).
  */
 function stripHiddenAndPunctuationDirections(doc: Document): void {
   for (const dirEl of Array.from(doc.querySelectorAll('part > measure > direction'))) {
@@ -1003,7 +1015,7 @@ function stripHiddenAndPunctuationDirections(doc: Document): void {
         hasWords = true
         const isHidden = ch.getAttribute('print-object')?.trim().toLowerCase() === 'no'
         const txt = (ch.textContent ?? '').trim()
-        if (!isHidden && txt.length > 0 && !PUNCTUATION_ONLY_WORDS_RE.test(txt)) {
+        if (!isHidden && txt.length > 0 && !isPunctuationOrPuaOnly(txt)) {
           onlyEmptyOrPunctuationWords = false
           break
         }

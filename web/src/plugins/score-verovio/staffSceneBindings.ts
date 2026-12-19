@@ -20,6 +20,8 @@ export interface TopPinnedElementBinding {
   el: SVGGElement
   baseTransform: string
   nativeScaleY: number
+  /** Original uncondensed world-space top Y of this top-pinned element (for stacked headroom). */
+  origTopY?: number
   /** Original uncondensed world-space bottom Y of this top-pinned element (for collision clearance). */
   origBottomY?: number
   /** Original uncondensed world-space height of this top-pinned element (for local headroom budget). */
@@ -335,6 +337,7 @@ export function indexMeasureCondenseBinding(
         el: gEl,
         baseTransform: gEl.getAttribute('transform') ?? '',
         nativeScaleY: computeNativeScaleY(gEl, mapPoint),
+        origTopY: box && Number.isFinite(box.top) ? box.top : undefined,
         origBottomY: box && Number.isFinite(box.bottom) ? box.bottom : undefined,
         origHeight,
       })
@@ -614,21 +617,28 @@ export function applyCondensationToMeasure(
     if (op > maxOp) maxOp = op
   }
 
-  for (const pinned of binding.topPinnedEls) {
-    let topDeltaY = layout.topAnchorDeltaY
-    if (
-      !layout.isIdentity &&
-      maxOp > 0.002 &&
-      pinned.origBottomY !== undefined &&
-      binding.staffUpperInkTopY &&
-      binding.staffUpperInkTopY.length === layout.opacity.length
-    ) {
-      // Lift top-pinned tempo/rehearsal markings above the topmost visible staff's local upper ink,
-      // normalizing share budget to `maxOp` so full-group fades remain stationary.
+  // Lift all top-pinned markings in a measure as ONE rigid vertical group so stacked elements
+  // (e.g. metronome `(♩ = ♩)` above `L'istesso tempo`, or rehearsal mark above tempo) never
+  // compress into each other when clearing the topmost visible staff's upper ink.
+  let measureTopLift = 0
+  if (
+    binding.topPinnedEls.length > 0 &&
+    !layout.isIdentity &&
+    maxOp > 0.002 &&
+    binding.staffUpperInkTopY &&
+    binding.staffUpperInkTopY.length === layout.opacity.length
+  ) {
+    let maxOrigBottomY = Number.NEGATIVE_INFINITY
+    for (const pinned of binding.topPinnedEls) {
+      if (pinned.origBottomY !== undefined && pinned.origBottomY > maxOrigBottomY) {
+        maxOrigBottomY = pinned.origBottomY
+      }
+    }
+    if (Number.isFinite(maxOrigBottomY)) {
       let remaining = maxOp
       let liftSum = 0
       let liftWeightSum = 0
-      const placedBottomY = pinned.origBottomY + layout.topAnchorDeltaY
+      const placedBottomY = maxOrigBottomY + layout.topAnchorDeltaY
       for (let s = 0; s < layout.opacity.length && remaining > 1e-6; s++) {
         const w = layout.visible[s] ? layout.opacity[s] : 0
         if (w <= 0) continue
@@ -643,10 +653,14 @@ export function applyCondensationToMeasure(
         remaining -= share
       }
       if (liftWeightSum > 0) {
-        topDeltaY -= liftSum / liftWeightSum
+        measureTopLift = liftSum / liftWeightSum
       }
     }
-    applyTranslateY(pinned.el, pinned.baseTransform, topDeltaY * pinned.nativeScaleY)
+  }
+
+  const sharedTopDeltaY = layout.topAnchorDeltaY - measureTopLift
+  for (const pinned of binding.topPinnedEls) {
+    applyTranslateY(pinned.el, pinned.baseTransform, sharedTopDeltaY * pinned.nativeScaleY)
   }
 
   for (const seg of binding.barLineSegments) {
