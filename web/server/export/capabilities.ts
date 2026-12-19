@@ -384,15 +384,20 @@ export function isNodeSupportedForExport(): { version: string; supported: boolea
   return { version, supported: Number.isFinite(major) && major >= 22 }
 }
 
-export function computeWorkerBudget(resolution: '1080p' | '4k' = '1080p'): {
+export function computeWorkerBudget(
+  resolution: '1080p' | '4k' = '1080p',
+  deviceScaleFactor?: 1 | 2
+): {
   defaultWorkers: number
   maxWorkers: number
 } {
   const cpus = Math.max(1, os.cpus().length)
   const maxWorkers = Math.min(8, Math.max(1, cpus - 1))
   const cpuDefault = Math.min(4, Math.max(1, Math.floor((cpus - 1) / 2)))
-  const perWorkerBytes =
-    resolution === '4k' ? 4.0 * 1024 * 1024 * 1024 : 1.5 * 1024 * 1024 * 1024
+  const isHighResCapture = resolution === '4k' || deviceScaleFactor === 2
+  const perWorkerBytes = isHighResCapture
+    ? 4.0 * 1024 * 1024 * 1024
+    : 1.5 * 1024 * 1024 * 1024
   const ramCap = Math.max(1, Math.floor(os.totalmem() / perWorkerBytes))
   let defaultWorkers = Math.min(maxWorkers, cpuDefault, ramCap)
 

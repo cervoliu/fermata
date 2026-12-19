@@ -81,6 +81,7 @@ export interface BatchConcatSpec {
 export interface BatchManifestFile {
   outDir?: string
   resolution?: ExportResolution
+  supersample?: boolean
   fps?: ExportFps
   encoder?: ExportEncoderChoice
   workers?: number
@@ -101,6 +102,7 @@ export interface RunBatchParams {
   stateDir?: string
   outDir?: string
   resolution: ExportResolution
+  supersample?: boolean
   fps: ExportFps
   encoder: ExportEncoderChoice
   scope: ExportScope
@@ -599,6 +601,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         updatedAt: new Date().toISOString(),
         outDir,
         resolution: params.resolution,
+        ...(params.supersample ? { supersample: true } : {}),
         fps: params.fps,
         encoder: concreteEncoder,
         scope: params.scope,
@@ -721,6 +724,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
               durationSec: session.snapshot.recording.durationSec,
               globalDelayMs: session.snapshot.recording.globalDelayMs,
               resolution: state.resolution,
+              supersample: state.supersample,
               fps: state.fps,
               scope: prepSpec.scope,
               editorial: session.snapshot.editorial,

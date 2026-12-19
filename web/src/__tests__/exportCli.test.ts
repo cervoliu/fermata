@@ -38,6 +38,7 @@ import {
 } from '../../server/export/cliRunStore'
 import {
   buildEncoderProbeArgs,
+  computeWorkerBudget,
   probeEncoderRuntime,
 } from '../../server/export/capabilities'
 import {
@@ -800,6 +801,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
     expect(x264Supersampled).toContain(
       'scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int:out_color_matrix=bt709:out_range=tv,format=yuv420p'
     )
+    expect(computeWorkerBudget('1080p', 2)).toEqual(computeWorkerBudget('4k', 2))
 
     const hevcPlan: FramePlan = {
       startSec: 0,

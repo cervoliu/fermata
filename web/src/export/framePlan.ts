@@ -29,6 +29,8 @@ export interface ComputeFramePlanInput {
   durationSec: number
   globalDelayMs: number
   resolution: ExportResolution
+  /** Optional 2x Retina supersampling for 1080p (captures 3840x2160 and Lanczos-downscales to 1920x1080). */
+  supersample?: boolean
   fps: ExportFps
   scope: ExportScope
   editorial?: ExportEditorialSettings
@@ -254,7 +256,18 @@ export function partitionFramePlan(
  * including optional integer-frame title/outro editorial phases and sample-exact 48 kHz bounds.
  */
 export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult {
-  const { meter, alignment, segments, durationSec, globalDelayMs, resolution, fps, scope, editorial } = input
+  const {
+    meter,
+    alignment,
+    segments,
+    durationSec,
+    globalDelayMs,
+    resolution,
+    supersample,
+    fps,
+    scope,
+    editorial,
+  } = input
 
   if (!Number.isFinite(durationSec) || durationSec <= 0) {
     return {
@@ -447,9 +460,8 @@ export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult 
   const sourceAudioSamples = Math.min(rawSourceAudioSamples, scoreAudioCapacitySamples)
   const outputAudioSamples = frameCount * samplesPerFrame
 
-  // Always capture at 2x Retina DPR (3840x2160) so 1080p benefits from Lanczos 2x supersampling
-  // (crisp hairline staff lines, beams, and small italic score typography) and 4K renders natively.
-  const deviceScaleFactor: 1 | 2 = 2
+  // Capture at 2x Retina DPR for native 4K or explicit 1080p supersampling; keep default 1080p at 1x for fast exports.
+  const deviceScaleFactor: 1 | 2 = resolution === '4k' || supersample === true ? 2 : 1
   const outputWidth: 1920 | 3840 = resolution === '4k' ? 3840 : 1920
   const outputHeight: 1080 | 2160 = resolution === '4k' ? 2160 : 1080
 

@@ -118,6 +118,7 @@ export interface CliRunState {
   updatedAt: string
   outDir: string
   resolution: ExportResolution
+  supersample?: boolean
   fps: ExportFps
   encoder: ExportEncoder
   scope: ExportScope

@@ -407,7 +407,7 @@ export async function runExportWorker(
         }
       }
 
-      const budget = computeWorkerBudget(resolutionTag)
+      const budget = computeWorkerBudget(resolutionTag, plan.deviceScaleFactor)
       const defaultWorkers =
         encoderSpec.defaultWorkerCap !== undefined
           ? Math.min(budget.defaultWorkers, encoderSpec.defaultWorkerCap)
