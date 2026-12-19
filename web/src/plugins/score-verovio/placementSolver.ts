@@ -1,6 +1,14 @@
 import type { StaffGeom } from './staffGutter'
 import type { MeasureGeom } from './scrollCamera'
 import { findVisibleMeasureRange } from './staffActivity'
+import {
+  buildCoarseBlockProjections,
+  computeProfileMaxBottom,
+  computeProfileMaxTop,
+  computeProfilePairGap,
+  worldXToBinRange,
+  type SceneInkGeometry,
+} from './staffInkProfiles'
 
 export const DIRECTED_MIN_STAFF_PX = 24
 export const DIRECTED_TARGET_STAFF_PX = 34
@@ -11,6 +19,14 @@ export const INK_CLEARANCE_RATIO = 160 / 720
 export const MIN_BLOCK_GAP_RATIO = 0.75
 /** Modest screen-edge vertical breathing room when a top/bottom staff has zero protruding ink. */
 export const EDGE_BREATHING_RATIO = 0.35
+/** Subtle extra vertical separation between differing orchestral families (tofucurd 110/720 ≈ 0.153). */
+export const FAMILY_BREAK_GAP_RATIO = 110 / 720
+/** Cap for median-based local row-gap regularity floor (tofucurd 1800/720 = 2.5). */
+export const REGULARITY_FLOOR_CAP_RATIO = 2.5
+/** Fraction of median separation used as local row-gap regularity floor (tofucurd 0.90). */
+export const REGULARITY_MEDIAN_FACTOR = 0.9
+/** Additional optical breathing target per inter-block gap when spare vertical headroom exists. */
+export const SPARSE_BREATHING_TARGET_RATIO = 0.95
 
 /**
  * Minimal 9-field per-frame vertical layout consumed identically by SVG bindings,
@@ -73,6 +89,10 @@ export interface PlacementSolverInput {
   readonly blocks: readonly RigidBlock[]
   readonly measureGeoms: readonly MeasureGeom[]
   readonly inkTable: MeasureInkTable
+  /** Optional fine horizontal ink profiles, local cross-staff dependencies, and family metadata. */
+  readonly inkGeometry?: SceneInkGeometry
+  /** Optional per-block orchestral family prefix (`wind`, `brass`, `strings`, ...), overridden by `inkGeometry`. */
+  readonly familyByBlock?: readonly (string | null)[]
   readonly medianStaffHeight: number
   readonly origWorldTopY: number
   readonly origWorldBottomY: number
@@ -97,6 +117,8 @@ export interface FitPlacementOptions {
   readonly primaryMask?: Uint8Array
   /** Explicit scale override (used for scale reuse when it fits cleanly). */
   readonly preferredScale?: number
+  /** Optional extra horizontal world window (e.g. full transition viewport) unioned into ink checks. */
+  readonly extraWorldWindow?: readonly [number, number]
 }
 
 export interface PlacementSolver {
@@ -123,6 +145,14 @@ export interface PlacementSolver {
   ): number
   /** Compute conservative horizontal visible measure range `[visStart, visEnd]` for `[seqStart, seqEnd]` at scale `s`. */
   visibleSeqRangeForScale(seqStart: number, seqEnd: number, scale: number): readonly [number, number]
+  /** Compute conservative horizontal world window `[visLeft, visRight]` for `[seqStart, seqEnd]` at scale `s`. */
+  visibleWorldBoundsForScale(seqStart: number, seqEnd: number, scale: number): readonly [number, number]
+  /** Compute hard collision-safe gap between two ordered blocks over a world X interval. */
+  measurePairGapForWorldWindow(
+    bA: number,
+    bB: number,
+    worldWindow: readonly [number, number]
+  ): number
 }
 
 const clamp = (v: number, lo: number, hi: number): number => (v <= lo ? lo : v >= hi ? hi : v)
@@ -267,6 +297,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     blocks,
     measureGeoms,
     inkTable,
+    inkGeometry,
     origWorldTopY,
     origWorldBottomY,
     hostW,
@@ -290,6 +321,9 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   const clearance = Math.round(safeMedianH * INK_CLEARANCE_RATIO)
   const minBlockGap = Math.round(safeMedianH * MIN_BLOCK_GAP_RATIO)
   const edgeBreath = Math.round(safeMedianH * EDGE_BREATHING_RATIO)
+  const familyBreakGap = Math.round(safeMedianH * FAMILY_BREAK_GAP_RATIO)
+  const regularityCap = Math.round(safeMedianH * REGULARITY_FLOOR_CAP_RATIO)
+  const sparseBreathBonus = Math.round(safeMedianH * SPARSE_BREATHING_TARGET_RATIO)
 
   // One fixed playheadX per plan (computed at maxFocusScale so opening header never collides with gutter)
   const scoreAreaW = Math.max(80, hostW - gutterWidth)
@@ -297,41 +331,92 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   const leftPx = Math.max(0, playheadX - gutterWidth)
   const rightPx = Math.max(0, hostW - playheadX)
 
-  // Precompute block-projected per-measure ink pads once (O(M * S)):
-  // Ensures internal staves of multi-staff grand-staff blocks never overflow their outer envelope.
-  const blockTopPad = new Float32Array(measureCount * blockCount)
-  const blockBotPad = new Float32Array(measureCount * blockCount)
-  const blockSpanH = new Float64Array(blockCount)
+  // Reuse immutable SceneInkGeometry projections when supplied (zero work on resize);
+  // otherwise compute coarse per-block projections once for this solver instance.
+  const hasFineProfiles = Boolean(
+    inkGeometry &&
+      inkGeometry.profiles.length === blockCount &&
+      inkGeometry.binCount > 0 &&
+      inkGeometry.binWidth > 0
+  )
+  const { blockTopPad, blockBotPad, blockSpanH } =
+    inkGeometry && inkGeometry.blockCount === blockCount
+      ? inkGeometry
+      : buildCoarseBlockProjections(staffGeoms, blocks, inkTable)
 
-  for (let b = 0; b < blockCount; b++) {
-    const blk = blocks[b]
-    const bTopY = staffGeoms[blk.startStaff]?.topY ?? 0
-    const bBotY = staffGeoms[blk.endStaff]?.bottomY ?? 0
-    blockSpanH[b] = Math.max(1, bBotY - bTopY)
+  const familyByBlock: readonly (string | null)[] =
+    inkGeometry && inkGeometry.familyByBlock.length === blockCount
+      ? inkGeometry.familyByBlock
+      : input.familyByBlock && input.familyByBlock.length === blockCount
+        ? input.familyByBlock
+        : []
 
-    for (let seq = 0; seq < measureCount; seq++) {
-      let maxTop = 0
-      let maxBot = 0
-      const base = seq * staffCount
-      for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-        const sg = staffGeoms[s]
-        if (!sg) continue
-        const sTop = inkTable.topPad[base + s] ?? 0
-        const sBot = inkTable.bottomPad[base + s] ?? 0
-        const projTop = bTopY - (sg.topY - sTop)
-        const projBot = sg.bottomY + sBot - bBotY
-        if (projTop > maxTop) maxTop = projTop
-        if (projBot > maxBot) maxBot = projBot
+  const dependencies = inkGeometry?.dependencies ?? []
+  const pairGapCache = new Map<string, number>()
+
+  const nativeGapBetweenBlocks = (bA: number, bB: number): number => {
+    const blkA = blocks[bA]
+    const blkB = blocks[bB]
+    if (!blkA || !blkB) return minBlockGap
+    const botA = staffGeoms[blkA.endStaff]?.bottomY ?? 0
+    const topB = staffGeoms[blkB.startStaff]?.topY ?? 0
+    // Preserve exact native Verovio separation inside rigid cross-staff dependency spans
+    return Math.max(0, topB - botA)
+  }
+
+  /**
+   * Local cross-staff dependency closure over `worldWindow`:
+   * pulls in spanned blocks only when an active cross-staff engraving dependency intersects the
+   * horizontal viewport, and marks adjacent pairs inside each dependency span as rigid native gaps.
+   */
+  const expandDependenciesForWindow = (
+    sortedBlocks: readonly number[],
+    worldWindow: readonly [number, number] | null
+  ): { blocks: number[]; rigidNext: Set<number> } => {
+    const rigidNext = new Set<number>()
+    if (dependencies.length === 0 || !worldWindow || worldWindow[1] <= worldWindow[0]) {
+      return { blocks: [...sortedBlocks], rigidNext }
+    }
+    const [wLeft, wRight] = worldWindow
+    const activeDeps = dependencies.filter((d) => d.xRight >= wLeft && d.xLeft <= wRight)
+    if (activeDeps.length === 0) {
+      return { blocks: [...sortedBlocks], rigidNext }
+    }
+
+    const set = new Set<number>(sortedBlocks)
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const dep of activeDeps) {
+        let touches = false
+        for (let b = dep.firstBlock; b <= dep.lastBlock; b++) {
+          if (set.has(b)) {
+            touches = true
+            break
+          }
+        }
+        if (touches) {
+          for (let b = dep.firstBlock; b <= dep.lastBlock; b++) {
+            if (b >= 0 && b < blockCount && !set.has(b)) {
+              set.add(b)
+              changed = true
+            }
+            if (b < dep.lastBlock) rigidNext.add(b)
+          }
+        }
       }
-      blockTopPad[seq * blockCount + b] = maxTop
-      blockBotPad[seq * blockCount + b] = maxBot
+    }
+    return {
+      blocks: Array.from(set).sort((a, b) => a - b),
+      rigidNext,
     }
   }
 
   const visibleWorldWindowForScale = (
     seqStart: number,
     seqEnd: number,
-    scale: number
+    scale: number,
+    extraWorldWindow?: readonly [number, number]
   ): { visStart: number; visEnd: number; worldWindow: readonly [number, number] } => {
     const clampedStart = clamp(seqStart, 0, measureCount - 1)
     const clampedEnd = clamp(Math.max(clampedStart, seqEnd), 0, measureCount - 1)
@@ -339,14 +424,18 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
       return {
         visStart: Math.max(0, clampedStart - 1),
         visEnd: Math.min(measureCount - 1, clampedEnd + 3),
-        worldWindow: [0, 0],
+        worldWindow: extraWorldWindow ?? [0, 0],
       }
     }
     const safeScale = Math.max(0.001, scale)
     const xStart = measureGeoms[clamp(clampedStart, 0, measureGeoms.length - 1)].left
     const xEnd = measureGeoms[clamp(clampedEnd, 0, measureGeoms.length - 1)].right
-    const visLeft = xStart - leftPx / safeScale
-    const visRight = xEnd + rightPx / safeScale
+    let visLeft = xStart - leftPx / safeScale
+    let visRight = xEnd + rightPx / safeScale
+    if (extraWorldWindow && extraWorldWindow[1] > extraWorldWindow[0]) {
+      if (extraWorldWindow[0] < visLeft) visLeft = extraWorldWindow[0]
+      if (extraWorldWindow[1] > visRight) visRight = extraWorldWindow[1]
+    }
     const range = findVisibleMeasureRange(measureGeoms, visLeft, visRight)
     const visStart = clamp(Math.min(clampedStart, range.first), 0, measureCount - 1)
     const visEnd = clamp(Math.max(clampedEnd, range.last), visStart, measureCount - 1)
@@ -362,8 +451,56 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     return [visStart, visEnd]
   }
 
-  // Model (c): 2-bar sliding window pairwise clearance between ordered blocks A and B over [w0..w1]
-  const computePairGap = (bA: number, bB: number, w0: number, w1: number): number => {
+  const visibleWorldBoundsForScale = (
+    seqStart: number,
+    seqEnd: number,
+    scale: number
+  ): readonly [number, number] => {
+    return visibleWorldWindowForScale(seqStart, seqEnd, scale).worldWindow
+  }
+
+  const worldWindowForSeqRange = (w0: number, w1: number): readonly [number, number] | null => {
+    if (measureGeoms.length === 0) return null
+    const lo = clamp(w0, 0, measureGeoms.length - 1)
+    const hi = clamp(w1, lo, measureGeoms.length - 1)
+    return [measureGeoms[lo].left, measureGeoms[hi].right]
+  }
+
+  // Matching-X horizontal-profile pair clearance when fine profiles exist (with solver-scoped
+  // exact-interval memoization); otherwise conservative 2-bar sliding window over MeasureInkTable.
+  const computePairGap = (
+    bA: number,
+    bB: number,
+    w0: number,
+    w1: number,
+    worldWindow?: readonly [number, number] | null
+  ): number => {
+    if (hasFineProfiles && inkGeometry) {
+      const win = worldWindow ?? worldWindowForSeqRange(w0, w1)
+      if (win && win[1] > win[0]) {
+        const [binLo, binHi] = worldXToBinRange(
+          inkGeometry.xOrigin,
+          inkGeometry.binWidth,
+          inkGeometry.binCount,
+          win[0],
+          win[1]
+        )
+        const key = `${bA}:${bB}:${binLo}:${binHi}`
+        const cached = pairGapCache.get(key)
+        if (cached !== undefined) return cached
+        const gap = computeProfilePairGap(
+          inkGeometry.profiles[bA],
+          inkGeometry.profiles[bB],
+          binLo,
+          binHi,
+          minBlockGap,
+          clearance
+        )
+        pairGapCache.set(key, gap)
+        return gap
+      }
+    }
+
     let maxSum = 0
     for (let seq = w0; seq <= w1; seq++) {
       const idx0 = seq * blockCount
@@ -382,20 +519,77 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     return Math.max(minBlockGap, maxSum + clearance)
   }
 
+  const measurePairGapForWorldWindow = (
+    bA: number,
+    bB: number,
+    worldWindow: readonly [number, number]
+  ): number => {
+    const range =
+      measureGeoms.length > 0
+        ? findVisibleMeasureRange(measureGeoms, worldWindow[0], worldWindow[1])
+        : { first: 0, last: measureCount - 1 }
+    const w0 = clamp(range.first, 0, measureCount - 1)
+    const w1 = clamp(Math.max(w0, range.last), 0, measureCount - 1)
+    return computePairGap(bA, bB, w0, w1, worldWindow)
+  }
+
   // Zero-cost local top/bottom headroom: only pays for topPinnedHeight when markings actually exist in W
-  const computeTopHeadroom = (bFirst: number, w0: number, w1: number): number => {
+  const computeTopHeadroom = (
+    bFirst: number,
+    w0: number,
+    w1: number,
+    worldWindow?: readonly [number, number] | null
+  ): number => {
     let maxTop = edgeBreath
+    if (hasFineProfiles && inkGeometry) {
+      const win = worldWindow ?? worldWindowForSeqRange(w0, w1)
+      if (win && win[1] > win[0]) {
+        const [binLo, binHi] = worldXToBinRange(
+          inkGeometry.xOrigin,
+          inkGeometry.binWidth,
+          inkGeometry.binCount,
+          win[0],
+          win[1]
+        )
+        const profileTop = computeProfileMaxTop(inkGeometry.profiles[bFirst], binLo, binHi)
+        if (profileTop > maxTop) maxTop = profileTop
+      }
+    }
     for (let seq = w0; seq <= w1; seq++) {
-      const topInk = blockTopPad[seq * blockCount + bFirst]
       const pinH = inkTable.topPinnedHeight[seq] ?? 0
+      // Top-pinned markings in staffSceneBindings lift against the whole measure's upper ink
+      // (`staffUpperInkTopY`), so measures containing pinned markings MUST reserve whole-measure topPad.
+      const topInk =
+        pinH > 0 || !hasFineProfiles
+          ? blockTopPad[seq * blockCount + bFirst]
+          : Math.min(blockTopPad[seq * blockCount + bFirst], maxTop)
       const need = topInk + (pinH > 0 ? pinH + clearance : 0)
       if (need > maxTop) maxTop = need
     }
     return maxTop
   }
 
-  const computeBotFootroom = (bLast: number, w0: number, w1: number): number => {
+  const computeBotFootroom = (
+    bLast: number,
+    w0: number,
+    w1: number,
+    worldWindow?: readonly [number, number] | null
+  ): number => {
     let maxBot = edgeBreath
+    if (hasFineProfiles && inkGeometry) {
+      const win = worldWindow ?? worldWindowForSeqRange(w0, w1)
+      if (win && win[1] > win[0]) {
+        const [binLo, binHi] = worldXToBinRange(
+          inkGeometry.xOrigin,
+          inkGeometry.binWidth,
+          inkGeometry.binCount,
+          win[0],
+          win[1]
+        )
+        const profileBot = computeProfileMaxBottom(inkGeometry.profiles[bLast], binLo, binHi)
+        return Math.max(edgeBreath, profileBot)
+      }
+    }
     for (let seq = w0; seq <= w1; seq++) {
       const botInk = blockBotPad[seq * blockCount + bLast]
       if (botInk > maxBot) maxBot = botInk
@@ -403,21 +597,35 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     return maxBot
   }
 
-  const solveVerticalStack = (
-    sortedBlocks: readonly number[],
-    w0: number,
-    w1: number
-  ): {
-    requiredHeight: number
-    deltaY: Float32Array
-    worldTopY: number
-    worldBottomY: number
-    topAnchorDeltaY: number
-  } => {
+  interface VerticalStackSolution {
+    readonly resolvedBlocks: readonly number[]
+    readonly requiredHeight: number
+    readonly hardGaps: readonly number[]
+    readonly rigidGapFlags: readonly boolean[]
+    readonly topHead: number
+    readonly botFoot: number
+    readonly deltaY: Float32Array
+    readonly worldTopY: number
+    readonly worldBottomY: number
+    readonly topAnchorDeltaY: number
+  }
+
+  const buildStackFromGaps = (
+    resolvedBlocks: readonly number[],
+    gaps: readonly number[],
+    rigidGapFlags: readonly boolean[],
+    topHead: number,
+    botFoot: number
+  ): VerticalStackSolution => {
     const deltaY = new Float32Array(staffCount)
-    if (sortedBlocks.length === 0 || staffCount === 0) {
+    if (resolvedBlocks.length === 0 || staffCount === 0) {
       return {
+        resolvedBlocks,
         requiredHeight: Math.max(1, origWorldBottomY - origWorldTopY),
+        hardGaps: gaps,
+        rigidGapFlags,
+        topHead: 0,
+        botFoot: 0,
         deltaY,
         worldTopY: origWorldTopY,
         worldBottomY: origWorldBottomY,
@@ -425,15 +633,12 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
       }
     }
 
-    const firstBlk = blocks[sortedBlocks[0]]
-    const lastBlk = blocks[sortedBlocks[sortedBlocks.length - 1]]
+    const firstBlk = blocks[resolvedBlocks[0]]
     const topOrigin = staffGeoms[0].topY
-    const topHead = computeTopHeadroom(sortedBlocks[0], w0, w1)
-    const botFoot = computeBotFootroom(sortedBlocks[sortedBlocks.length - 1], w0, w1)
 
     let cursorY = topOrigin
-    for (let i = 0; i < sortedBlocks.length; i++) {
-      const bIdx = sortedBlocks[i]
+    for (let i = 0; i < resolvedBlocks.length; i++) {
+      const bIdx = resolvedBlocks[i]
       const blk = blocks[bIdx]
       const origTop = staffGeoms[blk.startStaff].topY
       const bDelta = cursorY - origTop
@@ -441,14 +646,14 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
         deltaY[s] = bDelta
       }
       cursorY += blockSpanH[bIdx]
-      if (i < sortedBlocks.length - 1) {
-        cursorY += computePairGap(bIdx, sortedBlocks[i + 1], w0, w1)
+      if (i < resolvedBlocks.length - 1) {
+        cursorY += gaps[i]
       }
     }
 
     // Place hidden staves at their nearest visible neighbor's deltaY so they stay inertly out of bounds
     const visibleSet = new Uint8Array(blockCount)
-    for (const bIdx of sortedBlocks) visibleSet[bIdx] = 1
+    for (const bIdx of resolvedBlocks) visibleSet[bIdx] = 1
     let lastVisDelta = deltaY[firstBlk.startStaff]
     for (let b = 0; b < blockCount; b++) {
       const blk = blocks[b]
@@ -464,11 +669,171 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     const worldTopY = topOrigin - topHead
     const worldBottomY = cursorY + botFoot
     const requiredHeight = Math.max(1, worldBottomY - worldTopY)
-    // Top-pinned markings track the topmost visible block's top line (same anchor as staffGeoms[0].topY -> topOrigin)
     const topAnchorDeltaY = topOrigin - staffGeoms[0].topY
-    void lastBlk
 
-    return { requiredHeight, deltaY, worldTopY, worldBottomY, topAnchorDeltaY }
+    return {
+      resolvedBlocks,
+      requiredHeight,
+      hardGaps: gaps,
+      rigidGapFlags,
+      topHead,
+      botFoot,
+      deltaY,
+      worldTopY,
+      worldBottomY,
+      topAnchorDeltaY,
+    }
+  }
+
+  const solveHardVerticalStack = (
+    sortedBlocks: readonly number[],
+    w0: number,
+    w1: number,
+    worldWindow: readonly [number, number] | null
+  ): VerticalStackSolution => {
+    const { blocks: resolvedBlocks, rigidNext } = expandDependenciesForWindow(
+      sortedBlocks,
+      worldWindow
+    )
+    if (resolvedBlocks.length === 0 || staffCount === 0) {
+      return buildStackFromGaps([], [], [], 0, 0)
+    }
+
+    const topHead = computeTopHeadroom(resolvedBlocks[0], w0, w1, worldWindow)
+    const botFoot = computeBotFootroom(resolvedBlocks[resolvedBlocks.length - 1], w0, w1, worldWindow)
+    const hardGaps: number[] = []
+    const rigidGapFlags: boolean[] = []
+
+    for (let i = 0; i < resolvedBlocks.length - 1; i++) {
+      const bA = resolvedBlocks[i]
+      const bB = resolvedBlocks[i + 1]
+      const isRigid = bB === bA + 1 && rigidNext.has(bA)
+      rigidGapFlags.push(isRigid)
+      hardGaps.push(
+        isRigid ? nativeGapBetweenBlocks(bA, bB) : computePairGap(bA, bB, w0, w1, worldWindow)
+      )
+    }
+
+    return buildStackFromGaps(resolvedBlocks, hardGaps, rigidGapFlags, topHead, botFoot)
+  }
+
+  /**
+   * Optical spacing pass executed strictly AFTER hard collision safety & scale selection:
+   * distributes remaining vertical headroom (`availH / scale - hardRequiredHeight`) without ever
+   * reducing scale or breaking rigid spans:
+   *   1) Orchestral family break bonus between differing non-null `instrument-sound` families
+   *   2) Median-based local regularity floor (eliminates squeezed pairs beside wide pairs)
+   *   3) Generous sparse-passage breathing (uses up to 65% of remaining spare height so 2–4 staves
+   *      open comfortably instead of clumping tightly in the middle of empty paper)
+   */
+  const applyOpticalSpacing = (
+    hardStack: VerticalStackSolution,
+    scale: number
+  ): VerticalStackSolution => {
+    const nGaps = hardStack.hardGaps.length
+    if (nGaps === 0) return hardStack
+    const maxWorldH = availH / Math.max(1e-6, scale)
+    let spare = maxWorldH - hardStack.requiredHeight
+    if (spare <= 1) return hardStack
+
+    const gaps = [...hardStack.hardGaps]
+    const rBlocks = hardStack.resolvedBlocks
+    const rigidFlags = hardStack.rigidGapFlags
+
+    // Pass 1: Family break separation (only between distinct declared non-null families)
+    if (familyByBlock.length === blockCount && familyBreakGap > 0) {
+      const famWant = new Float64Array(nGaps)
+      let famSum = 0
+      for (let i = 0; i < nGaps; i++) {
+        if (rigidFlags[i]) continue
+        const fA = familyByBlock[rBlocks[i]]
+        const fB = familyByBlock[rBlocks[i + 1]]
+        if (fA && fB && fA !== fB) {
+          famWant[i] = familyBreakGap
+          famSum += familyBreakGap
+        }
+      }
+      if (famSum > 0 && spare > 0) {
+        const k = Math.min(1, spare / famSum)
+        for (let i = 0; i < nGaps; i++) {
+          if (famWant[i] > 0) {
+            const add = famWant[i] * k
+            gaps[i] += add
+            spare -= add
+          }
+        }
+      }
+    }
+
+    // Pass 2: Local regularity floor (tofucurd `min(1800, quantile(sep, 0.5) * 0.90)`)
+    if (spare > 1) {
+      const nonRigidGaps: number[] = []
+      for (let i = 0; i < nGaps; i++) {
+        if (!rigidFlags[i]) nonRigidGaps.push(hardStack.hardGaps[i])
+      }
+      if (nonRigidGaps.length >= 2) {
+        nonRigidGaps.sort((a, b) => a - b)
+        const mid = nonRigidGaps.length >>> 1
+        const med =
+          nonRigidGaps.length % 2 === 1
+            ? nonRigidGaps[mid]
+            : 0.5 * (nonRigidGaps[mid - 1] + nonRigidGaps[mid])
+        const floor = Math.min(regularityCap, med * REGULARITY_MEDIAN_FACTOR)
+        const regWant = new Float64Array(nGaps)
+        let regSum = 0
+        for (let i = 0; i < nGaps; i++) {
+          if (rigidFlags[i]) continue
+          const delta = Math.max(0, floor - hardStack.hardGaps[i])
+          if (delta > 0) {
+            regWant[i] = delta
+            regSum += delta
+          }
+        }
+        if (regSum > 0) {
+          const k = Math.min(1, spare / regSum)
+          for (let i = 0; i < nGaps; i++) {
+            if (regWant[i] > 0) {
+              const add = regWant[i] * k
+              gaps[i] += add
+              spare -= add
+            }
+          }
+        }
+      }
+    }
+
+    // Pass 3: Sparse-passage breathing room (return up to 65% of remaining spare height to gaps,
+    // preserving calm top/bottom archival paper margins)
+    if (spare > 1 && sparseBreathBonus > 0) {
+      const breathBudget = spare * 0.65
+      const breathWant = new Float64Array(nGaps)
+      let breathSum = 0
+      for (let i = 0; i < nGaps; i++) {
+        if (rigidFlags[i]) continue
+        const fA = familyByBlock.length === blockCount ? familyByBlock[rBlocks[i]] : null
+        const fB = familyByBlock.length === blockCount ? familyByBlock[rBlocks[i + 1]] : null
+        const famMult = fA && fB && fA !== fB ? 1.25 : 1.0
+        const want = sparseBreathBonus * famMult
+        breathWant[i] = want
+        breathSum += want
+      }
+      if (breathSum > 0) {
+        const k = Math.min(1, breathBudget / breathSum)
+        for (let i = 0; i < nGaps; i++) {
+          if (breathWant[i] > 0) {
+            gaps[i] += breathWant[i] * k
+          }
+        }
+      }
+    }
+
+    return buildStackFromGaps(
+      rBlocks,
+      gaps,
+      rigidFlags,
+      hardStack.topHead,
+      hardStack.botFoot
+    )
   }
 
   const measureBlocksHeight = (
@@ -480,11 +845,20 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     const sorted = [...blockIds].sort((a, b) => a - b)
     const w0 = clamp(visStartSeq, 0, measureCount - 1)
     const w1 = clamp(Math.max(w0, visEndSeq), 0, measureCount - 1)
-    let total = computeTopHeadroom(sorted[0], w0, w1) + computeBotFootroom(sorted[sorted.length - 1], w0, w1)
-    for (let i = 0; i < sorted.length; i++) {
-      total += blockSpanH[sorted[i]]
-      if (i < sorted.length - 1) {
-        total += computePairGap(sorted[i], sorted[i + 1], w0, w1)
+    const win = worldWindowForSeqRange(w0, w1)
+    const { blocks: resolved, rigidNext } = expandDependenciesForWindow(sorted, win)
+    let total =
+      computeTopHeadroom(resolved[0], w0, w1, win) +
+      computeBotFootroom(resolved[resolved.length - 1], w0, w1, win)
+    for (let i = 0; i < resolved.length; i++) {
+      total += blockSpanH[resolved[i]]
+      if (i < resolved.length - 1) {
+        const bA = resolved[i]
+        const bB = resolved[i + 1]
+        total +=
+          bB === bA + 1 && rigidNext.has(bA)
+            ? nativeGapBetweenBlocks(bA, bB)
+            : computePairGap(bA, bB, w0, w1, win)
       }
     }
     return Math.max(1, total)
@@ -506,19 +880,20 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     const targetScale = quantizeScaleFloor(targetPx / safeMedianH)
     const capScale = options?.maxScale ?? maxFocusScale
     const allowBelowMin = Boolean(options?.allowBelowMin)
+    const extraWin = options?.extraWorldWindow
 
-    // Start at conservative 24px viewport window; monotonically widen only if forced below minFocusScale
+    // Start at conservative 24px viewport window; monotonically widen until fixed-point convergence
     let evalScale = minFocusScale
-    let win = visibleWorldWindowForScale(seqStart, seqEnd, evalScale)
-    let stack = solveVerticalStack(sortedBlocks, win.visStart, win.visEnd)
-    let fitScale = quantizeScaleFloor(availH / stack.requiredHeight)
+    let win = visibleWorldWindowForScale(seqStart, seqEnd, evalScale, extraWin)
+    let hardStack = solveHardVerticalStack(sortedBlocks, win.visStart, win.visEnd, win.worldWindow)
+    let fitScale = quantizeScaleFloor(availH / hardStack.requiredHeight)
 
     let guard = 0
-    while (fitScale < evalScale - 1e-6 && guard < 3) {
+    while (fitScale < evalScale - 1e-6 && guard < 8) {
       evalScale = Math.max(0.001, fitScale)
-      win = visibleWorldWindowForScale(seqStart, seqEnd, evalScale)
-      stack = solveVerticalStack(sortedBlocks, win.visStart, win.visEnd)
-      fitScale = quantizeScaleFloor(availH / stack.requiredHeight)
+      win = visibleWorldWindowForScale(seqStart, seqEnd, evalScale, extraWin)
+      hardStack = solveHardVerticalStack(sortedBlocks, win.visStart, win.visEnd, win.worldWindow)
+      fitScale = quantizeScaleFloor(availH / hardStack.requiredHeight)
       guard++
     }
 
@@ -540,10 +915,14 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     }
     scale = Math.max(0.001, quantizeScaleFloor(scale))
 
+    // Apply optical spacing strictly inside remaining spare vertical headroom at the chosen scale
+    const finalStack = applyOpticalSpacing(hardStack, scale)
+    const finalBlocks = finalStack.resolvedBlocks
+
     const visibleMask = new Uint8Array(staffCount)
     const opacity = new Float32Array(staffCount)
     const visible = new Uint8Array(staffCount)
-    for (const bIdx of sortedBlocks) {
+    for (const bIdx of finalBlocks) {
       const blk = blocks[bIdx]
       for (let s = blk.startStaff; s <= blk.endStaff; s++) {
         visibleMask[s] = 1
@@ -553,14 +932,14 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     }
 
     const layout: FrameLayout = {
-      deltaY: stack.deltaY,
+      deltaY: finalStack.deltaY,
       opacity,
       visible,
-      topAnchorDeltaY: stack.topAnchorDeltaY,
-      worldTopY: stack.worldTopY,
-      worldBottomY: stack.worldBottomY,
-      inkWorldTopY: stack.worldTopY,
-      inkWorldBottomY: stack.worldBottomY,
+      topAnchorDeltaY: finalStack.topAnchorDeltaY,
+      worldTopY: finalStack.worldTopY,
+      worldBottomY: finalStack.worldBottomY,
+      inkWorldTopY: finalStack.worldTopY,
+      inkWorldBottomY: finalStack.worldBottomY,
       isIdentity: false,
     }
 
@@ -602,14 +981,14 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     }
 
     return {
-      blocks: sortedBlocks,
+      blocks: finalBlocks,
       visibleMask,
       scale,
       offsetY,
       svgH: hostH,
       staffPx: scale * safeMedianH,
       layout,
-      requiredHeight: stack.requiredHeight,
+      requiredHeight: finalStack.requiredHeight,
       worldWindow: win.worldWindow,
       seqRange: [win.visStart, win.visEnd],
       isOverviewIdentity: false,
@@ -653,5 +1032,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     fitOverview,
     measureBlocksHeight,
     visibleSeqRangeForScale,
+    visibleWorldBoundsForScale,
+    measurePairGapForWorldWindow,
   }
 }

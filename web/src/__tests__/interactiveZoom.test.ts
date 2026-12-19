@@ -544,18 +544,18 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
     }
 
     const rampCalls = getTextLenSpy.mock.calls.length
-    const naiveCalls = frames * staffGeoms.length // 432
-    // With 8% drift threshold over 0.06 -> 0.035, expect ~6-7 refits per row (~<=15% of naive)
-    expect(rampCalls).toBeGreaterThan(0)
-    expect(rampCalls).toBeLessThanOrEqual(Math.ceil(naiveCalls * 0.15))
+    // Cached em-width eliminates synchronous DOM text measurement across the entire zoom ramp
+    expect(rampCalls).toBe(0)
+    // Font size and signature transform still scale continuously from startScale down to endScale
+    const endFontSize = Number.parseFloat(gutter.rows[0].labelText.getAttribute('font-size') ?? '0')
+    expect(endFontSize).toBeLessThan(16)
+    expect(gutter.rows[0].sigGroup.getAttribute('transform')).toContain('scale(')
 
-    // Settle call refits all visible rows exactly once at resting endScale
+    // Settle call & subsequent exact call remain zero-DOM-read no-ops
     getTextLenSpy.mockClear()
     gutter.settleScaleMetrics(endScale)
-    expect(getTextLenSpy.mock.calls.length).toBe(staffGeoms.length)
+    expect(getTextLenSpy.mock.calls.length).toBe(0)
 
-    // Subsequent exact call at the same resting scale is a zero-cost no-op
-    getTextLenSpy.mockClear()
     gutter.updateScaleAndPlacement(
       endScale,
       180,
@@ -565,21 +565,26 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
     )
     expect(getTextLenSpy.mock.calls.length).toBe(0)
 
+    // Changing label text invalidates cached em-width and re-measures only modified rows
+    gutter.updateLabels(staffGeoms.map((sg, idx) => (idx === 0 ? 'Contrabassoon Solo' : sg.label)))
+    expect(getTextLenSpy.mock.calls.length).toBe(1)
+
     stageEl.remove()
   })
 
-  it('refits immediately when a hidden row becomes visible and drifted >= 8%', () => {
+  it('updates hidden row metrics immediately on reveal with zero DOM text reads', () => {
     const { stageEl, staffGeoms, gutter, getTextLenSpy } = makeGutterFixture(3)
     const deltaY = new Float32Array(staffGeoms.length)
     const opacity = Float32Array.from([1, 0, 1])
     const visible = Uint8Array.from([1, 0, 1])
 
-    // Initial layout fits all rows at 0.06; row 1 is hidden (opacity 0)
+    // Initial layout caches em-width for all rows; row 1 is hidden (opacity 0)
     gutter.updateLayout(192, 900, 0.06, 100, { deltaY, opacity, visible })
+    const initialRow1Font = gutter.rows[1].labelText.getAttribute('font-size')
     expect(gutter.rows[1].rowGroup.style.display).toBe('none')
     getTextLenSpy.mockClear()
 
-    // Zoom down by 12% (> 8% threshold) while row 1 stays hidden
+    // Zoom down while row 1 stays hidden
     const driftedScale = 0.06 * (1 - GUTTER_METRICS_DRIFT_THRESHOLD - 0.04)
     gutter.updateScaleAndPlacement(
       driftedScale,
@@ -588,11 +593,10 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
       { deltaY, opacity, visible },
       { exactMetrics: false }
     )
-    // Only the 2 visible rows should be refitted
-    expect(getTextLenSpy.mock.calls.length).toBe(2)
+    expect(getTextLenSpy.mock.calls.length).toBe(0)
+    expect(gutter.rows[1].labelText.getAttribute('font-size')).toBe(initialRow1Font)
 
-    // Now reveal row 1 at the same driftedScale -> row 1 drifted >= 8% from 0.06, so it must fit immediately
-    getTextLenSpy.mockClear()
+    // Now reveal row 1 at driftedScale -> measures once on first visible reveal (avoiding hidden-row 0 cache)
     const allOpacity = Float32Array.from([1, 1, 1])
     const allVisible = Uint8Array.from([1, 1, 1])
     gutter.updateScaleAndPlacement(
@@ -603,26 +607,39 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
       { exactMetrics: false }
     )
     expect(gutter.rows[1].rowGroup.style.display).toBe('')
+    expect(gutter.rows[1].labelText.getAttribute('font-size')).not.toBe(initialRow1Font)
     expect(getTextLenSpy.mock.calls.length).toBe(1)
+
+    // Subsequent scale changes on the now-cached row 1 require ZERO DOM text reads
+    getTextLenSpy.mockClear()
+    gutter.updateScaleAndPlacement(
+      driftedScale * 0.9,
+      112,
+      900,
+      { deltaY, opacity: allOpacity, visible: allVisible },
+      { exactMetrics: false }
+    )
+    expect(getTextLenSpy.mock.calls.length).toBe(0)
 
     stageEl.remove()
   })
 
-  it('deterministic default (exactMetrics: true) refits every visible row on every scale change', () => {
+  it('deterministic capture updates font size & signature transform smoothly with zero DOM text reads', () => {
     const { stageEl, staffGeoms, gutter, getTextLenSpy } = makeGutterFixture(4)
     const deltaY = new Float32Array(staffGeoms.length)
     const opacity = new Float32Array(staffGeoms.length).fill(1)
     const visible = new Uint8Array(staffGeoms.length).fill(1)
 
     gutter.updateLayout(192, 900, 0.06, 100, { deltaY, opacity, visible })
+    const sigTf0 = gutter.rows[0].sigGroup.getAttribute('transform')
     getTextLenSpy.mockClear()
 
-    // Even a tiny 0.5% scale change refits all 4 rows when exactMetrics is omitted (defaults to true)
-    gutter.updateScaleAndPlacement(0.0597, 102, 900, { deltaY, opacity, visible })
-    expect(getTextLenSpy.mock.calls.length).toBe(4)
+    gutter.updateScaleAndPlacement(0.055, 102, 900, { deltaY, opacity, visible })
+    expect(getTextLenSpy.mock.calls.length).toBe(0)
+    expect(gutter.rows[0].sigGroup.getAttribute('transform')).not.toBe(sigTf0)
 
-    gutter.updateScaleAndPlacement(0.0594, 104, 900, { deltaY, opacity, visible })
-    expect(getTextLenSpy.mock.calls.length).toBe(8)
+    gutter.updateScaleAndPlacement(0.045, 104, 900, { deltaY, opacity, visible })
+    expect(getTextLenSpy.mock.calls.length).toBe(0)
 
     stageEl.remove()
   })

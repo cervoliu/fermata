@@ -881,10 +881,46 @@ export function createStaffGutterController(
   let showSignatures = true
   let showIcons = true
 
+  /** Cached em-width (`computedTextLength / REF_FONT_SIZE`) per row; invalidated only on label change. */
+  const LABEL_REF_FONT_SIZE = 12
+  const SIG_REF_MINI_H = 20
+  const rowEmWidth = new Float64Array(rows.length).fill(Number.NaN)
+  const rowSigRenderedEvent: Array<StaffSignatureEvent | null> = new Array(rows.length).fill(null)
+  const rowSigBuilt = new Uint8Array(rows.length)
+
+  const computeSigScale = (row: GutterRowHandle, scale: number): number => {
+    const staffPx = Math.max(18, Math.min(52, row.geom.height * scale))
+    const miniH = Math.max(14, Math.min(24, staffPx * 0.54))
+    return miniH / SIG_REF_MINI_H
+  }
+
+  const measureRowEmWidth = (row: GutterRowHandle): number => {
+    const cached = rowEmWidth[row.staffIdx]
+    if (Number.isFinite(cached)) return cached
+    // Never cache 0 while a row is hidden (display:none returns 0 in real browsers); retry on reveal.
+    if (row.rowGroup.style.display === 'none') return 0
+    const txt = (row.labelText.textContent ?? '').trim()
+    if (!txt) return 0
+    try {
+      row.labelText.setAttribute('font-size', String(LABEL_REF_FONT_SIZE))
+      const textW = row.labelText.getComputedTextLength()
+      if (Number.isFinite(textW) && textW > 0) {
+        const em = textW / LABEL_REF_FONT_SIZE
+        rowEmWidth[row.staffIdx] = em
+        return em
+      }
+      return 0
+    } catch {
+      // jsdom does not implement getComputedTextLength
+      rowEmWidth[row.staffIdx] = 0
+      return 0
+    }
+  }
+
   const fitRowIconAndLabel = (row: GutterRowHandle, scale: number) => {
     const staffPx = row.geom.height * scale
     const iconLeftX = 12
-    const iconSize = Math.max(16, Math.min(22, staffPx * 0.54))
+    const iconSize = Math.max(16, Math.min(23, staffPx * 0.54))
 
     if (showIcons) {
       row.iconUse.style.display = ''
@@ -896,26 +932,36 @@ export function createStaffGutterController(
       row.iconUse.style.display = 'none'
     }
 
-    const labelRightX = showSignatures ? curGutterW - sigColWidth - 10 : curGutterW - 10
+    // Account for scaled signature width so enlarged mini-staves/clefs NEVER overlap instrument labels
+    const scaledSigW = showSignatures ? sigColWidth * computeSigScale(row, scale) : 0
+    const labelRightX = showSignatures ? curGutterW - 4 - scaledSigW - 6 : curGutterW - 10
     const labelLeftX = showIcons ? iconLeftX + iconSize + 7 : 8
     const maxLabelW = Math.max(36, labelRightX - labelLeftX)
 
-    let fontSize = Math.max(10.5, Math.min(14.5, staffPx * 0.34))
-    row.labelText.setAttribute('x', String(labelRightX))
+    // Continuous optical label sizing (up to 17.5px on sparse 44px staves) using cached em-width:
+    // zero synchronous DOM text reads during interactive zoom ramps and deterministic capture!
+    const desiredFontSize = Math.max(10.5, Math.min(17.5, staffPx * 0.38))
+    const em = measureRowEmWidth(row)
+    const fontSize =
+      em > 0 ? Math.max(9, Math.min(desiredFontSize, maxLabelW / em)) : desiredFontSize
+
+    row.labelText.setAttribute('x', labelRightX.toFixed(1))
     row.labelText.setAttribute('font-size', fontSize.toFixed(1))
     row.labelText.setAttribute('y', (fontSize * 0.34).toFixed(1))
+  }
 
-    // Shrink long instrument labels cleanly without colliding with the icon or mini-clef column
-    try {
-      const textW = row.labelText.getComputedTextLength()
-      if (textW > maxLabelW && textW > 0) {
-        fontSize = Math.max(9, fontSize * (maxLabelW / textW))
-        row.labelText.setAttribute('font-size', fontSize.toFixed(1))
-        row.labelText.setAttribute('y', (fontSize * 0.34).toFixed(1))
-      }
-    } catch {
-      // jsdom does not implement getComputedTextLength
+  const applyRowSignatureTransform = (row: GutterRowHandle, scale: number) => {
+    if (!showSignatures) {
+      row.sigGroup.style.display = 'none'
+      return
     }
+    row.sigGroup.style.display = ''
+    const sigScale = computeSigScale(row, scale)
+    const anchorRightX = curGutterW - 4
+    row.sigGroup.setAttribute(
+      'transform',
+      `translate(${anchorRightX.toFixed(1)}, 0) scale(${sigScale.toFixed(4)})`
+    )
   }
 
   const renderRowSignature = (
@@ -923,77 +969,93 @@ export function createStaffGutterController(
     ev: StaffSignatureEvent | null,
     scale: number
   ) => {
-    row.sigGroup.replaceChildren()
-    if (!showSignatures || !ev) return
-
-    const staffPx = Math.max(18, Math.min(52, row.geom.height * scale))
-    const miniH = Math.max(14, Math.min(26, staffPx * 0.56))
-    const lineStep = miniH / 4
-    const clefColLeft = curGutterW - sigColWidth - 4
-
-    // 5 faint hairline mini-staff lines spanning continuously across clef + authentic key accidentals
-    const lines = row.geom.lineCount >= 5 ? 5 : Math.max(1, row.geom.lineCount)
-    for (let k = 0; k < lines; k++) {
-      const ly = lines === 1 ? 0 : -miniH * 0.5 + k * lineStep
-      const line = document.createElementNS(SVG_NS, 'line')
-      line.setAttribute('x1', String(clefColLeft))
-      line.setAttribute('x2', String(clefColLeft + sigColWidth))
-      line.setAttribute('y1', ly.toFixed(1))
-      line.setAttribute('y2', ly.toFixed(1))
-      line.setAttribute('stroke', 'var(--fm-hairline-strong)')
-      line.setAttribute('stroke-width', '0.75')
-      row.sigGroup.appendChild(line)
+    if (!showSignatures || !ev) {
+      if (rowSigBuilt[row.staffIdx]) {
+        row.sigGroup.replaceChildren()
+        rowSigBuilt[row.staffIdx] = 0
+        rowSigRenderedEvent[row.staffIdx] = null
+      }
+      applyRowSignatureTransform(row, scale)
+      return
     }
 
-    // Native cloned Verovio clef glyph positioned proportionally on the mini-staff
-    const clefHref = remapHref(ev.clefHref)
-    if (clefHref) {
-      const relRatio = row.geom.height > 0 ? ev.clefYRel / row.geom.height : 0.75
-      const glyphY = -miniH * 0.5 + relRatio * miniH
-      const miniScale = (miniH / Math.max(1, row.geom.height)) * ev.clefScale
-      const use = document.createElementNS(SVG_NS, 'use')
-      use.setAttribute('href', clefHref)
-      use.setAttributeNS(XLINK_NS, 'xlink:href', clefHref)
-      use.setAttribute(
-        'transform',
-        `translate(${(clefColLeft + 3).toFixed(1)}, ${glyphY.toFixed(1)}) scale(${miniScale.toFixed(5)})`
-      )
-      use.setAttribute('fill', 'var(--fm-ink-secondary)')
-      use.style.stroke = 'none'
-      row.sigGroup.appendChild(use)
-    }
+    // Build signature glyph DOM ONCE per signature event at canonical reference height SIG_REF_MINI_H,
+    // anchored right-aligned at local x = 0 so scale changes only mutate one SVG transform attribute.
+    if (!rowSigBuilt[row.staffIdx] || rowSigRenderedEvent[row.staffIdx] !== ev) {
+      row.sigGroup.replaceChildren()
+      rowSigRenderedEvent[row.staffIdx] = ev
+      rowSigBuilt[row.staffIdx] = 1
 
-    // Authentic engraved key signature accidentals placed on exact clef-aware staff lines & spaces
-    const accidHref = remapHref(ev.keyAccidHref)
-    if (lines >= 5 && ev.keyCount > 0 && accidHref) {
-      const positions = resolveKeySignatureStaffPositions(
-        ev.clefHref,
-        ev.clefYRel,
-        row.geom.height,
-        ev.keyAccidType,
-        ev.keyCount
-      )
-      const accScale = (miniH / Math.max(1, row.geom.height)) * 0.72
-      const clefLeadAdvance = Math.max(18, Math.round(miniH * 0.92))
-      const accStartX = clefColLeft + 3 + clefLeadAdvance
-      const accStep = Math.max(5.5, Math.min(6.8, miniH * 0.3))
+      const miniH = SIG_REF_MINI_H
+      const lineStep = miniH / 4
+      const clefColLeft = -sigColWidth
 
-      positions.forEach((pos, idx) => {
-        const ax = accStartX + idx * accStep
-        const ay = -miniH * 0.5 + pos * lineStep
-        const accUse = document.createElementNS(SVG_NS, 'use')
-        accUse.setAttribute('class', 'fm-gutter-key-accid')
-        accUse.setAttribute('href', accidHref)
-        accUse.setAttributeNS(XLINK_NS, 'xlink:href', accidHref)
-        accUse.setAttribute(
+      // 5 faint hairline mini-staff lines spanning continuously across clef + authentic key accidentals
+      const lines = row.geom.lineCount >= 5 ? 5 : Math.max(1, row.geom.lineCount)
+      for (let k = 0; k < lines; k++) {
+        const ly = lines === 1 ? 0 : -miniH * 0.5 + k * lineStep
+        const line = document.createElementNS(SVG_NS, 'line')
+        line.setAttribute('x1', String(clefColLeft))
+        line.setAttribute('x2', '0')
+        line.setAttribute('y1', ly.toFixed(1))
+        line.setAttribute('y2', ly.toFixed(1))
+        line.setAttribute('stroke', 'var(--fm-hairline-strong)')
+        line.setAttribute('stroke-width', '0.75')
+        row.sigGroup.appendChild(line)
+      }
+
+      // Native cloned Verovio clef glyph positioned proportionally on the mini-staff
+      const clefHref = remapHref(ev.clefHref)
+      if (clefHref) {
+        const relRatio = row.geom.height > 0 ? ev.clefYRel / row.geom.height : 0.75
+        const glyphY = -miniH * 0.5 + relRatio * miniH
+        const miniScale = (miniH / Math.max(1, row.geom.height)) * ev.clefScale
+        const use = document.createElementNS(SVG_NS, 'use')
+        use.setAttribute('href', clefHref)
+        use.setAttributeNS(XLINK_NS, 'xlink:href', clefHref)
+        use.setAttribute(
           'transform',
-          `translate(${ax.toFixed(1)}, ${ay.toFixed(1)}) scale(${accScale.toFixed(5)})`
+          `translate(${(clefColLeft + 3).toFixed(1)}, ${glyphY.toFixed(1)}) scale(${miniScale.toFixed(5)})`
         )
-        accUse.setAttribute('fill', 'var(--fm-ink-secondary)')
-        accUse.style.stroke = 'none'
-        row.sigGroup.appendChild(accUse)
-      })
+        use.setAttribute('fill', 'var(--fm-ink-secondary)')
+        use.style.stroke = 'none'
+        row.sigGroup.appendChild(use)
+      }
+
+      // Authentic engraved key signature accidentals placed on exact clef-aware staff lines & spaces
+      const accidHref = remapHref(ev.keyAccidHref)
+      if (lines >= 5 && ev.keyCount > 0 && accidHref) {
+        const positions = resolveKeySignatureStaffPositions(
+          ev.clefHref,
+          ev.clefYRel,
+          row.geom.height,
+          ev.keyAccidType,
+          ev.keyCount
+        )
+        const accScale = (miniH / Math.max(1, row.geom.height)) * 0.72
+        const clefLeadAdvance = Math.max(18, Math.round(miniH * 0.92))
+        const accStartX = clefColLeft + 3 + clefLeadAdvance
+        const accStep = Math.max(5.5, Math.min(6.8, miniH * 0.3))
+
+        positions.forEach((pos, idx) => {
+          const ax = accStartX + idx * accStep
+          const ay = -miniH * 0.5 + pos * lineStep
+          const accUse = document.createElementNS(SVG_NS, 'use')
+          accUse.setAttribute('class', 'fm-gutter-key-accid')
+          accUse.setAttribute('href', accidHref)
+          accUse.setAttributeNS(XLINK_NS, 'xlink:href', accidHref)
+          accUse.setAttribute(
+            'transform',
+            `translate(${ax.toFixed(1)}, ${ay.toFixed(1)}) scale(${accScale.toFixed(5)})`
+          )
+          accUse.setAttribute('fill', 'var(--fm-ink-secondary)')
+          accUse.style.stroke = 'none'
+          row.sigGroup.appendChild(accUse)
+        })
+      }
     }
+
+    applyRowSignatureTransform(row, scale)
   }
 
   let curSvgH = 480
@@ -1005,40 +1067,26 @@ export function createStaffGutterController(
       ? row.events[row.lastEventIdx]
       : row.events[0] ?? null
 
-  const syncScaleMetricsIfNeeded = (nextScale: number, exactMetrics: boolean) => {
+  const syncScaleMetricsIfNeeded = (nextScale: number, _exactMetrics: boolean) => {
     if (!Number.isFinite(nextScale) || nextScale <= 0) return
-    if (exactMetrics && nextScale === curScale && allRowsFittedAtCurScale) return
+    if (nextScale === curScale && allRowsFittedAtCurScale) return
     if (nextScale !== curScale) {
       curScale = nextScale
       allRowsFittedAtCurScale = false
     }
 
-    if (!exactMetrics) {
-      allRowsFittedAtCurScale = false
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i]
-        if (row.rowGroup.style.display === 'none') continue
-        const fitted = rowFittedScale[i]
-        const needsRefit =
-          !Number.isFinite(fitted) ||
-          fitted <= 0 ||
-          Math.abs(nextScale / fitted - 1) >= GUTTER_METRICS_DRIFT_THRESHOLD
-        if (!needsRefit) continue
-        fitRowIconAndLabel(row, nextScale)
-        renderRowSignature(row, getActiveEventForRow(row), nextScale)
-        rowFittedScale[i] = nextScale
-      }
-      return
-    }
-
+    // Cached em-width & geometric signature transforms make continuous per-frame updates O(S)
+    // with zero synchronous DOM text reads or node allocations in both interactive and capture modes.
     let hasUnfittedHidden = false
     for (let i = 0; i < rows.length; i++) {
-      if (rowFittedScale[i] === nextScale) continue
       const row = rows[i]
       if (row.rowGroup.style.display === 'none') {
-        hasUnfittedHidden = true
+        if (rowFittedScale[i] !== nextScale || !Number.isFinite(rowEmWidth[i])) {
+          hasUnfittedHidden = true
+        }
         continue
       }
+      if (rowFittedScale[i] === nextScale && Number.isFinite(rowEmWidth[i])) continue
       fitRowIconAndLabel(row, nextScale)
       renderRowSignature(row, getActiveEventForRow(row), nextScale)
       rowFittedScale[i] = nextScale
@@ -1113,13 +1161,15 @@ export function createStaffGutterController(
 
     applyRowPlacement(scale, offsetY, layout)
 
+    let hasUnmeasured = false
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]
       fitRowIconAndLabel(row, scale)
       renderRowSignature(row, getActiveEventForRow(row), scale)
       rowFittedScale[i] = scale
+      if (!Number.isFinite(rowEmWidth[i])) hasUnmeasured = true
     }
-    allRowsFittedAtCurScale = true
+    allRowsFittedAtCurScale = !hasUnmeasured
   }
 
   const updateScaleAndPlacement = (
@@ -1248,8 +1298,12 @@ export function createStaffGutterController(
       const next = labels[i] ?? row.geom.label
       if (row.labelText.textContent !== next) {
         row.labelText.textContent = next
+        rowEmWidth[i] = Number.NaN
       }
       fitRowIconAndLabel(row, curScale)
+      if (!Number.isFinite(rowEmWidth[i])) {
+        allRowsFittedAtCurScale = false
+      }
       if (rowFittedScale[i] !== curScale) {
         renderRowSignature(row, getActiveEventForRow(row), curScale)
         rowFittedScale[i] = curScale

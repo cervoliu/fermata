@@ -63,6 +63,8 @@ export interface ExtractedScoreRoster {
   readonly blocks: readonly RigidBlock[]
   readonly staffToBlockIdx: Int32Array
   readonly partById: ReadonlyMap<string, PartRosterInfo>
+  /** Unambiguous first dot-segment of MusicXML `instrument-sound` per rigid block, or `null`. */
+  readonly familyByBlock: readonly (string | null)[]
 }
 
 export interface ProjectedCue {
@@ -115,6 +117,30 @@ export interface OccurrencePassageModel {
   readonly meanConcertMidi: Float32Array
   /** Flat `[seq * staffCount + s]` binary unpitched flag (1 if only unpitched percussion notes in bar). */
   readonly unpitchedFlag: Uint8Array
+  /** Flat `[seq * staffCount + s]` earliest performed onset tick in bar (`-1` if silent). */
+  readonly firstOnsetTick: Int32Array
+  /** Flat `[seq * staffCount + s]` latest performed release tick in bar (`-1` if silent). */
+  readonly lastOffTick: Int32Array
+  /** Flat `[seq * staffCount + s]` merged sorted sounding intervals `[onsetTick, offTick]` per bar/staff. */
+  readonly soundingIntervals: readonly (readonly (readonly [number, number])[])[]
+  /** Exact latest release tick of `staffIdx` for any note sounding inside `[startPerfTick, endPerfTick)`. */
+  readonly latestReleaseInInterval: (
+    staffIdx: number,
+    startPerfTick: number,
+    endPerfTick: number
+  ) => number | null
+  /** Exact earliest onset tick of `staffIdx` for any note sounding inside `[startPerfTick, endPerfTick)`. */
+  readonly earliestAttackInInterval: (
+    staffIdx: number,
+    startPerfTick: number,
+    endPerfTick: number
+  ) => number | null
+  /** True iff no staff sounds within `[boundarySec - beforeSec, boundarySec + afterSec]`. */
+  readonly hasSilenceAround: (
+    boundaryPerfTick: number,
+    beforeSec: number,
+    afterSec: number
+  ) => boolean
   /** Per `(seq, staff)` onset-aligned concert pitch-class keys (`qOnset * 16 + pc`) for doubling Dice. */
   readonly concertOnsetPcs: readonly (readonly number[])[]
   /** Per `(seq, staff)` signed melodic interval contour keys (`qOnset * 64 + clampedDelta`) for doubling fallback. */
@@ -190,6 +216,7 @@ function extractScoreRosterFromDoc(
   const parts: PartRosterInfo[] = []
   const staves: StaffIdentity[] = []
   const blocks: RigidBlock[] = []
+  const familyByBlock: Array<string | null> = []
   const partById = new Map<string, PartRosterInfo>()
   const canonicalLines: string[] = []
 
@@ -217,6 +244,18 @@ function extractScoreRosterFromDoc(
         const scoreInst = findDirectChild(sp, 'score-instrument')
         const instName = normalizeWs(childText(scoreInst, 'instrument-name'))
         const instSound = normalizeWs(childText(scoreInst, 'instrument-sound')).toLowerCase()
+
+        // Collect all <score-instrument>/<instrument-sound> family prefixes for this part.
+        // Only assign an automatic family when every declaration agrees (no guessing from labels).
+        const soundFamilies = new Set<string>()
+        for (let si = 0; si < sp.children.length; si++) {
+          const ch = sp.children[si]
+          if (ch.localName !== 'score-instrument') continue
+          const rawSound = normalizeWs(childText(ch, 'instrument-sound')).toLowerCase()
+          const prefix = rawSound.split('.')[0]?.trim()
+          if (prefix) soundFamilies.add(prefix)
+        }
+        const partFamily = soundFamilies.size === 1 ? Array.from(soundFamilies)[0] : null
 
         const midiInst = findDirectChild(sp, 'midi-instrument')
         const mpRaw = Number.parseInt(childText(midiInst, 'midi-program').trim(), 10)
@@ -268,6 +307,7 @@ function extractScoreRosterFromDoc(
             partId: pid,
             canonicalRef: pid,
           })
+          familyByBlock.push(partFamily)
           for (let k = 1; k <= staffCount; k++) {
             const sgLabel = staffGeoms[flatIdx]?.label ?? `${label} (${k})`
             staves.push({
@@ -293,6 +333,7 @@ function extractScoreRosterFromDoc(
               partId: pid,
               canonicalRef: ref,
             })
+            familyByBlock.push(partFamily)
             const sgLabel = staffGeoms[flatIdx]?.label ?? (staffCount === 1 ? label : `${label} (${k})`)
             staves.push({
               flatIndex: flatIdx,
@@ -315,6 +356,7 @@ function extractScoreRosterFromDoc(
     parts.length = 0
     staves.length = 0
     blocks.length = 0
+    familyByBlock.length = 0
     partById.clear()
     canonicalLines.length = 0
     for (let s = 0; s < staffGeoms.length; s++) {
@@ -339,6 +381,7 @@ function extractScoreRosterFromDoc(
         partId: pid,
         canonicalRef: pid,
       })
+      familyByBlock.push(null)
       staves.push({
         flatIndex: s,
         partId: pid,
@@ -350,6 +393,12 @@ function extractScoreRosterFromDoc(
       })
       canonicalLines.push(`${pid}:1:single:0:${label.toLowerCase()}`)
     }
+  }
+
+  // Only emit distinct families when >= 2 families are declared across the ensemble
+  const distinctFamilies = new Set(familyByBlock.filter((f): f is string => f !== null))
+  if (distinctFamilies.size < 2) {
+    familyByBlock.fill(null)
   }
 
   const staffToBlockIdx = new Int32Array(staves.length)
@@ -364,6 +413,7 @@ function extractScoreRosterFromDoc(
     blocks,
     staffToBlockIdx,
     partById,
+    familyByBlock,
   }
 }
 
@@ -829,6 +879,12 @@ export function buildOccurrencePassageModel(
   const upperContourFrac = new Float32Array(M * S)
   const meanConcertMidi = new Float32Array(M * S).fill(Number.NaN)
   const unpitchedFlag = new Uint8Array(M * S)
+  const firstOnsetTick = new Int32Array(M * S).fill(-1)
+  const lastOffTick = new Int32Array(M * S).fill(-1)
+  const soundingIntervals: Array<Array<readonly [number, number]>> = Array.from(
+    { length: M * S },
+    () => []
+  )
   const concertOnsetPcs: number[][] = Array.from({ length: M * S }, () => [])
   const intervalContours: number[][] = Array.from({ length: M * S }, () => [])
 
@@ -862,10 +918,11 @@ export function buildOccurrencePassageModel(
         const list = xmlNotes[seq * S + s]
         if (!list || list.length === 0) continue
 
-        // Merge sounding intervals for exact soundingFrac
+        // Merge sounding intervals for exact soundingFrac and mid-measure boundary timing guards
         const ivs = list
           .map((n) => [n.onsetTick, n.offTick] as const)
           .sort((a, b) => a[0] - b[0])
+        const mergedIvs: Array<readonly [number, number]> = []
         let soundTicks = 0
         let curA = ivs[0][0]
         let curB = ivs[0][1]
@@ -873,16 +930,23 @@ export function buildOccurrencePassageModel(
           if (ivs[k][0] <= curB) {
             if (ivs[k][1] > curB) curB = ivs[k][1]
           } else {
+            mergedIvs.push([curA, curB])
             soundTicks += curB - curA
             curA = ivs[k][0]
             curB = ivs[k][1]
           }
         }
+        mergedIvs.push([curA, curB])
         soundTicks += curB - curA
 
         const cellIdx = seq * S + s
         soundingFrac[cellIdx] = clamp(soundTicks / barDur, 0, 1)
         soundingFlag[cellIdx] = soundTicks > 0 ? 1 : 0
+        if (soundTicks > 0) {
+          firstOnsetTick[cellIdx] = mergedIvs[0][0]
+          lastOffTick[cellIdx] = mergedIvs[mergedIvs.length - 1][1]
+          soundingIntervals[cellIdx] = mergedIvs
+        }
 
         // Group simultaneous chord onsets by quantized tick (60-tick = 32nd-note grid)
         let pitchedCount = 0
@@ -1054,6 +1118,9 @@ export function buildOccurrencePassageModel(
           soundingFrac[idx] = 1
           soundingFlag[idx] = 1
           melodicScore[idx] = 0.65
+          firstOnsetTick[idx] = occurrences[seq].perfTickStart
+          lastOffTick[idx] = occurrences[seq].perfTickEnd
+          soundingIntervals[idx] = [[occurrences[seq].perfTickStart, occurrences[seq].perfTickEnd]]
         }
       }
       if (topS >= 0) upperContourFrac[seq * S + topS] = 1
@@ -1169,6 +1236,116 @@ export function buildOccurrencePassageModel(
     return mask
   }
 
+  const findFirstSeqIntersectingTick = (tick: number): number => {
+    let lo = 0
+    let hi = M - 1
+    let ans = M
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1
+      if (occurrences[mid].perfTickEnd > tick) {
+        ans = mid
+        hi = mid - 1
+      } else {
+        lo = mid + 1
+      }
+    }
+    return ans
+  }
+
+  const latestReleaseInInterval = (
+    staffIdx: number,
+    startPerfTick: number,
+    endPerfTick: number
+  ): number | null => {
+    if (staffIdx < 0 || staffIdx >= S || endPerfTick <= startPerfTick || M === 0) return null
+    let best: number | null = null
+    const startSeq = findFirstSeqIntersectingTick(startPerfTick)
+    for (let seq = startSeq; seq < M; seq++) {
+      const occ = occurrences[seq]
+      if (occ.perfTickStart >= endPerfTick) break
+      const ivs = soundingIntervals[seq * S + staffIdx]
+      for (let k = 0; k < ivs.length; k++) {
+        const [a, b] = ivs[k]
+        if (b <= startPerfTick || a >= endPerfTick) continue
+        const clippedOff = Math.min(b, endPerfTick)
+        if (best === null || clippedOff > best) best = clippedOff
+      }
+    }
+    return best
+  }
+
+  const earliestAttackInInterval = (
+    staffIdx: number,
+    startPerfTick: number,
+    endPerfTick: number
+  ): number | null => {
+    if (staffIdx < 0 || staffIdx >= S || endPerfTick <= startPerfTick || M === 0) return null
+    const startSeq = findFirstSeqIntersectingTick(startPerfTick)
+    for (let seq = startSeq; seq < M; seq++) {
+      const occ = occurrences[seq]
+      if (occ.perfTickStart >= endPerfTick) break
+      const ivs = soundingIntervals[seq * S + staffIdx]
+      for (let k = 0; k < ivs.length; k++) {
+        const [a, b] = ivs[k]
+        if (b <= startPerfTick || a >= endPerfTick) continue
+        return Math.max(a, startPerfTick)
+      }
+    }
+    return null
+  }
+
+  const hasSilenceAround = (
+    boundaryPerfTick: number,
+    beforeSec: number,
+    afterSec: number
+  ): boolean => {
+    if (M === 0 || S === 0) return true
+    const bSec = secAtPerfTick(boundaryPerfTick)
+    const startSeq = Math.min(M - 1, findFirstSeqIntersectingTick(boundaryPerfTick))
+
+    // Walk backward across as many measures as needed until proving `beforeSec` of true silence
+    for (let seq = startSeq; seq >= 0; seq--) {
+      const occ = occurrences[seq]
+      if (occ.perfTickStart >= boundaryPerfTick) continue
+      const barEndSec = secAtPerfTick(Math.min(occ.perfTickEnd, boundaryPerfTick))
+      if (bSec - barEndSec >= beforeSec) break
+      const base = seq * S
+      for (let s = 0; s < S; s++) {
+        const ivs = soundingIntervals[base + s]
+        for (let k = ivs.length - 1; k >= 0; k--) {
+          const [a, b] = ivs[k]
+          if (a >= boundaryPerfTick) continue
+          const relSec = secAtPerfTick(Math.min(b, boundaryPerfTick))
+          if (bSec - relSec < beforeSec - 1e-6) return false
+          break
+        }
+      }
+      if (bSec - secAtPerfTick(occ.perfTickStart) >= beforeSec) break
+    }
+
+    // Walk forward across as many measures as needed until proving `afterSec` of true silence
+    for (let seq = startSeq; seq < M; seq++) {
+      const occ = occurrences[seq]
+      if (occ.perfTickEnd <= boundaryPerfTick) continue
+      const barStartSec = secAtPerfTick(Math.max(occ.perfTickStart, boundaryPerfTick))
+      if (barStartSec - bSec >= afterSec) break
+      const base = seq * S
+      for (let s = 0; s < S; s++) {
+        const ivs = soundingIntervals[base + s]
+        for (let k = 0; k < ivs.length; k++) {
+          const [a, b] = ivs[k]
+          if (b <= boundaryPerfTick) continue
+          const onSec = secAtPerfTick(Math.max(a, boundaryPerfTick))
+          if (onSec - bSec < afterSec - 1e-6) return false
+          break
+        }
+      }
+      if (secAtPerfTick(occ.perfTickEnd) - bSec >= afterSec) break
+    }
+
+    return true
+  }
+
   return {
     projection,
     occurrences,
@@ -1188,11 +1365,17 @@ export function buildOccurrencePassageModel(
     upperContourFrac,
     meanConcertMidi,
     unpitchedFlag,
+    firstOnsetTick,
+    lastOffTick,
+    soundingIntervals,
     concertOnsetPcs,
     intervalContours,
     cues,
     secAtPerfTick,
     soundingMaskForPerfInterval,
+    latestReleaseInInterval,
+    earliestAttackInInterval,
+    hasSilenceAround,
     resolveStaffRefToBlocks: (ref: StaffRef) => resolveStaffRefToBlockIds(ref, roster),
   }
 }
