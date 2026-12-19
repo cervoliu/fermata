@@ -5,7 +5,6 @@ import { parseArgs } from 'node:util'
 import type { ScoreEdition, ScoreScrollMode } from '../../src/core/types'
 import {
   isKnownExportEncoder,
-  type ExportEditorialSettings,
   type ExportEncoderChoice,
   type ExportFps,
   type ExportPresetId,
@@ -13,19 +12,14 @@ import {
   type ExportScope,
   type ScrollFramingMode,
 } from '../../src/export/contracts'
-import {
-  DEFAULT_OUTRO_CARD_DURATION_SEC,
-  DEFAULT_OUTRO_CARD_FADEIN_SEC,
-  DEFAULT_TITLE_CARD_DURATION_SEC,
-  DEFAULT_TITLE_CARD_FADEOUT_SEC,
-} from '../../src/export/presets'
 import type { LocaleCode } from '../../src/i18n/types'
 import {
   expandWorkMovementsToBatchItems,
   loadBatchManifest,
   runCliBatchOrSingle,
-  type BatchConcatSpec,
   type BatchItemSpec,
+  type BatchOutputSpec,
+  type EditorialFlagOverrides,
 } from '../export/batchRunner'
 import {
   readBundleRenderRecipe,
@@ -60,30 +54,67 @@ function parseScopeFlag(raw: string | undefined): ExportScope {
   throw new Error(`Invalid --scope "${raw}". Expected "full", "preview[:sec]", or "m1-m16".`)
 }
 
-function parseEditorialFlags(
+export function parseEditorialFlagOverrides(
   values: Record<string, string | boolean | undefined>
-): ExportEditorialSettings | undefined {
-  const titleCard = values['title-card']
-  const outroCard = values['outro-card']
-  const attribution = typeof values.attribution === 'string' ? values.attribution.trim() : ''
-  const titleDur =
+): EditorialFlagOverrides | undefined {
+  const noCards = values['no-cards'] === true
+  const wantTitle = values['title-card'] === true
+  const noTitle = values['no-title-card'] === true
+  const wantOutro = values['outro-card'] === true
+  const noOutro = values['no-outro-card'] === true
+
+  if (wantTitle && (noTitle || noCards)) {
+    throw new Error('Cannot combine --title-card with --no-title-card or --no-cards.')
+  }
+  if (wantOutro && (noOutro || noCards)) {
+    throw new Error('Cannot combine --outro-card with --no-outro-card or --no-cards.')
+  }
+
+  const titleCard = wantTitle ? true : noTitle || noCards ? false : undefined
+  const outroCard = wantOutro ? true : noOutro || noCards ? false : undefined
+
+  const titleDurationSec =
     typeof values['title-duration'] === 'string'
       ? Number(values['title-duration'])
-      : DEFAULT_TITLE_CARD_DURATION_SEC
-  const outroDur =
+      : undefined
+  if (titleDurationSec !== undefined && (!Number.isFinite(titleDurationSec) || titleDurationSec < 0.5 || titleDurationSec > 15)) {
+    throw new Error(`Invalid --title-duration "${String(values['title-duration'])}". Expected 0.5–15 seconds.`)
+  }
+  const outroDurationSec =
     typeof values['outro-duration'] === 'string'
       ? Number(values['outro-duration'])
-      : DEFAULT_OUTRO_CARD_DURATION_SEC
+      : undefined
+  if (outroDurationSec !== undefined && (!Number.isFinite(outroDurationSec) || outroDurationSec < 0.5 || outroDurationSec > 15)) {
+    throw new Error(`Invalid --outro-duration "${String(values['outro-duration'])}". Expected 0.5–15 seconds.`)
+  }
 
-  if (!titleCard && !outroCard && !attribution) return undefined
+  const attribution =
+    typeof values.attribution === 'string' && values.attribution.trim()
+      ? values.attribution.trim()
+      : undefined
+  const recordingCredit =
+    typeof values['recording-credit'] === 'string'
+      ? values['recording-credit'].trim()
+      : undefined
+
+  if (
+    titleCard === undefined &&
+    outroCard === undefined &&
+    titleDurationSec === undefined &&
+    outroDurationSec === undefined &&
+    attribution === undefined &&
+    recordingCredit === undefined
+  ) {
+    return undefined
+  }
+
   return {
-    ...(titleCard
-      ? { titleCard: { durationSec: titleDur, fadeOutSec: DEFAULT_TITLE_CARD_FADEOUT_SEC } }
-      : {}),
-    ...(outroCard
-      ? { outroCard: { durationSec: outroDur, fadeInSec: DEFAULT_OUTRO_CARD_FADEIN_SEC } }
-      : {}),
-    ...(attribution ? { attribution: { text: attribution } } : {}),
+    ...(titleCard !== undefined ? { titleCard } : {}),
+    ...(outroCard !== undefined ? { outroCard } : {}),
+    ...(titleDurationSec !== undefined ? { titleDurationSec } : {}),
+    ...(outroDurationSec !== undefined ? { outroDurationSec } : {}),
+    ...(attribution !== undefined ? { attribution } : {}),
+    ...(recordingCredit !== undefined ? { recordingCredit } : {}),
   }
 }
 
@@ -91,27 +122,35 @@ function formatHelp(): string {
   return [
     'Usage:',
     '  fermata-export inspect [--work <workId>]',
+    '  fermata-export batch --work <workId> --movements <all|m1,m2> [--recording <stem|auto> | --audio-dir <dir> | --silent] [--output <full.mp4> | --split-movements]',
+    '  fermata-export batch --manifest <batch.json> [options]',
     '  fermata-export render --work <workId> --movement <mvtId> [--recording <stem|auto> | --silent] [options]',
     '  fermata-export render --bundle <dir> [options]',
-    '  fermata-export batch --manifest <batch.json> [options]',
-    '  fermata-export batch --work <workId> --movements <all|m1,m2> [--recording <stem|auto> | --audio-dir <dir> | --silent] [--concat <full.mp4>]',
     '  fermata-export resume --run <runId> [--state-dir <dir>]',
+    '',
+    'Default behavior:',
+    '  - `batch --work <id> --movements <all|m1,m2>` exports ONE chaptered full-work MP4 (+ .chapters.txt for YouTube/Bilibili)',
+    '    with work-level title & outro cards (no cards between movements; continuous attacca 48 kHz audio).',
+    '  - Pass `--split-movements` to export separate per-movement MP4 files instead.',
+    '  - Full exports enable title + outro cards by default; preview/measure scopes disable cards by default.',
     '',
     'Options:',
     '  --work <id>            Work ID from bundled or FERMATA_WORKS_DIR catalog',
-    '  --movement <id>        Exact movement ID inside work.json',
+    '  --movement <id>        Exact movement ID inside work.json (render mode)',
     '  --movements <list>     Comma-separated movement IDs or "all" (batch mode)',
     '  --recording <stem|auto> Select recording from movements/<mvt>/audio/ (default: "auto", requiring exactly 1 aligned recording)',
     '  --silent               Explicitly export using the silent demo clock instead of a real recording',
     '  --manifest <file>      Batch manifest JSON file (batch mode)',
     '  --audio-dir <dir>      Legacy external directory of <movementId>.{flac,wav,mp3,m4a} files (batch shorthand)',
-    '  --concat <file.mp4>    Synthesize chaptered full-work MP4 with continuous AAC audio',
-    '  --continue-on-error    Continue remaining batch items when one fails',
+    '  --output <file.mp4>    Explicit output filename for chaptered full-work MP4',
+    '  --split-movements      Export independent per-movement MP4s instead of a single chaptered MP4',
+    '  --continue-on-error    Continue remaining split batch items when one fails',
     '  --bundle <dir>         Render directly from a portable session directory',
     '  --save-bundle <dir>    Export prepared sealed session as a portable directory',
     '  --audio <file>         Explicit external recording audio file (FLAC/WAV/MP3/M4A)',
     '  --alignment <file>     Explicit alignment JSON (otherwise reads work alignments/<stem>.json + .override.json, or pipeline/cache for external audio)',
     '  --label <text>         Recording label override',
+    '  --recording-credit <t> Work-level title/outro recording credit override (empty string suppresses credit)',
     '  --locale <code>        Locale code (default: en)',
     '  --preset <id>          concert-score | study-commentary | clean-paged (default: concert-score)',
     '  --edition <ed>         study | full',
@@ -123,8 +162,13 @@ function formatHelp(): string {
     '  --fps <fps>            30 | 60 (default: 60)',
     '  --encoder <enc>        libx264 | h264_videotoolbox | libx265 | hevc_videotoolbox | ...',
     '  --workers <n>          Parallel Chromium/FFmpeg worker count',
-    '  --title-card           Prepend Urtext title card',
-    '  --outro-card           Append Urtext outro card',
+    '  --title-card           Force Urtext title card ON',
+    '  --no-title-card        Disable title card',
+    '  --outro-card           Force Urtext outro card ON',
+    '  --no-outro-card        Disable outro card',
+    '  --no-cards             Disable both title and outro cards',
+    '  --title-duration <sec> Title card duration in seconds (0.5–15, default 3.0)',
+    '  --outro-duration <sec> Outro card duration in seconds (0.5–15, default 2.5)',
     '  --attribution <text>   Quiet score-playback credit stamp',
     '  --out-dir <dir>        Output MP4 directory (default: recordings/exports)',
     '  --state-dir <dir>      CLI state root (default: .fermata-export-cli)',
@@ -243,13 +287,15 @@ export async function runCliMain(argv: string[]): Promise<number> {
       silent: { type: 'boolean', default: false },
       manifest: { type: 'string' },
       'audio-dir': { type: 'string' },
-      concat: { type: 'string' },
+      output: { type: 'string' },
+      'split-movements': { type: 'boolean', default: false },
       'continue-on-error': { type: 'boolean', default: false },
       bundle: { type: 'string' },
       'save-bundle': { type: 'string' },
       audio: { type: 'string' },
       alignment: { type: 'string' },
       label: { type: 'string' },
+      'recording-credit': { type: 'string' },
       locale: { type: 'string', default: 'en' },
       preset: { type: 'string', default: 'concert-score' },
       edition: { type: 'string' },
@@ -261,8 +307,11 @@ export async function runCliMain(argv: string[]): Promise<number> {
       fps: { type: 'string' },
       encoder: { type: 'string' },
       workers: { type: 'string' },
-      'title-card': { type: 'boolean', default: false },
-      'outro-card': { type: 'boolean', default: false },
+      'title-card': { type: 'boolean' },
+      'no-title-card': { type: 'boolean' },
+      'outro-card': { type: 'boolean' },
+      'no-outro-card': { type: 'boolean' },
+      'no-cards': { type: 'boolean' },
       'title-duration': { type: 'string' },
       'outro-duration': { type: 'string' },
       attribution: { type: 'string' },
@@ -415,6 +464,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
         modeOverride,
         scrollFramingOverride,
       }
+      const editorialFlags = parseEditorialFlagOverrides(values)
       const state = await runCliBatchOrSingle({
         webRoot,
         distDir: values['dist-dir'],
@@ -428,7 +478,8 @@ export async function runCliMain(argv: string[]): Promise<number> {
         workers: values.workers ? Number.parseInt(values.workers, 10) : undefined,
         locale: (values.locale || 'en') as LocaleCode,
         presetId,
-        editorial: parseEditorialFlags(values),
+        editorialFlags,
+        output: { kind: 'split' },
         items: [item],
         signal: ac.signal,
       })
@@ -437,6 +488,11 @@ export async function runCliMain(argv: string[]): Promise<number> {
     }
 
     if (command === 'batch') {
+      if (values['split-movements'] && values.output) {
+        throw new Error('batch cannot combine --split-movements with --output.')
+      }
+      const editorialFlags = parseEditorialFlagOverrides(values)
+
       if (values.manifest) {
         const mf = loadBatchManifest(values.manifest, {
           resolution: Boolean(values.resolution),
@@ -456,6 +512,16 @@ export async function runCliMain(argv: string[]): Promise<number> {
             encoder: mf.encoder,
           },
         })
+        let explicitOutput: BatchOutputSpec | undefined = mf.output
+        if (values['split-movements']) {
+          explicitOutput = { kind: 'split' }
+        } else if (values.output) {
+          explicitOutput = {
+            ...(mf.output?.kind === 'chaptered' ? mf.output : {}),
+            kind: 'chaptered',
+            filename: path.basename(values.output),
+          }
+        }
         const state = await runCliBatchOrSingle({
           webRoot,
           distDir: values['dist-dir'],
@@ -470,10 +536,11 @@ export async function runCliMain(argv: string[]): Promise<number> {
           workers: values.workers ? Number.parseInt(values.workers, 10) : mf.workers,
           locale: mf.locale ?? ((values.locale || 'en') as LocaleCode),
           presetId: mf.presetId ?? presetId,
-          editorial: mf.editorial ?? parseEditorialFlags(values),
+          editorial: mf.editorial,
+          editorialFlags,
+          output: explicitOutput,
           continueOnError: values['continue-on-error'] || mf.continueOnError,
           items: mf.items,
-          concat: mf.concat,
           signal: ac.signal,
         })
         if (values.json) process.stdout.write(`${JSON.stringify(state, null, 2)}\n`)
@@ -509,14 +576,24 @@ export async function runCliMain(argv: string[]): Promise<number> {
         modeOverride,
         scrollFramingOverride,
       }))
-      const concat: BatchConcatSpec | undefined = values.concat
-        ? {
-            outputFilename: path.basename(values.concat),
-            title: expanded.workTitle,
-            artist: expanded.artist,
-            album: expanded.workTitle,
-          }
-        : undefined
+      const outputSpec: BatchOutputSpec | undefined = values['split-movements']
+        ? { kind: 'split' }
+        : values.output
+          ? {
+              kind: 'chaptered',
+              filename: path.basename(values.output),
+              ...(values['recording-credit'] !== undefined
+                ? { recordingCredit: values['recording-credit'] }
+                : {}),
+            }
+          : resolvedOut.scope.kind === 'full'
+            ? {
+                kind: 'chaptered',
+                ...(values['recording-credit'] !== undefined
+                  ? { recordingCredit: values['recording-credit'] }
+                  : {}),
+              }
+            : { kind: 'split' }
 
       const state = await runCliBatchOrSingle({
         webRoot,
@@ -531,10 +608,10 @@ export async function runCliMain(argv: string[]): Promise<number> {
         workers: values.workers ? Number.parseInt(values.workers, 10) : undefined,
         locale: (values.locale || 'en') as LocaleCode,
         presetId,
-        editorial: parseEditorialFlags(values),
+        editorialFlags,
+        output: outputSpec,
         continueOnError: values['continue-on-error'],
         items,
-        concat,
         signal: ac.signal,
       })
       if (values.json) process.stdout.write(`${JSON.stringify(state, null, 2)}\n`)

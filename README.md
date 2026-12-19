@@ -18,7 +18,7 @@ An open, local-first framework for interactive classical music score synchroniza
 
 - **Real-time engraved score, directed framing & note tracking** — Powered by Verovio WASM running off-thread in a Web Worker. Switch between **Study Score** (condensed orchestral staves) and **Full Score** (with automatic full-score normalization), and between **Continuous Scroll** and **Paged** view. Continuous Scroll features a four-layer directed-score engine (**Directed** framing with adaptive staff condensation, `⋮ +N` fold badges, and optional curated `guide/direction.json` shot plans, plus **Overview** framing with adjustable focal zoom), unfolded repeat/volta `perfTick` timelines, segmented meter changes, authentic clef-aware engraved key signatures and instrument silhouettes in the pinned left gutter, and 60 fps attack-constrained active-note highlighting in Prussian blue or active motif pigment tones.
 - **Pure appreciation stage & 16:9 Broadcast mode** — All presentation toggles and view preferences live in a single unified **Settings** panel in the bottom Studio Bar, leaving the main listening canvas uncluttered and the 16:9 Broadcast capture frame (`B`) completely free of UI controls.
-- **Local background video export & standalone CLI** — Render deterministic 16:9 MP4 presentation videos (`1080p`, `1080p` 2× supersampled, or native `4K` at `30`/`60` fps) locally via headless Chromium (`playwright-core`) and `ffmpeg` (`libx264` or Apple `VideoToolbox`). Supports parallel chunked workers, durable checkpoints with resume, pre-export render ETA estimates, Urtext serif Title + Outro colophon cards, full / measure-range / 15s preview scopes, and zero-upload CoW audio attachment — both from the in-app **Export** panel and the standalone `fermata-export` CLI (including chaptered multi-movement `--concat` batch synthesis).
+- **Local background video export & standalone CLI** — Render deterministic 16:9 MP4 presentation videos (`1080p`, `1080p` 2× supersampled, or native `4K` at `30`/`60` fps) locally via headless Chromium (`playwright-core`) and `ffmpeg` (`libx264` or Apple `VideoToolbox`). Defaults multi-movement works to a **single chaptered full-work MP4** (embedded `FFMETADATA1` chapters, `.chapters.txt` for YouTube/Bilibili, continuous zero-gap *attacca* 48 kHz audio, and one work-level Title + Outro colophon), with opt-in per-movement (`--split-movements`), measure-range, and 15s preview scopes, parallel chunked workers, durable checkpoints with resume, pre-export render ETA estimates, and zero-upload CoW audio attachment — across both the in-app **Export** panel and the standalone `fermata-export` CLI.
 - **Multi-recording audio synchronization** — Auto-discovers per-movement local recordings (`movements/<id>/audio/<stem>.<ext>`) over loopback with HTTP Range streaming, bound to immutable `alignments/<stem>.json` plus optional `alignments/<stem>.override.json` calibration (single source of truth across workbench and CLI), or drop/load `.flac`, `.wav`, `.mp3`, `.m4a`, `.ogg` files on the fly. Includes built-in **Align** (SyncToolbox 50 Hz `MrMsDTW` with tuning estimation, HPF+AGC `ppp` resilience, sub-bar curvature alignment, stage-aware progress with cancellation, stale-base re-alignment, and content-addressed local caching) and manual **Tap-to-Sync** calibration.
 - **Composable guided-listening plugins** — Declared per movement in `work.json` and configured from Settings:
   - **Form Timeline** — Two-level structural navigation bar for jumping across sections and subsections.
@@ -92,15 +92,16 @@ cd web
 npm run build
 ```
 
-Then inspect available works/recordings, render a single movement, or batch-render and concatenate a complete symphony with chapter markers:
+Then inspect available works/recordings, export a complete symphony as a single chaptered MP4 with work-level title/outro cards and a YouTube/Bilibili `.chapters.txt` sidecar (default), or render individual movements:
 
 ```bash
 node dist-cli/fermata-export.mjs inspect
-node dist-cli/fermata-export.mjs render --work <workId> --movement <mvtId> --recording auto --framing directed --title-card --outro-card
-node dist-cli/fermata-export.mjs batch --work <workId> --movements all --recording auto --concat full-work.mp4
+node dist-cli/fermata-export.mjs batch --work <workId> --movements all --recording auto
+node dist-cli/fermata-export.mjs batch --work <workId> --movements all --recording auto --split-movements
+node dist-cli/fermata-export.mjs render --work <workId> --movement <mvtId> --recording auto --framing directed
 ```
 
-Exports default to `recordings/exports/` (overridable via `FERMATA_EXPORTS_DIR` or `--out-dir`) and support `--scope preview[:sec]|m1-m16|full`, `--resolution 1080p|4k`, `--supersample`, `--fps 30|60`, `--workers <n>`, and `resume --run <runId>`.
+Exports default to `recordings/exports/` (overridable via `FERMATA_EXPORTS_DIR` or `--out-dir`) and support `--output <file.mp4>`, `--no-cards` / `--no-title-card` / `--no-outro-card`, `--scope preview[:sec]|m1-m16|full`, `--resolution 1080p|4k`, `--supersample`, `--fps 30|60`, `--workers <n>`, and `resume --run <runId>`.
 
 ### 4. Offline Pipeline (`pipeline/`, optional)
 

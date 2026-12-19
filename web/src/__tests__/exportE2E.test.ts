@@ -193,7 +193,7 @@ function makeSnapshotV2(opts: {
   const half = Math.floor(totalMeasures / 2)
   const totalTicks = totalMeasures * 4 * 480
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     locale: 'en',
     movement: {
       work: { workId: 'e2e-fixture', title: 'E2E Duo', composer: 'Fermata Test' },

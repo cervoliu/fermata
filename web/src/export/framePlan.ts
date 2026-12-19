@@ -84,12 +84,17 @@ function cosineEase(t: number): number {
 
 /**
  * Deterministic score media timestamp for a 0-based score frame index.
+ * Applies optional sub-frame `scoreStartOffsetSec` (from cumulative attacca work timing)
+ * while clamping to `[startSec, endSec]` so frame 0 never seeks before the movement start.
  */
 export function scoreFrameMediaTimeSec(
-  plan: Pick<FramePlan, 'startSec' | 'fps'>,
+  plan: Pick<FramePlan, 'startSec' | 'endSec' | 'fps' | 'scoreStartOffsetSec'>,
   scoreFrameIndex: number
 ): number {
-  return plan.startSec + scoreFrameIndex / plan.fps
+  const raw = plan.startSec + (plan.scoreStartOffsetSec ?? 0) + scoreFrameIndex / plan.fps
+  if (raw < plan.startSec) return plan.startSec
+  if (Number.isFinite(plan.endSec) && raw > plan.endSec) return plan.endSec
+  return raw
 }
 
 /**
@@ -106,6 +111,8 @@ export function resolveOutputFrame(
   plan: Pick<
     FramePlan,
     | 'startSec'
+    | 'endSec'
+    | 'scoreStartOffsetSec'
     | 'fps'
     | 'introFrames'
     | 'scoreFrames'
@@ -488,6 +495,169 @@ export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult 
       outputAudioSamples,
       outputDurationSec: frameCount / fps,
     },
+  }
+}
+
+export type WorkChapterFramePlansResult =
+  | {
+      ok: true
+      plans: FramePlan[]
+      totalFrames: number
+      totalDurationSec: number
+      totalOutputAudioSamples: number
+    }
+  | {
+      ok: false
+      code: 'INVALID_RANGE' | 'INVALID_ALIGNMENT'
+      message: string
+      movementIndex: number
+    }
+
+/**
+ * Compute cumulative 48 kHz sample-exact FramePlans for a single chaptered full-work MP4.
+ *
+ * Unlike independent per-movement plans (which round each movement up to an integer frame
+ * and pad up to ~16.7–33.3 ms of silence at every boundary), this planner concatenates raw
+ * unpadded 48 kHz PCM spans across all movements, rounds interior video boundaries to the
+ * nearest cumulative frame, carries sub-frame timing residuals into `scoreStartOffsetSec`,
+ * and pads residual frame alignment strictly ONCE at the very end of the work.
+ *
+ * Also enforces the single-work editorial invariant: title card may exist only on movement 0
+ * and outro card may exist only on the final movement.
+ */
+export function computeWorkChapterFramePlans(
+  inputs: readonly ComputeFramePlanInput[]
+): WorkChapterFramePlansResult {
+  if (inputs.length === 0) {
+    return {
+      ok: false,
+      code: 'INVALID_RANGE',
+      message: 'Chaptered work export requires at least 1 movement.',
+      movementIndex: 0,
+    }
+  }
+
+  const fps = inputs[0].fps
+  const resolution = inputs[0].resolution
+  const supersample = Boolean(inputs[0].supersample)
+  const samplesPerFrame = EXPORT_AUDIO_SAMPLE_RATE / fps
+
+  const basePlans: FramePlan[] = []
+  const rawSourceSamples: number[] = []
+  let totalSpanSec = 0
+
+  for (let i = 0; i < inputs.length; i++) {
+    const inp = inputs[i]
+    if (inp.fps !== fps || inp.resolution !== resolution || Boolean(inp.supersample) !== supersample) {
+      return {
+        ok: false,
+        code: 'INVALID_RANGE',
+        message: `Movement ${i + 1} output settings do not match work settings.`,
+        movementIndex: i,
+      }
+    }
+    const single = computeFramePlan(inp)
+    if (!single.ok) {
+      return {
+        ok: false,
+        code: single.code,
+        message: single.message,
+        movementIndex: i,
+      }
+    }
+    const plan = single.plan
+    if (i > 0 && plan.introFrames > 0) {
+      return {
+        ok: false,
+        code: 'INVALID_RANGE',
+        message: `Chaptered work movement ${i + 1} must not have a per-movement title card.`,
+        movementIndex: i,
+      }
+    }
+    if (i < inputs.length - 1 && plan.outroFrames > 0) {
+      return {
+        ok: false,
+        code: 'INVALID_RANGE',
+        message: `Chaptered work movement ${i + 1} must not have a per-movement outro card.`,
+        movementIndex: i,
+      }
+    }
+
+    const spanSec = plan.endSec - plan.startSec
+    totalSpanSec += spanSec
+    basePlans.push(plan)
+    rawSourceSamples.push(Math.max(1, Math.round(spanSec * EXPORT_AUDIO_SAMPLE_RATE)))
+  }
+
+  if (totalSpanSec > EXPORT_MAX_DURATION_SEC) {
+    return {
+      ok: false,
+      code: 'INVALID_RANGE',
+      message: `Combined work duration (${totalSpanSec.toFixed(1)}s) exceeds maximum limit of ${EXPORT_MAX_DURATION_SEC}s.`,
+      movementIndex: inputs.length - 1,
+    }
+  }
+
+  // Cumulative raw 48 kHz sample boundaries across movements (zero interior padding)
+  const cumSamples: number[] = [0]
+  for (let i = 0; i < rawSourceSamples.length; i++) {
+    cumSamples.push(cumSamples[i] + rawSourceSamples[i])
+  }
+
+  const totalSourceSamples = cumSamples[cumSamples.length - 1]
+  // Final video boundary rounds UP so trailing audio samples are never truncated
+  const totalScoreFrames = Math.max(
+    inputs.length,
+    Math.ceil(totalSourceSamples / samplesPerFrame - 1e-6)
+  )
+
+  const boundaryFrames: number[] = [0]
+  for (let i = 1; i < inputs.length; i++) {
+    const remainingMovements = inputs.length - i
+    const minFrame = boundaryFrames[i - 1] + 1
+    const maxFrame = totalScoreFrames - remainingMovements
+    const ideal = Math.round(cumSamples[i] / samplesPerFrame)
+    boundaryFrames.push(Math.max(minFrame, Math.min(maxFrame, ideal)))
+  }
+  boundaryFrames.push(totalScoreFrames)
+
+  const plans: FramePlan[] = basePlans.map((base, i) => {
+    const introFrames = i === 0 ? base.introFrames : 0
+    const outroFrames = i === inputs.length - 1 ? base.outroFrames : 0
+    const introFadeOutFrames = i === 0 ? base.introFadeOutFrames : 0
+    const outroFadeInFrames = i === inputs.length - 1 ? base.outroFadeInFrames : 0
+    const scoreFrames = boundaryFrames[i + 1] - boundaryFrames[i]
+    const frameCount = introFrames + scoreFrames + outroFrames
+    const scoreStartOffsetSec = Number(
+      ((boundaryFrames[i] * samplesPerFrame - cumSamples[i]) / EXPORT_AUDIO_SAMPLE_RATE).toFixed(9)
+    )
+    const introAudioSamples = introFrames * samplesPerFrame
+    const sourceAudioSamples = rawSourceSamples[i]
+    const outputAudioSamples = frameCount * samplesPerFrame
+
+    return {
+      ...base,
+      ...(Math.abs(scoreStartOffsetSec) > 1e-9 ? { scoreStartOffsetSec } : {}),
+      introFrames,
+      scoreFrames,
+      outroFrames,
+      introFadeOutFrames,
+      outroFadeInFrames,
+      frameCount,
+      introAudioSamples,
+      sourceAudioSamples,
+      outputAudioSamples,
+      outputDurationSec: frameCount / fps,
+    }
+  })
+
+  const totalFrames = plans.reduce((acc, p) => acc + p.frameCount, 0)
+  return {
+    ok: true,
+    plans,
+    totalFrames,
+    totalDurationSec: totalFrames / fps,
+    totalOutputAudioSamples: totalFrames * samplesPerFrame,
   }
 }
 

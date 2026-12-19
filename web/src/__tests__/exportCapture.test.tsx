@@ -1,6 +1,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { FermataContext, type FermataActions } from '../core/context'
 import { PlaybackController } from '../core/playbackController'
 import { acquireFullScoreXml, buildFullScoreCacheKey, evictFullScoreCacheKey } from '../core/scoreResources'
 import type { AppUIState, MovementBundle, RecordingSlot } from '../core/types'
@@ -16,6 +17,8 @@ import {
   buildRenderSessionSnapshotFromPrepared,
 } from '../export/snapshot'
 import { useExportJobs, type UseExportJobsState } from '../export/useExportJobs'
+import { LocaleProvider } from '../i18n/context'
+import { ExportPanel } from '../layout/ExportPanel'
 import { SegmentedRadio } from '../layout/SegmentedRadio'
 import { CaptureCoordinator } from '../render/CaptureCoordinator'
 import { EditorialOverlays } from '../render/EditorialOverlays'
@@ -119,7 +122,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       activeRecording: demoSlot,
     })
 
-    expect(built.snapshot.schemaVersion).toBe(3)
+    expect(built.snapshot.schemaVersion).toBe(4)
     expect(built.snapshot.settings.scrollFraming).toBe('directed')
     expect(built.snapshot.settings.overviewStaffPx).toBeNull()
     expect(resolveCaptureSettingsFromSnapshot(built.snapshot)).toEqual({
@@ -157,7 +160,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
         audio: { kind: 'uploaded', sha256: cliAudioSha },
       },
     })
-    expect(cliBuilt.snapshot.schemaVersion).toBe(3)
+    expect(cliBuilt.snapshot.schemaVersion).toBe(4)
     expect(cliBuilt.snapshot.recording.audio).toEqual({
       kind: 'uploaded',
       sha256: cliAudioSha,
@@ -857,11 +860,235 @@ describe('export/snapshot & CaptureCoordinator', () => {
       expect(outroText).toContain('Berliner Philharmoniker')
       expect(outroText).not.toContain('Verovio')
       expect(outroText).not.toContain('/')
+
+      // Work-level title & outro cards omit movementTitle and tempoMarking cleanly
+      const workEditorial = resolveEditorialSettings({
+        bundle,
+        recordingLabel: 'Claudio Abbado / Berliner Philharmoniker',
+        editorial: {
+          titleCard: { scope: 'work', durationSec: 3 },
+          outroCard: { scope: 'work', durationSec: 2.5 },
+        },
+      })
+      expect(workEditorial?.titleCard?.scope).toBe('work')
+      expect(workEditorial?.titleCard?.movementTitle).toBeUndefined()
+      expect(workEditorial?.titleCard?.tempoMarking).toBeUndefined()
+      expect(workEditorial?.outroCard?.scope).toBe('work')
+      expect(workEditorial?.outroCard?.movementTitle).toBeUndefined()
+
+      await act(async () => {
+        root.render(
+          <EditorialOverlays
+            phase="title"
+            overlayOpacity={1}
+            titleCard={workEditorial?.titleCard}
+          />
+        )
+      })
+      const workTitleText = container.querySelector('[data-fermata-title-card]')?.textContent ?? ''
+      expect(workTitleText).toContain('F 大调第三交响曲，Op. 90')
+      expect(workTitleText).toContain('约翰内斯·勃拉姆斯')
+      expect(workTitleText).not.toContain('I. Allegro con brio')
+
+      await act(async () => {
+        root.render(
+          <EditorialOverlays
+            phase="outro"
+            overlayOpacity={1}
+            outroCard={workEditorial?.outroCard}
+          />
+        )
+      })
+      const workOutroText = container.querySelector('[data-fermata-outro-card]')?.textContent ?? ''
+      expect(workOutroText).toContain('F 大调第三交响曲，Op. 90')
+      expect(workOutroText).not.toContain('I. Allegro con brio')
     } finally {
       await act(async () => {
         root.unmount()
       })
       container.remove()
+    }
+  })
+
+  it('ExportPanel defaults multi-movement works to Full Work chaptered mode with Title + Outro ON and shows Copy Chapters on completed work jobs', async () => {
+    const sha = 'a'.repeat(64)
+    const activeSlot: RecordingSlot = {
+      id: 'abbado',
+      label: 'Abbado / BPO',
+      durationSec: 300,
+      alignment: [
+        { tick: 0, m: 1, beat: 1, timeSec: 0 },
+        { tick: 7680, m: 4, beat: 4, timeSec: 300 },
+      ],
+      globalDelayMs: 0,
+      isDemoClock: false,
+      workAudioRef: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac' },
+      alignmentTarget: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac', baseSha256: sha },
+      audioSha256: sha,
+      syncState: 'synced',
+    }
+    const multiMvtBundle = makeBundle({
+      work: {
+        workId: 'sym3',
+        title: 'Symphony No. 3',
+        composer: 'Brahms',
+        locales: ['en'],
+        movements: [
+          { id: 'm1', index: 1, title: 'I. Allegro', keySignature: 'F', timeSignature: '6/4', meter: { numerator: 6, denominator: 4, totalMeasures: 4 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
+          { id: 'm2', index: 2, title: 'II. Andante', keySignature: 'C', timeSignature: '4/4', meter: { numerator: 4, denominator: 4, totalMeasures: 4 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
+        ],
+      },
+      movementId: 'm1',
+      isExternalImport: false,
+    })
+    const ctrl = new PlaybackController(multiMvtBundle.meter, activeSlot)
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          recordings: [
+            {
+              fileName: 'abbado.flac',
+              label: 'Abbado / BPO',
+              audioUrl: '/works/sym3/movements/m2/audio/abbado.flac',
+              audioSha256: sha,
+              baseSha256: sha,
+              alignment: { durationSec: 240, points: [{ tick: 0, m: 1, beat: 1, timeSec: 0 }] },
+            },
+          ],
+          warnings: [],
+        }),
+        { status: 200 }
+      )
+    )
+
+    const completedWorkJob: ExportJob = {
+      id: 'exp_work_done_1',
+      targetKind: 'work',
+      movementCount: 2,
+      status: 'completed',
+      resolution: '1080p',
+      fps: 60,
+      encoder: 'libx264',
+      scope: { kind: 'full' },
+      workTitle: 'Symphony No. 3',
+      recordingLabel: 'Abbado / BPO',
+      createdAt: '2026-12-19T10:00:00.000Z',
+      progress: { totalFrames: 32400, capturedFrames: 32400, submittedFrames: 32400, percentage: 100 },
+      artifact: {
+        filename: 'Symphony-No-3_work_1080p60_done.mp4',
+        bytes: 42 * 1024 * 1024,
+        durationSec: 545.5,
+        downloadUrl: '/api/export/jobs/exp_work_done_1/download',
+        chapters: [
+          { title: 'I. Allegro', startSec: 0, endSec: 303, youtubeTimestamp: '00:00' },
+          { title: 'II. Andante', startSec: 303, endSec: 545.5, youtubeTimestamp: '05:03' },
+        ],
+        chaptersText: '00:00 I. Allegro\n05:03 II. Andante',
+        chaptersFilename: 'Symphony-No-3_work_1080p60_done.chapters.txt',
+        chaptersDownloadUrl: '/api/export/jobs/exp_work_done_1/chapters',
+      },
+    }
+
+    const startWorkExport = vi.fn().mockResolvedValue(completedWorkJob)
+    const exportState: UseExportJobsState = {
+      health: {
+        available: true,
+        node: { version: 'v22.0.0', supported: true },
+        browser: { available: true, name: 'chrome', source: 'installed' },
+        ffmpeg: { available: true, ffprobeAvailable: true, encoders: ['libx264'] },
+        output: { writable: true, displayDirectory: 'recordings/exports' },
+        limits: { maxAudioBytes: 1e9, maxScoreBytes: 1e7, maxSnapshotBytes: 1e7, maxQueuedJobs: 8 },
+        problems: [],
+      },
+      healthLoading: false,
+      jobs: [completedWorkJob],
+      activeJob: null,
+      recentCompleted: false,
+      submitting: false,
+      uploadStage: null,
+      uploadMovementProgress: null,
+      submitError: null,
+      refreshHealth: vi.fn().mockResolvedValue(undefined),
+      refreshJobs: vi.fn().mockResolvedValue(undefined),
+      startExport: vi.fn().mockResolvedValue(null),
+      startWorkExport,
+      cancelJob: vi.fn().mockResolvedValue(undefined),
+      resumeJob: vi.fn().mockResolvedValue(undefined),
+      discardJob: vi.fn().mockResolvedValue(undefined),
+      clearRecentCompleted: vi.fn(),
+      clearSubmitError: vi.fn(),
+    }
+
+    const actions = {
+      getActiveRecording: () => activeSlot,
+      getActiveAlignment: () => activeSlot.alignment,
+      setScrollFraming: () => {},
+      cancelAlignment: async () => {},
+    } as unknown as FermataActions
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          <LocaleProvider fixedLocale="en">
+            <FermataContext.Provider
+              value={{
+                bundle: multiMvtBundle,
+                catalog: [],
+                controller: ctrl,
+                ui: makeUi(activeSlot),
+                surface: 'interactive',
+                scoreBridge: null,
+                actions,
+              }}
+            >
+              <ExportPanel
+                open={true}
+                onClose={() => {}}
+                triggerRef={{ current: null }}
+                exportState={exportState}
+              />
+            </FermataContext.Provider>
+          </LocaleProvider>
+        )
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      // Default scope is Full Work (checked radio) and both Title & Outro checkboxes default to ON
+      const fullWorkRadio = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+        .find((el) => el.textContent === 'Full Work')
+      expect(fullWorkRadio?.getAttribute('aria-checked')).toBe('true')
+
+      const checkboxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
+      expect(checkboxes).toHaveLength(2)
+      expect(checkboxes[0].checked).toBe(true)
+      expect(checkboxes[1].checked).toBe(true)
+
+      // Completed work job renders Copy Chapters button and chapter timestamps preview
+      expect(container.textContent).toContain('Copy Chapters')
+      expect(container.textContent).toContain('00:00 I. Allegro')
+      expect(container.textContent).toContain('05:03 II. Andante')
+
+      // Switching to 15s preview defaults Title & Outro to OFF
+      const previewRadio = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+        .find((el) => el.textContent === '15s')
+      expect(previewRadio).toBeDefined()
+      await act(async () => {
+        previewRadio!.click()
+      })
+      const afterPreviewBoxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
+      expect(afterPreviewBoxes[0].checked).toBe(false)
+      expect(afterPreviewBoxes[1].checked).toBe(false)
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+      container.remove()
+      ctrl.dispose()
+      fetchSpy.mockRestore()
     }
   })
 })

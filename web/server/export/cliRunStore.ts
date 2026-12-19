@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { ScoreEdition, ScoreScrollMode } from '../../src/core/types'
 import type {
+  ExportChapterSummary,
   ExportEditorialSettings,
   ExportEncoder,
   ExportFps,
@@ -17,7 +18,7 @@ import { acquireExportStoreLock, isValidJobId, type ExportStoreLock } from './jo
 import { isValidExportFilename } from './outputStore'
 import { isValidSessionId } from './sessionStore'
 
-export const CLI_RUN_STATE_VERSION = 2 as const
+export const CLI_RUN_STATE_VERSION = 3 as const
 
 export type CliRunItemStatus =
   | 'pending'
@@ -39,7 +40,8 @@ export interface CliRunItemPrepSpec {
   recordingLabel?: string
   filenameLabel?: string
   saveBundleDir?: string
-  explicitChapterTitle?: boolean
+  /** Set ONLY when the user explicitly specified a custom chapterTitle override. */
+  chapterTitleOverride?: string
 }
 
 export interface CliPendingItemArtifact {
@@ -77,19 +79,15 @@ export interface CliRunItemState {
   error?: string
 }
 
-export interface CliChapterSummary {
-  title: string
-  startSec: number
-  endSec: number
-  youtubeTimestamp: string
-}
+export type CliChapterSummary = ExportChapterSummary
 
-export interface CliConcatPlan {
-  outputFilename: string
-  title: string
+export interface CliWorkOutputPlan {
+  outputFilename?: string
+  title?: string
   artist?: string
   album?: string
-  status: 'pending' | 'synthesizing' | 'publishing' | 'completed' | 'failed'
+  recordingCredit?: string
+  status: 'pending' | 'rendering' | 'synthesizing' | 'publishing' | 'completed' | 'failed'
   pendingArtifact?: {
     filename: string
     path: string
@@ -98,23 +96,32 @@ export interface CliConcatPlan {
     durationSec: number
     totalFrames: number
     chapters: CliChapterSummary[]
+    chaptersText: string
+    chaptersFilename: string
+    chapterWarnings?: string[]
   }
   artifact?: {
     filename: string
     path: string
     bytes: number
+    sha256: string
     durationSec: number
     chapters: CliChapterSummary[]
+    chaptersText: string
+    chaptersFilename: string
+    chaptersPath?: string
+    chapterWarnings?: string[]
   }
   error?: string
 }
 
 export interface CliRunState {
-  stateVersion: 2
+  stateVersion: 3
   runId: string
   createdAt: string
   updatedAt: string
   outDir: string
+  outputMode: 'chaptered' | 'split'
   resolution: ExportResolution
   supersample?: boolean
   fps: ExportFps
@@ -123,7 +130,7 @@ export interface CliRunState {
   workers?: number
   continueOnError: boolean
   items: CliRunItemState[]
-  concat?: CliConcatPlan
+  workOutput?: CliWorkOutputPlan
 }
 
 export interface CliRunPaths {
@@ -203,17 +210,19 @@ export function saveCliRunState(paths: CliRunPaths, state: CliRunState): void {
     createdAt: state.createdAt,
     updatedAt: state.updatedAt,
     outDir: state.outDir,
+    outputMode: state.outputMode,
     resolution: state.resolution,
     fps: state.fps,
     encoder: state.encoder,
     items: state.items.map((item) => ({
       itemId: item.itemId,
       label: item.label,
+      chapterTitle: item.chapterTitle,
       status: item.status,
       artifact: item.artifact,
       error: item.error,
     })),
-    ...(state.concat ? { concat: state.concat } : {}),
+    ...(state.workOutput ? { workOutput: state.workOutput } : {}),
   }
   writeJsonAtomic(paths.reportPath, report)
 }
@@ -223,7 +232,12 @@ export function loadCliRunState(paths: CliRunPaths): CliRunState {
     throw new Error(`CLI run state not found: ${paths.statePath}`)
   }
   const raw = JSON.parse(fs.readFileSync(paths.statePath, 'utf-8')) as Partial<CliRunState>
-  if (!raw || raw.stateVersion !== CLI_RUN_STATE_VERSION || !Array.isArray(raw.items)) {
+  if (
+    !raw ||
+    raw.stateVersion !== CLI_RUN_STATE_VERSION ||
+    (raw.outputMode !== 'chaptered' && raw.outputMode !== 'split') ||
+    !Array.isArray(raw.items)
+  ) {
     throw new Error(`Incompatible or corrupt CLI run state at ${paths.statePath}.`)
   }
   for (const item of raw.items) {

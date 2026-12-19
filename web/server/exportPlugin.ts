@@ -333,6 +333,35 @@ export function fermataExportPlugin(): Plugin {
             return
           }
 
+          // GET /api/export/jobs/:id/chapters
+          if (method === 'GET' && pathname.startsWith('/api/export/jobs/') && pathname.endsWith('/chapters')) {
+            const jobId = pathname.slice('/api/export/jobs/'.length, -'/chapters'.length)
+            const resolved = activeManager.resolveChaptersDownloadPath(jobId)
+            if (!resolved) {
+              sendJson(res, 404, { error: 'Chapter list file not available' })
+              return
+            }
+            let stat: fs.Stats
+            try {
+              stat = fs.statSync(resolved.filePath)
+            } catch {
+              sendJson(res, 404, { error: 'Chapter list file not available' })
+              return
+            }
+            pipeFileResponse(
+              res,
+              resolved.filePath,
+              {
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Content-Length': String(stat.size),
+                'Content-Disposition': buildContentDisposition(resolved.filename),
+                'Cache-Control': 'no-store',
+              },
+              'Chapter list file not available'
+            )
+            return
+          }
+
           // GET /api/export/jobs/:id/download
           if (method === 'GET' && pathname.startsWith('/api/export/jobs/') && pathname.endsWith('/download')) {
             const jobId = pathname.slice('/api/export/jobs/'.length, -'/download'.length)

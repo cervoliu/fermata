@@ -257,7 +257,7 @@ describe('segmented MeterSpec & tickMapper', () => {
     }
 
     const validSnap = {
-      schemaVersion: 3,
+      schemaVersion: 4,
       locale: 'en',
       movement: {
         work: { workId: 'brahms-sym3', title: 'Sym 3', composer: 'Brahms', movements: [] },

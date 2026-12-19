@@ -13,12 +13,22 @@ import {
 } from '../../src/export/contracts'
 import {
   computeFramePlan,
+  computeWorkChapterFramePlans,
   estimateExportRenderTime,
   formatExportEtaRange,
 } from '../../src/export/framePlan'
+import {
+  buildEditorialSettingsForExport,
+  editorialForWorkMovement,
+  resolveSharedWorkRecordingCredit,
+} from '../../src/export/presets'
 import type { LocaleCode } from '../../src/i18n/types'
 import { listWorksCatalog } from '../worksPlugin'
-import { resolveWorkRecordingAudioPath } from '../workAlignment'
+import {
+  loadEffectiveWorkAlignment,
+  resolveCanonicalWorkAudioRefFromDiskPath,
+  resolveWorkRecordingAudioPath,
+} from '../workAlignment'
 import { computeWorkerBudget, probeExportHealth } from './capabilities'
 import { CheckpointStore, sha256FileAsync } from './checkpointStore'
 import { prepareMovementSessionViaBrowser } from './cliPrep'
@@ -32,24 +42,23 @@ import {
   loadCliRunState,
   resolveCliStateRoot,
   saveCliRunState,
-  type CliConcatPlan,
   type CliRunItemState,
   type CliRunPaths,
   type CliRunState,
+  type CliWorkOutputPlan,
 } from './cliRunStore'
 import { getEncoderSpec, resolveConcreteEncoder } from './encoders'
 import { runExportWorker } from './exportWorker'
-import { synthesizeChapteredWorkMp4, type ChapteredWorkMovementInput } from './ffmpeg'
+import { writeChaptersSidecarAtomic } from './ffmpeg'
 import {
   buildExportFilename,
-  getStagingPartPath,
   isValidExportFilename,
-  publishMp4Atomically,
   resolveExportPaths,
 } from './outputStore'
-import { readBundleRenderRecipe, SessionStore } from './sessionStore'
+import { readBundleRenderRecipe, SessionStore, type SessionRecord } from './sessionStore'
 import { startStandaloneRenderServer } from './standaloneServer'
-import { ffprobeChapters, ffprobeOutputMp4 } from './validation'
+import { ffprobeOutputMp4, verifyChapteredMp4Chapters } from './validation'
+import { executeChapteredWorkRender } from './workSynthesizer'
 
 export interface BatchItemSpec {
   id?: string
@@ -73,15 +82,31 @@ export interface BatchItemSpec {
   scope?: ExportScope
 }
 
-export interface BatchConcatSpec {
-  outputFilename: string
-  title: string
-  artist?: string
-  album?: string
+export type BatchOutputSpec =
+  | {
+      kind: 'chaptered'
+      filename?: string
+      title?: string
+      artist?: string
+      album?: string
+      recordingCredit?: string
+    }
+  | {
+      kind: 'split'
+    }
+
+export interface EditorialFlagOverrides {
+  titleCard?: boolean
+  outroCard?: boolean
+  titleDurationSec?: number
+  outroDurationSec?: number
+  attribution?: string
+  recordingCredit?: string
 }
 
 export interface BatchManifestFile {
   outDir?: string
+  output?: BatchOutputSpec
   resolution?: ExportResolution
   supersample?: boolean
   fps?: ExportFps
@@ -95,7 +120,6 @@ export interface BatchManifestFile {
   scope?: ExportScope
   continueOnError?: boolean
   items: BatchItemSpec[]
-  concat?: BatchConcatSpec
 }
 
 export interface RunBatchParams {
@@ -114,9 +138,10 @@ export interface RunBatchParams {
   locale: LocaleCode
   presetId: Exclude<ExportPresetId, 'workbench-current'>
   editorial?: ExportEditorialSettings
+  editorialFlags?: EditorialFlagOverrides
+  output?: BatchOutputSpec
   continueOnError?: boolean
   items?: BatchItemSpec[]
-  concat?: BatchConcatSpec
   resumeRunId?: string
   alignCacheRoot?: string
   signal?: AbortSignal
@@ -125,7 +150,8 @@ export interface RunBatchParams {
 
 /**
  * Expand `--work <id> --movements all|m1,m2` against the discovered works catalog.
- * Throws explicitly on unknown workId or movementId (never silently falls back to movement 1).
+ * Throws explicitly on unknown workId, unknown movementId, or duplicate movementId.
+ * Deliberately omits `chapterTitle` so localized movement titles from `snapshot.movement.title` win.
  */
 export function expandWorkMovementsToBatchItems(params: {
   webRoot: string
@@ -150,6 +176,13 @@ export function expandWorkMovementsToBatchItems(params: {
 
   if (requestedIds.length === 0) {
     throw new Error(`No movements specified for work "${params.workId}".`)
+  }
+  const seen = new Set<string>()
+  for (const id of requestedIds) {
+    if (seen.has(id)) {
+      throw new Error(`Duplicate movement "${id}" in --movements specification.`)
+    }
+    seen.add(id)
   }
 
   const audioExts = ['.flac', '.wav', '.mp3', '.m4a', '.ogg', '.aac', '.alac']
@@ -184,7 +217,6 @@ export function expandWorkMovementsToBatchItems(params: {
       id: mvtId,
       workId: work.workId,
       movementId: found.id,
-      chapterTitle: found.title,
       audioPath,
     }
   })
@@ -194,6 +226,89 @@ export function expandWorkMovementsToBatchItems(params: {
     artist: work.composer,
     items,
   }
+}
+
+/**
+ * Determine whether a batch resolves to a single chaptered full-work MP4 or independent split MP4s.
+ * Explicit `output` is validated strictly; omitted `output` infers chaptered for distinct full
+ * movements of one identifiable work, and split for recording comparisons, partial clips, or mixed works.
+ */
+export function resolveBatchOutputSpec(params: {
+  items: readonly BatchItemSpec[]
+  defaultScope: ExportScope
+  scopeOverride?: ExportScope
+  defaultLocale: LocaleCode
+  explicitOutput?: BatchOutputSpec
+}): BatchOutputSpec {
+  const { items, defaultScope, scopeOverride, defaultLocale, explicitOutput } = params
+
+  const effectiveScopes = items.map((it) => it.scope ?? scopeOverride ?? defaultScope)
+  const effectiveLocales = items.map((it) => it.locale ?? defaultLocale)
+
+  const checkChapteredEligibility = (): { ok: true } | { ok: false; reason: string } => {
+    if (items.length === 0) {
+      return { ok: false, reason: 'Chaptered work output requires at least 1 movement.' }
+    }
+    const workIds = new Set<string>()
+    const movementIds = new Set<string>()
+    const locales = new Set<string>()
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i]
+      if (effectiveScopes[i].kind !== 'full') {
+        return {
+          ok: false,
+          reason: `Item "${it.id ?? i}" uses non-full scope "${effectiveScopes[i].kind}" (chaptered output requires full movements).`,
+        }
+      }
+      if (!it.workId || !it.movementId || it.bundleDir) {
+        return {
+          ok: false,
+          reason: `Item "${it.id ?? i}" does not specify a catalog workId + movementId.`,
+        }
+      }
+      if (it.editorial?.titleCard || it.editorial?.outroCard) {
+        return {
+          ok: false,
+          reason: `Item "${it.id ?? i}" specifies per-movement titleCard/outroCard, which is disallowed in chaptered work output.`,
+        }
+      }
+      workIds.add(it.workId)
+      if (movementIds.has(it.movementId)) {
+        return {
+          ok: false,
+          reason: `Duplicate movementId "${it.movementId}" detected (use split output for recording comparisons).`,
+        }
+      }
+      movementIds.add(it.movementId)
+      locales.add(effectiveLocales[i])
+    }
+    if (workIds.size !== 1) {
+      return { ok: false, reason: 'Chaptered work output requires all items to belong to one workId.' }
+    }
+    if (locales.size !== 1) {
+      return { ok: false, reason: 'Chaptered work output requires all items to share one locale.' }
+    }
+    return { ok: true }
+  }
+
+  if (explicitOutput?.kind === 'split') {
+    return { kind: 'split' }
+  }
+
+  if (explicitOutput?.kind === 'chaptered') {
+    const check = checkChapteredEligibility()
+    if (!check.ok) {
+      throw new Error(`Invalid chaptered output configuration: ${check.reason}`)
+    }
+    if (explicitOutput.filename && !isValidExportFilename(explicitOutput.filename)) {
+      throw new Error(`Invalid chaptered output filename: ${explicitOutput.filename}`)
+    }
+    return explicitOutput
+  }
+
+  // Omitted output -> infer chaptered when items form distinct full movements of one work
+  const inferred = checkChapteredEligibility()
+  return inferred.ok ? { kind: 'chaptered' } : { kind: 'split' }
 }
 
 function validateManifestScope(raw: unknown, label: string): ExportScope {
@@ -266,6 +381,18 @@ export function loadBatchManifest(
   if (!cliOverrides?.scope && raw.scope !== undefined) {
     validateManifestScope(raw.scope, `manifest scope in "${resolved}"`)
   }
+  if (raw.output !== undefined) {
+    if (
+      !raw.output ||
+      typeof raw.output !== 'object' ||
+      (raw.output.kind !== 'chaptered' && raw.output.kind !== 'split')
+    ) {
+      throw new Error(`Invalid manifest output policy in "${resolved}". Expected kind "chaptered" or "split".`)
+    }
+    if (raw.output.kind === 'chaptered' && raw.output.filename && !isValidExportFilename(raw.output.filename)) {
+      throw new Error(`Invalid manifest output.filename "${raw.output.filename}" in "${resolved}".`)
+    }
+  }
   const resolveRel = (p: string | undefined) => (p ? path.resolve(baseDir, p) : undefined)
   return {
     ...raw,
@@ -289,7 +416,7 @@ export function loadBatchManifest(
 
 /**
  * Reconcile a crash that occurred right after atomic publication (before `completed` was persisted).
- * Verifies exact SHA-256 identity against the staged MP4 before promoting to `completed`.
+ * Verifies exact SHA-256 identity, ffprobe container metadata, and chapter titles/boundaries.
  */
 export async function reconcilePendingPublications(params: {
   state: CliRunState
@@ -352,11 +479,11 @@ export async function reconcilePendingPublications(params: {
     dirty = true
   }
 
-  if (state.concat && state.concat.status === 'publishing' && state.concat.pendingArtifact) {
-    const pending = state.concat.pendingArtifact
+  if (state.workOutput && state.workOutput.status === 'publishing' && state.workOutput.pendingArtifact) {
+    const pending = state.workOutput.pendingArtifact
     if (!fs.existsSync(pending.path)) {
-      state.concat.status = 'pending'
-      state.concat.pendingArtifact = undefined
+      state.workOutput.status = 'pending'
+      state.workOutput.pendingArtifact = undefined
       dirty = true
     } else {
       const stat = fs.statSync(pending.path)
@@ -389,22 +516,41 @@ export async function reconcilePendingPublications(params: {
           `Cannot reconcile pending published full-work MP4 "${pending.path}": ${mp4Check.message}`
         )
       }
-      const chCheck = await ffprobeChapters(pending.path)
-      if (!chCheck.ok || chCheck.chapters.length !== pending.chapters.length) {
+      const chCheck = await verifyChapteredMp4Chapters(pending.path, pending.chapters, state.fps)
+      if (!chCheck.ok) {
         throw new Error(
-          `Cannot reconcile pending published full-work MP4 "${pending.path}" chapters: ${chCheck.ok ? `got ${chCheck.chapters.length}` : chCheck.message}.`
+          `Cannot reconcile pending published full-work MP4 "${pending.path}" chapters: ${chCheck.message}`
         )
       }
-      state.concat.status = 'completed'
-      state.concat.artifact = {
+      // Repair missing chapters sidecar without rerendering
+      let chaptersPath: string | undefined
+      if (pending.chaptersText) {
+        const expectedSidecar = path.join(path.dirname(pending.path), pending.chaptersFilename)
+        if (fs.existsSync(expectedSidecar)) {
+          chaptersPath = expectedSidecar
+        } else {
+          try {
+            chaptersPath = writeChaptersSidecarAtomic(pending.path, pending.chaptersText).path
+          } catch {
+            // best effort
+          }
+        }
+      }
+      state.workOutput.status = 'completed'
+      state.workOutput.artifact = {
         filename: pending.filename,
         path: pending.path,
         bytes: pending.bytes,
+        sha256: actualSha256,
         durationSec: pending.durationSec,
         chapters: pending.chapters,
+        chaptersText: pending.chaptersText,
+        chaptersFilename: pending.chaptersFilename,
+        ...(chaptersPath ? { chaptersPath } : {}),
+        ...(pending.chapterWarnings ? { chapterWarnings: pending.chapterWarnings } : {}),
       }
-      state.concat.pendingArtifact = undefined
-      state.concat.error = undefined
+      state.workOutput.pendingArtifact = undefined
+      state.workOutput.error = undefined
       dirty = true
     }
   }
@@ -428,20 +574,73 @@ async function isCompletedArtifactIntact(item: CliRunItemState): Promise<boolean
   }
 }
 
-function areSynthesisInputsIntact(
-  item: CliRunItemState,
-  sessions: SessionStore,
-  checkpoints: CheckpointStore
-): boolean {
-  if (!item.sessionId || !sessions.loadSealed(item.sessionId, { verifyDisk: true })) {
-    return false
+async function resolveNodeRecordingLabelHint(
+  webRoot: string,
+  item: CliRunItemState
+): Promise<string> {
+  if (item.prepSpec.recordingLabel?.trim()) {
+    return item.prepSpec.recordingLabel.trim()
   }
-  try {
-    checkpoints.listCommittedChunks(item.jobId)
-    return true
-  } catch {
-    return false
+  if (item.alignmentPath && fs.existsSync(item.alignmentPath)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(item.alignmentPath, 'utf-8')) as { label?: unknown }
+      if (typeof raw?.label === 'string' && raw.label.trim()) return raw.label.trim()
+    } catch {
+      // ignore
+    }
   }
+  if (item.audioPath && item.workId && item.movementId) {
+    const canonicalRef = resolveCanonicalWorkAudioRefFromDiskPath(
+      webRoot,
+      item.workId,
+      item.movementId,
+      item.audioPath
+    )
+    if (canonicalRef) {
+      try {
+        const eff = await loadEffectiveWorkAlignment(webRoot, canonicalRef)
+        if (eff.state === 'ready' && eff.alignment.label?.trim()) {
+          return eff.alignment.label.trim()
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return path.basename(item.audioPath, path.extname(item.audioPath))
+  }
+  return ''
+}
+
+function resolveEffectiveEditorial(params: {
+  targetKind: 'work' | 'movement'
+  scopeKind: ExportScope['kind']
+  presetId: Exclude<ExportPresetId, 'workbench-current'>
+  manifestEditorial?: ExportEditorialSettings
+  flags?: EditorialFlagOverrides
+  recordingCredit?: string
+}): ExportEditorialSettings | undefined {
+  const { targetKind, scopeKind, presetId, manifestEditorial, flags, recordingCredit } = params
+  const hasManifestTitle = manifestEditorial?.titleCard !== undefined
+  const hasManifestOutro = manifestEditorial?.outroCard !== undefined
+  const titleCard = flags?.titleCard ?? (hasManifestTitle ? true : undefined)
+  const outroCard = flags?.outroCard ?? (hasManifestOutro ? true : undefined)
+  const titleDurationSec = flags?.titleDurationSec ?? manifestEditorial?.titleCard?.durationSec
+  const outroDurationSec = flags?.outroDurationSec ?? manifestEditorial?.outroCard?.durationSec
+  const attribution = flags?.attribution
+    ? { text: flags.attribution }
+    : manifestEditorial?.attribution
+
+  return buildEditorialSettingsForExport({
+    targetKind,
+    scopeKind,
+    presetId,
+    titleCard,
+    outroCard,
+    titleDurationSec,
+    outroDurationSec,
+    recordingCredit: recordingCredit ?? flags?.recordingCredit,
+    attribution,
+  })
 }
 
 function safeBestEffortCleanup(fn: () => void, label: string, log: (msg: string) => void): void {
@@ -455,9 +654,8 @@ function safeBestEffortCleanup(fn: () => void, label: string, log: (msg: string)
 }
 
 /**
- * Unified sequential runner for single-item CLI exports, multi-movement/multi-recording batches,
- * crash-resume (`--resume --run <id>`), and chaptered full-work MP4 synthesis from validated
- * video-only checkpoint chunks + single continuous 48 kHz AAC audio encode.
+ * Unified runner for single-item CLI exports, chaptered full-work MP4 exports (default),
+ * explicit split-movement exports, and crash-resume (`fermata-export resume --run <id>`).
  */
 export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRunState> {
   const log = params.log ?? ((msg: string) => process.stderr.write(`${msg}\n`))
@@ -506,25 +704,29 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         )
       }
       await reconcilePendingPublications({ state, runPaths })
-      log(`[fermata-export] Resuming run ${state.runId} (${state.items.length} item(s))`)
+      log(`[fermata-export] Resuming run ${state.runId} (${state.outputMode}, ${state.items.length} item(s))`)
     } else {
       const concreteEncoder = resolveConcreteEncoder(params.encoder, health.ffmpeg.encoders)
       const specs = params.items ?? []
       if (specs.length === 0) {
         throw new Error('At least one export item is required.')
       }
-      if (params.concat && !isValidExportFilename(params.concat.outputFilename)) {
-        throw new Error(`Invalid concat output filename: ${params.concat.outputFilename}`)
-      }
+
+      const resolvedOutput = resolveBatchOutputSpec({
+        items: specs,
+        defaultScope: params.scope,
+        scopeOverride: params.scopeOverride,
+        defaultLocale: params.locale,
+        explicitOutput: params.output,
+      })
+
       const outDir = effectiveOutDir
       fs.mkdirSync(outDir, { recursive: true })
 
-      // Persist every normalized per-item prepSpec directly inside state.json (single source of truth
-      // for both initial execution and --resume, with zero in-memory parallel maps).
       const items: CliRunItemState[] = await Promise.all(
         specs.map(async (spec, idx): Promise<CliRunItemState> => {
           const itemId = spec.id?.trim() ? `${spec.id.trim()}` : `item-${idx}`
-          const explicitChapterTitle = Boolean(spec.chapterTitle?.trim())
+          const chapterTitleOverride = spec.chapterTitle?.trim() || undefined
           const resolvedBundleDir = spec.bundleDir ? path.resolve(spec.bundleDir) : undefined
           const bundleRecipe = resolvedBundleDir
             ? readBundleRenderRecipe(resolvedBundleDir)
@@ -557,11 +759,24 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             resolvedAudioPath = resolvedRec.audioPath
           }
 
+          const itemScope = spec.scope ?? params.scopeOverride ?? bundleRecipe?.scope ?? params.scope
+          const itemPreset = spec.presetId ?? params.presetId
+          const splitEditorial =
+            resolvedOutput.kind === 'split'
+              ? resolveEffectiveEditorial({
+                  targetKind: 'movement',
+                  scopeKind: itemScope.kind,
+                  presetId: itemPreset,
+                  manifestEditorial: spec.editorial ?? params.editorial,
+                  flags: params.editorialFlags,
+                })
+              : undefined
+
           return {
             itemId,
             jobId: buildCliItemJobId(runId, idx),
-            label: spec.recordingLabel || spec.chapterTitle || spec.movementId || itemId,
-            chapterTitle: spec.chapterTitle?.trim() || spec.movementId || `Part ${idx + 1}`,
+            label: spec.recordingLabel || chapterTitleOverride || spec.movementId || itemId,
+            chapterTitle: chapterTitleOverride || spec.movementId || `Part ${idx + 1}`,
             workId: spec.workId,
             movementId: spec.movementId,
             bundleDir: resolvedBundleDir,
@@ -569,31 +784,54 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             alignmentPath: spec.alignmentPath ? path.resolve(spec.alignmentPath) : undefined,
             prepSpec: {
               locale: spec.locale ?? params.locale,
-              presetId: spec.presetId ?? params.presetId,
-              scope: spec.scope ?? params.scopeOverride ?? bundleRecipe?.scope ?? params.scope,
+              presetId: itemPreset,
+              scope: itemScope,
               editionOverride: spec.editionOverride,
               modeOverride: spec.modeOverride,
               scrollFramingOverride: spec.scrollFramingOverride,
-              editorial: spec.editorial ?? params.editorial,
+              editorial: splitEditorial,
               recordingLabel: spec.recordingLabel,
               filenameLabel: spec.filenameLabel ?? bundleRecipe?.filenameLabel,
               saveBundleDir: spec.saveBundleDir ? path.resolve(spec.saveBundleDir) : undefined,
-              explicitChapterTitle,
+              ...(chapterTitleOverride ? { chapterTitleOverride } : {}),
             },
             status: 'pending',
           }
         })
       )
 
-      const concat: CliConcatPlan | undefined = params.concat
-        ? {
-            outputFilename: params.concat.outputFilename,
-            title: params.concat.title,
-            artist: params.concat.artist,
-            album: params.concat.album,
-            status: 'pending',
-          }
-        : undefined
+      if (resolvedOutput.kind === 'chaptered') {
+        const labelHints = await Promise.all(
+          items.map((it) => resolveNodeRecordingLabelHint(params.webRoot, it))
+        )
+        const sharedCredit = resolveSharedWorkRecordingCredit(
+          labelHints,
+          resolvedOutput.recordingCredit ?? params.editorialFlags?.recordingCredit
+        )
+        const workEditorial = resolveEffectiveEditorial({
+          targetKind: 'work',
+          scopeKind: 'full',
+          presetId: params.presetId,
+          manifestEditorial: params.editorial,
+          flags: params.editorialFlags,
+          recordingCredit: sharedCredit,
+        })
+        for (let i = 0; i < items.length; i++) {
+          items[i].prepSpec.editorial = editorialForWorkMovement(workEditorial, i, items.length)
+        }
+      }
+
+      const workOutput: CliWorkOutputPlan | undefined =
+        resolvedOutput.kind === 'chaptered'
+          ? {
+              ...(resolvedOutput.filename ? { outputFilename: resolvedOutput.filename } : {}),
+              ...(resolvedOutput.title ? { title: resolvedOutput.title } : {}),
+              ...(resolvedOutput.artist ? { artist: resolvedOutput.artist } : {}),
+              ...(resolvedOutput.album ? { album: resolvedOutput.album } : {}),
+              ...(resolvedOutput.recordingCredit ? { recordingCredit: resolvedOutput.recordingCredit } : {}),
+              status: 'pending',
+            }
+          : undefined
 
       state = {
         stateVersion: CLI_RUN_STATE_VERSION,
@@ -601,6 +839,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         outDir,
+        outputMode: resolvedOutput.kind,
         resolution: params.resolution,
         ...(params.supersample ? { supersample: true } : {}),
         fps: params.fps,
@@ -609,20 +848,277 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         workers: params.workers,
         continueOnError: Boolean(params.continueOnError),
         items,
-        ...(concat ? { concat } : {}),
+        ...(workOutput ? { workOutput } : {}),
       }
       saveCliRunState(runPaths, state)
     }
 
-    const retainForSynthesis = Boolean(state.concat && state.concat.status !== 'completed')
     const ac = new AbortController()
     const onExternalAbort = () => ac.abort()
     params.signal?.addEventListener('abort', onExternalAbort, { once: true })
     if (params.signal?.aborted) ac.abort()
 
-    let failedCount = 0
-
     try {
+      // ── Chaptered single full-work MP4 path (default) ──
+      if (state.outputMode === 'chaptered') {
+        const workOutput = state.workOutput!
+        if (workOutput.status === 'completed' && workOutput.artifact && fs.existsSync(workOutput.artifact.path)) {
+          log(`[fermata-export] Skipping already completed full-work MP4: ${workOutput.artifact.path}`)
+          return state
+        }
+
+        // 1. Prepare all movement sessions sequentially
+        const preparedSessions: SessionRecord[] = []
+        for (let i = 0; i < state.items.length; i++) {
+          if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError')
+          const item = state.items[i]
+          let session = item.sessionId
+            ? sessions.loadSealed(item.sessionId, { verifyDisk: true })
+            : null
+
+          if (!session) {
+            item.status = 'preparing'
+            saveCliRunState(runPaths, state)
+            log(
+              `[fermata-export] [${i + 1}/${state.items.length}] Preparing ${item.workId}/${item.movementId}…`
+            )
+            const prepared = await prepareMovementSessionViaBrowser({
+              webRoot: params.webRoot,
+              serverOrigin: server.origin,
+              browser,
+              workId: item.workId!,
+              movementId: item.movementId!,
+              locale: item.prepSpec.locale,
+              presetId: item.prepSpec.presetId,
+              editionOverride: item.prepSpec.editionOverride,
+              modeOverride: item.prepSpec.modeOverride,
+              scrollFramingOverride: item.prepSpec.scrollFramingOverride,
+              editorial: item.prepSpec.editorial,
+              audioPath: item.audioPath,
+              alignmentPath: item.alignmentPath,
+              recordingLabel: item.prepSpec.recordingLabel,
+              alignCacheRoot: params.alignCacheRoot,
+              signal: ac.signal,
+            })
+            session = sessions.sealFromLocalFiles({
+              snapshot: prepared.snapshot,
+              displayXml: prepared.displayXml,
+              audioSourcePath: prepared.audioPath,
+            })
+            item.sessionId = session.sessionId
+            const workTitle = `${session.snapshot.movement.work.title} · ${session.snapshot.movement.title}`
+            item.label = item.prepSpec.recordingLabel
+              ? `${workTitle} (${item.prepSpec.recordingLabel})`
+              : workTitle
+            item.chapterTitle =
+              item.prepSpec.chapterTitleOverride || session.snapshot.movement.title
+            saveCliRunState(runPaths, state)
+          }
+          preparedSessions.push(session)
+        }
+
+        // 2. Compute cumulative 48 kHz attacca FramePlans across all movements
+        const plansRes = computeWorkChapterFramePlans(
+          preparedSessions.map((ses) => ({
+            meter: ses.snapshot.movement.meter,
+            alignment: ses.snapshot.recording.alignment,
+            segments: ses.snapshot.recording.segments,
+            durationSec: ses.snapshot.recording.durationSec,
+            globalDelayMs: ses.snapshot.recording.globalDelayMs,
+            resolution: state.resolution,
+            supersample: state.supersample,
+            fps: state.fps,
+            scope: { kind: 'full' as const },
+            editorial: ses.snapshot.editorial,
+          }))
+        )
+        if (!plansRes.ok) {
+          throw new Error(plansRes.message)
+        }
+        for (let i = 0; i < state.items.length; i++) {
+          state.items[i].plan = plansRes.plans[i]
+        }
+
+        const firstSnap = preparedSessions[0].snapshot
+        const localizedTitle = workOutput.title?.trim() || firstSnap.movement.work.title
+        const localizedArtist = workOutput.artist?.trim() || firstSnap.movement.work.composer
+        const localizedAlbum = workOutput.album?.trim() || localizedTitle
+        workOutput.title = localizedTitle
+        workOutput.artist = localizedArtist
+        workOutput.album = localizedAlbum
+        if (!workOutput.outputFilename) {
+          workOutput.outputFilename = buildExportFilename({
+            workTitle: localizedTitle,
+            scope: { kind: 'full' },
+            scopeTagOverride: 'work',
+            resolution: state.resolution,
+            fps: state.fps,
+            jobId: `exp_${state.runId.replace(/^run_/, '')}`,
+          })
+        }
+        workOutput.status = 'rendering'
+        workOutput.error = undefined
+        saveCliRunState(runPaths, state)
+
+        const etaWorkers =
+          state.workers ??
+          computeWorkerBudget(state.resolution, plansRes.plans[0].deviceScaleFactor).defaultWorkers
+        const aggregatePlan = {
+          frameCount: plansRes.totalFrames,
+          scoreFrames: plansRes.plans.reduce((s, p) => s + p.scoreFrames, 0),
+          introFrames: plansRes.plans[0].introFrames,
+          outroFrames: plansRes.plans[plansRes.plans.length - 1].outroFrames,
+          introFadeOutFrames: plansRes.plans[0].introFadeOutFrames,
+          outroFadeInFrames: plansRes.plans[plansRes.plans.length - 1].outroFadeInFrames,
+          fps: state.fps,
+          deviceScaleFactor: plansRes.plans[0].deviceScaleFactor,
+          outputWidth: plansRes.plans[0].outputWidth,
+        }
+        const eta = estimateExportRenderTime({
+          plan: aggregatePlan,
+          encoder: state.encoder,
+          workers: etaWorkers,
+          edition: firstSnap.score.edition,
+          mode: firstSnap.score.mode,
+        })
+        log(
+          `[fermata-export] Full-work chaptered export (${state.items.length} movement(s)): est. ${formatExportEtaRange(eta.minSec, eta.maxSec, 'en')} (${plansRes.totalFrames.toLocaleString()} frames, ${eta.effectiveWorkers} workers)`
+        )
+
+        let lastPct = -1
+        const workJobId = `exp_${state.runId.replace(/^run_/, '').slice(0, 32)}`
+        const res = await executeChapteredWorkRender({
+          jobId: workJobId,
+          members: state.items.map((it, idx) => ({
+            movementId: it.movementId ?? it.itemId,
+            checkpointId: it.jobId,
+            session: preparedSessions[idx],
+            plan: plansRes.plans[idx],
+            chapterTitle: it.chapterTitle,
+          })),
+          encoder: state.encoder,
+          fps: state.fps,
+          outputWidth: plansRes.plans[0].outputWidth,
+          outputHeight: plansRes.plans[0].outputHeight,
+          filename: workOutput.outputFilename,
+          title: localizedTitle,
+          artist: localizedArtist,
+          album: localizedAlbum,
+          exportsDir: state.outDir,
+          assemblyDir: runPaths.assemblyDir,
+          serverOrigin: server.origin,
+          browser,
+          security: server.security,
+          signal: ac.signal,
+          checkpointStore: checkpoints,
+          requestedWorkers: state.workers,
+          rendererBuildId: server.rendererBuildId,
+          log,
+          onMemberFingerprint: (idx, fp) => {
+            state.items[idx].renderFingerprint = fp
+            saveCliRunState(runPaths, state)
+          },
+          onMemberStatus: (idx, status) => {
+            state.items[idx].status =
+              status === 'ready' ? 'completed' : status === 'failed' ? 'failed' : 'rendering'
+            saveCliRunState(runPaths, state)
+          },
+          onStage: (stage, prog) => {
+            if (stage === 'finalizing') {
+              workOutput.status = 'synthesizing'
+              saveCliRunState(runPaths, state)
+            }
+            if (prog.stageLabel) log(`[fermata-export] ${prog.stageLabel}`)
+          },
+          onProgress: (prog) => {
+            if (prog.percentage !== lastPct && prog.percentage % 10 === 0) {
+              lastPct = prog.percentage
+              log(
+                `[fermata-export] ${prog.percentage}% (${prog.submittedFrames}/${prog.totalFrames} frames)`
+              )
+            }
+          },
+          onBeforePublish: (pending) => {
+            workOutput.status = 'publishing'
+            workOutput.pendingArtifact = {
+              filename: pending.filename,
+              path: pending.path,
+              bytes: pending.bytes,
+              sha256: pending.sha256,
+              durationSec: pending.durationSec,
+              totalFrames: pending.totalFrames,
+              chapters: pending.chapters,
+              chaptersText: pending.chaptersText,
+              chaptersFilename: pending.chaptersFilename,
+              ...(pending.chapterWarnings ? { chapterWarnings: pending.chapterWarnings } : {}),
+            }
+            saveCliRunState(runPaths, state)
+          },
+        })
+
+        if (res.ok) {
+          const finalPath = path.join(state.outDir, res.artifact.filename)
+          const chaptersPath = res.artifact.chaptersFilename
+            ? path.join(state.outDir, res.artifact.chaptersFilename)
+            : undefined
+          workOutput.status = 'completed'
+          workOutput.pendingArtifact = undefined
+          workOutput.artifact = {
+            filename: res.artifact.filename,
+            path: finalPath,
+            bytes: res.artifact.bytes,
+            sha256: res.sha256,
+            durationSec: res.artifact.durationSec,
+            chapters: res.artifact.chapters ?? [],
+            chaptersText: res.artifact.chaptersText ?? '',
+            chaptersFilename: res.artifact.chaptersFilename ?? '',
+            ...(chaptersPath && fs.existsSync(chaptersPath) ? { chaptersPath } : {}),
+            ...(res.artifact.chapterWarnings ? { chapterWarnings: res.artifact.chapterWarnings } : {}),
+          }
+          saveCliRunState(runPaths, state)
+
+          safeBestEffortCleanup(
+            () => {
+              for (const it of state.items) {
+                checkpoints.deleteCheckpoint(it.jobId)
+                if (it.sessionId) sessions.deleteInternal(it.sessionId)
+              }
+              fs.rmSync(runPaths.assemblyDir, { recursive: true, force: true })
+            },
+            'chaptered-work-cleanup',
+            log
+          )
+
+          log(`[fermata-export] Full-work chaptered MP4 ready: ${finalPath}`)
+          if (workOutput.artifact.chaptersText) {
+            log(`[fermata-export] Chapters (YouTube / Bilibili):\n${workOutput.artifact.chaptersText}`)
+          }
+          if (workOutput.artifact.chapterWarnings?.length) {
+            for (const w of workOutput.artifact.chapterWarnings) {
+              log(`[fermata-export] Chapter notice: ${w}`)
+            }
+          }
+          return state
+        }
+
+        if (res.cancelled) {
+          workOutput.status = 'pending'
+          workOutput.pendingArtifact = undefined
+          saveCliRunState(runPaths, state)
+          throw new Error(
+            `Export interrupted. Resume with: fermata-export resume --run ${state.runId}`
+          )
+        }
+
+        workOutput.status = 'failed'
+        workOutput.pendingArtifact = undefined
+        workOutput.error = `${res.failure.code}: ${res.failure.message}`
+        saveCliRunState(runPaths, state)
+        throw new Error(workOutput.error)
+      }
+
+      // ── Split / single-item independent MP4 path ──
+      let failedCount = 0
       for (let i = 0; i < state.items.length; i++) {
         if (ac.signal.aborted) {
           throw new DOMException('Aborted', 'AbortError')
@@ -630,18 +1126,11 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         const item = state.items[i]
         const { prepSpec } = item
 
-        const artifactAlreadyIntact = await isCompletedArtifactIntact(item)
-        if (artifactAlreadyIntact) {
-          if (!retainForSynthesis || areSynthesisInputsIntact(item, sessions, checkpoints)) {
-            log(`[fermata-export] [${i + 1}/${state.items.length}] Skipping completed: ${item.label}`)
-            continue
-          }
-          log(
-            `[fermata-export] [${i + 1}/${state.items.length}] Movement MP4 verified; rebuilding missing synthesis chunks only: ${item.label}`
-          )
+        if (await isCompletedArtifactIntact(item)) {
+          log(`[fermata-export] [${i + 1}/${state.items.length}] Skipping completed: ${item.label}`)
+          continue
         }
 
-        const rebuildChunksOnly = artifactAlreadyIntact && retainForSynthesis
         let itemPublishedOnDisk = false
         try {
           let session = item.sessionId
@@ -649,10 +1138,8 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             : null
 
           if (!session) {
-            if (!rebuildChunksOnly) {
-              item.status = 'preparing'
-              saveCliRunState(runPaths, state)
-            }
+            item.status = 'preparing'
+            saveCliRunState(runPaths, state)
 
             if (item.bundleDir) {
               log(`[fermata-export] [${i + 1}/${state.items.length}] Importing bundle ${item.bundleDir}…`)
@@ -692,7 +1179,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
               })
             }
 
-            if (prepSpec.saveBundleDir && !rebuildChunksOnly) {
+            if (prepSpec.saveBundleDir) {
               sessions.exportBundle(session.sessionId, prepSpec.saveBundleDir, {
                 recipeVersion: 1,
                 resolution: state.resolution,
@@ -705,15 +1192,12 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             }
 
             item.sessionId = session.sessionId
-            // Invalidate any stale plan when a missing sealed session had to be recreated/re-imported
             item.plan = undefined
             const workTitle = `${session.snapshot.movement.work.title} · ${session.snapshot.movement.title}`
             item.label = prepSpec.recordingLabel
               ? `${workTitle} (${prepSpec.recordingLabel})`
               : workTitle
-            if (!prepSpec.explicitChapterTitle) {
-              item.chapterTitle = session.snapshot.movement.title
-            }
+            item.chapterTitle = prepSpec.chapterTitleOverride || session.snapshot.movement.title
           }
 
           if (!item.plan) {
@@ -746,9 +1230,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             })
           }
 
-          if (!rebuildChunksOnly) {
-            item.status = 'rendering'
-          }
+          item.status = 'rendering'
           item.error = undefined
           saveCliRunState(runPaths, state)
 
@@ -781,7 +1263,6 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             checkpointStore: checkpoints,
             requestedWorkers: state.workers,
             rendererBuildId: server.rendererBuildId,
-            skipFinalPublish: rebuildChunksOnly,
             onFingerprint: (fp) => {
               item.renderFingerprint = fp
               saveCliRunState(runPaths, state)
@@ -812,58 +1293,43 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             },
           })
 
-          if (workerRes.ok) {
-            if (rebuildChunksOnly) {
-              item.status = 'completed'
-              item.error = undefined
-              saveCliRunState(runPaths, state)
-              log(`[fermata-export] [${i + 1}/${state.items.length}] Rebuilt synthesis chunks: ${item.label}`)
-            } else {
-              // MP4 is already atomically published on disk; preserve `publishing` + `pendingArtifact`
-              // if terminal state save fails so resume reconciles instead of hitting no-overwrite.
-              itemPublishedOnDisk = true
-              const finalPath = path.join(state.outDir, workerRes.artifact.filename)
-              const sha256 = workerRes.sha256 ?? (await sha256FileAsync(finalPath))
-              item.status = 'completed'
-              item.pendingArtifact = undefined
-              item.artifact = {
-                filename: workerRes.artifact.filename,
-                path: finalPath,
-                bytes: workerRes.artifact.bytes,
-                sha256,
-                durationSec: workerRes.artifact.durationSec,
-              }
-              item.error = undefined
-              saveCliRunState(runPaths, state)
+          if (workerRes.ok && workerRes.kind === 'published') {
+            itemPublishedOnDisk = true
+            const finalPath = path.join(state.outDir, workerRes.artifact.filename)
+            item.status = 'completed'
+            item.pendingArtifact = undefined
+            item.artifact = {
+              filename: workerRes.artifact.filename,
+              path: finalPath,
+              bytes: workerRes.artifact.bytes,
+              sha256: workerRes.sha256,
+              durationSec: workerRes.artifact.durationSec,
+            }
+            item.error = undefined
+            saveCliRunState(runPaths, state)
 
-              if (!retainForSynthesis) {
-                safeBestEffortCleanup(
-                  () => {
-                    checkpoints.deleteCheckpoint(item.jobId)
-                    sessions.deleteInternal(session.sessionId)
-                  },
-                  item.jobId,
-                  log
-                )
-              }
-              log(`[fermata-export] [${i + 1}/${state.items.length}] Completed: ${finalPath}`)
-            }
-          } else if (workerRes.cancelled) {
-            if (!rebuildChunksOnly) {
-              item.status = 'interrupted'
-              item.pendingArtifact = undefined
-              item.error = 'Interrupted by signal'
-              saveCliRunState(runPaths, state)
-            }
+            safeBestEffortCleanup(
+              () => {
+                checkpoints.deleteCheckpoint(item.jobId)
+                sessions.deleteInternal(session.sessionId)
+              },
+              item.jobId,
+              log
+            )
+            log(`[fermata-export] [${i + 1}/${state.items.length}] Completed: ${finalPath}`)
+          } else if (!workerRes.ok && workerRes.cancelled) {
+            item.status = 'interrupted'
+            item.pendingArtifact = undefined
+            item.error = 'Interrupted by signal'
+            saveCliRunState(runPaths, state)
             throw new Error(
               `Batch interrupted at item ${i + 1}/${state.items.length}. Resume with: fermata-export resume --run ${state.runId}`
             )
-          } else {
+          } else if (!workerRes.ok) {
             throw new Error(`${workerRes.failure.code}: ${workerRes.failure.message}`)
           }
         } catch (err) {
-          if (itemPublishedOnDisk || rebuildChunksOnly) {
-            // Never overwrite an already-verified completed movement artifact or published pendingArtifact
+          if (itemPublishedOnDisk) {
             throw err
           }
           if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
@@ -885,147 +1351,6 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
           }
           log(`[fermata-export] [${i + 1}/${state.items.length}] Failed (continuing): ${item.error}`)
         }
-      }
-
-      // Durable full-work chaptered synthesis phase (runs only when all items completed)
-      if (state.concat && state.concat.status !== 'completed') {
-        const allCompleted = state.items.every((it) => it.status === 'completed')
-        if (!allCompleted) {
-          state.concat.status = 'failed'
-          state.concat.error = 'Skipped full-work synthesis because one or more movements failed.'
-          saveCliRunState(runPaths, state)
-          throw new Error(state.concat.error)
-        }
-
-        state.concat.status = 'synthesizing'
-        state.concat.error = undefined
-        saveCliRunState(runPaths, state)
-        log(`[fermata-export] Synthesizing chaptered full-work MP4 (${state.items.length} movements)…`)
-
-        const movements: ChapteredWorkMovementInput[] = state.items.map((it) => {
-          if (!it.sessionId || !it.plan) {
-            throw new Error(`Item "${it.itemId}" is missing sealed session or plan for synthesis.`)
-          }
-          const ses = sessions.loadSealed(it.sessionId, { verifyDisk: true })
-          if (!ses) {
-            throw new Error(
-              `Sealed session "${it.sessionId}" for "${it.label}" is missing or corrupted; cannot synthesize lossless full-work audio.`
-            )
-          }
-          const chunks = checkpoints.listCommittedChunks(it.jobId)
-          return {
-            chapterTitle: it.chapterTitle,
-            plan: it.plan,
-            audioPath: ses.snapshot.recording.audio.kind === 'uploaded' ? ses.audioPath : null,
-            chunks,
-          }
-        })
-
-        const concatPartPath = getStagingPartPath(state.outDir, `${state.runId}_concat`)
-        const concatFinalPath = path.join(state.outDir, state.concat.outputFilename)
-        const encSpec = getEncoderSpec(state.encoder)
-        let concatPublishedOnDisk = false
-        try {
-          if (fs.existsSync(concatPartPath)) fs.unlinkSync(concatPartPath)
-          const synth = await synthesizeChapteredWorkMp4({
-            assemblyDir: runPaths.assemblyDir,
-            fps: state.fps,
-            title: state.concat.title,
-            artist: state.concat.artist,
-            album: state.concat.album,
-            movements,
-            outputPartPath: concatPartPath,
-            videoTag: encSpec.mp4Tag,
-            signal: ac.signal,
-          })
-
-          const expectedWidth = state.resolution === '4k' ? 3840 : 1920
-          const expectedHeight = state.resolution === '4k' ? 2160 : 1080
-          const mp4Check = await ffprobeOutputMp4(
-            concatPartPath,
-            expectedWidth,
-            expectedHeight,
-            synth.totalDurationSec,
-            {
-              expectedFrameCount: synth.totalFrames,
-              expectedFps: state.fps,
-              verifyTimestamps: true,
-              expectedCodec: encSpec.codec,
-              expectedTag: encSpec.mp4Tag,
-              allowChapters: true,
-            }
-          )
-          if (!mp4Check.ok) {
-            throw new Error(`Chaptered full-work validation failed: ${mp4Check.message}`)
-          }
-          const chapterCheck = await ffprobeChapters(concatPartPath)
-          if (!chapterCheck.ok || chapterCheck.chapters.length !== synth.chapters.length) {
-            throw new Error(
-              `Chapter verification failed: expected ${synth.chapters.length} chapters, got ${chapterCheck.ok ? chapterCheck.chapters.length : chapterCheck.message}.`
-            )
-          }
-
-          const partStat = fs.statSync(concatPartPath)
-          const stagedConcatSha256 = await sha256FileAsync(concatPartPath, ac.signal)
-          const chapterSummaries = synth.chapters.map((c) => ({
-            title: c.title,
-            startSec: Number(c.startSec.toFixed(3)),
-            endSec: Number(c.endSec.toFixed(3)),
-            youtubeTimestamp: c.youtubeTimestamp,
-          }))
-
-          // Persist pending concat artifact & staged SHA-256 BEFORE atomic publish for crash reconciliation
-          state.concat.status = 'publishing'
-          state.concat.pendingArtifact = {
-            filename: state.concat.outputFilename,
-            path: concatFinalPath,
-            bytes: partStat.size,
-            sha256: stagedConcatSha256,
-            durationSec: Number(mp4Check.durationSec.toFixed(3)),
-            totalFrames: synth.totalFrames,
-            chapters: chapterSummaries,
-          }
-          saveCliRunState(runPaths, state)
-
-          publishMp4Atomically(concatPartPath, concatFinalPath)
-          concatPublishedOnDisk = true
-
-          state.concat.status = 'completed'
-          state.concat.pendingArtifact = undefined
-          state.concat.artifact = {
-            filename: state.concat.outputFilename,
-            path: concatFinalPath,
-            bytes: partStat.size,
-            durationSec: Number(mp4Check.durationSec.toFixed(3)),
-            chapters: chapterSummaries,
-          }
-          saveCliRunState(runPaths, state)
-        } catch (err) {
-          if (concatPublishedOnDisk) {
-            throw err
-          }
-          try { if (fs.existsSync(concatPartPath)) fs.unlinkSync(concatPartPath) } catch { /* ignore */ }
-          state.concat.status = 'failed'
-          state.concat.pendingArtifact = undefined
-          state.concat.error = err instanceof Error ? err.message : String(err)
-          saveCliRunState(runPaths, state)
-          throw err
-        }
-
-        // Release retained checkpoints & sealed sessions outside synthesis try/catch so cleanup
-        // errors can never flip a committed full-work MP4 back to failed.
-        safeBestEffortCleanup(
-          () => {
-            for (const it of state.items) {
-              checkpoints.deleteCheckpoint(it.jobId)
-              if (it.sessionId) sessions.deleteInternal(it.sessionId)
-            }
-            fs.rmSync(runPaths.assemblyDir, { recursive: true, force: true })
-          },
-          'full-work-synthesis-cleanup',
-          log
-        )
-        log(`[fermata-export] Full-work chaptered MP4 ready: ${concatFinalPath}`)
       }
 
       if (failedCount > 0) {

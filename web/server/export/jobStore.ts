@@ -2,11 +2,14 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  EXPORT_AUDIO_SAMPLE_RATE,
   isExportJobActive,
+  type ExportChapterSummary,
   type ExportJob,
   type ExportRequest,
   type FramePlan,
 } from '../../src/export/contracts'
+import { writeChaptersSidecarAtomic } from './ffmpeg'
 import {
   isValidExportFilename,
   removeStagingPartForJob,
@@ -18,18 +21,44 @@ import { validateExportRequest } from './validation'
 const MAX_PERSISTED_HISTORY_JOBS = 40
 export const RESUMABLE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
 export const SAFE_JOB_ID_RE = /^exp_[a-z0-9_]{6,48}$/i
-export const DURABLE_JOB_RECORD_VERSION = 2 as const
+export const DURABLE_JOB_RECORD_VERSION = 3 as const
 
 export type DurableJobPhase = 'queued' | 'rendering' | 'muxing' | 'publishing' | 'terminal'
 
-export interface DurableJobRecord {
-  recordVersion: 2
-  job: ExportJob
-  sessionId?: string
-  request?: ExportRequest
-  plan?: FramePlan
-  filename?: string
+export interface DurableExportMember {
+  movementId: string
+  sessionId: string
+  checkpointId: string
+  plan: FramePlan
+  chapterTitle: string
   renderFingerprint?: string
+}
+
+export interface DurablePendingArtifact {
+  filename: string
+  bytes: number
+  sha256: string
+  durationSec: number
+  totalFrames: number
+  chapters?: ExportChapterSummary[]
+  chaptersText?: string
+  chaptersFilename?: string
+  chapterWarnings?: string[]
+}
+
+export interface DurableJobRecord {
+  recordVersion: 3
+  job: ExportJob
+  targetKind: 'work' | 'movement'
+  members?: DurableExportMember[]
+  workMetadata?: {
+    title: string
+    artist?: string
+    album?: string
+  }
+  request?: ExportRequest
+  filename?: string
+  pendingArtifact?: DurablePendingArtifact
   phase: DurableJobPhase
 }
 
@@ -277,8 +306,25 @@ function normalizeProgress(raw: unknown): ExportJob['progress'] {
   }
 }
 
+function sha256FileSync(filePath: string): string {
+  const hash = crypto.createHash('sha256')
+  const fd = fs.openSync(filePath, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    let bytesRead = 0
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead))
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
+  return hash.digest('hex')
+}
+
 function isValidPersistedFramePlan(raw: unknown): raw is FramePlan {
   if (!isRecordObj(raw)) return false
+  if (raw.fps !== 30 && raw.fps !== 60) return false
+  const samplesPerFrame = EXPORT_AUDIO_SAMPLE_RATE / raw.fps
   return (
     typeof raw.startSec === 'number' &&
     Number.isFinite(raw.startSec) &&
@@ -286,7 +332,8 @@ function isValidPersistedFramePlan(raw: unknown): raw is FramePlan {
     typeof raw.endSec === 'number' &&
     Number.isFinite(raw.endSec) &&
     raw.endSec > raw.startSec &&
-    (raw.fps === 30 || raw.fps === 60) &&
+    (raw.scoreStartOffsetSec === undefined ||
+      (typeof raw.scoreStartOffsetSec === 'number' && Number.isFinite(raw.scoreStartOffsetSec))) &&
     typeof raw.introFrames === 'number' &&
     Number.isInteger(raw.introFrames) &&
     raw.introFrames >= 0 &&
@@ -318,11 +365,75 @@ function isValidPersistedFramePlan(raw: unknown): raw is FramePlan {
     raw.sourceAudioSamples > 0 &&
     typeof raw.outputAudioSamples === 'number' &&
     Number.isInteger(raw.outputAudioSamples) &&
-    raw.outputAudioSamples >= raw.introAudioSamples + raw.sourceAudioSamples &&
+    raw.outputAudioSamples === raw.frameCount * samplesPerFrame &&
     typeof raw.outputDurationSec === 'number' &&
     Number.isFinite(raw.outputDurationSec) &&
     raw.outputDurationSec > 0
   )
+}
+
+function parsePersistedMembers(raw: unknown): DurableExportMember[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const parsed: DurableExportMember[] = []
+  for (const item of raw) {
+    if (!isRecordObj(item)) return undefined
+    if (
+      typeof item.movementId !== 'string' ||
+      !item.movementId.trim() ||
+      typeof item.sessionId !== 'string' ||
+      !isValidSessionId(item.sessionId) ||
+      typeof item.checkpointId !== 'string' ||
+      !isValidJobId(item.checkpointId) ||
+      typeof item.chapterTitle !== 'string' ||
+      !isValidPersistedFramePlan(item.plan)
+    ) {
+      return undefined
+    }
+    parsed.push({
+      movementId: item.movementId,
+      sessionId: item.sessionId,
+      checkpointId: item.checkpointId,
+      plan: item.plan,
+      chapterTitle: item.chapterTitle,
+      ...(typeof item.renderFingerprint === 'string'
+        ? { renderFingerprint: item.renderFingerprint }
+        : {}),
+    })
+  }
+  return parsed
+}
+
+function parsePendingArtifact(raw: unknown): DurablePendingArtifact | undefined {
+  if (!isRecordObj(raw)) return undefined
+  if (
+    !isValidExportFilename(raw.filename) ||
+    typeof raw.bytes !== 'number' ||
+    !Number.isInteger(raw.bytes) ||
+    raw.bytes <= 0 ||
+    typeof raw.sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(raw.sha256) ||
+    typeof raw.durationSec !== 'number' ||
+    !Number.isFinite(raw.durationSec) ||
+    raw.durationSec <= 0 ||
+    typeof raw.totalFrames !== 'number' ||
+    !Number.isInteger(raw.totalFrames) ||
+    raw.totalFrames <= 0
+  ) {
+    return undefined
+  }
+  return {
+    filename: raw.filename,
+    bytes: raw.bytes,
+    sha256: raw.sha256.toLowerCase(),
+    durationSec: raw.durationSec,
+    totalFrames: raw.totalFrames,
+    ...(Array.isArray(raw.chapters) ? { chapters: raw.chapters as ExportChapterSummary[] } : {}),
+    ...(typeof raw.chaptersText === 'string' ? { chaptersText: raw.chaptersText } : {}),
+    ...(typeof raw.chaptersFilename === 'string' ? { chaptersFilename: raw.chaptersFilename } : {}),
+    ...(Array.isArray(raw.chapterWarnings)
+      ? { chapterWarnings: raw.chapterWarnings as string[] }
+      : {}),
+  }
 }
 
 function parsePersistedRecord(raw: unknown, expectedId: string): DurableJobRecord | null {
@@ -338,6 +449,9 @@ function parsePersistedRecord(raw: unknown, expectedId: string): DurableJobRecor
   ) {
     return null
   }
+  const targetKind: 'work' | 'movement' =
+    raw.targetKind === 'work' || job.targetKind === 'work' ? 'work' : 'movement'
+  job.targetKind = targetKind
   job.progress = normalizeProgress((raw.job as Record<string, unknown>).progress)
   const phaseRaw = raw.phase
   const phase: DurableJobPhase =
@@ -351,26 +465,29 @@ function parsePersistedRecord(raw: unknown, expectedId: string): DurableJobRecor
         ? 'rendering'
         : 'terminal'
 
-  const sessionId =
-    typeof raw.sessionId === 'string' && isValidSessionId(raw.sessionId)
-      ? raw.sessionId
-      : undefined
+  const members = parsePersistedMembers(raw.members)
   const filename = isValidExportFilename(raw.filename) ? raw.filename : undefined
-  const renderFingerprint =
-    typeof raw.renderFingerprint === 'string' ? raw.renderFingerprint : undefined
-
   const validatedReq = raw.request !== undefined ? validateExportRequest(raw.request) : null
   const request = validatedReq?.ok ? validatedReq.request : undefined
-  const plan = isValidPersistedFramePlan(raw.plan) ? raw.plan : undefined
+  const pendingArtifact = parsePendingArtifact(raw.pendingArtifact)
+  const workMetadata =
+    isRecordObj(raw.workMetadata) && typeof raw.workMetadata.title === 'string'
+      ? {
+          title: raw.workMetadata.title,
+          ...(typeof raw.workMetadata.artist === 'string' ? { artist: raw.workMetadata.artist } : {}),
+          ...(typeof raw.workMetadata.album === 'string' ? { album: raw.workMetadata.album } : {}),
+        }
+      : undefined
 
   return {
     recordVersion: DURABLE_JOB_RECORD_VERSION,
     job,
-    sessionId,
+    targetKind,
+    members,
+    workMetadata,
     request,
-    plan,
     filename,
-    renderFingerprint,
+    pendingArtifact,
     phase,
   }
 }
@@ -407,6 +524,7 @@ export class JobStore {
     this.saveRecordAtomic({
       recordVersion: DURABLE_JOB_RECORD_VERSION,
       job,
+      targetKind: job.targetKind ?? 'movement',
       phase: isExportJobActive(job.status) ? 'rendering' : 'terminal',
     })
   }
@@ -414,17 +532,30 @@ export class JobStore {
   public loadAndRecoverRecords(nowMs = Date.now()): {
     records: DurableJobRecord[]
     expiredSessionIds: string[]
+    expiredCheckpointIds: string[]
     hadReadErrors: boolean
   } {
-    if (!fs.existsSync(this.jobsDir)) return { records: [], expiredSessionIds: [], hadReadErrors: false }
+    if (!fs.existsSync(this.jobsDir)) {
+      return { records: [], expiredSessionIds: [], expiredCheckpointIds: [], hadReadErrors: false }
+    }
     const recovered: DurableJobRecord[] = []
     const expiredSessionIds: string[] = []
+    const expiredCheckpointIds: string[] = []
     let hadReadErrors = false
     let entries: fs.Dirent[]
     try {
       entries = fs.readdirSync(this.jobsDir, { withFileTypes: true })
     } catch {
-      return { records: [], expiredSessionIds: [], hadReadErrors: true }
+      return { records: [], expiredSessionIds: [], expiredCheckpointIds: [], hadReadErrors: true }
+    }
+
+    const expireMembers = (record: DurableJobRecord) => {
+      if (!record.members) return
+      for (const m of record.members) {
+        expiredSessionIds.push(m.sessionId)
+        expiredCheckpointIds.push(m.checkpointId)
+      }
+      record.members = undefined
     }
 
     for (const ent of entries) {
@@ -454,29 +585,62 @@ export class JobStore {
           if (job.progress) {
             job.progress = { ...job.progress, stageLabel: 'Cancelled' }
           }
-          if (record.sessionId) {
-            expiredSessionIds.push(record.sessionId)
-            record.sessionId = undefined
-          }
+          expireMembers(record)
+          record.pendingArtifact = undefined
           record.phase = 'terminal'
           removeStagingPartForJob(this.exportsDir, job.id)
           dirty = true
         } else if (isExportJobActive(job.status)) {
-          // Reconcile verified MP4 published right before a crash or failed terminal metadata save
-          const publishedPath = job.artifact
-            ? resolveSafeArtifactPath(this.exportsDir, job.artifact.filename)
+          // Reconcile verified MP4 published right before a crash ONLY when staged SHA-256 & byte size match
+          const pending = record.pendingArtifact
+          const publishedPath = pending
+            ? resolveSafeArtifactPath(this.exportsDir, pending.filename)
             : null
-          if (publishedPath && job.artifact) {
-            const stat = fs.statSync(publishedPath)
+          let verifiedPublished = false
+          if (publishedPath && pending) {
+            try {
+              const stat = fs.statSync(publishedPath)
+              if (stat.isFile() && stat.size === pending.bytes) {
+                const actualSha = sha256FileSync(publishedPath)
+                if (actualSha === pending.sha256) {
+                  verifiedPublished = true
+                  if (pending.chaptersText && pending.chaptersFilename) {
+                    const sidecarPath = path.join(path.dirname(publishedPath), pending.chaptersFilename)
+                    if (!fs.existsSync(sidecarPath)) {
+                      try {
+                        writeChaptersSidecarAtomic(publishedPath, pending.chaptersText)
+                      } catch {
+                        // best effort sidecar repair
+                      }
+                    }
+                  }
+                }
+              }
+            } catch {
+              verifiedPublished = false
+            }
+          }
+
+          if (verifiedPublished && pending) {
             job.status = 'completed'
             job.queuePosition = undefined
             job.resumable = false
             job.finishedAt = job.finishedAt ?? new Date(nowMs).toISOString()
             job.error = undefined
             job.artifact = {
-              ...job.artifact,
-              bytes: stat.size,
+              filename: pending.filename,
+              bytes: pending.bytes,
+              durationSec: pending.durationSec,
               downloadUrl: `/api/export/jobs/${encodeURIComponent(job.id)}/download`,
+              ...(pending.chapters ? { chapters: pending.chapters } : {}),
+              ...(pending.chaptersText ? { chaptersText: pending.chaptersText } : {}),
+              ...(pending.chaptersFilename
+                ? {
+                    chaptersFilename: pending.chaptersFilename,
+                    chaptersDownloadUrl: `/api/export/jobs/${encodeURIComponent(job.id)}/chapters`,
+                  }
+                : {}),
+              ...(pending.chapterWarnings ? { chapterWarnings: pending.chapterWarnings } : {}),
             }
             if (job.progress) {
               job.progress = {
@@ -486,16 +650,14 @@ export class JobStore {
                 stageLabel: 'Completed',
               }
             }
-            if (record.sessionId) {
-              expiredSessionIds.push(record.sessionId)
-              record.sessionId = undefined
-            }
+            expireMembers(record)
+            record.pendingArtifact = undefined
             record.phase = 'terminal'
             removeStagingPartForJob(this.exportsDir, job.id)
             dirty = true
           } else {
             const hasDurableInputs = Boolean(
-              record.sessionId && record.request && record.plan && record.filename
+              record.members && record.members.length > 0 && record.request && record.filename
             )
             job.status = 'interrupted'
             job.artifact = undefined
@@ -507,8 +669,8 @@ export class JobStore {
               message: 'Export was interrupted when the local server restarted.',
               retryable: true,
             }
+            record.pendingArtifact = undefined
             record.phase = 'terminal'
-            // Only remove staging part belonging strictly to THIS interrupted Fermata job
             removeStagingPartForJob(this.exportsDir, job.id)
             dirty = true
           }
@@ -526,10 +688,7 @@ export class JobStore {
           if (Number.isFinite(refTime) && nowMs - refTime > RESUMABLE_RETENTION_MS) {
             job.resumable = false
             job.checkpointBytes = undefined
-            if (record.sessionId) {
-              expiredSessionIds.push(record.sessionId)
-              record.sessionId = undefined
-            }
+            expireMembers(record)
             dirty = true
           }
         }
@@ -537,11 +696,11 @@ export class JobStore {
         if (dirty) {
           try {
             const hasExtraFields = Boolean(
-              record.sessionId ||
+              (record.members && record.members.length > 0) ||
                 record.request ||
-                record.plan ||
                 record.filename ||
-                record.renderFingerprint
+                record.workMetadata ||
+                record.pendingArtifact
             )
             if (hasExtraFields) {
               this.saveRecordAtomic(record)
@@ -570,8 +729,11 @@ export class JobStore {
     if (historyRecords.length > MAX_PERSISTED_HISTORY_JOBS) {
       const drop = historyRecords.splice(MAX_PERSISTED_HISTORY_JOBS)
       for (const old of drop) {
-        if (old.sessionId) {
-          expiredSessionIds.push(old.sessionId)
+        if (old.members) {
+          for (const m of old.members) {
+            expiredSessionIds.push(m.sessionId)
+            expiredCheckpointIds.push(m.checkpointId)
+          }
         }
         try {
           if (isValidJobId(old.job.id)) {
@@ -586,7 +748,7 @@ export class JobStore {
     const kept = [...resumableRecords, ...historyRecords].sort((a, b) =>
       b.job.createdAt.localeCompare(a.job.createdAt)
     )
-    return { records: kept, expiredSessionIds, hadReadErrors }
+    return { records: kept, expiredSessionIds, expiredCheckpointIds, hadReadErrors }
   }
 
   public loadAndRecover(): ExportJob[] {

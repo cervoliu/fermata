@@ -3,9 +3,23 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { Readable } from 'node:stream'
 import { promisify } from 'node:util'
-import type { ExportEncoder, ExportFps, FramePlan } from '../../src/export/contracts'
+import {
+  checkChapterPlatformWarnings,
+  chaptersFilenameForMp4,
+  formatChaptersText,
+  formatYoutubeTimestamp,
+  normalizeChapterTitle,
+} from '../../src/export/chapters'
+import {
+  EXPORT_AUDIO_SAMPLE_RATE,
+  type ExportEncoder,
+  type ExportFps,
+  type FramePlan,
+} from '../../src/export/contracts'
 import { computeCanonicalAudioBounds, type FrameChunk } from '../../src/export/framePlan'
 import { getEncoderSpec } from './encoders'
+
+export { formatYoutubeTimestamp }
 
 const execFileAsync = promisify(execFile)
 
@@ -59,6 +73,28 @@ export function buildCanonicalAudioFilter(
     return parts.join(',')
   }
   return `atrim=end_sample=${bounds.outputSamples},asetpts=N/SR/TB`
+}
+
+/**
+ * Unpadded 48 kHz stereo PCM extraction for one movement inside a chaptered work synthesis.
+ * Preserves exact sample continuity across interior attacca movement boundaries (zero inter-movement silence).
+ */
+export function buildRawWorkMovementAudioFilter(
+  plan: Pick<FramePlan, 'startSec' | 'sourceAudioSamples'>,
+  hasAudio: boolean
+): string {
+  const startSample = Math.max(0, Math.round(plan.startSec * EXPORT_AUDIO_SAMPLE_RATE))
+  const sourceSamples = Math.max(1, Math.round(plan.sourceAudioSamples))
+  const endSample = startSample + sourceSamples
+  if (hasAudio) {
+    return [
+      'aresample=48000',
+      'aformat=sample_fmts=fltp:channel_layouts=stereo',
+      `atrim=start_sample=${startSample}:end_sample=${endSample}`,
+      'asetpts=N/SR/TB',
+    ].join(',')
+  }
+  return `atrim=end_sample=${sourceSamples},asetpts=N/SR/TB`
 }
 
 export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): string[] {
@@ -639,17 +675,6 @@ export function escapeFfmetadataValue(raw: string): string {
     .replace(/\r?\n/g, '\\\n')
 }
 
-export function formatYoutubeTimestamp(sec: number): string {
-  const total = Math.max(0, Math.floor(sec))
-  const h = Math.floor(total / 3600)
-  const m = Math.floor((total % 3600) / 60)
-  const s = total % 60
-  if (h > 0) {
-    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-  }
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-}
-
 export interface ChapteredWorkMovementInput {
   chapterTitle: string
   plan: FramePlan
@@ -679,15 +704,42 @@ export interface SynthesizedChapterInfo {
   youtubeTimestamp: string
 }
 
+export interface SynthesizedChapteredWorkResult {
+  totalFrames: number
+  totalDurationSec: number
+  chapters: SynthesizedChapterInfo[]
+  chaptersText: string
+  chapterWarnings: string[]
+}
+
+/**
+ * Atomically write the UTF-8 `<video>.chapters.txt` sidecar beside the published MP4
+ * for one-click paste into YouTube descriptions or Bilibili chapter lists.
+ */
+export function writeChaptersSidecarAtomic(
+  mp4Path: string,
+  chaptersText: string
+): { filename: string; path: string } {
+  const resolvedMp4 = path.resolve(mp4Path)
+  const dir = path.dirname(resolvedMp4)
+  const filename = chaptersFilenameForMp4(path.basename(resolvedMp4))
+  const finalPath = path.join(dir, filename)
+  const tmpPath = path.join(dir, `.${filename}.${process.pid}.${Date.now()}.tmp`)
+  fs.writeFileSync(tmpPath, `${chaptersText.trimEnd()}\n`, 'utf-8')
+  fs.renameSync(tmpPath, finalPath)
+  return { filename, path: finalPath }
+}
+
 /**
  * Synthesize a full-work chaptered MP4 directly from validated video-only checkpoint chunks
  * (`-c:v copy` with cumulative frame-derived concat durations) + a SINGLE continuous 48 kHz
- * PCM->AAC audio encode across all movements (zero AAC priming seams, zero cumulative drift)
- * + exact frame-indexed FFMETADATA1 chapters.
+ * unpadded PCM->AAC audio encode across all movements (zero interior silence, zero AAC priming
+ * seams, zero cumulative drift — sample-exact for attacca movements) + exact frame-indexed
+ * FFMETADATA1 chapters.
  */
 export async function synthesizeChapteredWorkMp4(
   opts: SynthesizeChapteredWorkOptions
-): Promise<{ totalFrames: number; totalDurationSec: number; chapters: SynthesizedChapterInfo[] }> {
+): Promise<SynthesizedChapteredWorkResult> {
   if (opts.signal.aborted) {
     throw new DOMException('Aborted', 'AbortError')
   }
@@ -695,12 +747,22 @@ export async function synthesizeChapteredWorkMp4(
     throw new Error('Cannot synthesize chaptered work with 0 movements.')
   }
 
-  // Verify uniform codecSignature across all movement chunks before stream-copy concat
+  // Verify uniform fps, codecSignature, and work-level card invariants before stream-copy concat
   let referenceSig: string | undefined
   for (let m = 0; m < opts.movements.length; m++) {
     const mov = opts.movements[m]
     if (mov.plan.fps !== opts.fps) {
       throw new Error(`Movement ${m} fps (${mov.plan.fps}) does not match batch fps (${opts.fps}).`)
+    }
+    if (m > 0 && mov.plan.introFrames > 0) {
+      throw new Error(
+        `Movement ${m} ("${mov.chapterTitle}") must not have a per-movement title card in chaptered work synthesis.`
+      )
+    }
+    if (m < opts.movements.length - 1 && mov.plan.outroFrames > 0) {
+      throw new Error(
+        `Movement ${m} ("${mov.chapterTitle}") must not have a per-movement outro card in chaptered work synthesis.`
+      )
     }
     for (const chunk of mov.chunks) {
       if (chunk.codecSignature) {
@@ -726,7 +788,8 @@ export async function synthesizeChapteredWorkMp4(
   let cumFrames = 0
   let prevBoundarySec = 0
 
-  for (const mov of opts.movements) {
+  for (let m = 0; m < opts.movements.length; m++) {
+    const mov = opts.movements[m]
     const startFrame = cumFrames
     let movChunkFrames = 0
     for (const chunk of mov.chunks) {
@@ -753,7 +816,7 @@ export async function synthesizeChapteredWorkMp4(
     const startSec = startFrame / opts.fps
     const endSec = endFrame / opts.fps
     chapters.push({
-      title: mov.chapterTitle,
+      title: normalizeChapterTitle(mov.chapterTitle, `Part ${m + 1}`),
       startFrame,
       endFrame,
       startSec,
@@ -808,7 +871,7 @@ export async function synthesizeChapteredWorkMp4(
     } else {
       args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo')
     }
-    const chain = buildCanonicalAudioFilter(mov.plan, Boolean(mov.audioPath))
+    const chain = buildRawWorkMovementAudioFilter(mov.plan, Boolean(mov.audioPath))
     const label = `[a${i}]`
     filterChains.push(`[${inputIdx}:a:0]${chain}${label}`)
     audioLabels.push(label)
@@ -817,10 +880,25 @@ export async function synthesizeChapteredWorkMp4(
   const metaInputIdx = opts.movements.length + 1
   args.push('-protocol_whitelist', 'file', '-f', 'ffmetadata', '-i', metaPath)
 
+  const samplesPerFrame = EXPORT_AUDIO_SAMPLE_RATE / opts.fps
+  const totalOutputSamples = cumFrames * samplesPerFrame
+  const introSamples = Math.max(0, Math.round(opts.movements[0].plan.introAudioSamples))
+
+  // Apply title silence ONCE at work start and final frame-alignment / outro padding ONCE at work end
+  const tailFilters: string[] = []
+  if (introSamples > 0) {
+    tailFilters.push(`adelay=${introSamples}S|${introSamples}S`)
+  }
+  tailFilters.push(
+    `apad=whole_len=${totalOutputSamples}`,
+    `atrim=end_sample=${totalOutputSamples}`,
+    'asetpts=N/SR/TB'
+  )
+
   const filterComplex =
     opts.movements.length === 1
-      ? `${filterChains[0].replace('[a0]', '[aout]')}`
-      : `${filterChains.join(';')};${audioLabels.join('')}concat=n=${opts.movements.length}:v=0:a=1,asetpts=N/SR/TB[aout]`
+      ? `${filterChains[0]};[a0]${tailFilters.join(',')}[aout]`
+      : `${filterChains.join(';')};${audioLabels.join('')}concat=n=${opts.movements.length}:v=0:a=1,${tailFilters.join(',')}[aout]`
 
   args.push(
     '-filter_complex',
@@ -857,9 +935,20 @@ export async function synthesizeChapteredWorkMp4(
 
   await runFfmpegCommand(args, opts.signal, opts.timeoutMs ?? 600_000, 'chaptered full-work synthesis')
 
+  const chapterSummaries = chapters.map((c) => ({
+    title: c.title,
+    startSec: Number(c.startSec.toFixed(3)),
+    endSec: Number(c.endSec.toFixed(3)),
+    youtubeTimestamp: c.youtubeTimestamp,
+  }))
+  const chaptersText = formatChaptersText(chapterSummaries)
+  const chapterWarnings = checkChapterPlatformWarnings(chapterSummaries)
+
   return {
     totalFrames: cumFrames,
     totalDurationSec: cumFrames / opts.fps,
     chapters,
+    chaptersText,
+    chapterWarnings,
   }
 }
