@@ -19,7 +19,8 @@ from meter import (
     total_movement_ticks,
     validate_meter_spec,
 )
-from xcheck_cards import check_movement
+from score_roster import extract_score_roster
+from xcheck_cards import check_movement, classify_part
 
 BRAHMS3_M1_METER = {
     "numerator": 6,
@@ -221,7 +222,8 @@ def test_extract_meter_spec_and_xcheck_9_4_beats(tmp_path: Path) -> None:
     </measure>
     <measure number="2">
       <attributes><time><beats>9</beats><beat-type>4</beat-type></time></attributes>
-      <note><pitch><step>A</step><octave>4</octave></pitch><duration>9</duration></note>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration></note>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>5</duration></note>
     </measure>
     <measure number="3">
       <attributes><time><beats>6</beats><beat-type>4</beat-type></time></attributes>
@@ -293,10 +295,12 @@ def test_extract_meter_spec_and_xcheck_9_4_beats(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
+    rhash_94 = extract_score_roster(ET.fromstring(score_xml), classify_part).roster_hash
     (mvt_dir / "guide/motifs.json").write_text(
         json.dumps(
             {
-                "schemaVersion": 2,
+                "schemaVersion": 3,
+                "staffRosterHash": rhash_94,
                 "motifs": [
                     {
                         "id": "M1",
@@ -304,11 +308,13 @@ def test_extract_meter_spec_and_xcheck_9_4_beats(tmp_path: Path) -> None:
                         "name": "Nine-beat theme",
                         "color": "#5d7b61",
                         "description": "Tests beat 9 in 9/4",
+                        "prototypeId": "M1-1",
                         "occurrences": [
                             {
                                 "id": "M1-1",
                                 "start": {"m": 2, "beat": 1},
                                 "end": {"m": 2, "beat": 9},
+                                "staves": ["P1"],
                                 "target": {"families": ["strings_high"], "instruments": ["violin_1"]},
                                 "role": "exposition",
                             }
@@ -430,10 +436,12 @@ def test_short_closing_bar_deficit_and_xcheck(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
+    rhash_short = extract_score_roster(root, classify_part).roster_hash
     (mvt_dir / "guide/motifs.json").write_text(
         json.dumps(
             {
-                "schemaVersion": 2,
+                "schemaVersion": 3,
+                "staffRosterHash": rhash_short,
                 "motifs": [
                     {
                         "id": "M1",
@@ -441,11 +449,13 @@ def test_short_closing_bar_deficit_and_xcheck(tmp_path: Path) -> None:
                         "name": "Theme",
                         "description": "Opening theme",
                         "color": "#2b7a9b",
+                        "prototypeId": "M1-1",
                         "occurrences": [
                             {
                                 "id": "M1-1",
                                 "start": {"m": 0, "beat": 1},
-                                "end": {"m": 2, "beat": 3},
+                                "end": {"m": 3, "beat": 1},
+                                "staves": ["P1"],
                                 "target": {"families": ["strings_high"], "instruments": ["violin_1"]},
                                 "role": "exposition",
                             }

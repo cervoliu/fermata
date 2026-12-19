@@ -10,10 +10,27 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
-from score_roster import extract_score_roster
+from meter import compile_measure_grid, extract_meter_spec_from_musicxml, has_pickup_measure
+from motif_matcher import (
+    MatchMode,
+    TranspositionMode,
+    match_motif_across_score,
+    parse_rhythm_scales,
+)
+from score_events import (
+    build_logical_attacks,
+    extract_score_events,
+    format_tick_anchor,
+    midi_to_name,
+    parse_anchor_str,
+    resolve_score_anchor,
+    slice_attacks_in_span,
+)
+from score_roster import derive_semantic_target, extract_score_roster
 from xcheck_cards import classify_part, parse_musicxml_root
 
 FIFTHS_MAJOR = {
@@ -219,7 +236,313 @@ def render_markdown(facts: dict) -> str:
     return "\n".join(lines)
 
 
+def _resolve_movement_context(mvt_dir: Path) -> tuple[Path, int, bool, dict[str, Any]]:
+    """Resolve authoritative score (preferring full featureScore), lead_in_bars, has_pickup, and MeterSpec."""
+    study_path = mvt_dir / "score/study.musicxml"
+    truth_path = study_path
+    lead_in_bars = 0
+    has_pickup = False
+    active_meter: dict[str, Any] | None = None
+
+    work_manifest = mvt_dir.parent.parent / "work.json"
+    if work_manifest.exists():
+        manifest = json.loads(work_manifest.read_text(encoding="utf-8"))
+        for m_entry in manifest.get("movements", []):
+            if m_entry.get("id") != mvt_dir.name:
+                continue
+            m_meter = m_entry.get("meter")
+            if isinstance(m_meter, dict):
+                active_meter = m_meter
+                has_pickup = has_pickup_measure(m_meter)
+            paths = m_entry.get("paths", {})
+            feat_rel = paths.get("featureScore")
+            has_feat = bool(feat_rel and (mvt_dir / feat_rel).exists())
+            if has_feat and feat_rel:
+                truth_path = mvt_dir / feat_rel
+            rmap_rel = paths.get("reductionMap")
+            if rmap_rel and (mvt_dir / rmap_rel).exists():
+                rmap = json.loads((mvt_dir / rmap_rel).read_text(encoding="utf-8"))
+                if has_feat:
+                    lead_in_bars = int(rmap.get("trimmedLeadInBars", 0))
+                has_pickup = bool(rmap.get("hasPickup", has_pickup))
+                if active_meter is None and isinstance(rmap.get("meter"), dict):
+                    active_meter = rmap["meter"]
+            break
+
+    if not truth_path.exists():
+        raise FileNotFoundError(f"Authoritative score not found in {mvt_dir}")
+    if active_meter is None:
+        root = parse_musicxml_root(study_path if study_path.exists() else truth_path)
+        active_meter = extract_meter_spec_from_musicxml(root)
+        has_pickup = has_pickup_measure(active_meter)
+    return truth_path, lead_in_bars, has_pickup, active_meter
+
+
+def _cmd_roster(args: argparse.Namespace) -> int:
+    truth_path, lead_in, has_pickup, meter = _resolve_movement_context(args.movement)
+    facts = inspect_score(truth_path, lead_in_bars=lead_in, has_pickup=has_pickup, max_gap=args.max_gap)
+    facts["movement"] = str(args.movement)
+    facts["meter"] = meter
+    if args.json:
+        print(json.dumps(facts, ensure_ascii=False, indent=2))
+    else:
+        print(render_markdown(facts))
+    return 0
+
+
+def _cmd_transcribe(args: argparse.Namespace) -> int:
+    truth_path, lead_in, has_pickup, meter = _resolve_movement_context(args.movement)
+    root = parse_musicxml_root(truth_path)
+    roster = extract_score_roster(root, classify_part)
+    grid = compile_measure_grid(meter)
+
+    issues: list[str] = []
+    start_anchor = parse_anchor_str(args.start)
+    end_anchor = parse_anchor_str(args.end)
+    start_tick = resolve_score_anchor(start_anchor, is_end=False, grid=grid, context="start", issues=issues)
+    end_tick = resolve_score_anchor(end_anchor, is_end=True, grid=grid, context="end", issues=issues)
+    if issues or start_tick is None or end_tick is None or end_tick <= start_tick:
+        for msg in issues:
+            print(f"[transcribe] ERROR: {msg}", file=sys.stderr)
+        if start_tick is not None and end_tick is not None and end_tick <= start_tick:
+            print("[transcribe] ERROR: end must be strictly after start", file=sys.stderr)
+        return 2
+
+    if args.staves.strip().lower() == "all":
+        selected_staves = [s.ref for s in roster.staves]
+    else:
+        selected_staves = [s.strip() for s in args.staves.split(",") if s.strip()]
+        bad = [s for s in selected_staves if s not in roster.staff_by_ref]
+        if bad:
+            print(f"[transcribe] ERROR: unknown StaffRef(s): {bad}", file=sys.stderr)
+            return 2
+
+    events = extract_score_events(root, roster, grid, lead_in_bars=lead_in, has_pickup=has_pickup)
+    attacks_by_line = build_logical_attacks(events, merge_ties=(args.ties == "merge"))
+
+    lines_out: list[dict[str, Any]] = []
+    for sref in selected_staves:
+        entry = roster.staff_by_ref[sref]
+        voices = sorted({v for (sr, v) in attacks_by_line if sr == sref})
+        for v in voices:
+            sliced = slice_attacks_in_span(attacks_by_line[(sref, v)], start_tick, end_tick)
+            if not sliced and args.non_empty:
+                continue
+            atk_dicts = []
+            for a in sliced:
+                pitches = (
+                    [midi_to_name(m) for m in a.concert_midis]
+                    if args.pitch == "concert"
+                    else list(a.written_pitches)
+                )
+                atk_dicts.append(
+                    {
+                        "pos": format_tick_anchor(a.onset_tick, grid),
+                        "m": a.measure,
+                        "onsetTick": a.onset_tick,
+                        "durTicks": a.release_tick - a.onset_tick,
+                        "pitches": pitches,
+                        "midis": list(a.concert_midis),
+                        "keys": list(a.source_note_keys),
+                    }
+                )
+            lines_out.append(
+                {
+                    "staff": sref,
+                    "label": entry.label,
+                    "instrument": entry.instrument,
+                    "voice": v,
+                    "attackCount": len(atk_dicts),
+                    "attacks": atk_dicts,
+                }
+            )
+
+    payload = {
+        "schemaVersion": 1,
+        "staffRosterHash": roster.roster_hash,
+        "start": start_anchor,
+        "end": end_anchor,
+        "startTick": start_tick,
+        "endTick": end_tick,
+        "pitchMode": args.pitch,
+        "ties": args.ties,
+        "lines": lines_out,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"# Transcription {args.start} .. {args.end} (roster={roster.roster_hash})")
+        for line in lines_out:
+            toks = [
+                f"{a['pos']}:{'/'.join(a['pitches']) or 'unpitched'}({a['durTicks']})"
+                for a in line["attacks"]
+            ]
+            print(f"- {line['staff']} ({line['label']}) v{line['voice']} [{line['attackCount']}]: " + " ".join(toks))
+    return 0
+
+
+def _cmd_match(args: argparse.Namespace) -> int:
+    truth_path, lead_in, has_pickup, meter = _resolve_movement_context(args.movement)
+    root = parse_musicxml_root(truth_path)
+    roster = extract_score_roster(root, classify_part)
+    grid = compile_measure_grid(meter)
+
+    if args.seed_staff not in roster.staff_by_ref:
+        print(f"[match] ERROR: unknown seed staff '{args.seed_staff}'", file=sys.stderr)
+        return 2
+
+    issues: list[str] = []
+    start_anchor = parse_anchor_str(args.start)
+    end_anchor = parse_anchor_str(args.end)
+    start_tick = resolve_score_anchor(start_anchor, is_end=False, grid=grid, context="start", issues=issues)
+    end_tick = resolve_score_anchor(end_anchor, is_end=True, grid=grid, context="end", issues=issues)
+    if issues or start_tick is None or end_tick is None or end_tick <= start_tick:
+        for msg in issues:
+            print(f"[match] ERROR: {msg}", file=sys.stderr)
+        return 2
+
+    events = extract_score_events(root, roster, grid, lead_in_bars=lead_in, has_pickup=has_pickup)
+    attacks_by_line = build_logical_attacks(events, merge_ties=True)
+
+    seed_line = attacks_by_line.get((args.seed_staff, args.seed_voice), [])
+    seed = slice_attacks_in_span(seed_line, start_tick, end_tick)
+    if len(seed) < 2:
+        print(
+            f"[match] ERROR: seed ({args.seed_staff} v{args.seed_voice} {args.start}..{args.end}) "
+            f"has only {len(seed)} logical attack(s); need >= 2",
+            file=sys.stderr,
+        )
+        return 2
+
+    search_staves: set[str] | None = None
+    if args.search.strip().lower() != "all":
+        req = [s.strip() for s in args.search.split(",") if s.strip()]
+        bad = [s for s in req if s not in roster.staff_by_ref]
+        if bad:
+            print(f"[match] ERROR: unknown search StaffRef(s): {bad}", file=sys.stderr)
+            return 2
+        search_staves = set(req)
+
+    try:
+        scales = parse_rhythm_scales(args.rhythm_scale)
+    except ValueError as exc:
+        print(f"[match] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    roster_order = {s.ref: s.flat_index for s in roster.staves}
+    mode: MatchMode = args.mode
+    transposition: TranspositionMode = args.transposition
+    try:
+        hits = match_motif_across_score(
+            seed,
+            attacks_by_line,
+            roster_order=roster_order,
+            mode=mode,
+            transposition=transposition,
+            rhythm_scales=scales,
+            max_edits=args.max_edits,
+            search_staves=search_staves,
+        )
+    except ValueError as exc:
+        print(f"[match] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    hits_out = [
+        {
+            "staff": h.staff_ref,
+            "label": roster.staff_by_ref[h.staff_ref].label,
+            "target": derive_semantic_target([h.staff_ref], roster),
+            "voice": h.voice,
+            "start": format_tick_anchor(h.start_tick, grid),
+            "end": format_tick_anchor(h.end_tick, grid),
+            "startTick": h.start_tick,
+            "endTick": h.end_tick,
+            "transposition": h.transposition,
+            "rhythmScale": h.rhythm_scale,
+            "edits": h.edits,
+            "attackCount": h.attack_count,
+            "openingPitches": list(h.opening_pitches),
+        }
+        for h in hits
+    ]
+    payload = {
+        "schemaVersion": 1,
+        "staffRosterHash": roster.roster_hash,
+        "seed": {
+            "staff": args.seed_staff,
+            "voice": args.seed_voice,
+            "start": args.start,
+            "end": args.end,
+            "attackCount": len(seed),
+            "openingPitches": [midi_to_name(a.concert_midis[-1]) for a in seed[:6] if a.concert_midis],
+        },
+        "mode": mode,
+        "transposition": transposition,
+        "rhythmScale": args.rhythm_scale,
+        "maxEdits": args.max_edits,
+        "hitCount": len(hits_out),
+        "hits": hits_out,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"# Match ({mode}, {len(hits_out)} hits) seed={args.seed_staff} v{args.seed_voice} {args.start}..{args.end}")
+        for h in hits_out:
+            tr = f"Δ={h['transposition']:+d}" if isinstance(h["transposition"], int) else "rhythm"
+            print(
+                f"- {h['start']}..{h['end']} | {h['staff']} ({h['label']}) v{h['voice']} "
+                f"| {tr} scale={h['rhythmScale']} edits={h['edits']} | {' '.join(h['openingPitches'])}"
+            )
+    return 0
+
+
 def main() -> None:
+    subcommands = {"roster", "transcribe", "match"}
+    if len(sys.argv) >= 2 and sys.argv[1] in subcommands:
+        parser = argparse.ArgumentParser(description="Inspect objective score facts, transcriptions, and motif matches.")
+        sub = parser.add_subparsers(dest="cmd", required=True)
+
+        p_roster = sub.add_parser("roster", help="Extract movement roster, staffRosterHash, and active bar runs.")
+        p_roster.add_argument("--movement", type=Path, required=True)
+        p_roster.add_argument("--max-gap", type=int, default=1)
+        p_roster.add_argument("--json", action="store_true")
+
+        p_tr = sub.add_parser("transcribe", help="Transcribe exact per-staff/per-voice logical note timelines.")
+        p_tr.add_argument("--movement", type=Path, required=True)
+        p_tr.add_argument("--staves", type=str, default="all", help="Comma-separated StaffRef list or 'all'")
+        p_tr.add_argument("--start", type=str, required=True, help="Start anchor m or m:beat")
+        p_tr.add_argument("--end", type=str, required=True, help="Exclusive end anchor m or m:beat")
+        p_tr.add_argument("--pitch", choices=["concert", "written"], default="concert")
+        p_tr.add_argument("--ties", choices=["merge", "split"], default="merge")
+        p_tr.add_argument("--non-empty", action="store_true", help="Omit silent staff/voice lines")
+        p_tr.add_argument("--json", action="store_true")
+
+        p_match = sub.add_parser("match", help="Deterministically search the full score for a seed motif.")
+        p_match.add_argument("--movement", type=Path, required=True)
+        p_match.add_argument("--seed-staff", type=str, required=True)
+        p_match.add_argument("--seed-voice", type=str, default="1")
+        p_match.add_argument("--start", type=str, required=True)
+        p_match.add_argument("--end", type=str, required=True)
+        p_match.add_argument("--search", type=str, default="all", help="Comma-separated StaffRef list or 'all'")
+        p_match.add_argument(
+            "--mode",
+            choices=["exact", "interval-rhythm", "contour-rhythm", "rhythm", "approximate"],
+            default="interval-rhythm",
+        )
+        p_match.add_argument("--transposition", choices=["exact", "octave", "any"], default="any")
+        p_match.add_argument("--rhythm-scale", type=str, default="1")
+        p_match.add_argument("--max-edits", type=int, default=0)
+        p_match.add_argument("--json", action="store_true")
+
+        args = parser.parse_args()
+        if args.cmd == "roster":
+            raise SystemExit(_cmd_roster(args))
+        if args.cmd == "transcribe":
+            raise SystemExit(_cmd_transcribe(args))
+        if args.cmd == "match":
+            raise SystemExit(_cmd_match(args))
+        raise SystemExit(2)
+
     parser = argparse.ArgumentParser(description="Extract objective score facts for fermata guide authoring.")
     parser.add_argument("score", type=Path, help="Path to full.mxl or study.musicxml")
     parser.add_argument("--reduction-map", type=Path, default=None, help="Optional *.reduction-map.json")

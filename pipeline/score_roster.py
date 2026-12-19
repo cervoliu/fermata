@@ -13,19 +13,13 @@ direction.json v2 validation share one single source of truth for:
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from meter import (
-    CompiledMeasureGrid,
-    bar_beat_to_tick,
-    measure_ticks,
-    ticks_per_beat,
-    total_movement_ticks,
-)
+from meter import CompiledMeasureGrid
+from score_events import extract_score_events, resolve_score_anchor
 
 # 1-based General MIDI programs for true grand-staff instruments (Piano, Harpsichord, Celesta,
 # Organs, Accordions, Orchestral Harp). Matches TS GRAND_STAFF_MIDI_PROGRAMS exactly.
@@ -172,6 +166,28 @@ def extract_score_roster(
     )
 
 
+def derive_semantic_target(
+    staves: list[str],
+    roster: ScoreRoster,
+) -> dict[str, list[str]]:
+    """Derive canonical roster-ordered `SemanticTarget` (`families` + optional `instruments`) from `StaffRef[]`."""
+    entries = [roster.staff_by_ref[ref] for ref in staves if ref in roster.staff_by_ref]
+    entries.sort(key=lambda e: e.flat_index)
+    families: list[str] = []
+    instruments: list[str] = []
+    for entry in entries:
+        if entry.family not in families:
+            families.append(entry.family)
+        if entry.instrument and entry.instrument not in instruments:
+            instruments.append(entry.instrument)
+    if not families:
+        families = ["ensemble"]
+    out: dict[str, list[str]] = {"families": families}
+    if instruments:
+        out["instruments"] = instruments
+    return out
+
+
 def extract_staff_sounding_intervals(
     root: ET.Element,
     roster: ScoreRoster,
@@ -184,94 +200,18 @@ def extract_staff_sounding_intervals(
     raw_intervals: list[list[tuple[int, int]]] = [[] for _ in range(n_staves)]
     active_bars: list[set[int]] = [set() for _ in range(n_staves)]
 
-    part_els_by_id: dict[str, ET.Element] = {}
-    for p_el in root.findall("./part"):
-        pid = (p_el.attrib.get("id") or "").strip()
-        if pid:
-            part_els_by_id[pid] = p_el
-
-    min_m = grid.min_m
-    max_m = grid.max_m
-
-    for p_info in roster.parts:
-        p_el = part_els_by_id.get(p_info.part_id)
-        if p_el is None:
+    events = extract_score_events(
+        root,
+        roster,
+        grid,
+        lead_in_bars=lead_in_bars,
+        has_pickup=has_pickup,
+    )
+    for ev in events:
+        if ev.is_rest or ev.is_grace or ev.is_cue or ev.release_tick <= ev.onset_tick:
             continue
-        divisions = 1
-        for idx, m_el in enumerate(p_el.findall("./measure")):
-            div_txt = m_el.findtext("./attributes/divisions")
-            if div_txt is not None:
-                try:
-                    parsed = int(round(float(div_txt.strip())))
-                    if parsed > 0:
-                        divisions = parsed
-                except ValueError:
-                    pass
-            if idx < lead_in_bars:
-                continue
-            rel = idx - lead_in_bars
-            cm = rel if has_pickup else (rel + 1)
-            if cm < min_m or cm > max_m:
-                continue
-            m_start_tick = bar_beat_to_tick(cm, 1.0, grid)
-            m_dur_ticks = measure_ticks(cm, grid)
-            m_end_tick = m_start_tick + m_dur_ticks
-
-            cursor_div = 0
-            last_onset_div = 0
-            for child in m_el:
-                tag = child.tag
-                if tag == "backup":
-                    d_txt = child.findtext("duration")
-                    if d_txt:
-                        try:
-                            cursor_div = max(0, cursor_div - int(round(float(d_txt))))
-                        except ValueError:
-                            pass
-                    last_onset_div = cursor_div
-                elif tag == "forward":
-                    d_txt = child.findtext("duration")
-                    if d_txt:
-                        try:
-                            cursor_div += max(0, int(round(float(d_txt))))
-                        except ValueError:
-                            pass
-                    last_onset_div = cursor_div
-                elif tag == "note":
-                    is_grace = child.find("grace") is not None
-                    is_chord = child.find("chord") is not None
-                    is_rest = child.find("rest") is not None
-                    d_txt = child.findtext("duration")
-                    dur_div = 0
-                    if d_txt and not is_grace:
-                        try:
-                            dur_div = max(0, int(round(float(d_txt))))
-                        except ValueError:
-                            dur_div = 0
-
-                    onset_div = last_onset_div if is_chord else cursor_div
-                    if not is_chord and not is_grace:
-                        last_onset_div = cursor_div
-                        cursor_div += dur_div
-
-                    if is_rest or is_grace or dur_div <= 0:
-                        continue
-
-                    st_txt = child.findtext("staff")
-                    st_num = 1
-                    if st_txt:
-                        try:
-                            st_num = max(1, min(p_info.staff_count, int(st_txt.strip())))
-                        except ValueError:
-                            st_num = 1
-                    flat_s = p_info.first_staff_index + (st_num - 1)
-                    on_tick = m_start_tick + int(round((onset_div / divisions) * 480.0))
-                    off_tick = m_start_tick + int(round(((onset_div + dur_div) / divisions) * 480.0))
-                    on_tick = max(m_start_tick, min(m_end_tick, on_tick))
-                    off_tick = max(on_tick, min(m_end_tick, off_tick))
-                    if off_tick > on_tick:
-                        raw_intervals[flat_s].append((on_tick, off_tick))
-                        active_bars[flat_s].add(cm)
+        raw_intervals[ev.flat_staff_index].append((ev.onset_tick, ev.release_tick))
+        active_bars[ev.flat_staff_index].add(ev.measure)
 
     merged: list[list[tuple[int, int]]] = []
     for ivs in raw_intervals:
@@ -308,39 +248,7 @@ def _resolve_direction_anchor(
     context: str,
     issues: list[str],
 ) -> int | None:
-    m = anchor.get("m")
-    beat = anchor.get("beat", 1)
-    if not isinstance(m, int) or isinstance(m, bool):
-        issues.append(f"{context}: invalid measure '{m}'")
-        return None
-    if not isinstance(beat, (int, float)) or isinstance(beat, bool) or not math.isfinite(float(beat)):
-        issues.append(f"{context}: invalid beat '{beat}'")
-        return None
-    beat_f = float(beat)
-    min_m = grid.min_m
-    max_m = grid.max_m
-    total_ticks = total_movement_ticks(grid)
-
-    if is_end and m == max_m + 1:
-        if abs(beat_f - 1.0) > 1e-9:
-            issues.append(f"{context}: terminal end sentinel m.{m} must use beat 1 (got {beat_f})")
-            return None
-        return total_ticks
-
-    if m < min_m or m > max_m:
-        bound_desc = f"[{min_m}, {max_m + 1}]" if is_end else f"[{min_m}, {max_m}]"
-        issues.append(f"{context}: measure {m} out of canonical range {bound_desc}")
-        return None
-
-    tpb = ticks_per_beat(grid, m)
-    m_dur = measure_ticks(m, grid)
-    max_beats = m_dur / float(tpb)
-    if beat_f < 1.0 or beat_f > max_beats + 1e-6:
-        issues.append(f"{context}: beat {beat_f} out of range for m.{m} (max {max_beats:g})")
-        return None
-
-    tick = bar_beat_to_tick(m, beat_f, grid)
-    return max(0, min(total_ticks, tick))
+    return resolve_score_anchor(anchor, is_end=is_end, grid=grid, context=context, issues=issues)
 
 
 def _expand_staff_ref(

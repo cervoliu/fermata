@@ -82,6 +82,7 @@ def _build_synthetic_movement(tmp_path: Path) -> Path:
 </score-partwise>
 """
     (mvt_dir / "score" / "study.musicxml").write_text(study_xml, encoding="utf-8")
+    study_roster = extract_score_roster(parse_musicxml_root(mvt_dir / "score" / "study.musicxml"), classify_part)
 
     form_doc = {
         "sections": [
@@ -110,7 +111,8 @@ def _build_synthetic_movement(tmp_path: Path) -> Path:
         ]
     }
     motifs_doc = {
-        "schemaVersion": 2,
+        "schemaVersion": 3,
+        "staffRosterHash": study_roster.roster_hash,
         "motifs": [
             {
                 "id": "M1",
@@ -118,11 +120,13 @@ def _build_synthetic_movement(tmp_path: Path) -> Path:
                 "name": "Opening Theme",
                 "color": "#2b7a9b",
                 "description": "Primary melodic motif introduced on the pickup.",
+                "prototypeId": "M1-1",
                 "occurrences": [
                     {
                         "id": "M1-1",
                         "start": {"m": 0, "beat": 1},
-                        "end": {"m": 2, "beat": 3},
+                        "end": {"m": 3, "beat": 1},
+                        "staves": ["P2"],
                         "target": {"families": ["strings_high"], "instruments": ["violin_1"]},
                         "role": "exposition",
                         "note": "Initial theme statement in Violin I.",
