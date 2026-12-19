@@ -11,7 +11,11 @@ import {
   type ExportResolution,
   type ExportScope,
 } from '../export/contracts'
-import { computeFramePlan } from '../export/framePlan'
+import {
+  computeFramePlan,
+  estimateExportRenderTime,
+  formatExportEtaRange,
+} from '../export/framePlan'
 import {
   DEFAULT_OUTRO_CARD_DURATION_SEC,
   DEFAULT_OUTRO_CARD_FADEIN_SEC,
@@ -213,6 +217,20 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   const activeEdition = scoreBridge?.hasFullScore
     ? ui.scoreEditionByMode[ui.scrollMode]
     : 'study'
+  const resolvedWorkersForEta =
+    workerBudget && workersChoice !== 'auto'
+      ? Number.parseInt(workersChoice, 10)
+      : (workerBudget?.defaultWorkers ?? 1)
+  const etaEstimate =
+    planEstimate && planEstimate.ok
+      ? estimateExportRenderTime({
+          plan: planEstimate.plan,
+          encoder,
+          workers: resolvedWorkersForEta,
+          edition: activeEdition,
+          mode: ui.scrollMode,
+        })
+      : null
   const localeName = locales.find((l) => l.code === locale)?.nativeName ?? locale
   const isAligning = activeRecording?.syncState === 'aligning'
   const isUnverified =
@@ -645,16 +663,26 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
           {/* Estimate / range error */}
           {planEstimate && (
             <div
-              className={`font-mono-tabular text-[11px] ${
+              className={`font-mono-tabular space-y-0.5 text-[11px] ${
                 planEstimate.ok ? 'text-[var(--fm-ink-muted)]' : 'text-[#9e432e]'
               }`}
             >
-              {planEstimate.ok
-                ? t('export.estimateSummary', {
-                    duration: `${planEstimate.plan.outputDurationSec.toFixed(1)}s`,
-                    frames: planEstimate.plan.frameCount.toLocaleString(),
-                  })
-                : planEstimate.message}
+              <div>
+                {planEstimate.ok
+                  ? t('export.estimateSummary', {
+                      duration: `${planEstimate.plan.outputDurationSec.toFixed(1)}s`,
+                      frames: planEstimate.plan.frameCount.toLocaleString(),
+                    })
+                  : planEstimate.message}
+              </div>
+              {etaEstimate && (
+                <div className="text-[var(--fm-ink-secondary)]">
+                  {t('export.estimateEta', {
+                    eta: formatExportEtaRange(etaEstimate.minSec, etaEstimate.maxSec, locale),
+                    workers: etaEstimate.effectiveWorkers,
+                  })}
+                </div>
+              )}
             </div>
           )}
 

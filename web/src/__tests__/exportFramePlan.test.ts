@@ -4,6 +4,8 @@ import type { AlignmentPoint, MeterSpec } from '../core/types'
 import {
   computeCanonicalAudioBounds,
   computeFramePlan,
+  estimateExportRenderTime,
+  formatExportEtaRange,
   resolveOutputFrame,
   scoreFrameMediaTimeSec,
 } from '../export/framePlan'
@@ -280,5 +282,76 @@ describe('export/framePlan', () => {
     expect(outroHold.phase).toBe('outro')
     expect(outroHold.overlayOpacity).toBe(1)
     expect(outroHold.isStaticOpaqueHold).toBe(true)
+  })
+
+  it('estimates pre-export render ETA sensibly across 1x 1080p, 2x supersampled/4K, encoder caps, and locales', () => {
+    const basePlan = {
+      frameCount: 104_177,
+      scoreFrames: 103_847,
+      introFrames: 180,
+      outroFrames: 150,
+      introFadeOutFrames: 24,
+      outroFadeInFrames: 24,
+      fps: 60 as const,
+      outputWidth: 1920 as const,
+      deviceScaleFactor: 1 as const,
+    }
+    const eta1x = estimateExportRenderTime({
+      plan: basePlan,
+      encoder: 'libx264',
+      workers: 4,
+      edition: 'full',
+      mode: 'scroll',
+    })
+    const eta2x = estimateExportRenderTime({
+      plan: { ...basePlan, deviceScaleFactor: 2 },
+      encoder: 'libx264',
+      workers: 4,
+      edition: 'full',
+      mode: 'scroll',
+    })
+    const etaX265 = estimateExportRenderTime({
+      plan: basePlan,
+      encoder: 'libx265',
+      workers: 4,
+      edition: 'full',
+      mode: 'scroll',
+    })
+
+    expect(eta1x.effectiveWorkers).toBe(4)
+    expect(eta1x.minSec).toBeLessThan(eta1x.maxSec)
+    // Calibrated against ~15m47s real 1x 1080p60 run
+    expect(eta1x.minSec).toBeGreaterThanOrEqual(600)
+    expect(eta1x.maxSec).toBeLessThanOrEqual(1800)
+    // 2x Retina / 4K capture takes roughly ~2.4x longer than 1x
+    expect(eta2x.minSec).toBeGreaterThan(eta1x.maxSec * 1.2)
+    // libx265 caps workers at 2 and runs slower than libx264
+    expect(etaX265.effectiveWorkers).toBe(2)
+    expect(etaX265.minSec).toBeGreaterThan(eta1x.maxSec)
+
+    // Short 1-chunk clip clamps effectiveWorkers to 1
+    const etaShort = estimateExportRenderTime({
+      plan: {
+        frameCount: 450,
+        scoreFrames: 450,
+        introFrames: 0,
+        outroFrames: 0,
+        introFadeOutFrames: 0,
+        outroFadeInFrames: 0,
+        fps: 30,
+        outputWidth: 1920,
+        deviceScaleFactor: 1,
+      },
+      encoder: 'libx264',
+      workers: 4,
+      edition: 'study',
+    })
+    expect(etaShort.effectiveWorkers).toBe(1)
+
+    expect(formatExportEtaRange(25, 45, 'en')).toBe('~25–45s')
+    expect(formatExportEtaRange(25, 45, 'zh-CN')).toBe('约 25–45 秒')
+    expect(formatExportEtaRange(900, 1440, 'en')).toBe('~15–24 min')
+    expect(formatExportEtaRange(900, 1440, 'zh-CN')).toBe('约 15–24 分钟')
+    expect(formatExportEtaRange(3600, 5400, 'zh-CN')).toBe('约 1.0–1.5 小时')
   })
 })

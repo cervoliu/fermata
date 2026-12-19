@@ -194,6 +194,7 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'export.measureBounds': '范围 m.{min}–{max}',
   'export.previewFrom': '自当前播放头 {time} 起',
   'export.estimateSummary': '{duration} · 共 {frames} 帧',
+  'export.estimateEta': '预计渲染耗时：{eta}（{workers} 并发）',
   'export.startCta': '开始后台导出',
   'export.stagePreparing': '正在冻结曲谱快照…',
   'export.stageSession': '正在创建渲染会话…',

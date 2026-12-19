@@ -12,6 +12,7 @@ import {
   EXPORT_PREVIEW_DURATION_SEC,
   type CapturePhase,
   type ExportEditorialSettings,
+  type ExportEncoder,
   type ExportFps,
   type ExportResolution,
   type ExportScope,
@@ -488,4 +489,145 @@ export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult 
       outputDurationSec: frameCount / fps,
     },
   }
+}
+
+export interface EstimateExportRenderInput {
+  plan: Pick<
+    FramePlan,
+    | 'frameCount'
+    | 'scoreFrames'
+    | 'introFrames'
+    | 'outroFrames'
+    | 'introFadeOutFrames'
+    | 'outroFadeInFrames'
+    | 'fps'
+    | 'deviceScaleFactor'
+    | 'outputWidth'
+  >
+  encoder: ExportEncoder
+  workers: number
+  edition?: 'study' | 'full'
+  mode?: 'scroll' | 'paged'
+}
+
+export interface ExportRenderEtaEstimate {
+  minSec: number
+  maxSec: number
+  effectiveWorkers: number
+  renderedFrames: number
+}
+
+function encoderWorkerCap(encoder: ExportEncoder): number | undefined {
+  switch (encoder) {
+    case 'libx265':
+      return 2
+    case 'h264_nvenc':
+    case 'h264_qsv':
+    case 'h264_vaapi':
+    case 'hevc_nvenc':
+      return 1
+    default:
+      return undefined
+  }
+}
+
+function encoderSpeedMultiplier(encoder: ExportEncoder): number {
+  switch (encoder) {
+    case 'libx264':
+      return 1.0
+    case 'libx265':
+      return 0.55
+    default:
+      // Hardware H.264/HEVC encoders speed up the FFmpeg stage while Chromium capture remains dominant
+      return 1.15
+  }
+}
+
+/**
+ * Estimate a conservative wall-clock render time range (in seconds) before launching an export.
+ * Calibrated against real multi-worker Chromium + FFmpeg runs (1× 1080p vs 2× Retina/4K capture),
+ * accounting for cached static title/outro hold frames, chunk parallelism caps, encoder caps,
+ * and startup/mux overhead.
+ */
+export function estimateExportRenderTime(
+  input: EstimateExportRenderInput
+): ExportRenderEtaEstimate {
+  const { plan, encoder, edition = 'full', mode = 'scroll' } = input
+  const chunkCount = Math.max(
+    1,
+    partitionFramePlan({
+      frameCount: plan.frameCount,
+      fps: plan.fps,
+      outputDurationSec: plan.frameCount / plan.fps,
+    }).length
+  )
+  const requestedWorkers = Math.max(1, Math.floor(Number.isFinite(input.workers) ? input.workers : 1))
+  const encCap = encoderWorkerCap(encoder)
+  const cappedWorkers = encCap !== undefined ? Math.min(requestedWorkers, encCap) : requestedWorkers
+  const effectiveWorkers = Math.max(1, Math.min(cappedWorkers, chunkCount))
+
+  // Static opaque title/outro holds are cached after 1 capture in exportWorker.ts
+  const renderedFrames = Math.max(
+    1,
+    plan.scoreFrames +
+      plan.introFadeOutFrames +
+      plan.outroFadeInFrames +
+      (plan.introFrames > 0 ? 1 : 0) +
+      (plan.outroFrames > 0 ? 1 : 0)
+  )
+
+  const isHighRes = plan.deviceScaleFactor === 2 || plan.outputWidth >= 3840
+  const baseFpsPerWorker = isHighRes
+    ? edition === 'study'
+      ? 14
+      : 10.5
+    : edition === 'study'
+      ? 34
+      : 26
+  const modeMult = mode === 'paged' ? 1.15 : 1.0
+  const encMult = encoderSpeedMultiplier(encoder)
+  const parallelScale = Math.pow(effectiveWorkers, 0.92)
+  const aggregateFps = Math.max(1, baseFpsPerWorker * modeMult * encMult * parallelScale)
+
+  const warmupSec = (edition === 'full' ? 14 : 9) + effectiveWorkers * 1.5
+  const muxSec = Math.max(2, plan.frameCount / 15_000)
+  const baseSec = warmupSec + muxSec + renderedFrames / aggregateFps
+
+  const minSec = Math.max(5, Math.round(baseSec * 0.78))
+  const maxSec = Math.max(minSec + 5, Math.round(baseSec * 1.28))
+
+  return {
+    minSec,
+    maxSec,
+    effectiveWorkers,
+    renderedFrames,
+  }
+}
+
+export function formatExportEtaRange(minSec: number, maxSec: number, locale = 'en'): string {
+  const isZh = locale.toLowerCase().startsWith('zh')
+  const lo = Math.max(1, Math.round(minSec))
+  const hi = Math.max(lo, Math.round(maxSec))
+
+  if (hi < 90) {
+    const rLo = Math.max(5, Math.round(lo / 5) * 5)
+    const rHi = Math.max(rLo + 5, Math.round(hi / 5) * 5)
+    return isZh ? `约 ${rLo}–${rHi} 秒` : `~${rLo}–${rHi}s`
+  }
+
+  if (hi < 3600) {
+    const loMin = Math.max(1, Math.round(lo / 60))
+    const hiMin = Math.max(loMin + (loMin === 1 && hi >= 90 ? 1 : 0), Math.round(hi / 60))
+    if (loMin === hiMin) {
+      return isZh ? `约 ${loMin} 分钟` : `~${loMin} min`
+    }
+    return isZh ? `约 ${loMin}–${hiMin} 分钟` : `~${loMin}–${hiMin} min`
+  }
+
+  const loHr = (lo / 3600).toFixed(1)
+  const hiHr = (hi / 3600).toFixed(1)
+  if (loHr === hiHr) {
+    return isZh ? `约 ${loHr} 小时` : `~${loHr} h`
+  }
+  return isZh ? `约 ${loHr}–${hiHr} 小时` : `~${loHr}–${hiHr} h`
 }

@@ -12,11 +12,15 @@ import {
   type ExportScope,
   type ScrollFramingMode,
 } from '../../src/export/contracts'
-import { computeFramePlan } from '../../src/export/framePlan'
+import {
+  computeFramePlan,
+  estimateExportRenderTime,
+  formatExportEtaRange,
+} from '../../src/export/framePlan'
 import type { LocaleCode } from '../../src/i18n/types'
 import { listWorksCatalog } from '../worksPlugin'
 import { resolveWorkRecordingAudioPath } from '../workAlignment'
-import { probeExportHealth } from './capabilities'
+import { computeWorkerBudget, probeExportHealth } from './capabilities'
 import { CheckpointStore, sha256FileAsync } from './checkpointStore'
 import { prepareMovementSessionViaBrowser } from './cliPrep'
 import {
@@ -751,6 +755,20 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
           }
           item.error = undefined
           saveCliRunState(runPaths, state)
+
+          const etaWorkers =
+            state.workers ??
+            computeWorkerBudget(state.resolution, item.plan.deviceScaleFactor).defaultWorkers
+          const eta = estimateExportRenderTime({
+            plan: item.plan,
+            encoder: state.encoder,
+            workers: etaWorkers,
+            edition: session.snapshot.score.edition,
+            mode: session.snapshot.score.mode,
+          })
+          log(
+            `[fermata-export] [${i + 1}/${state.items.length}] Est. render time: ${formatExportEtaRange(eta.minSec, eta.maxSec, 'en')} (${item.plan.frameCount.toLocaleString()} frames, ${eta.effectiveWorkers} workers)`
+          )
 
           let lastPct = -1
           const workerRes = await runExportWorker({

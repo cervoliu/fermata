@@ -188,6 +188,7 @@ export const EN_MESSAGES = {
   'export.measureBounds': 'Range m.{min}–{max}',
   'export.previewFrom': 'Starts at playhead {time}',
   'export.estimateSummary': '{duration} · {frames} frames',
+  'export.estimateEta': 'Est. render time: {eta} ({workers} workers)',
   'export.startCta': 'Start Background Export',
   'export.stagePreparing': 'Preparing score snapshot…',
   'export.stageSession': 'Creating render session…',
