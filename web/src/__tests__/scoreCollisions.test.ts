@@ -3,9 +3,16 @@ import { describe, expect, it } from 'vitest'
 import { normalizeFullScoreMusicXml } from '../core/fullScoreNormalizer'
 import type { MeterSpec } from '../core/types'
 import {
+  hasSmuflMetronomePua,
   measureControlVisualBBox,
   resolveDirCollisions,
+  upgradeSmuflMetronomePuaInMei,
 } from '../plugins/score-verovio/verovioToolkit'
+import {
+  extractHairpinSlices,
+  extractNotationPrimitives,
+} from '../plugins/score-verovio/scoreInkGeometry'
+import { solveNearestOutwardShift } from '../plugins/score-verovio/controlPlacement'
 import {
   applyCondensationToMeasure,
   indexMeasureCondenseBinding,
@@ -300,5 +307,145 @@ describe('staffSceneBindings — rigid group lifting for stacked topPinnedEls', 
     // Lower tempo bottom = 1683 -> needs lift = 134. BOTH top-pinned tempos must lift by -134!
     expect(lowerTempo.getAttribute('transform')).toBe('translate(0, -134.0)')
     expect(upperTempo.getAttribute('transform')).toBe('translate(0, -134.0) translate(0, -124)')
+  })
+})
+
+describe('fullScoreNormalizer — exact duplicate coalescing & SMuFL metronome preservation', () => {
+  it('coalesces exact duplicate same-onset dynamics (Brahms 3 m4 m.149) while keeping distinct dynamics (f vs fff)', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Viola</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>C</sign><line>3</line></clef>
+      </attributes>
+      <direction placement="below">
+        <direction-type><dynamics><f/></dynamics></direction-type>
+      </direction>
+      <direction placement="below">
+        <direction-type><dynamics><f/></dynamics></direction-type>
+        <sound dynamics="88"/>
+      </direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
+      <direction placement="below">
+        <direction-type><dynamics><f/></dynamics></direction-type>
+      </direction>
+      <direction placement="below">
+        <direction-type><dynamics><fff/></dynamics></direction-type>
+      </direction>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>`
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 1 }
+    const out = normalizeFullScoreMusicXml(xml, meter)
+    // Beat 1 duplicate <f/> coalesced to 1 (preserving <sound dynamics="88"/>); beat 3 keeps BOTH <f/> and <fff/>
+    const fMatches = out.match(/<f\s*\/>/g) ?? []
+    const fffMatches = out.match(/<fff\s*\/>/g) ?? []
+    expect(fMatches).toHaveLength(2)
+    expect(fffMatches).toHaveLength(1)
+    expect(out).toContain('dynamics="88"')
+  })
+
+  it('upgrades SMuFL Leland Text metronome PUA glyphs in MEI to native smufl rend tags', () => {
+    const halfPua = String.fromCharCode(0xeca3)
+    const quarterPua = String.fromCharCode(0xeca5)
+    const normalMei = '<dir>Allegro</dir>'
+    expect(hasSmuflMetronomePua(normalMei)).toBe(false)
+    expect(upgradeSmuflMetronomePuaInMei(normalMei)).toEqual({ mei: normalMei, changed: false })
+
+    const puaMei = `<dir>(<rend fontfam="Leland Text">${halfPua}</rend> wie vorher <rend fontfam="Leland Text">${quarterPua}</rend>)</dir>`
+    expect(hasSmuflMetronomePua(puaMei)).toBe(true)
+    const upgraded = upgradeSmuflMetronomePuaInMei(puaMei)
+    expect(upgraded.changed).toBe(true)
+    expect(upgraded.mei).toContain(`<rend glyph.auth="smufl">${String.fromCharCode(0xe1d3)}</rend>`)
+    expect(upgraded.mei).toContain(`<rend glyph.auth="smufl">${String.fromCharCode(0xe1d5)}</rend>`)
+  })
+})
+
+describe('scoreInkGeometry & obstruction-aware controlPlacement', () => {
+  it('merges forbidden intervals and returns exact nearest outward shift', () => {
+    // Below: 0 falls inside (-100, 80) merged with (60, 140) -> exact jump to +140
+    expect(
+      solveNearestOutwardShift(
+        [
+          { lo: -100, hi: 80 },
+          { lo: 60, hi: 140 },
+          { lo: 300, hi: 500 },
+        ],
+        'below'
+      )
+    ).toBe(140)
+
+    // Above: 0 falls inside (-150, 40) -> exact jump to -150
+    expect(
+      solveNearestOutwardShift(
+        [
+          { lo: -150, hi: 40 },
+          { lo: -400, hi: -200 },
+        ],
+        'above'
+      )
+    ).toBe(-150)
+  })
+
+  it('extracts hairpin arm slices without treating open wedge interior as solid', () => {
+    const hp = makeSvgEl('g', { class: 'hairpin', 'data-staff': '1' })
+    const pl = makeSvgEl('polyline', {
+      points: '1000,2000 2000,1900 1000,1800',
+      'stroke-width': '20',
+    })
+    hp.appendChild(pl)
+    const slices = extractHairpinSlices(hp)
+    expect(slices.length).toBeGreaterThanOrEqual(4)
+    // Near the open mouth (x=1000..1150), top arm (~1800) and bottom arm (~2000) have distinct slices
+    const mouthSlices = slices.filter((s) => s.x0 < 1150)
+    expect(mouthSlices.some((s) => s.bottom < 1860)).toBe(true)
+    expect(mouthSlices.some((s) => s.top > 1940)).toBe(true)
+  })
+
+  it('resolves single-control collisions against low notehead primitives and hairpins', () => {
+    const svg = makeSvgEl('svg')
+    const sys = makeSvgEl('g', { class: 'system' })
+    const m = makeSvgEl('g', { class: 'measure', 'data-n': '1' })
+    mockBBox(m, { x: 1000, y: 1000, width: 3000, height: 2000 })
+
+    const staff = makeSvgEl('g', { class: 'staff', 'data-n': '1' })
+    mockBBox(staff, { x: 1000, y: 1000, width: 3000, height: 1500 })
+
+    // Ascending beamed pair: low notehead at x=1200..1400, y=2200..2400; high notehead at x=2200..2400, y=1200..1400
+    const beam = makeSvgEl('g', { class: 'beam' })
+    const lowHead = makeSvgEl('g', { class: 'notehead' })
+    mockBBox(lowHead, { x: 1200, y: 2200, width: 200, height: 200 })
+    const highHead = makeSvgEl('g', { class: 'notehead' })
+    mockBBox(highHead, { x: 2200, y: 1200, width: 200, height: 200 })
+    beam.append(lowHead, highHead)
+    staff.appendChild(beam)
+
+    expect(extractNotationPrimitives(staff)).toHaveLength(2)
+
+    // Control 1 sits under the HIGH notehead (x=2200..2800, y=2000..2300) -> does NOT hit low notehead!
+    const clearDir = makeSvgEl('g', { class: 'dir', 'data-staff': '1', 'data-place': 'below' })
+    clearDir.textContent = 'G-Saite'
+    mockBBox(clearDir, { x: 2200, y: 2000, width: 600, height: 300 })
+
+    // Control 2 sits directly on top of the LOW notehead (x=1180..1450, y=2250..2550) -> MUST push down!
+    const hitDir = makeSvgEl('g', { class: 'dir', 'data-staff': '1', 'data-place': 'below' })
+    hitDir.textContent = 'espress.'
+    mockBBox(hitDir, { x: 1180, y: 2250, width: 270, height: 300 })
+
+    m.append(staff, clearDir, hitDir)
+    sys.append(m)
+    svg.append(sys)
+
+    resolveDirCollisions(svg)
+
+    expect(parseTranslate(clearDir)).toEqual({ dx: 0, dy: 0 })
+    const hitShift = parseTranslate(hitDir)
+    // Low notehead bottom = 2400 + NOTE_PAD_Y(36) = 2436; hitDir top = 2250 -> exact dy = +186
+    expect(hitShift.dy).toBeGreaterThanOrEqual(180)
   })
 })
