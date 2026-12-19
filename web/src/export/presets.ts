@@ -1,4 +1,9 @@
-import type { MovementBundle, ScoreEdition, ScoreScrollMode } from '../core/types'
+import {
+  BEATMAP_HEIGHT_DEFAULT,
+  type MovementBundle,
+  type ScoreEdition,
+  type ScoreScrollMode,
+} from '../core/types'
 import type {
   AttributionSpec,
   ExportEditorialSettings,
@@ -54,7 +59,7 @@ export function resolveNamedPreset(
           sidebarOpen: false,
           sidebarWidth: 360,
           beatmapOpen: true,
-          beatmapHeight: 68,
+          beatmapHeight: BEATMAP_HEIGHT_DEFAULT,
           beatmapColorBy: 'family',
           commentaryFontScale: 1,
           lyricsOpen: false,
@@ -74,7 +79,7 @@ export function resolveNamedPreset(
           sidebarOpen: true,
           sidebarWidth: 380,
           beatmapOpen: true,
-          beatmapHeight: 68,
+          beatmapHeight: BEATMAP_HEIGHT_DEFAULT,
           beatmapColorBy: 'family',
           commentaryFontScale: 1,
           lyricsOpen: false,
@@ -94,7 +99,7 @@ export function resolveNamedPreset(
           sidebarOpen: false,
           sidebarWidth: 360,
           beatmapOpen: false,
-          beatmapHeight: 68,
+          beatmapHeight: BEATMAP_HEIGHT_DEFAULT,
           beatmapColorBy: 'family',
           commentaryFontScale: 1,
           lyricsOpen: false,

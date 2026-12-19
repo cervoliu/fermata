@@ -1,6 +1,11 @@
 import React, { useEffect, useId, useMemo, useRef } from 'react'
 import { X } from 'lucide-react'
 import { useFermata } from '../core/context'
+import {
+  BEATMAP_HEIGHT_DEFAULT,
+  BEATMAP_HEIGHT_MAX,
+  BEATMAP_HEIGHT_MIN,
+} from '../core/types'
 import { useLocale } from '../i18n/context'
 import type { LocaleCode } from '../i18n/types'
 import { SegmentedRadio } from './SegmentedRadio'
@@ -466,9 +471,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     <input
                       type="range"
                       aria-label={t('settings.beatmapHeight')}
-                      min={48}
-                      max={180}
-                      step={4}
+                      min={BEATMAP_HEIGHT_MIN}
+                      max={BEATMAP_HEIGHT_MAX}
+                      step={5}
                       value={ui.beatmapHeight}
                       onChange={(e) => actions.setBeatmapHeight(Number(e.target.value))}
                       className="w-24 cursor-pointer accent-[var(--fm-accent)]"
@@ -476,10 +481,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     <span className="font-mono-tabular w-[42px] text-right text-[11px] text-[var(--fm-ink-muted)]">
                       {ui.beatmapHeight}px
                     </span>
-                    {ui.beatmapHeight !== 68 && (
+                    {ui.beatmapHeight !== BEATMAP_HEIGHT_DEFAULT && (
                       <button
                         type="button"
-                        onClick={() => actions.setBeatmapHeight(68)}
+                        onClick={() => actions.setBeatmapHeight(BEATMAP_HEIGHT_DEFAULT)}
                         className="cursor-pointer text-[10.5px] text-[var(--fm-ink-muted)] underline hover:text-[var(--fm-accent)]"
                       >
                         {t('settings.reset')}

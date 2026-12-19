@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef } from 'react'
-import { PluginProps } from '../../core/types'
+import { BEATMAP_HEIGHT_DEFAULT, PluginProps } from '../../core/types'
 import { useFermata } from '../../core/context'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
@@ -89,15 +89,21 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
       const families = bundle.beatmapFamilies
       const laneH = height / Math.max(1, families.length)
 
-      ctx.strokeStyle = 'rgba(207, 203, 185, 0.45)'
-      ctx.lineWidth = 0.5
-      for (let i = 1; i < families.length; i++) {
-        const y = Math.round(i * laneH) + 0.5
-        ctx.beginPath()
-        ctx.moveTo(0, y)
-        ctx.lineTo(width, y)
-        ctx.stroke()
+      if (laneH >= 5) {
+        ctx.strokeStyle = 'rgba(207, 203, 185, 0.45)'
+        ctx.lineWidth = 0.5
+        for (let i = 1; i < families.length; i++) {
+          const y = Math.round(i * laneH) + 0.5
+          ctx.beginPath()
+          ctx.moveTo(0, y)
+          ctx.lineTo(width, y)
+          ctx.stroke()
+        }
       }
+
+      const lanePad = Math.min(2, laneH * 0.18)
+      const maxBarH = Math.max(1.5, laneH - lanePad * 2)
+      const minBarH = Math.max(1, maxBarH * 0.45)
 
       for (const ev of projectedEvents) {
         const famIdx = familyIdxMap.get(ev.familyId)
@@ -107,7 +113,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
         const x1 = Math.max(0, Math.min(width, (ev.tickEnd / safeTotalTicks) * width))
         const w = Math.max(2, x1 - x0)
         const cy = famIdx * laneH + laneH / 2
-        const barH = Math.max(2.5, Math.min(laneH - 4, 2 + ev.intensity * (laneH - 5)))
+        const barH = minBarH + ev.intensity * (maxBarH - minBarH)
 
         let fill = familyColorMap.get(ev.familyId) ?? '#2b7a9b'
         let alpha = 0.35 + ev.intensity * 0.5
@@ -129,14 +135,15 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
 
         if (ev.articulation === 'pizz' || ev.articulation === 'spiccato') {
           const step = ev.articulation === 'pizz' ? 6 : 4.5
+          const dotR = Math.max(0.8, Math.min(barH * 0.42, laneH * 0.38))
           for (let px = x0 + 2; px < x1; px += step) {
             ctx.beginPath()
-            ctx.arc(px, cy, Math.max(1.3, barH * 0.32), 0, Math.PI * 2)
+            ctx.arc(px, cy, dotR, 0, Math.PI * 2)
             ctx.fill()
           }
         } else {
           ctx.beginPath()
-          ctx.roundRect(x0, cy - barH / 2, w, barH, 1.5)
+          ctx.roundRect(x0, cy - barH / 2, w, barH, Math.min(1.5, barH * 0.45))
           ctx.fill()
         }
       }
@@ -213,7 +220,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
         <canvas
           ref={canvasRef}
           onClick={handleCanvasClick}
-          style={{ height: `${ui.beatmapHeight || 68}px` }}
+          style={{ height: `${ui.beatmapHeight || BEATMAP_HEIGHT_DEFAULT}px` }}
           className={`block w-full ${isBroadcast ? 'cursor-default' : 'cursor-pointer'}`}
         />
         <div
