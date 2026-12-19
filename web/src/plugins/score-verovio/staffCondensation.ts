@@ -426,6 +426,15 @@ export function computeCompactedVerticalLayout(
     smoothTopY = weightedTopAccum / smoothTopWeightSum
   }
 
+  // Reserve extra top headroom when staff 0 collapses so top-pinned tempo/rehearsal markings
+  // lifted above the newly exposed top staff's local upper ink never clip against the top edge.
+  const topCollapsedFrac = blockCount > 0 ? 1 - blockWeights[0] : 0
+  if (topCollapsedFrac > 0) {
+    const reservedTop = smoothTopY - origHeadroom - 480 * topCollapsedFrac
+    minVisTop = Math.min(minVisTop, reservedTop)
+    minInkTop = Math.min(minInkTop, reservedTop)
+  }
+
   // Smoothly blend bounds to original system extents at both identity (minWeight -> 1) and all-zero (maxWeight -> 0)
   const rawWorldBottomY = Math.max(maxVisBot, cursorY + origFootroom)
   const origBlend = Math.max(minWeight, 1 - maxWeight)

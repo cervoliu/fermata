@@ -52,7 +52,7 @@ describe('export/framePlan', () => {
     expect(r30.plan.frameCount).toBe(600)
     expect(r30.plan.viewportWidth).toBe(1920)
     expect(r30.plan.viewportHeight).toBe(1080)
-    expect(r30.plan.deviceScaleFactor).toBe(1)
+    expect(r30.plan.deviceScaleFactor).toBe(2)
     expect(r30.plan.outputWidth).toBe(1920)
     expect(r30.plan.outputHeight).toBe(1080)
     expect(r30.plan.outputAudioSamples).toBe(600 * 1600)

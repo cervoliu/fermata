@@ -974,6 +974,48 @@ function stripAnalyticalLyrics(doc: Document): void {
   }
 }
 
+const PUNCTUATION_ONLY_WORDS_RE = /^[.,\-_•·]+$/
+
+/**
+ * Strip hidden `<direction print-object="no">` elements and MuseScore playback-tempo hack
+ * directions whose only visual text is isolated punctuation (e.g. `<words>.</words>` paired
+ * with `<sound tempo="15"/>`), which Verovio would otherwise engrave as stray bold dots.
+ */
+function stripHiddenAndPunctuationDirections(doc: Document): void {
+  for (const dirEl of Array.from(doc.querySelectorAll('part > measure > direction'))) {
+    if (dirEl.getAttribute('print-object')?.trim().toLowerCase() === 'no') {
+      dirEl.parentNode?.removeChild(dirEl)
+      continue
+    }
+    const dirTypes = directChildrenByTag(dirEl, 'direction-type')
+    if (dirTypes.length === 0) continue
+
+    let hasWords = false
+    let onlyEmptyOrPunctuationWords = true
+    for (const dt of dirTypes) {
+      const children = Array.from(dt.children)
+      if (children.length === 0) continue
+      for (const ch of children) {
+        if (ch.tagName !== 'words') {
+          onlyEmptyOrPunctuationWords = false
+          break
+        }
+        hasWords = true
+        const isHidden = ch.getAttribute('print-object')?.trim().toLowerCase() === 'no'
+        const txt = (ch.textContent ?? '').trim()
+        if (!isHidden && txt.length > 0 && !PUNCTUATION_ONLY_WORDS_RE.test(txt)) {
+          onlyEmptyOrPunctuationWords = false
+          break
+        }
+      }
+      if (!onlyEmptyOrPunctuationWords) break
+    }
+    if (hasWords && onlyEmptyOrPunctuationWords) {
+      dirEl.parentNode?.removeChild(dirEl)
+    }
+  }
+}
+
 /**
  * Strictly normalize a raw full orchestral MusicXML (`paths.featureScore`) so its measure grid,
  * opening pickup duration, attributes, and directions align deterministically with the movement's
@@ -999,6 +1041,7 @@ export function normalizeFullScoreMusicXml(
   }
 
   stripAnalyticalLyrics(doc)
+  stripHiddenAndPunctuationDirections(doc)
 
   const pTicks = pickupTicks(meter)
   const hasPickup = pTicks > 0

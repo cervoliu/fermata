@@ -463,12 +463,32 @@ export function createSmoothScrollCamera(
       mNum: atk.mNum,
     })
   }
-  const anchors = normalizeKnotsForSpline(rawAnchors)
+  const normalizedAnchors = normalizeKnotsForSpline(rawAnchors)
+  if (normalizedAnchors.length <= 2) {
+    return baseline
+  }
+  normalizedAnchors[0].x = x0
+  normalizedAnchors[normalizedAnchors.length - 1].x = xMax
+
+  // Guard against degenerate micro-tick barline leaps (e.g. trailing ornaments clamped near
+  // barEnd - 1) that would pin the camera dead still and then teleport across a barline in 1–3 frames,
+  // while preserving intentional rhythmic plateaus (equal-X sustains spanning normal note values).
+  const avgSpeed = (xMax - x0) / totalSpan
+  const anchors: CameraKnot[] = [normalizedAnchors[0]]
+  for (let i = 1; i < normalizedAnchors.length - 1; i++) {
+    const cur = normalizedAnchors[i]
+    const next = normalizedAnchors[i + 1]
+    const dtR = next.tick - cur.tick
+    const dxR = next.x - cur.x
+    if (dtR > 0 && dtR < 40 && dxR / dtR > 6 * avgSpeed && dxR > avgSpeed * 120) {
+      continue
+    }
+    anchors.push(cur)
+  }
+  anchors.push(normalizedAnchors[normalizedAnchors.length - 1])
   if (anchors.length <= 2) {
     return baseline
   }
-  anchors[0].x = x0
-  anchors[anchors.length - 1].x = xMax
 
   const m = anchors.length
   const targets = new Float64Array(m)

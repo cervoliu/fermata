@@ -293,6 +293,8 @@ export async function launchCaptureBrowser(params: {
       return Buffer.from(res.data, 'base64')
     }
 
+    const expectedCaptureWidth = params.plan.viewportWidth * params.plan.deviceScaleFactor
+    const expectedCaptureHeight = params.plan.viewportHeight * params.plan.deviceScaleFactor
     let firstCaptureCalibrated = false
 
     const capturePng = async (timeoutMs = 30_000, signal?: AbortSignal): Promise<Buffer> => {
@@ -304,8 +306,8 @@ export async function launchCaptureBrowser(params: {
             const dims = parsePngDimensions(buf)
             if (
               dims &&
-              dims.width === params.plan.outputWidth &&
-              dims.height === params.plan.outputHeight
+              dims.width === expectedCaptureWidth &&
+              dims.height === expectedCaptureHeight
             ) {
               return buf
             }
@@ -315,8 +317,8 @@ export async function launchCaptureBrowser(params: {
               const altDims = parsePngDimensions(alt)
               if (
                 altDims &&
-                altDims.width === params.plan.outputWidth &&
-                altDims.height === params.plan.outputHeight
+                altDims.width === expectedCaptureWidth &&
+                altDims.height === expectedCaptureHeight
               ) {
                 cdpClipScale = 1
                 return alt

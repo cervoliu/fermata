@@ -447,7 +447,9 @@ export function computeFramePlan(input: ComputeFramePlanInput): FramePlanResult 
   const sourceAudioSamples = Math.min(rawSourceAudioSamples, scoreAudioCapacitySamples)
   const outputAudioSamples = frameCount * samplesPerFrame
 
-  const deviceScaleFactor: 1 | 2 = resolution === '4k' ? 2 : 1
+  // Always capture at 2x Retina DPR (3840x2160) so 1080p benefits from Lanczos 2x supersampling
+  // (crisp hairline staff lines, beams, and small italic score typography) and 4K renders natively.
+  const deviceScaleFactor: 1 | 2 = 2
   const outputWidth: 1920 | 3840 = resolution === '4k' ? 3840 : 1920
   const outputHeight: 1080 | 2160 = resolution === '4k' ? 2160 : 1080
 
