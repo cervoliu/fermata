@@ -13,11 +13,14 @@ Console logs go to stderr via `log_utils.py`; machine-readable JSON goes to stdo
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import sys
+import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, TextIO, Tuple
 
 import librosa
 import music21
@@ -73,6 +76,86 @@ SYNC_AGC_MAX_GAIN = 63.0  # ~+36 dB cap
 DEFAULT_SUBBAR_EPSILON_SEC = 0.10
 SUBBAR_MIN_DT_SEC = 0.04
 SUBBAR_MIN_DTICK = 15
+PROGRESS_PREFIX = "FERMATA_PROGRESS "
+SYNCTOOLBOX_PITCH_COUNT = 88  # midi_min=21 .. midi_max=108 inclusive
+
+
+class ProgressReporter:
+    """Emit monotonic, machine-readable JSON progress lines on stderr without disturbing logs."""
+
+    def __init__(
+        self,
+        stream: Optional[TextIO] = None,
+        min_delta: float = 0.005,
+        min_interval_sec: float = 0.15,
+    ) -> None:
+        self._stream: TextIO = stream if stream is not None else sys.stderr
+        self._min_delta = min_delta
+        self._min_interval_sec = min_interval_sec
+        self._last_progress = 0.0
+        self._last_stage: Optional[str] = None
+        self._last_emitted_progress = -1.0
+        self._last_emit_time = 0.0
+        self._audio_duration_sec: Optional[float] = None
+
+    def set_audio_duration(self, duration_sec: float) -> None:
+        if duration_sec > 0 and np.isfinite(duration_sec):
+            self._audio_duration_sec = float(duration_sec)
+
+    def emit(
+        self,
+        stage: str,
+        progress: float,
+        detail: Optional[str] = None,
+        *,
+        force: bool = False,
+    ) -> float:
+        raw = float(progress) if np.isfinite(progress) else 0.0
+        clamped = max(self._last_progress, min(1.0, max(0.0, raw)))
+        self._last_progress = clamped
+
+        now = time.monotonic()
+        stage_changed = stage != self._last_stage
+        delta_ok = (clamped - self._last_emitted_progress) >= self._min_delta
+        time_ok = (now - self._last_emit_time) >= self._min_interval_sec
+        if not force and not stage_changed and clamped < 1.0 and not (delta_ok and time_ok):
+            return clamped
+
+        payload: Dict[str, object] = {
+            "stage": stage,
+            "progress": round(clamped, 4),
+        }
+        if detail:
+            payload["detail"] = detail
+        if self._audio_duration_sec is not None:
+            payload["audioDurationSec"] = round(self._audio_duration_sec, 3)
+
+        self._stream.write(f"{PROGRESS_PREFIX}{json.dumps(payload, separators=(',', ':'))}\n")
+        self._stream.flush()
+        self._last_stage = stage
+        self._last_emitted_progress = clamped
+        self._last_emit_time = now
+        return clamped
+
+
+class _DotProgressStream(io.TextIOBase):
+    """Capture SyncToolbox's per-pitch stdout dots ('.') and forward exact sub-progress."""
+
+    def __init__(self, total: int, on_step: Optional[Callable[[int, int], object]] = None) -> None:
+        self._total = max(1, int(total))
+        self._done = 0
+        self._on_step = on_step
+
+    def write(self, s: str) -> int:
+        dots = s.count(".")
+        if dots > 0:
+            self._done = min(self._total, self._done + dots)
+            if self._on_step is not None:
+                self._on_step(self._done, self._total)
+        return len(s)
+
+    def flush(self) -> None:
+        return None
 
 
 def sha256_file(path: Path) -> str:
@@ -131,6 +214,7 @@ def extract_symbolic_notes(
     total_ql: float,
     trim_leadin_ql: float = 0.0,
     trimmed_leadin_bars: int = 0,
+    on_progress: Optional[Callable[[float], object]] = None,
 ) -> Tuple[List[dict], List[dict]]:
     """Extract concert-pitch (occupancy_rows, attack_rows), filtering hidden/grace notes & merging ties."""
     s = music21.converter.parse(str(score_path))
@@ -147,7 +231,8 @@ def extract_symbolic_notes(
     occupancy_rows: List[dict] = []
     attack_rows: List[dict] = []
 
-    for part in s.parts:
+    total_parts = len(s.parts)
+    for part_idx, part in enumerate(s.parts):
         inst_name = str(part.partName or part.id or "part").strip()
         # Track open tie chains per (voice_id, midi_pitch) -> index in occupancy_rows
         open_ties: Dict[Tuple[str, int], int] = {}
@@ -208,6 +293,9 @@ def extract_symbolic_notes(
                     open_ties[key] = row_idx
                 else:
                     open_ties.pop(key, None)
+
+        if on_progress is not None and total_parts > 0:
+            on_progress((part_idx + 1) / float(total_parts))
 
     if not occupancy_rows:
         raise ValueError(f"No valid pitched notes found in {score_path}")
@@ -289,6 +377,7 @@ def preprocess_audio_for_sync(
     target_rms: float = SYNC_AGC_TARGET_RMS,
     max_gain: float = SYNC_AGC_MAX_GAIN,
     already_highpassed: bool = False,
+    on_progress: Optional[Callable[[float, str], object]] = None,
 ) -> Tuple[np.ndarray, int, dict]:
     """Validate energy, high-pass, estimate tuning pre-AGC, and apply bounded sliding-window RMS AGC."""
     assert_nonzero_audio_energy(audio, label="alignment audio")
@@ -296,6 +385,8 @@ def preprocess_audio_for_sync(
     assert_nonzero_audio_energy(hp, label="high-passed alignment audio")
 
     if tuning_offset is None:
+        if on_progress is not None:
+            on_progress(0.0, "tuning")
         tuning_offset = int(round(float(estimate_tuning(hp, fs))))
 
     win_samples = max(1, min(hp.size, int(round(window_sec * fs))))
@@ -324,22 +415,60 @@ def _extract_synctoolbox_audio_features(
     fs: int,
     feature_rate: int,
     tuning_offset: int,
+    on_progress: Optional[Callable[[float, str], object]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    f_pitch = audio_to_pitch_features(
-        f_audio=y_sync, Fs=fs, feature_rate=feature_rate, tuning_offset=tuning_offset, verbose=False
+    if on_progress is not None:
+        on_progress(0.08, f"chroma 0/{SYNCTOOLBOX_PITCH_COUNT}")
+
+    pitch_stream = _DotProgressStream(
+        SYNCTOOLBOX_PITCH_COUNT,
+        on_step=(
+            (
+                lambda done, total: on_progress(
+                    min(0.52, 0.08 + 0.44 * (done / float(total))), f"chroma {done}/{total}"
+                )
+            )
+            if on_progress is not None
+            else None
+        ),
     )
+    with contextlib.redirect_stdout(pitch_stream):
+        f_pitch = audio_to_pitch_features(
+            f_audio=y_sync, Fs=fs, feature_rate=feature_rate, tuning_offset=tuning_offset, verbose=False
+        )
+    if on_progress is not None:
+        on_progress(0.52, "chroma")
     f_chroma = pitch_to_chroma(f_pitch=f_pitch)
     f_chroma_quantized = quantize_chroma(f_chroma=f_chroma)
 
-    f_pitch_onset = audio_to_pitch_onset_features(
-        f_audio=y_sync, Fs=fs, tuning_offset=tuning_offset, verbose=False
+    if on_progress is not None:
+        on_progress(0.56, f"onsets 0/{SYNCTOOLBOX_PITCH_COUNT}")
+    onset_stream = _DotProgressStream(
+        SYNCTOOLBOX_PITCH_COUNT,
+        on_step=(
+            (
+                lambda done, total: on_progress(
+                    min(0.96, 0.56 + 0.40 * (done / float(total))), f"onsets {done}/{total}"
+                )
+            )
+            if on_progress is not None
+            else None
+        ),
     )
+    with contextlib.redirect_stdout(onset_stream):
+        f_pitch_onset = audio_to_pitch_onset_features(
+            f_audio=y_sync, Fs=fs, tuning_offset=tuning_offset, verbose=False
+        )
+    if on_progress is not None:
+        on_progress(0.96, "dlnco")
     f_dlnco = pitch_onset_features_to_DLNCO(
         f_peaks=f_pitch_onset,
         feature_rate=feature_rate,
         feature_sequence_length=f_chroma_quantized.shape[1],
         visualize=False,
     )
+    if on_progress is not None:
+        on_progress(1.0, "ready")
     return f_chroma_quantized, f_dlnco
 
 
@@ -349,6 +478,7 @@ def compute_audio_sync_features(
     feature_rate: int = FEATURE_RATE,
     tuning_offset: Optional[int] = None,
     already_highpassed: bool = False,
+    on_progress: Optional[Callable[[float, str], object]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, int]:
     """Compute tuning-compensated, HPF + bounded-AGC SyncToolbox Chroma + DLNCO features at 50 Hz."""
     y_sync, tuning_offset, _ = preprocess_audio_for_sync(
@@ -356,9 +486,14 @@ def compute_audio_sync_features(
         fs=fs,
         tuning_offset=tuning_offset,
         already_highpassed=already_highpassed,
+        on_progress=on_progress,
     )
     f_chroma_quantized, f_dlnco = _extract_synctoolbox_audio_features(
-        y_sync, fs=fs, feature_rate=feature_rate, tuning_offset=tuning_offset
+        y_sync,
+        fs=fs,
+        feature_rate=feature_rate,
+        tuning_offset=tuning_offset,
+        on_progress=on_progress,
     )
     return f_chroma_quantized, f_dlnco, tuning_offset
 
@@ -1172,10 +1307,13 @@ def align_recording(
     segments_override: Optional[List[MeasureSegment]] = None,
     subbar_epsilon_sec: float = DEFAULT_SUBBAR_EPSILON_SEC,
     logger=None,
+    progress_reporter: Optional[ProgressReporter] = None,
 ) -> dict:
     log = logger or setup_logging("fermata.align")
+    reporter = progress_reporter or ProgressReporter()
     feat_path = feature_score_path or score_path
 
+    reporter.emit("parse_score", 0.02, score_path.name, force=True)
     with log_stage(log, f"parse score grid ({score_path.name}) & notes ({feat_path.name})"):
         urtext_grid, urtext_total_ql, urtext_total_ticks = parse_measure_grid(score_path)
         rmap_path = reduction_map_path or score_path.with_suffix(".reduction-map.json")
@@ -1246,12 +1384,15 @@ def align_recording(
                 trim_pickup_ql,
             )
 
+        reporter.emit("parse_score", 0.06, f"notes ({feat_path.name})", force=True)
         urtext_occ, urtext_att = extract_symbolic_notes(
             feat_path,
             total_ql=urtext_total_ql,
             trim_leadin_ql=trim_pickup_ql,
             trimmed_leadin_bars=feat_leadin_bars,
+            on_progress=lambda frac: reporter.emit("parse_score", 0.06 + 0.06 * frac),
         )
+        reporter.emit("parse_score", 0.12, f"{len(urtext_grid)} bars", force=True)
         log.info(
             "Parsed %d Urtext measures (%d ticks, hasRepeats=%s), %d occupancy notes, %d physical attacks",
             len(urtext_grid),
@@ -1261,11 +1402,14 @@ def align_recording(
             len(urtext_att),
         )
 
+    reporter.emit("load_audio", 0.12, audio_path.name, force=True)
     with log_stage(log, f"load audio & detect musical window ({audio_path.name})"):
         y_full, sr_raw = librosa.load(str(audio_path), sr=FS, mono=True)
         sr = int(sr_raw)
         full_duration = len(y_full) / float(sr)
         assert_nonzero_audio_energy(y_full, label="input audio")
+        reporter.set_audio_duration(full_duration)
+        reporter.emit("load_audio", 0.19, "detect window", force=True)
         y_hp = highpass_for_sync(y_full, fs=sr)
         urtext_first_ql = compute_first_sounding_ql(urtext_att)
         opening_pcs = [
@@ -1276,16 +1420,26 @@ def align_recording(
         )
         y_win_hp = y_hp[int(round(start_sec * sr)) : int(round(end_sec * sr))]
         win_dur = len(y_win_hp) / float(sr)
+        reporter.emit("load_audio", 0.22, f"{round(win_dur, 1)}s window", force=True)
 
+    reporter.emit("audio_features", 0.22, "tuning", force=True)
     with log_stage(log, "compute tuning-compensated HPF+AGC 50Hz audio features"):
+        def emit_feat_progress(frac: float, detail: str) -> float:
+            return reporter.emit("audio_features", 0.22 + 0.50 * frac, detail)
+
         y_sync, tuning_cents, agc_evidence = preprocess_audio_for_sync(
-            y_win_hp, fs=sr, already_highpassed=True
+            y_win_hp, fs=sr, already_highpassed=True, on_progress=emit_feat_progress
         )
         rec_chroma, rec_dlnco = _extract_synctoolbox_audio_features(
-            y_sync, fs=sr, feature_rate=FEATURE_RATE, tuning_offset=tuning_cents
+            y_sync,
+            fs=sr,
+            feature_rate=FEATURE_RATE,
+            tuning_offset=tuning_cents,
+            on_progress=emit_feat_progress,
         )
         nonzero_chroma_ratio = float(np.mean(np.sum(rec_chroma, axis=0) > 0.0)) if rec_chroma.shape[1] else 0.0
         agc_evidence["nonzeroChromaRatio"] = round(nonzero_chroma_ratio, 4)
+        reporter.emit("audio_features", 0.72, f"tuning {tuning_cents:+d}c", force=True)
         log.info(
             "Audio features ready: rec=%s tuningOffset=%+d cents nonzeroChroma=%.1f%% gainCap=%.1f%%",
             rec_chroma.shape,
@@ -1317,7 +1471,14 @@ def align_recording(
     )
 
     candidate_results: List[dict] = []
-    for cand_name, cand_segs in candidates:
+    num_candidates = max(1, len(candidates))
+    cand_span = (0.94 - 0.72) / float(num_candidates)
+    for cand_idx, (cand_name, cand_segs) in enumerate(candidates):
+        c_start = 0.72 + cand_idx * cand_span
+        c_dtw = c_start + 0.30 * cand_span
+        c_end = c_start + cand_span
+        cand_label = f"{cand_name} ({cand_idx + 1}/{num_candidates})" if num_candidates > 1 else cand_name
+
         c_grid, c_occ, c_att, c_total_ql, c_total_ticks = assemble_performance_timeline(
             urtext_grid, urtext_occ, urtext_att, cand_segs, meter_grid=meter_grid
         )
@@ -1342,6 +1503,7 @@ def align_recording(
             dtw_occ = c_occ
             dtw_att = c_att
 
+        reporter.emit("align_dtw", c_start, f"symbolic {cand_label}", force=True)
         with log_stage(log, f"symbolic features & MrMsDTW ({cand_name}: {len(c_grid)} bars, {c_total_ticks} ticks)"):
             sym_chroma, sym_dlnco, sec_per_ql = compute_symbolic_sync_features(
                 occupancy_rows=dtw_occ,
@@ -1363,6 +1525,7 @@ def align_recording(
                 if converted:
                     anchors_sec = converted
 
+            reporter.emit("align_dtw", c_dtw, f"dtw {cand_label}", force=True)
             wp = run_mrmsdtw(
                 sym_chroma,
                 sym_dlnco,
@@ -1372,6 +1535,7 @@ def align_recording(
                 anchors_sec=anchors_sec,
             )
             cos_score = mean_path_chroma_cosine(sym_chroma, rec_chroma, wp)
+            reporter.emit("align_dtw", c_end, cand_label, force=True)
             log.info("Candidate %s chroma cosine=%.4f", cand_name, cos_score)
             cand_attack_ticks = sorted(
                 {_round_half_up(float(r["start_ql"]) * TICKS_PER_QUARTER) for r in c_att}
@@ -1398,6 +1562,7 @@ def align_recording(
                 }
             )
 
+    reporter.emit("finalize", 0.94, "interpolate", force=True)
     best = max(candidate_results, key=lambda r: float(r["cosine"]))
     chosen_segments: List[MeasureSegment] = best["segments"]
     grid: List[dict] = best["grid"]
@@ -1429,6 +1594,7 @@ def align_recording(
     trim_evidence["audioPreprocess"] = agc_evidence
     enforce_strict_monotonic_times(points, full_duration)
 
+    reporter.emit("finalize", 0.96, "qa audit", force=True)
     qa = audit_alignment(
         points,
         total_ticks,
@@ -1483,9 +1649,11 @@ def align_recording(
         "qa": qa,
         "points": points,
     }
+    reporter.emit("finalize", 0.98, "write alignment", force=True)
     assert_alignment_invariants(payload, expected_total_ticks=total_ticks, min_m=min_m, max_m=max_m)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    reporter.emit("finalize", 0.99, "written", force=True)
     log.info(
         "Wrote alignment (%d points, mode=%s, highConf=%.1f%%, anomalies=%d) -> %s",
         len(points),
