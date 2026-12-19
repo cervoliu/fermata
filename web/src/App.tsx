@@ -1326,9 +1326,25 @@ export const App: React.FC = () => {
       setCommentaryLevel: (commentaryLevel) =>
         setUi((p) => (p ? { ...p, commentaryLevel } : p)),
       setActiveMotifId: (activeMotifId) =>
-        setUi((p) => (p ? { ...p, activeMotifId } : p)),
+        setUi((p) =>
+          p
+            ? {
+                ...p,
+                activeMotifId,
+                ...(activeMotifId ? { showMotifOverlay: true } : {}),
+              }
+            : p
+        ),
       toggleMotifOverlay: () =>
-        setUi((p) => (p ? { ...p, showMotifOverlay: !p.showMotifOverlay } : p)),
+        setUi((p) =>
+          p
+            ? {
+                ...p,
+                showMotifOverlay: !p.showMotifOverlay,
+                ...(p.showMotifOverlay ? { activeMotifId: null } : {}),
+              }
+            : p
+        ),
       toggleSidebar: () =>
         setUi((p) => (p ? { ...p, sidebarOpen: !p.sidebarOpen } : p)),
       setSidebarWidth: (widthPx) => {

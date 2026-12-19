@@ -48,6 +48,7 @@ export const CONTINUOUS_VEROVIO_OPTIONS: Record<string, unknown> = {
   svgAdditionalAttribute: [
     'measure@n',
     'staff@n',
+    'layer@n',
     'note@grace',
     'dynam@staff',
     'dynam@place',
@@ -95,6 +96,7 @@ export const PAGED_VEROVIO_OPTIONS: Record<string, unknown> = {
   svgAdditionalAttribute: [
     'measure@n',
     'staff@n',
+    'layer@n',
     'dynam@staff',
     'dynam@place',
     'dir@staff',
@@ -1137,14 +1139,14 @@ export interface ChordNoteIndex {
 
 /**
  * Diffed 60fps active-note and shared-chord-stem highlighter (zero layout reflow).
- * Uses separate `--fm-chord-color` on chords so uncolored sibling notes never inherit a motif color.
+ * Strictly decoupled from persistent motif ink (`.fm-note-motif` / `.fm-chord-motif` / `.fm-beam-motif`)
+ * so releasing playback immediately restores each note's underlying motif or Urtext ink.
  */
 export function applyActiveHighlights(
   nextNoteIds: readonly string[],
   prevNoteIds: Set<string>,
   index: ChordNoteIndex,
-  colorMap: Map<string, string>,
-  forceRefresh: boolean
+  forceRefresh: boolean = false
 ): Set<string> {
   const nextIds = new Set<string>(nextNoteIds)
   const touchedChords = new Set<SVGGElement>()
@@ -1154,7 +1156,6 @@ export function applyActiveHighlights(
       const el = index.noteMap.get(id)
       if (el) {
         el.classList.remove('fm-note-active')
-        el.style.removeProperty('--fm-note-color')
       }
       const chord = index.noteToChord.get(id)
       if (chord) touchedChords.add(chord)
@@ -1165,12 +1166,6 @@ export function applyActiveHighlights(
     if (!prevNoteIds.has(id) || forceRefresh) {
       const el = index.noteMap.get(id)
       if (!el) continue
-      const motifColor = colorMap.get(id)
-      if (motifColor) {
-        el.style.setProperty('--fm-note-color', motifColor)
-      } else {
-        el.style.removeProperty('--fm-note-color')
-      }
       el.classList.add('fm-note-active')
       const chord = index.noteToChord.get(id)
       if (chord) touchedChords.add(chord)
@@ -1180,28 +1175,23 @@ export function applyActiveHighlights(
   for (const chord of touchedChords) {
     const children = index.chordToNoteIds.get(chord) ?? []
     let anyActive = false
-    let chordColor: string | undefined
     for (const cid of children) {
       if (nextIds.has(cid)) {
         anyActive = true
-        const c = colorMap.get(cid)
-        if (c && !chordColor) chordColor = c
+        break
       }
     }
     if (anyActive) {
-      if (chordColor) chord.style.setProperty('--fm-chord-color', chordColor)
-      else chord.style.removeProperty('--fm-chord-color')
       chord.classList.add('fm-chord-active')
     } else {
       chord.classList.remove('fm-chord-active')
-      chord.style.removeProperty('--fm-chord-color')
     }
   }
 
   return nextIds
 }
 
-/** Clear all active highlight classes on an indexed SVG subtree. */
+/** Clear all active highlight classes on an indexed SVG subtree (preserves persistent motif paint). */
 export function clearActiveHighlights(
   prevNoteIds: Set<string>,
   index: ChordNoteIndex
@@ -1211,13 +1201,11 @@ export function clearActiveHighlights(
     const el = index.noteMap.get(id)
     if (el) {
       el.classList.remove('fm-note-active')
-      el.style.removeProperty('--fm-note-color')
     }
     const chord = index.noteToChord.get(id)
     if (chord) touchedChords.add(chord)
   }
   for (const chord of touchedChords) {
     chord.classList.remove('fm-chord-active')
-    chord.style.removeProperty('--fm-chord-color')
   }
 }

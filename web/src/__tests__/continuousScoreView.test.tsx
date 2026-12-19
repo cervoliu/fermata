@@ -120,6 +120,7 @@ it('seeks the next performed motif and wraps after pass two', async () => {
   const host = document.createElement('div')
   const root = createRoot(host)
   const seekPerfTick = vi.fn()
+  const setActiveMotifId = vi.fn()
   const recording = { id: 'taken', segments: taken }
   let perfTick = 480
   vi.mocked(useFermata).mockReturnValue({
@@ -128,20 +129,30 @@ it('seeks the next performed motif and wraps after pass two', async () => {
       getTimeline: () => buildPerformanceTimeline(meter, taken),
       isDeterministic: () => false, subscribe: () => () => {},
     },
-    actions: { getActiveRecording: () => recording, seekPerfTick, reportScoreShellBridge: vi.fn() },
+    actions: {
+      getActiveRecording: () => recording,
+      seekPerfTick,
+      setActiveMotifId,
+      reportScoreShellBridge: vi.fn(),
+    },
   } as unknown as ReturnType<typeof useFermata>)
   const bundle = {
     work: { workId: 'test' }, movementId: '1', musicXml, meter,
-    motifs: [{ id: 'theme', occurrences: [{ tickStart: 480, tickEnd: 960 }] }],
+    motifs: [{ id: 'theme', code: 'M1', name: 'Theme', color: '#2b7a9b', description: 'Theme', occurrences: [{ tickStart: 480, tickEnd: 960 }] }],
   } as unknown as MovementBundle
   const ui = { scrollFraming: 'overview', overviewStaffPx: null, scrollMode: 'scroll' } as AppUIState
   try {
     await act(async () => root.render(<ScoreVerovioPlugin bundle={bundle} ui={ui} />))
-    const button = host.querySelector('button')!
-    button.click()
+    const buttons = Array.from(host.querySelectorAll('button'))
+    expect(buttons.length).toBe(2)
+    // First button toggles motif isolation
+    buttons[0].click()
+    expect(setActiveMotifId).toHaveBeenLastCalledWith('theme')
+    // Second button seeks next performed motif and wraps after pass two
+    buttons[1].click()
     expect(seekPerfTick).toHaveBeenLastCalledWith(3840 + 480)
     perfTick = 3840 + 480
-    button.click()
+    buttons[1].click()
     expect(seekPerfTick).toHaveBeenLastCalledWith(480)
   } finally {
     await act(async () => root.unmount())

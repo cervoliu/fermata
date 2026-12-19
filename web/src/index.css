@@ -11,12 +11,13 @@
   --fm-hairline-strong: #cfcbb9;
   --fm-accent: #2b7a9b;
   --fm-accent-soft: rgba(43, 122, 155, 0.11);
+  --fm-playhead-active: #d43d1a;
 
   --fm-motif-1: #2b7a9b;
-  --fm-motif-2: #b6543d;
-  --fm-motif-3: #5d7b61;
-  --fm-motif-4: #a87b2d;
-  --fm-motif-5: #7c5278;
+  --fm-motif-2: #8b5a3c;
+  --fm-motif-3: #4f7356;
+  --fm-motif-4: #9a6d1f;
+  --fm-motif-5: #754c78;
 
   --fm-font-serif: "Cormorant Garamond", "Noto Serif SC", "Songti SC", Georgia, serif;
   --fm-font-sans: "Noto Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -184,13 +185,76 @@ body,
   z-index: 3;
 }
 
-/* Fill-only active note highlight: never add stroke to natively unstroked <g>/<use>, preventing SVG bbox Layout reflow */
+/* Persistent note-level motif ink (fill-only & native-stroke primitives; zero SVG bbox reflow) */
+.fermata-verovio-host svg .note.fm-note-motif,
+.fermata-verovio-host svg .note.fm-note-motif use,
+.fermata-verovio-host svg .note.fm-note-motif ellipse,
+.fermata-verovio-host svg .note.fm-note-motif path:not([fill="none"]),
+.fermata-verovio-host svg .note.fm-note-motif rect {
+  fill: var(--fm-motif-color) !important;
+}
+
+.fermata-verovio-host svg .note.fm-note-motif path,
+.fermata-verovio-host svg .note.fm-note-motif rect,
+.fermata-verovio-host svg .note.fm-note-motif ellipse,
+.fermata-verovio-host svg .note.fm-note-motif polygon,
+.fermata-verovio-host svg .note.fm-note-motif polyline {
+  stroke: var(--fm-motif-color) !important;
+}
+
+/* Uniform chord shared stem/flag/dots/artic persistent motif ink */
+.fermata-verovio-host svg .chord.fm-chord-motif > .stem use,
+.fermata-verovio-host svg .chord.fm-chord-motif > .flag use,
+.fermata-verovio-host svg .chord.fm-chord-motif > .dots ellipse,
+.fermata-verovio-host svg .chord.fm-chord-motif > .dots use,
+.fermata-verovio-host svg .chord.fm-chord-motif > .artic use {
+  fill: var(--fm-motif-color) !important;
+}
+
+.fermata-verovio-host svg .chord.fm-chord-motif > .stem path,
+.fermata-verovio-host svg .chord.fm-chord-motif > .stem rect,
+.fermata-verovio-host svg .chord.fm-chord-motif > .stem ellipse,
+.fermata-verovio-host svg .chord.fm-chord-motif > .stem polygon,
+.fermata-verovio-host svg .chord.fm-chord-motif > .stem polyline,
+.fermata-verovio-host svg .chord.fm-chord-motif > .flag path,
+.fermata-verovio-host svg .chord.fm-chord-motif > .flag rect,
+.fermata-verovio-host svg .chord.fm-chord-motif > .flag ellipse,
+.fermata-verovio-host svg .chord.fm-chord-motif > .flag polygon,
+.fermata-verovio-host svg .chord.fm-chord-motif > .flag polyline,
+.fermata-verovio-host svg .chord.fm-chord-motif > .dots path,
+.fermata-verovio-host svg .chord.fm-chord-motif > .dots rect,
+.fermata-verovio-host svg .chord.fm-chord-motif > .dots ellipse,
+.fermata-verovio-host svg .chord.fm-chord-motif > .dots polygon,
+.fermata-verovio-host svg .chord.fm-chord-motif > .dots polyline,
+.fermata-verovio-host svg .chord.fm-chord-motif > .artic path,
+.fermata-verovio-host svg .chord.fm-chord-motif > .artic rect,
+.fermata-verovio-host svg .chord.fm-chord-motif > .artic ellipse,
+.fermata-verovio-host svg .chord.fm-chord-motif > .artic polygon,
+.fermata-verovio-host svg .chord.fm-chord-motif > .artic polyline {
+  stroke: var(--fm-motif-color) !important;
+}
+
+/* Uniform beam direct primitives persistent motif ink (mixed beams stay neutral ink) */
+.fermata-verovio-host svg .beam.fm-beam-motif > polygon,
+.fermata-verovio-host svg .beam.fm-beam-motif > path:not([fill="none"]),
+.fermata-verovio-host svg .beam.fm-beam-motif > rect {
+  fill: var(--fm-motif-color) !important;
+}
+
+.fermata-verovio-host svg .beam.fm-beam-motif > polygon,
+.fermata-verovio-host svg .beam.fm-beam-motif > path,
+.fermata-verovio-host svg .beam.fm-beam-motif > rect,
+.fermata-verovio-host svg .beam.fm-beam-motif > polyline {
+  stroke: var(--fm-motif-color) !important;
+}
+
+/* Real-time active playback note highlight (dedicated cinnabar ink overrides both ordinary & motif ink) */
 .fermata-verovio-host svg .note.fm-note-active,
 .fermata-verovio-host svg .note.fm-note-active use,
 .fermata-verovio-host svg .note.fm-note-active ellipse,
 .fermata-verovio-host svg .note.fm-note-active path:not([fill="none"]),
 .fermata-verovio-host svg .note.fm-note-active rect {
-  fill: var(--fm-note-color, var(--fm-accent)) !important;
+  fill: var(--fm-playhead-active) !important;
 }
 
 /* Native-stroke primitives (already stroke: currentColor in Verovio stylesheet, so paint-only color swap) */
@@ -199,7 +263,7 @@ body,
 .fermata-verovio-host svg .note.fm-note-active ellipse,
 .fermata-verovio-host svg .note.fm-note-active polygon,
 .fermata-verovio-host svg .note.fm-note-active polyline {
-  stroke: var(--fm-note-color, var(--fm-accent)) !important;
+  stroke: var(--fm-playhead-active) !important;
 }
 
 /* Shared chord stem/flag/dots/artic fill-only highlight */
@@ -208,7 +272,7 @@ body,
 .fermata-verovio-host svg .chord.fm-chord-active > .dots ellipse,
 .fermata-verovio-host svg .chord.fm-chord-active > .dots use,
 .fermata-verovio-host svg .chord.fm-chord-active > .artic use {
-  fill: var(--fm-chord-color, var(--fm-accent)) !important;
+  fill: var(--fm-playhead-active) !important;
 }
 
 /* Shared chord native-stroke primitives */
@@ -232,7 +296,7 @@ body,
 .fermata-verovio-host svg .chord.fm-chord-active > .artic ellipse,
 .fermata-verovio-host svg .chord.fm-chord-active > .artic polygon,
 .fermata-verovio-host svg .chord.fm-chord-active > .artic polyline {
-  stroke: var(--fm-chord-color, var(--fm-accent)) !important;
+  stroke: var(--fm-playhead-active) !important;
 }
 
 /* Quiet custom scrollbars */

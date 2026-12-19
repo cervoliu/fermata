@@ -4,15 +4,14 @@ import { useFermata } from '../../core/context'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { barBeatToTick, hasPickupMeasure, measureEndTick } from '../../core/tickMapper'
+import { sha256Text } from '../../core/alignClient'
 import {
   buildPartStaffMap,
   findLastIndexAtOrBefore,
-  resolveTargetStaffIndices,
   TimemapTables,
 } from './timemapIndex'
 import {
   applyActiveHighlights,
-  ChordNoteIndex,
   clearActiveHighlights,
   createVerovioSessionKey,
   engravePagedScore,
@@ -21,6 +20,17 @@ import {
   renderPagedScorePage,
   resolveDirCollisions,
 } from './verovioToolkit'
+import { extractScoreRosterFromXml } from './occurrencePassageModel'
+import {
+  applyPersistentMotifPaint,
+  buildNoteMotifColorMap,
+  clearPersistentMotifPaint,
+  createEmptyMotifPaintedState,
+  type MeasureMotifSlice,
+  type MotifPaintedState,
+  type MotifPaintIndex,
+  type StaffRosterLookup,
+} from './motifNoteBindings'
 
 interface CachedMeasureGeom {
   mNum: number
@@ -121,12 +131,15 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   const needsActivationSyncRef = useRef(false)
 
   const timemapTablesRef = useRef<TimemapTables>({ soundingStates: [], onsetAnchors: [] })
-  const noteIndexRef = useRef<ChordNoteIndex>({
+  const noteIndexRef = useRef<MotifPaintIndex>({
     noteMap: new Map(),
     noteToChord: new Map(),
     chordToNoteIds: new Map(),
+    noteToBeam: new Map(),
+    beamToNoteIds: new Map(),
+    noteToVoice: new Map(),
   })
-  const noteColorMapRef = useRef<Map<string, string>>(new Map())
+  const motifPaintedRef = useRef<MotifPaintedState>(createEmptyMotifPaintedState())
   const activeNoteIdsRef = useRef<Set<string>>(new Set())
   const lastStateIdxRef = useRef<number>(-1)
   const pageAnchorsRef = useRef<CachedPlayheadAnchor[]>([])
@@ -135,6 +148,28 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
 
   const partStaffMap = useMemo(() => buildPartStaffMap(musicXml), [musicXml])
   const expectedStaffCount = useMemo(() => extractFallbackStaffLabels(musicXml).length, [musicXml])
+  const extractedRoster = useMemo(() => extractScoreRosterFromXml(musicXml), [musicXml])
+  const [staffRosterLookup, setStaffRosterLookup] = useState<StaffRosterLookup | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    const staffIndexByRef = new Map<string, number>()
+    for (const st of extractedRoster.staves) {
+      staffIndexByRef.set(st.ref, st.flatIndex)
+    }
+    sha256Text(extractedRoster.canonicalText)
+      .then((hex) => {
+        if (cancelled) return
+        setStaffRosterLookup({ rosterHash: hex.slice(0, 16), staffIndexByRef })
+      })
+      .catch(() => {
+        if (cancelled) return
+        setStaffRosterLookup(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [extractedRoster])
 
   const applyFrameToDom = useCallback(
     (frame: RenderFrame, forceHighlightRefresh = false) => {
@@ -155,7 +190,6 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
           nextIds,
           activeNoteIdsRef.current,
           noteIndexRef.current,
-          noteColorMapRef.current,
           forceHighlightRefresh
         )
       }
@@ -609,29 +643,18 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
     const svgEl = host.querySelector('svg')
     if (!svgEl) return
 
-    // Clear any existing active classes before rebuilding indexes over the same DOM
+    // Clear any existing active & persistent motif classes before rebuilding indexes over the same DOM
     clearActiveHighlights(activeNoteIdsRef.current, noteIndexRef.current)
+    motifPaintedRef.current = clearPersistentMotifPaint(motifPaintedRef.current, noteIndexRef.current)
     activeNoteIdsRef.current.clear()
     lastStateIdxRef.current = -1
-
-    svgEl.querySelectorAll('.fm-motif-layer').forEach((el) => el.remove())
-
-    const svgNS = 'http://www.w3.org/2000/svg'
-    const motifLayer = document.createElementNS(svgNS, 'g')
-    motifLayer.setAttribute('class', 'fm-motif-layer')
-    motifLayer.setAttribute('pointer-events', 'none')
-
-    const pageMargin = svgEl.querySelector('g.page-margin')
-    if (pageMargin && pageMargin.firstChild) {
-      pageMargin.insertBefore(motifLayer, pageMargin.firstChild)
-    } else if (svgEl.firstChild) {
-      svgEl.insertBefore(motifLayer, svgEl.firstChild)
-    }
 
     const nextNoteMap = new Map<string, SVGGElement>()
     const nextNoteToChord = new Map<string, SVGGElement>()
     const nextChordToNoteIds = new Map<SVGGElement, string[]>()
-    const nextColorMap = new Map<string, string>()
+    const nextNoteToBeam = new Map<string, SVGGElement>()
+    const nextBeamToNoteIds = new Map<SVGGElement, string[]>()
+    const nextNoteToVoice = new Map<string, string>()
     const noteOnsetTick = new Map<string, number>()
     for (const anchor of timemapTablesRef.current.onsetAnchors) {
       for (const nid of anchor.attackIds) {
@@ -642,6 +665,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
     const hasPickup = hasPickupMeasure(bundle.meter)
     const startSeq = pageMeasureStartIndexRef.current.get(renderedPage.page) ?? 0
     const idToM = measureIdToMRef.current
+    const measureSlices: MeasureMotifSlice[] = []
 
     const measureEls = Array.from(svgEl.querySelectorAll<SVGGElement>('g.measure'))
     measureEls.forEach((mEl, idxOnPage) => {
@@ -649,14 +673,10 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       const seqIdx = startSeq + idxOnPage
       const mNum = (mid ? idToM.get(mid) : undefined) ?? (hasPickup ? seqIdx : seqIdx + 1)
 
-      const bbox = mEl.getBBox()
       const staffEls = Array.from(mEl.querySelectorAll<SVGGElement>(':scope > g.staff'))
       // Key staves by validated global 0-based MEI staff@n (1..expectedStaffCount) so condensed
       // systems map motif targets accurately; only fall back to DOM order when uncondensed.
-      const staffBoxByGlobalIdx = new Map<
-        number,
-        { el: SVGGElement; staffIdx: number; y: number; height: number }
-      >()
+      const staffNoteIdsByGlobalIdx = new Map<number, string[]>()
       let validGlobalAttrs = true
       const seenGlobal = new Set<number>()
       for (const sEl of staffEls) {
@@ -673,24 +693,21 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         }
         seenGlobal.add(parsedN)
       }
-      if (validGlobalAttrs && staffEls.length > 0) {
-        for (const sEl of staffEls) {
-          const globalIdx = Number.parseInt(sEl.getAttribute('data-n')!, 10) - 1
-          const sb = sEl.getBBox()
-          staffBoxByGlobalIdx.set(globalIdx, { el: sEl, staffIdx: globalIdx, y: sb.y, height: sb.height })
-        }
-      } else if (expectedStaffCount === 0 || staffEls.length === expectedStaffCount) {
-        staffEls.forEach((sEl, idx) => {
-          const sb = sEl.getBBox()
-          staffBoxByGlobalIdx.set(idx, { el: sEl, staffIdx: idx, y: sb.y, height: sb.height })
-        })
-      }
 
-      staffEls.forEach((sEl) => {
+      staffEls.forEach((sEl, domIdx) => {
+        const globalIdx =
+          validGlobalAttrs && staffEls.length > 0
+            ? Number.parseInt(sEl.getAttribute('data-n')!, 10) - 1
+            : expectedStaffCount === 0 || staffEls.length === expectedStaffCount
+              ? domIdx
+              : -1
+
+        const sNoteIds: string[] = []
         sEl.querySelectorAll<SVGGElement>('g.note').forEach((nEl) => {
           const nid = nEl.getAttribute('id')
           if (!nid) return
           nextNoteMap.set(nid, nEl)
+          sNoteIds.push(nid)
           const chordEl = nEl.closest<SVGGElement>('g.chord')
           if (chordEl) {
             nextNoteToChord.set(nid, chordEl)
@@ -701,7 +718,23 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
             }
             list.push(nid)
           }
+          const beamEl = nEl.closest<SVGGElement>('g.beam')
+          if (beamEl) {
+            nextNoteToBeam.set(nid, beamEl)
+            let bList = nextBeamToNoteIds.get(beamEl)
+            if (!bList) {
+              bList = []
+              nextBeamToNoteIds.set(beamEl, bList)
+            }
+            bList.push(nid)
+          }
+          const layerEl = nEl.closest<SVGGElement>('g.layer')
+          const voiceN = layerEl?.getAttribute('data-n')?.trim()
+          nextNoteToVoice.set(nid, voiceN && voiceN.length > 0 ? voiceN : '1')
         })
+        if (globalIdx >= 0) {
+          staffNoteIdsByGlobalIdx.set(globalIdx, sNoteIds)
+        }
       })
 
       mEl.onclick = (e) => {
@@ -710,61 +743,45 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         actions.seekMeasure(mNum)
       }
 
-      if (ui.showMotifOverlay) {
-        for (const motif of bundle.motifs) {
-          if (ui.activeMotifId && ui.activeMotifId !== motif.id) continue
-          for (const occ of motif.occurrences) {
-            if (mNum < occ.start.m || mNum > occ.end.m) continue
-            const staffIndices = resolveTargetStaffIndices(occ.target, partStaffMap)
-            for (const staffIdx of staffIndices) {
-              const targetStaff = staffBoxByGlobalIdx.get(staffIdx)
-              if (!targetStaff) continue
-              const staffNotes = targetStaff.el.querySelectorAll<SVGGElement>('g.note')
-              // Render-time guard: never paint a motif band over an all-rest staff measure
-              if (staffNotes.length === 0) continue
-
-              if (isValidCoord(bbox.x) && isValidCoord(targetStaff.y)) {
-                const rect = document.createElementNS(svgNS, 'rect')
-                rect.setAttribute('x', String(bbox.x + 12))
-                rect.setAttribute('y', String(targetStaff.y - 90))
-                rect.setAttribute('width', String(Math.max(40, bbox.width - 24)))
-                rect.setAttribute('height', String(targetStaff.height + 180))
-                rect.setAttribute('rx', '60')
-                rect.setAttribute('fill', motif.color)
-                rect.setAttribute(
-                  'fill-opacity',
-                  ui.activeMotifId === motif.id ? '0.18' : '0.11'
-                )
-                rect.style.stroke = 'none'
-                motifLayer.appendChild(rect)
-              }
-
-              const isBoundaryBar = mNum === occ.start.m || mNum === occ.end.m
-              staffNotes.forEach((nEl) => {
-                const nid = nEl.getAttribute('id')
-                if (!nid) return
-                if (isBoundaryBar) {
-                  const nTick = noteOnsetTick.get(nid)
-                  if (nTick !== undefined && (nTick < occ.tickStart || nTick >= occ.tickEnd)) {
-                    return
-                  }
-                }
-                if (!nextColorMap.has(nid) || ui.activeMotifId === motif.id) {
-                  nextColorMap.set(nid, motif.color)
-                }
-              })
-            }
-          }
-        }
-      }
+      const mScoreStart = barBeatToTick(mNum, 1, bundle.meter)
+      const mScoreEnd = measureEndTick(mNum, bundle.meter)
+      measureSlices.push({
+        scoreTickStart: mScoreStart,
+        scoreTickEnd: mScoreEnd,
+        project: (s, e) => {
+          const lo = Math.max(s, mScoreStart)
+          const hi = Math.min(e, mScoreEnd)
+          return hi > lo ? { tickStart: lo, tickEnd: hi } : null
+        },
+        getStaffNoteIds: (staffIdx) => staffNoteIdsByGlobalIdx.get(staffIdx) ?? [],
+      })
     })
 
     noteIndexRef.current = {
       noteMap: nextNoteMap,
       noteToChord: nextNoteToChord,
       chordToNoteIds: nextChordToNoteIds,
+      noteToBeam: nextNoteToBeam,
+      beamToNoteIds: nextBeamToNoteIds,
+      noteToVoice: nextNoteToVoice,
     }
-    noteColorMapRef.current = nextColorMap
+
+    const nextColorMap = buildNoteMotifColorMap({
+      motifs: bundle.motifs,
+      motifStaffRosterHash: bundle.motifStaffRosterHash,
+      showMotifOverlay: ui.showMotifOverlay,
+      activeMotifId: ui.activeMotifId,
+      partStaffMap,
+      staffRoster: staffRosterLookup,
+      noteOnsetTick,
+      noteToVoice: nextNoteToVoice,
+      measures: measureSlices,
+    })
+    motifPaintedRef.current = applyPersistentMotifPaint(
+      nextColorMap,
+      motifPaintedRef.current,
+      noteIndexRef.current
+    )
 
     resolveDirCollisions(svgEl)
 
@@ -789,8 +806,10 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
     renderedPage,
     error,
     bundle.motifs,
+    bundle.motifStaffRosterHash,
     bundle.meter,
     partStaffMap,
+    staffRosterLookup,
     expectedStaffCount,
     ui.showMotifOverlay,
     ui.activeMotifId,

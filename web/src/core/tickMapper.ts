@@ -209,6 +209,44 @@ export function measureRangeTicks(mStart: number, mEnd: number, meter: MeterSpec
 }
 
 /**
+ * Strict half-open `[start, end)` ScoreAnchor resolver mirroring Python `score_events.resolve_score_anchor`.
+ * Supports fractional beats (validated by rounded tick offset `0 <= offset < measureTicks`) and
+ * terminal sentinel `{ m: totalMeasures + 1, beat: 1 }` exclusively when `kind === 'end'`.
+ */
+export function resolveScoreAnchor(
+  anchor: { m: number; beat?: number },
+  meter: MeterSpec,
+  kind: 'start' | 'end'
+): number {
+  const grid = getCompiledMeasureGrid(meter)
+  const m = anchor.m
+  const beat = anchor.beat ?? 1
+  if (!Number.isInteger(m) || !Number.isFinite(beat)) {
+    throw new Error(`Invalid ScoreAnchor (${kind}): m=${String(m)}, beat=${String(beat)}`)
+  }
+  if (kind === 'end' && m === grid.maxM + 1) {
+    if (Math.abs(beat - 1) > 1e-9) {
+      throw new Error(`Terminal end sentinel m.${m} must use beat 1 (got ${beat})`)
+    }
+    return grid.totalTicks
+  }
+  if (m < grid.minM || m > grid.maxM) {
+    const hi = kind === 'end' ? grid.maxM + 1 : grid.maxM
+    throw new Error(`ScoreAnchor (${kind}) measure ${m} out of canonical range [${grid.minM}, ${hi}]`)
+  }
+  const idx = m - grid.minM
+  const tpb = grid.ticksPerBeat[idx]
+  const mDur = grid.durTicks[idx]
+  const offset = Math.floor((beat - 1) * tpb + 0.5)
+  if (beat < 1 || offset < 0 || offset >= mDur) {
+    throw new Error(
+      `ScoreAnchor (${kind}) beat ${beat} out of range for m.${m} (offset ${offset} outside [0, ${mDur}))`
+    )
+  }
+  return Math.max(0, Math.min(grid.totalTicks, grid.startTicks[idx] + offset))
+}
+
+/**
  * Total ticks across the movement (minM..totalMeasures).
  */
 export function totalMovementTicks(meter: MeterSpec): number {

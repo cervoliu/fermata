@@ -142,6 +142,7 @@ export interface BuildOccurrencePassageModelInput {
   readonly rosterHash?: string
   readonly partStaffMap?: PartStaffMap
   readonly motifs?: readonly MotifDef[]
+  readonly motifStaffRosterHash?: string
   readonly commentary?: readonly CommentaryEntry[]
   readonly soundingStates?: readonly SoundingStateEntry[]
   readonly noteToStaffIdx?: ReadonlyMap<string, number>
@@ -1066,15 +1067,51 @@ export function buildOccurrencePassageModel(
   const maxScoreTick = totalMovementTicks(meter)
 
   if (input.motifs && input.motifs.length > 0) {
+    const canUseExactStaves =
+      Boolean(rosterHash && input.motifStaffRosterHash && rosterHash === input.motifStaffRosterHash)
+    const staffIndexByRef = new Map<string, number>()
+    if (canUseExactStaves) {
+      for (const st of roster.staves) {
+        staffIndexByRef.set(st.ref, st.flatIndex)
+      }
+    }
+
     for (const motif of input.motifs) {
       for (const occ of motif.occurrences) {
-        const rawStart = clamp(barBeatToTick(occ.start.m, occ.start.beat ?? 1, meter), 0, maxScoreTick)
-        const rawEnd = clamp(barBeatToTick(occ.end.m, occ.end.beat ?? 1, meter), rawStart + 1, maxScoreTick)
-        const { requirementBlockSets, familyBlockIds } = resolveSemanticRequirementBlockSets(
-          occ.target,
-          input.partStaffMap,
-          roster
+        const rawStart = clamp(
+          Number.isFinite(occ.tickStart)
+            ? occ.tickStart
+            : barBeatToTick(occ.start.m, occ.start.beat ?? 1, meter),
+          0,
+          maxScoreTick
         )
+        const rawEnd = clamp(
+          Number.isFinite(occ.tickEnd)
+            ? occ.tickEnd
+            : barBeatToTick(occ.end.m, occ.end.beat ?? 1, meter),
+          rawStart + 1,
+          maxScoreTick
+        )
+
+        let requirementBlockSets: number[][] = []
+        let familyBlockIds: number[] = []
+        if (canUseExactStaves && occ.staves && occ.staves.length > 0) {
+          const seenBlocks = new Set<number>()
+          for (const sref of occ.staves) {
+            const sIdx = staffIndexByRef.get(sref)
+            if (sIdx === undefined || sIdx < 0 || sIdx >= roster.staffToBlockIdx.length) continue
+            const bId = roster.staffToBlockIdx[sIdx]
+            if (!seenBlocks.has(bId)) {
+              seenBlocks.add(bId)
+              requirementBlockSets.push([bId])
+            }
+          }
+        }
+        if (requirementBlockSets.length === 0 && familyBlockIds.length === 0) {
+          const sem = resolveSemanticRequirementBlockSets(occ.target, input.partStaffMap, roster)
+          requirementBlockSets = sem.requirementBlockSets
+          familyBlockIds = sem.familyBlockIds
+        }
         if (requirementBlockSets.length === 0 && familyBlockIds.length === 0) continue
         const weight =
           occ.role === 'exposition' || occ.role === 'climax' || occ.role === 'reminiscence'

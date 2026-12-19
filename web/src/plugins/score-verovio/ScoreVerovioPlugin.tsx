@@ -507,17 +507,30 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
             }
 
             return (
-              <button
-                key={motif.id}
-                type="button"
-                onClick={() => handleMotifSeek(motif.id)}
-                title={`${motif.description}${t('score.motifTitleSuffix')}`}
-                className={`inline-flex cursor-pointer items-center gap-1.5 transition-opacity ${
-                  dimmed ? 'opacity-45 hover:opacity-80' : 'opacity-100 hover:opacity-80'
-                }`}
-              >
-                {swatch}
-              </button>
+              <span key={motif.id} className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => actions.setActiveMotifId(isSelected ? null : motif.id)}
+                  title={`${motif.description}${t('score.motifTitleSuffix')}`}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 transition-opacity ${
+                    dimmed ? 'opacity-45 hover:opacity-80' : 'opacity-100 hover:opacity-80'
+                  }`}
+                >
+                  {swatch}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleMotifSeek(motif.id)}
+                  title={t('score.motifCycleHint', { count: motif.occurrences.length })}
+                  aria-label={`${motif.code} ${t('score.motifCycleHint', { count: motif.occurrences.length })}`}
+                  className={`cursor-pointer px-0.5 text-[10px] leading-none text-[var(--fm-ink-muted)] transition-colors hover:text-[var(--fm-ink)] ${
+                    dimmed ? 'opacity-40' : 'opacity-75'
+                  }`}
+                >
+                  →
+                </button>
+              </span>
             )
           })}
         </div>
