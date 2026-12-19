@@ -7,6 +7,8 @@ import {
   MeasureHeader,
 } from './scrollCamera'
 import { buildTimemapTables, TimemapTables } from './timemapIndex'
+import { resolveControlCollisions } from './controlPlacement'
+export { measureControlVisualBBox, type VisualBBox } from './scoreInkGeometry'
 
 export type VerovioToolkit = {
   setOptions: (opts: Record<string, unknown>) => void
@@ -179,6 +181,54 @@ export function injectMeiScoreOptimize(mei: string): string {
   })
 }
 
+const SMUFL_METRONOME_PUA_MAP: ReadonlyMap<number, number> = new Map([
+  [0xeca2, 0xe1d2], // metNoteWhole -> noteWhole
+  [0xeca3, 0xe1d3], // metNoteHalfUp -> noteHalfUp
+  [0xeca4, 0xe1d4], // metNoteHalfDown -> noteHalfDown
+  [0xeca5, 0xe1d5], // metNoteQuarterUp -> noteQuarterUp
+  [0xeca6, 0xe1d6], // metNoteQuarterDown -> noteQuarterDown
+  [0xeca7, 0xe1d7], // metNote8thUp -> note8thUp
+  [0xeca8, 0xe1d8], // metNote8thDown -> note8thDown
+  [0xeca9, 0xe1d9], // metNote16thUp -> note16thUp
+  [0xecb7, 0xe1e7], // metAugmentationDot -> augmentationDot
+])
+
+const SMUFL_METRONOME_ENTITY_RE = /&#x0*ec(?:a[2-9]|b7);|&#(?:6057[89]|6058[0-5]|60599);/i
+
+/**
+ * Fast pre-check for MuseScore `Leland Text` SMuFL metronome note PUA glyphs
+ * (`U+ECA2..U+ECA9`, `U+ECB7`) so scores without them incur zero MEI round-trip cost.
+ */
+export function hasSmuflMetronomePua(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (SMUFL_METRONOME_PUA_MAP.has(text.charCodeAt(i))) return true
+  }
+  return SMUFL_METRONOME_ENTITY_RE.test(text)
+}
+
+/**
+ * Upgrade MuseScore `Leland Text` metronome PUA glyphs (`U+ECA2..U+ECA9`, `U+ECB7`)
+ * inside MEI text runs into native `<rend glyph.auth="smufl">&#xE1D?;</rend>` elements
+ * so Verovio embeds its Leipzig SMuFL `@font-face` and renders real vector note glyphs
+ * instead of browser missing-glyph tofu boxes.
+ */
+export function upgradeSmuflMetronomePuaInMei(mei: string): { mei: string; changed: boolean } {
+  if (!hasSmuflMetronomePua(mei)) return { mei, changed: false }
+  let changed = false
+  let out = ''
+  for (let i = 0; i < mei.length; i++) {
+    const code = mei.charCodeAt(i)
+    const mapped = SMUFL_METRONOME_PUA_MAP.get(code)
+    if (mapped !== undefined) {
+      out += `<rend glyph.auth="smufl">${String.fromCharCode(mapped)}</rend>`
+      changed = true
+    } else {
+      out += mei[i]
+    }
+  }
+  return { mei: out, changed }
+}
+
 export interface ContinuousEngraveResult {
   svg: string
   mapping: CanonicalMeasureMapping
@@ -208,8 +258,17 @@ export function runContinuousEngraving(
   meter: MeterSpec
 ): ContinuousEngraveResult {
   tk.setOptions(CONTINUOUS_VEROVIO_OPTIONS)
-  const ok = tk.loadData(stripMultipleRestDirectives(musicXml))
+  const stripped = stripMultipleRestDirectives(musicXml)
+  const ok = tk.loadData(stripped)
   if (!ok) throw new Error('SCORE_RENDER_FAILED')
+
+  if (hasSmuflMetronomePua(stripped)) {
+    const upgraded = upgradeSmuflMetronomePuaInMei(tk.getMEI())
+    if (upgraded.changed) {
+      const okUp = tk.loadData(upgraded.mei)
+      if (!okUp) throw new Error('SCORE_RENDER_FAILED')
+    }
+  }
 
   const svg = tk.renderToSVG(1)
   if (!svg || !svg.includes('<svg')) {
@@ -249,7 +308,8 @@ export function runPagedEngraving(
   const ok = tk.loadData(stripMultipleRestDirectives(musicXml))
   if (!ok) throw new Error('SCORE_RENDER_FAILED')
 
-  const optimizedMei = injectMeiScoreOptimize(tk.getMEI())
+  const upgraded = upgradeSmuflMetronomePuaInMei(tk.getMEI())
+  const optimizedMei = injectMeiScoreOptimize(upgraded.mei)
   const okOpt = tk.loadData(optimizedMei)
   if (!okOpt) throw new Error('SCORE_RENDER_FAILED')
 
@@ -711,422 +771,13 @@ export function extractFallbackStaffLabels(musicXml: string): string[] {
   return labels
 }
 
-const SMUFL_FONT_RE = /\b(?:Leipzig|Bravura|Leland|Petaluma|Sebastian)\b/i
-
-function containsSmuflDynamicGlyph(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i)
-    if (code >= 0xe520 && code <= 0xe54f) return true
-  }
-  return false
-}
-
-export interface VisualBBox {
-  x: number
-  y: number
-  width: number
-  height: number
-}
-
 /**
- * Measure a control element's true visual bounding box, compensating for SMuFL music-font
- * (`Leipzig`, etc.) em-box ascent/descent inflation on `<text>` elements (e.g. metronome
- * markings `(♩ = ♩)` whose raw `getBBox()` reports ~2144 units of height instead of ~850,
- * and whose vertical box otherwise depends on webfont load timing).
- */
-export function measureControlVisualBBox(el: SVGGraphicsElement): VisualBBox | null {
-  let b: DOMRect
-  try {
-    b = el.getBBox()
-  } catch {
-    return null
-  }
-  if (!isValidCoord(b.x) || !isValidCoord(b.y) || (b.width === 0 && b.height === 0)) {
-    return null
-  }
-
-  const smuflTspans = el.querySelectorAll('tspan[font-family]')
-  if (smuflTspans.length > 0) {
-    let leipzigFs = 0
-    let hasDynamGlyph = false
-    for (const ts of Array.from(smuflTspans)) {
-      const ff = ts.getAttribute('font-family') ?? ''
-      if (!SMUFL_FONT_RE.test(ff)) continue
-      const fs = Number.parseFloat(ts.getAttribute('font-size') ?? '')
-      if (Number.isFinite(fs) && fs > leipzigFs) leipzigFs = fs
-      if (containsSmuflDynamicGlyph(ts.textContent ?? '')) hasDynamGlyph = true
-    }
-
-    if (leipzigFs > 0) {
-      const textEl = el.querySelector('text')
-      const textY = Number.parseFloat(textEl?.getAttribute('y') ?? '')
-      if (Number.isFinite(textY)) {
-        let baseFs = 0
-        for (const ts of Array.from(el.querySelectorAll('tspan[font-size]'))) {
-          const ff = ts.getAttribute('font-family') ?? ''
-          if (SMUFL_FONT_RE.test(ff)) continue
-          if (!(ts.textContent ?? '').trim()) continue
-          const fs = Number.parseFloat(ts.getAttribute('font-size') ?? '')
-          if (Number.isFinite(fs) && fs > baseFs) baseFs = fs
-        }
-        const ascent = Math.max(
-          baseFs * 0.85,
-          leipzigFs * (hasDynamGlyph ? 0.6 : 0.75)
-        )
-        const descent = Math.max(
-          baseFs * 0.28,
-          leipzigFs * (hasDynamGlyph ? 0.35 : 0.16)
-        )
-        const visTop = textY - ascent
-        const visBot = textY + descent
-        return {
-          x: b.x,
-          y: visTop,
-          width: b.width,
-          height: Math.max(120, visBot - visTop),
-        }
-      }
-    }
-  }
-
-  return { x: b.x, y: b.y, width: b.width, height: b.height }
-}
-
-/**
- * O(N log N) lane-isolated, direction-aware collision avoidance across `<g class="dir">`,
+ * Obstruction-aware, lane-isolated collision resolution across `<g class="dir">`,
  * `<g class="dynam">`, `<g class="tempo">`, and `<g class="reh">` markings.
- *
- * - Partitions by `(system, staff, placement)` so adjacent staves never interfere and
- *   below-staff labels ALWAYS push downward (away from the staff), never upward into notes.
- * - Places same-onset compact dynamic glyph + text pairs (`p dim`, `p dolce`) side-by-side
- *   horizontally when they fit cleanly within the measure without colliding; otherwise
- *   separates vertically by the exact minimum clearance away from the staff.
- * - Idempotent across repeated calls and preserves any native Verovio transform.
+ * Delegates to `controlPlacement.ts` using calibrated ink geometry from `scoreInkGeometry.ts`.
  */
 export function resolveDirCollisions(root: Element): void {
-  const controlEls = Array.from(
-    root.querySelectorAll<SVGGElement>('g.dir, g.dynam, g.tempo, g.reh')
-  )
-  if (controlEls.length <= 1) return
-
-  type Placement = 'above' | 'below'
-  type ControlBox = {
-    el: SVGGElement
-    measureEl: Element | null
-    origTransform: string
-    domIdx: number
-    origX: number
-    origY: number
-    origBottom: number
-    x: number
-    right: number
-    w: number
-    y: number
-    bottom: number
-    h: number
-    isDynamGlyph: boolean
-    totalShiftX: number
-    totalShiftY: number
-  }
-
-  // Restore original transforms first so repeated calls are strictly idempotent
-  for (const el of controlEls) {
-    const orig = el.dataset.fmOrigTransform ?? (el.getAttribute('transform') ?? '')
-    el.dataset.fmOrigTransform = orig
-    if (orig) el.setAttribute('transform', orig)
-    else el.removeAttribute('transform')
-  }
-
-  // Lazy per-system staff Y-center table (measured once from first measure per system)
-  const systemIds = new WeakMap<Element, number>()
-  let nextSystemId = 1
-  const getSystemId = (sysEl: Element | null): number => {
-    if (!sysEl) return 0
-    let id = systemIds.get(sysEl)
-    if (id === undefined) {
-      id = nextSystemId++
-      systemIds.set(sysEl, id)
-    }
-    return id
-  }
-
-  type StaffBand = { key: string; centerY: number }
-  const systemStaffCache = new Map<number, StaffBand[]>()
-  const getSystemStaves = (sysEl: Element | null, sysId: number): StaffBand[] => {
-    let cached = systemStaffCache.get(sysId)
-    if (cached) return cached
-    cached = []
-    const container = sysEl ?? root
-    const firstMeasure = container.querySelector('g.measure')
-    const staffEls = firstMeasure
-      ? Array.from(firstMeasure.querySelectorAll<SVGGElement>(':scope > g.staff'))
-      : Array.from(container.querySelectorAll<SVGGElement>('g.staff'))
-    for (let i = 0; i < staffEls.length; i++) {
-      const sEl = staffEls[i]
-      let sb: DOMRect
-      try {
-        sb = sEl.getBBox()
-      } catch {
-        continue
-      }
-      if (!isValidCoord(sb.y) || sb.height <= 0) continue
-      const key = sEl.getAttribute('data-n')?.trim() || String(i + 1)
-      cached.push({ key, centerY: sb.y + sb.height * 0.5 })
-    }
-    systemStaffCache.set(sysId, cached)
-    return cached
-  }
-
-  const measureRightCache = new WeakMap<Element, number>()
-  const getMeasureRight = (measureEl: Element): number | null => {
-    const cached = measureRightCache.get(measureEl)
-    if (cached !== undefined) return cached
-    try {
-      const mb = (measureEl as SVGGraphicsElement).getBBox()
-      if (isValidCoord(mb.x) && mb.width > 0) {
-        const right = mb.x + mb.width
-        measureRightCache.set(measureEl, right)
-        return right
-      }
-    } catch {
-      // ignore
-    }
-    return null
-  }
-
-  const lanes = new Map<string, { place: Placement; boxes: ControlBox[] }>()
-
-  for (let domIdx = 0; domIdx < controlEls.length; domIdx++) {
-    const el = controlEls[domIdx]
-    if (el.style.display === 'none') continue
-    const b = measureControlVisualBBox(el)
-    if (!b || b.width <= 0) continue
-
-    const sysEl = el.closest('g.system')
-    const sysId = getSystemId(sysEl)
-    const cls = (el.getAttribute('class') ?? '').trim().split(/\s+/)[0] ?? ''
-    const centerY = b.y + b.height * 0.5
-
-    let staffKey = el.getAttribute('data-staff')?.trim().split(/\s+/)[0] ?? ''
-    let staffCenterY: number | null = null
-    const rawPlace = el.getAttribute('data-place')?.trim().toLowerCase()
-    const explicitPlace: Placement | null =
-      rawPlace === 'above' || rawPlace === 'below' ? rawPlace : null
-
-    if (!staffKey || !explicitPlace) {
-      const staves = getSystemStaves(sysEl, sysId)
-      if (staffKey) {
-        const match = staves.find((s) => s.key === staffKey)
-        if (match) staffCenterY = match.centerY
-      } else if (staves.length > 0) {
-        let best = staves[0]
-        let bestDist = Math.abs(centerY - best.centerY)
-        for (let i = 1; i < staves.length; i++) {
-          const d = Math.abs(centerY - staves[i].centerY)
-          if (d < bestDist) {
-            bestDist = d
-            best = staves[i]
-          }
-        }
-        staffKey = best.key
-        staffCenterY = best.centerY
-      } else {
-        staffKey = '0'
-      }
-    }
-
-    const place: Placement =
-      explicitPlace ??
-      (staffCenterY !== null
-        ? centerY < staffCenterY
-          ? 'above'
-          : 'below'
-        : 'above')
-
-    const isDynamGlyph =
-      cls === 'dynam' &&
-      (el.textContent ?? '').trim() === '' &&
-      el.querySelector('use') !== null
-
-    const h = Math.max(120, b.height)
-    const box: ControlBox = {
-      el,
-      measureEl: el.closest('g.measure'),
-      origTransform: el.dataset.fmOrigTransform ?? '',
-      domIdx,
-      origX: b.x,
-      origY: b.y,
-      origBottom: b.y + h,
-      x: b.x,
-      right: b.x + b.width,
-      w: b.width,
-      y: b.y,
-      bottom: b.y + h,
-      h,
-      isDynamGlyph,
-      totalShiftX: 0,
-      totalShiftY: 0,
-    }
-
-    const laneKey = `${sysId}:${staffKey}:${place}`
-    let lane = lanes.get(laneKey)
-    if (!lane) {
-      lane = { place, boxes: [] }
-      lanes.set(laneKey, lane)
-    }
-    lane.boxes.push(box)
-  }
-
-  const padX = 40
-  const padY = 65
-  const HORIZ_GAP = 90
-  const SAME_ONSET_TOL = 180
-  const MAX_DYNAM_GLYPH_W = 950
-
-  const overlaps2D = (
-    ax1: number,
-    ax2: number,
-    ay1: number,
-    ay2: number,
-    bx1: number,
-    bx2: number,
-    by1: number,
-    by2: number
-  ): boolean =>
-    ax1 < bx2 + padX && ax2 > bx1 - padX && ay1 < by2 + padY && ay2 > by1 - padY
-
-  for (const { place, boxes } of lanes.values()) {
-    if (boxes.length <= 1) continue
-
-    // Transitive sort: order strictly by origX, then locally order same-onset clusters
-    boxes.sort((a, b) => a.origX - b.origX || a.domIdx - b.domIdx)
-    let cStart = 0
-    while (cStart < boxes.length) {
-      let cEnd = cStart + 1
-      const anchorX = boxes[cStart].origX
-      while (cEnd < boxes.length && boxes[cEnd].origX - anchorX <= SAME_ONSET_TOL) {
-        cEnd++
-      }
-      if (cEnd - cStart > 1) {
-        const slice = boxes.slice(cStart, cEnd)
-        slice.sort((a, b) => {
-          if (place === 'below') {
-            // Pure dynamic glyph (`p`, `pp`, `f`) stays anchored first; then closest to staff
-            if (a.isDynamGlyph !== b.isDynamGlyph) return a.isDynamGlyph ? -1 : 1
-            if (Math.abs(a.origY - b.origY) > 10) return a.origY - b.origY
-          } else {
-            // Above-staff: closest to staff (larger bottom Y) stays anchored first
-            if (Math.abs(a.origBottom - b.origBottom) > 10) return b.origBottom - a.origBottom
-            if (a.isDynamGlyph !== b.isDynamGlyph) return a.isDynamGlyph ? -1 : 1
-          }
-          return a.origX - b.origX || a.domIdx - b.domIdx
-        })
-        for (let k = 0; k < slice.length; k++) {
-          boxes[cStart + k] = slice[k]
-        }
-      }
-      cStart = cEnd
-    }
-
-    const active: ControlBox[] = []
-
-    for (let idx = 0; idx < boxes.length; idx++) {
-      const cur = boxes[idx]
-      for (let i = active.length - 1; i >= 0; i--) {
-        if (active[i].right + padX <= cur.origX) {
-          active.splice(i, 1)
-        }
-      }
-
-      // 1) Try horizontal side-by-side placement for same-onset `dynamGlyph + text` (e.g. `p dim`)
-      if (!cur.isDynamGlyph) {
-        let anchorDynam: ControlBox | null = null
-        for (const prev of active) {
-          if (
-            prev.isDynamGlyph &&
-            prev.w <= MAX_DYNAM_GLYPH_W &&
-            Math.abs(cur.origX - prev.origX) <= SAME_ONSET_TOL &&
-            overlaps2D(cur.x, cur.right, cur.y, cur.bottom, prev.x, prev.right, prev.y, prev.bottom)
-          ) {
-            if (!anchorDynam || prev.right > anchorDynam.right) {
-              anchorDynam = prev
-            }
-          }
-        }
-        if (anchorDynam) {
-          const candX = anchorDynam.right + HORIZ_GAP
-          const dx = candX - cur.x
-          const candRight = cur.right + dx
-          let fitsHoriz = dx > 0 && dx <= MAX_DYNAM_GLYPH_W + HORIZ_GAP
-          if (fitsHoriz && cur.measureEl) {
-            const mRight = getMeasureRight(cur.measureEl)
-            if (mRight !== null && candRight > mRight - 40) {
-              fitsHoriz = false
-            }
-          }
-          if (fitsHoriz) {
-            for (const other of active) {
-              if (other === anchorDynam) continue
-              if (
-                overlaps2D(candX, candRight, cur.y, cur.bottom, other.x, other.right, other.y, other.bottom)
-              ) {
-                fitsHoriz = false
-                break
-              }
-            }
-          }
-          if (fitsHoriz) {
-            for (let j = idx + 1; j < boxes.length; j++) {
-              const nxt = boxes[j]
-              if (nxt.origX >= candRight + padX) break
-              if (
-                overlaps2D(candX, candRight, cur.y, cur.bottom, nxt.x, nxt.right, nxt.y, nxt.bottom)
-              ) {
-                fitsHoriz = false
-                break
-              }
-            }
-          }
-          if (fitsHoriz) {
-            cur.x = candX
-            cur.right = candRight
-            cur.totalShiftX += dx
-          }
-        }
-      }
-
-      // 2) Vertical separation strictly AWAY from the staff (exact minimum clearance)
-      for (let pass = 0; pass < 12; pass++) {
-        let shifted = false
-        for (const prev of active) {
-          if (
-            overlaps2D(cur.x, cur.right, cur.y, cur.bottom, prev.x, prev.right, prev.y, prev.bottom)
-          ) {
-            const dy =
-              place === 'above'
-                ? prev.y - padY - cur.bottom
-                : prev.bottom + padY - cur.y
-            if ((place === 'above' && dy < 0) || (place === 'below' && dy > 0)) {
-              cur.y += dy
-              cur.bottom += dy
-              cur.totalShiftY += dy
-              shifted = true
-            }
-          }
-        }
-        if (!shifted) break
-      }
-
-      if (Math.abs(cur.totalShiftX) >= 0.5 || Math.abs(cur.totalShiftY) >= 0.5) {
-        const shiftTransform = `translate(${cur.totalShiftX.toFixed(0)}, ${cur.totalShiftY.toFixed(0)})`
-        cur.el.setAttribute(
-          'transform',
-          cur.origTransform ? `${shiftTransform} ${cur.origTransform}` : shiftTransform
-        )
-      }
-      active.push(cur)
-    }
-  }
+  resolveControlCollisions(root)
 }
 
 export interface ChordNoteIndex {

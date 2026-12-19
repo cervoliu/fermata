@@ -976,12 +976,17 @@ function stripAnalyticalLyrics(doc: Document): void {
 
 const PUNCTUATION_ONLY_WORDS_RE = /^[\s.,\-_•·]+$/
 
-function isPunctuationOrPuaOnly(text: string): boolean {
+function isRecognizedSmuflMetronomeCode(code: number): boolean {
+  return (code >= 0xeca2 && code <= 0xeca9) || code === 0xecb7
+}
+
+function isPunctuationOrLayoutPuaOnly(text: string): boolean {
   if (PUNCTUATION_ONLY_WORDS_RE.test(text)) return true
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i)
-    const isPua = code >= 0xe000 && code <= 0xf8ff
-    if (!isPua && !PUNCTUATION_ONLY_WORDS_RE.test(text[i])) return false
+    const isLayoutHackPua =
+      code >= 0xe000 && code <= 0xf8ff && !isRecognizedSmuflMetronomeCode(code)
+    if (!isLayoutHackPua && !PUNCTUATION_ONLY_WORDS_RE.test(text[i])) return false
   }
   return text.length > 0
 }
@@ -992,6 +997,7 @@ function isPunctuationOrPuaOnly(text: string): boolean {
  * with `<sound tempo="15"/>`), and MuseScore standalone SMuFL Private Use Area layout hacks
  * (e.g. `<words font-family="Leland Text" font-size="99"></words>` fake braces/brackets/clefs
  * that render as missing-glyph tofu boxes on top of dynamics in browsers).
+ * Recognised SMuFL metronome note glyphs (U+ECA2..U+ECA9, U+ECB7) are preserved for MEI upgrade.
  */
 function stripHiddenAndPunctuationDirections(doc: Document): void {
   for (const dirEl of Array.from(doc.querySelectorAll('part > measure > direction'))) {
@@ -1015,7 +1021,7 @@ function stripHiddenAndPunctuationDirections(doc: Document): void {
         hasWords = true
         const isHidden = ch.getAttribute('print-object')?.trim().toLowerCase() === 'no'
         const txt = (ch.textContent ?? '').trim()
-        if (!isHidden && txt.length > 0 && !isPunctuationOrPuaOnly(txt)) {
+        if (!isHidden && txt.length > 0 && !isPunctuationOrLayoutPuaOnly(txt)) {
           onlyEmptyOrPunctuationWords = false
           break
         }
@@ -1024,6 +1030,91 @@ function stripHiddenAndPunctuationDirections(doc: Document): void {
     }
     if (hasWords && onlyEmptyOrPunctuationWords) {
       dirEl.parentNode?.removeChild(dirEl)
+    }
+  }
+}
+
+function buildCoalesceDirectionSignature(dirEl: Element): string | null {
+  const dirTypes = directChildrenByTag(dirEl, 'direction-type')
+  if (dirTypes.length === 0) return null
+  const parts: string[] = []
+  for (const dt of dirTypes) {
+    const children = Array.from(dt.children)
+    if (children.length === 0) continue
+    for (const ch of children) {
+      if (ch.tagName === 'dynamics') {
+        const dynTokens = Array.from(ch.children).map((d) =>
+          d.tagName === 'other-dynamics'
+            ? `other:${(d.textContent ?? '').trim()}`
+            : d.tagName
+        )
+        if (dynTokens.length === 0) return null
+        parts.push(`dyn:${dynTokens.join(',')}`)
+      } else if (ch.tagName === 'words') {
+        const txt = (ch.textContent ?? '').replace(/\s+/g, ' ').trim()
+        const style = ch.getAttribute('font-style')?.trim() ?? ''
+        const weight = ch.getAttribute('font-weight')?.trim() ?? ''
+        parts.push(`w:${txt}|${style}|${weight}`)
+      } else if (ch.tagName === 'metronome') {
+        const units = Array.from(ch.children)
+          .map((c) => `${c.tagName}:${(c.textContent ?? '').trim()}`)
+          .join(',')
+        const parens = ch.getAttribute('parentheses') ?? ''
+        parts.push(`met:${parens}|${units}`)
+      } else {
+        // Spanners (`wedge`, `dashes`, `pedal`, `octave-shift`, `bracket`, `rehearsal`) are never coalesced
+        return null
+      }
+    }
+  }
+  return parts.length > 0 ? parts.join(';') : null
+}
+
+/**
+ * Coalesce exact visual duplicate `<direction>` markings at the same `(part, measure, staff,
+ * placement, onset)` (e.g. MuseScore double-entered identical `<dynamics><f/></dynamics>` in
+ * Brahms 3 m4 m.149 that would otherwise double-stack into the neighboring staff).
+ * Distinct dynamics (e.g. `f` vs `fff`) and spanners are always preserved.
+ */
+function coalesceDuplicateDirections(doc: Document): void {
+  for (const partEl of Array.from(doc.querySelectorAll('score-partwise > part'))) {
+    for (const measureEl of directChildrenByTag(partEl, 'measure')) {
+      let cursor = 0
+      const seen = new Map<string, Element>()
+      for (const child of Array.from(measureEl.children)) {
+        const tag = child.tagName
+        if (tag === 'backup') {
+          const dur = Number.parseInt(directChildByTag(child, 'duration')?.textContent?.trim() ?? '0', 10)
+          if (Number.isFinite(dur) && dur > 0) cursor = Math.max(0, cursor - dur)
+        } else if (tag === 'forward') {
+          const dur = Number.parseInt(directChildByTag(child, 'duration')?.textContent?.trim() ?? '0', 10)
+          if (Number.isFinite(dur) && dur > 0) cursor += dur
+        } else if (tag === 'note') {
+          if (!directChildByTag(child, 'chord') && !directChildByTag(child, 'grace')) {
+            const dur = Number.parseInt(directChildByTag(child, 'duration')?.textContent?.trim() ?? '0', 10)
+            if (Number.isFinite(dur) && dur > 0) cursor += dur
+          }
+        } else if (tag === 'direction') {
+          const sig = buildCoalesceDirectionSignature(child)
+          if (!sig) continue
+          const off = parseFiniteNumberText(directChildByTag(child, 'offset')) ?? 0
+          const onset = Math.round((cursor + off) * 100) / 100
+          const staff = directChildByTag(child, 'staff')?.textContent?.trim() ?? '1'
+          const place = child.getAttribute('placement')?.trim().toLowerCase() ?? ''
+          const key = `${staff}|${place}|${onset}|${sig}`
+          const kept = seen.get(key)
+          if (kept) {
+            // Preserve `<sound>` if only the duplicate carried playback metadata
+            const dupSound = directChildByTag(child, 'sound')
+            if (dupSound && !directChildByTag(kept, 'sound')) {
+              kept.appendChild(dupSound.cloneNode(true))
+            }
+            measureEl.removeChild(child)
+          } else {
+            seen.set(key, child)
+          }
+        }
+      }
     }
   }
 }
@@ -1054,6 +1145,7 @@ export function normalizeFullScoreMusicXml(
 
   stripAnalyticalLyrics(doc)
   stripHiddenAndPunctuationDirections(doc)
+  coalesceDuplicateDirections(doc)
 
   const pTicks = pickupTicks(meter)
   const hasPickup = pTicks > 0
