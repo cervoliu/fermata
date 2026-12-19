@@ -95,7 +95,7 @@ export interface StaffGutterController {
     scale: number,
     offsetY: number,
     svgH: number,
-    layout: Pick<CompactedVerticalLayout, 'compactedCenterY' | 'weights'>,
+    layout: Pick<CompactedVerticalLayout, 'compactedCenterY' | 'weights' | 'opacities'>,
     opts?: { exactMetrics?: boolean }
   ) => void
   /** Force exact icon/label/signature metrics on visible rows once interactive zoom settles. */
@@ -1148,11 +1148,11 @@ export function createStaffGutterController(
     scale: number,
     offsetY: number,
     svgH: number,
-    layout: Pick<CompactedVerticalLayout, 'compactedCenterY' | 'weights'>,
+    layout: Pick<CompactedVerticalLayout, 'compactedCenterY' | 'weights' | 'opacities'>,
     opts?: { exactMetrics?: boolean }
   ) => {
     syncGutterHeight(svgH)
-    applyRowPlacement(scale, offsetY, layout.compactedCenterY, layout.weights)
+    applyRowPlacement(scale, offsetY, layout.compactedCenterY, layout.opacities ?? layout.weights)
     syncScaleMetricsIfNeeded(scale, opts?.exactMetrics ?? true)
   }
 

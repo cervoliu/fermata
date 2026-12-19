@@ -36,7 +36,7 @@ export const DIRECTED_MAX_FOCUS_STAFF_PX = 44
 export const DIRECTED_REUSE_MIN_STAFF_PX = 28
 export const DIRECTED_REUSE_MAX_STAFF_PX = 44
 export const DIRECTED_REUSE_REL_TOLERANCE = 0.14
-export const DIRECTED_DEFAULT_TRANSITION_SEC = 0.7
+export const DIRECTED_DEFAULT_TRANSITION_SEC = 0.85
 export const DIRECTED_DEFAULT_LEAD_FINISH_SEC = 0.05
 
 export interface OmittedStaffGap {
@@ -743,17 +743,33 @@ export function sampleDirectedPresentation(
     }
   }
 
-  // Active transition from shots[idx - 1] -> shots[idx]
+  // Active transition from shots[idx - 1] -> shots[idx]:
+  // 3-phase decoupled choreography so exiting staves dissolve cleanly IN PLACE before space collapses,
+  // retained staves glide smoothly into their new anchored positions, and entering staves materialize
+  // IN PLACE after room has opened (zero upward-pulling ghost staves or overlapping notation).
   const prev = shots[idx - 1]
   const u = clamp(
     (t - shot.transitionStartSec) / (shot.transitionEndSec - shot.transitionStartSec),
     0,
     1
   )
+  const layoutEase = smootherstep((u - 0.14) / 0.72)
+  const outOpacity = 1 - smootherstep(u / 0.34)
+  const inOpacity = smootherstep((u - 0.66) / 0.34)
+
   const weights = new Float32Array(plan.staffCount)
-  const easeAll = smootherstep(u)
+  const opacities = new Float32Array(plan.staffCount)
   for (let s = 0; s < plan.staffCount; s++) {
-    weights[s] = prev.weights[s] + (shot.weights[s] - prev.weights[s]) * easeAll
+    const a = prev.weights[s]
+    const b = shot.weights[s]
+    weights[s] = a + (b - a) * layoutEase
+    if (a > b) {
+      opacities[s] = outOpacity
+    } else if (b > a) {
+      opacities[s] = inOpacity
+    } else {
+      opacities[s] = a
+    }
   }
 
   const layout = computeCompactedVerticalLayout(
@@ -762,16 +778,17 @@ export function sampleDirectedPresentation(
     plan.origWorldBottomY,
     weights,
     plan.inkEnvelopes,
-    plan.staffToGroupIdx
+    plan.staffToGroupIdx,
+    opacities
   )
 
   const availH = Math.max(1, plan.hostH - plan.topPadPx - plan.bottomPadPx)
   const reqWorldH = computeLayoutRequiredWorldH(layout)
-  const interpScale = prev.scale + (shot.scale - prev.scale) * easeAll
+  const interpScale = prev.scale + (shot.scale - prev.scale) * layoutEase
   const maxSafeScale = quantizeScaleFloor(availH / reqWorldH)
   const scale = Math.max(0.001, Math.min(interpScale, maxSafeScale))
 
-  const desiredOffsetY = prev.offsetY + (shot.offsetY - prev.offsetY) * easeAll
+  const desiredOffsetY = prev.offsetY + (shot.offsetY - prev.offsetY) * layoutEase
   const offsetY = clampOffsetYToInkBounds(
     desiredOffsetY,
     layout,
@@ -781,21 +798,16 @@ export function sampleDirectedPresentation(
     plan.bottomPadPx
   )
 
-  // Quietly crossfade omission markers: outgoing fades out in first half, incoming fades in second half
+  // Quietly crossfade omission markers in lockstep with outgoing/incoming stave opacity phases
   const omissions: OmittedStaffGap[] = []
-  if (u < 0.5) {
-    const alpha = smootherstep(1 - u * 2)
-    if (alpha > 0.02) {
-      for (const g of prev.omissions) {
-        omissions.push({ ...g, opacity: g.opacity * alpha })
-      }
+  if (outOpacity > 0.02) {
+    for (const g of prev.omissions) {
+      omissions.push({ ...g, opacity: g.opacity * outOpacity })
     }
-  } else {
-    const alpha = smootherstep((u - 0.5) * 2)
-    if (alpha > 0.02) {
-      for (const g of shot.omissions) {
-        omissions.push({ ...g, opacity: g.opacity * alpha })
-      }
+  }
+  if (inOpacity > 0.02) {
+    for (const g of shot.omissions) {
+      omissions.push({ ...g, opacity: g.opacity * inOpacity })
     }
   }
 

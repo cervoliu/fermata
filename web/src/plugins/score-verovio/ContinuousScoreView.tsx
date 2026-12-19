@@ -947,7 +947,10 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           let condenseChanged = false
           const sampled = sampleDirectedPresentation(scene.directedPlan, effectiveTimeSec)
           const directedOmissions = sampled.omissions
-          if (weightsDiffer(sampled.weights, scene.condenseLayout.weights)) {
+          if (
+            weightsDiffer(sampled.weights, scene.condenseLayout.weights) ||
+            weightsDiffer(sampled.layout.opacities, scene.condenseLayout.opacities)
+          ) {
             scene.condenseVersion += 1
             scene.condenseLayout = sampled.layout
             condenseChanged = true

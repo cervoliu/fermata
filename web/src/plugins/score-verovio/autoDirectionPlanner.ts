@@ -25,8 +25,11 @@ import {
 } from './scoreDirection'
 
 const MIN_AUTO_SHOT_SEC = 7.0
-const MAX_UNSPLIT_SHOT_SEC = 26.0
+const MIN_AUTO_SHOT_BARS_ORCH = 3
+const MIN_AUTO_SHOT_BARS_MOTIF = 2
+const MAX_UNSPLIT_SHOT_SEC = 28.0
 const MIN_SPLIT_HALF_SEC = 8.0
+const MIN_SPLIT_HALF_BARS = 3
 const ORCHESTRATION_SHIFT_JACCARD = 0.45
 const TUTTI_OVERVIEW_ACTIVE_RATIO = 0.72
 
@@ -76,6 +79,7 @@ interface ShotCandidate {
 const clamp = (v: number, lo: number, hi: number): number => (v <= lo ? lo : v >= hi ? hi : v)
 
 const LEAD_CHAIR_RE = /\b(solo|violin\s*(1|i)\b|vln\.?\s*(1|i)\b|soprano|tenor|flute\s*1\b|oboe\s*1\b|clarinet\s*1\b|horn\s*1\b|trumpet\s*1\b)/i
+const STRING_CHOIR_RE = /\b(violin|vln\.?|viola|vla\.?|violoncello|cello|vc\.?|contrabass|double\s*bass|cb\.?)\b/i
 const SECONDARY_CHAIR_RE = /\b(2|3|4|ii|iii|iv)\b/i
 const BASS_FOUNDATION_RE = /\b(violoncello|cello|vc\.?|contrabass|double\s*bass|cb\.?|bassoon\s*1|tuba)\b/i
 
@@ -192,9 +196,16 @@ function buildPhraseSpans(
   ]
 
   for (const cand of sortedByPrio) {
+    // Enforce BOTH minimum duration in seconds AND minimum bar count (critical for slow Adagios
+    // where a single bar can exceed 10 seconds — never isolate 1-bar micro-shots!)
+    const minBars =
+      cand.priority >= 3 ? 2 : cand.priority >= 2 ? MIN_AUTO_SHOT_BARS_MOTIF : MIN_AUTO_SHOT_BARS_ORCH
     let tooClose = false
     for (const ex of chosen) {
-      if (Math.abs(cand.timeSec - ex.timeSec) < MIN_AUTO_SHOT_SEC) {
+      if (
+        Math.abs(cand.timeSec - ex.timeSec) < MIN_AUTO_SHOT_SEC ||
+        Math.abs(cand.m - ex.m) < minBars
+      ) {
         tooClose = true
         break
       }
@@ -206,14 +217,20 @@ function buildPhraseSpans(
   chosen.sort((a, b) => a.m - b.m)
 
   // Split overly long intervals ONLY if there is a meaningful internal orchestration shift
+  // AND both resulting halves span at least MIN_SPLIT_HALF_BARS measures and MIN_SPLIT_HALF_SEC seconds
   const refined: CandidateBoundary[] = [chosen[0]]
   for (let i = 0; i < chosen.length - 1; i++) {
     const a = chosen[i]
     const b = chosen[i + 1]
-    if (b.timeSec - a.timeSec > MAX_UNSPLIT_SHOT_SEC && activityRows.length > 0 && staffCount > 1) {
+    if (
+      b.timeSec - a.timeSec > MAX_UNSPLIT_SHOT_SEC &&
+      b.m - a.m >= MIN_SPLIT_HALF_BARS * 2 &&
+      activityRows.length > 0 &&
+      staffCount > 1
+    ) {
       let bestM = -1
-      let bestDist = 0.35
-      for (let m = a.m + 2; m <= b.m - 2; m++) {
+      let bestDist = 0.38
+      for (let m = a.m + MIN_SPLIT_HALF_BARS; m <= b.m - MIN_SPLIT_HALF_BARS; m++) {
         const t = resolveMeasureSec(m, meter, alignment, delaySec, durationSec, timeline)
         if (t - a.timeSec < MIN_SPLIT_HALF_SEC || b.timeSec - t < MIN_SPLIT_HALF_SEC) continue
         const seq = clamp(m - minM, 1, activityRows.length - 1)
@@ -342,9 +359,10 @@ function scoreGroupsForPhrase(
       const label = staffGeoms[s].label
       let score = 1.0 + 2.2 * frac + staffMotifBonus[s] + staffCommentaryBonus[s]
       if (staffFreshEntrance[s]) score += 1.2
-      if (LEAD_CHAIR_RE.test(label)) score += 1.3
-      else if (BASS_FOUNDATION_RE.test(label) && frac >= 0.35) score += 0.9
-      else if (SECONDARY_CHAIR_RE.test(label)) score -= 0.55
+      if (LEAD_CHAIR_RE.test(label)) score += 1.4
+      else if (BASS_FOUNDATION_RE.test(label) && frac >= 0.35) score += 1.0
+      else if (SECONDARY_CHAIR_RE.test(label) && !STRING_CHOIR_RE.test(label)) score -= 0.6
+      if (STRING_CHOIR_RE.test(label) && frac >= 0.5) score += 1.1
 
       if (score > bestScore) bestScore = score
     }

@@ -263,4 +263,114 @@ describe('scoreDirection prototype planner & stateless sampler', () => {
     // Omitted sounding staves are explicitly disclosed
     expect(fr.omissions.length).toBeGreaterThan(0)
   })
+
+  it('decouples opacity from layout compaction during transitions so exiting staves dissolve in place before space collapses', () => {
+    const meter = makeMeter(16)
+    const staffGeoms = makeStaffGeoms()
+    const measureGeoms = makeMeasures(16)
+    const allActive = Array.from({ length: 16 }, () => new Array<boolean>(15).fill(true))
+    const activityIndex = buildStaffActivityIndex(15, 16, undefined, allActive)
+    const alignment = makeAlignment(meter, 2.0)
+
+    const direction: DirectionFile = {
+      schemaVersion: 1,
+      shots: [
+        {
+          id: 'shot-a',
+          start: { m: 1, beat: 1 },
+          end: { m: 9, beat: 1 },
+          primary: ['Oboe 1', 'C Horn 1', 'Violin 1', 'Violoncello'],
+          intent: 'focus',
+        },
+        {
+          id: 'shot-b',
+          start: { m: 9, beat: 1 },
+          end: { m: 17, beat: 1 },
+          primary: ['Flute 1', 'Violin 1', 'Viola', 'Violoncello'],
+          intent: 'focus',
+        },
+      ],
+    }
+
+    const plan = buildDirectedPresentationPlan({
+      staffGeoms,
+      measureGeoms,
+      activityIndex,
+      alignment,
+      durationSec: 32,
+      globalDelayMs: 0,
+      hostW: 1920,
+      hostH: 950,
+      gutterWidth: 192,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 1200,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[14].bottomY + 600,
+      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
+      meter,
+      direction,
+    })
+
+    const sh2 = plan.shots[1]
+    const span = sh2.transitionEndSec - sh2.transitionStartSec
+    expect(span).toBeGreaterThan(0.5)
+
+    // Phase 1 (u = 0.25): exiting Horn (staff 8) is mostly faded out while its layout space hasn't collapsed yet;
+    // entering Flute 1 (staff 0) remains completely invisible (opacity = 0) so zero overlapping ghosts occur!
+    const early = sampleDirectedPresentation(plan, sh2.transitionStartSec + span * 0.25)
+    expect(early.layout.opacities[8]).toBeLessThan(0.25)
+    expect(early.layout.weights[8]).toBeGreaterThan(0.9)
+    expect(early.layout.opacities[0]).toBe(0)
+
+    // Phase 2 (u = 0.50): both exiting Horn and entering Flute are invisible while retained Violin 1 glides smoothly
+    const mid = sampleDirectedPresentation(plan, sh2.transitionStartSec + span * 0.5)
+    expect(mid.layout.opacities[8]).toBe(0)
+    expect(mid.layout.opacities[0]).toBe(0)
+    expect(mid.layout.opacities[10]).toBe(1) // retained Violin 1 stays crisp at full opacity
+
+    // Phase 3 (u = 0.85): layout space is already ~100% open while entering Flute 1 gently materializes in place
+    const late = sampleDirectedPresentation(plan, sh2.transitionStartSec + span * 0.85)
+    expect(late.layout.weights[0]).toBeGreaterThan(0.98)
+    expect(late.layout.opacities[0]).toBeGreaterThan(0.5)
+    expect(late.layout.opacities[8]).toBe(0)
+  })
+
+  it('never isolates 1-bar micro-shots on slow Adagios where a single measure exceeds MIN_AUTO_SHOT_SEC', () => {
+    const meter = makeMeter(12)
+    const staffGeoms = makeStaffGeoms()
+    const measureGeoms = makeMeasures(12)
+    // Slow Adagio: 10 seconds per measure! Strings play every bar except a 1-bar brass interruption at m.6
+    const slowActivity = Array.from({ length: 12 }, (_, m) =>
+      LABELS.map((_, s) => (m === 5 ? s === 8 || s === 9 || s === 11 : s >= 10))
+    )
+    const activityIndex = buildStaffActivityIndex(15, 12, undefined, slowActivity)
+    const alignment = makeAlignment(meter, 10.0)
+
+    const plan = buildDirectedPresentationPlan({
+      staffGeoms,
+      measureGeoms,
+      activityIndex,
+      alignment,
+      durationSec: 120,
+      globalDelayMs: 0,
+      hostW: 1920,
+      hostH: 950,
+      gutterWidth: 192,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 1200,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[14].bottomY + 600,
+      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
+      meter,
+    })
+
+    // No shot should be a single 1-bar micro-shot
+    for (const sh of plan.shots) {
+      expect(sh.mEnd - sh.mStart + 1).toBeGreaterThanOrEqual(3)
+    }
+  })
 })

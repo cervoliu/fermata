@@ -8,7 +8,10 @@ export interface StaffInkEnvelope {
 }
 
 export interface CompactedVerticalLayout {
+  /** Layout presence weights in [0, 1] governing vertical compaction geometry. */
   readonly weights: Float32Array
+  /** Visual opacity weights in [0, 1] (decoupled from layout weights so exiting staves fade out before space collapses). */
+  readonly opacities: Float32Array
   readonly compactedTopY: Float32Array
   readonly compactedBottomY: Float32Array
   readonly compactedCenterY: Float32Array
@@ -101,9 +104,11 @@ export function computeCompactedVerticalLayout(
   origWorldBottomY: number,
   weights: Float32Array,
   inkEnvelopes?: readonly StaffInkEnvelope[],
-  staffToGroupIdx?: Int32Array
+  staffToGroupIdx?: Int32Array,
+  opacities?: Float32Array
 ): CompactedVerticalLayout {
   const weightSnapshot = new Float32Array(weights)
+  const opacitySnapshot = opacities ? new Float32Array(opacities) : weightSnapshot
   const n = staffGeoms.length
   const compactedTopY = new Float32Array(n)
   const compactedBottomY = new Float32Array(n)
@@ -113,6 +118,7 @@ export function computeCompactedVerticalLayout(
   if (n === 0) {
     return {
       weights: weightSnapshot,
+      opacities: opacitySnapshot,
       compactedTopY,
       compactedBottomY,
       compactedCenterY,
@@ -149,7 +155,7 @@ export function computeCompactedVerticalLayout(
 
   let isIdentity = true
   for (let i = 0; i < n; i++) {
-    if (weightSnapshot[i] !== 1) {
+    if (weightSnapshot[i] !== 1 || opacitySnapshot[i] !== 1) {
       isIdentity = false
       break
     }
@@ -164,6 +170,7 @@ export function computeCompactedVerticalLayout(
     }
     return {
       weights: weightSnapshot,
+      opacities: opacitySnapshot,
       compactedTopY,
       compactedBottomY,
       compactedCenterY,
@@ -320,6 +327,7 @@ export function computeCompactedVerticalLayout(
 
   return {
     weights: weightSnapshot,
+    opacities: opacitySnapshot,
     compactedTopY,
     compactedBottomY,
     compactedCenterY,

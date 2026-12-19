@@ -481,7 +481,7 @@ function updateBarLineSegment(
     }
     let bw = 0
     for (let k = bStart; k <= bEnd; k++) {
-      const w = Math.max(0, Math.min(1, layout.weights[k] ?? 0))
+      const w = Math.max(0, Math.min(1, layout.opacities[k] ?? layout.weights[k] ?? 0))
       if (w > bw) bw = w
     }
     if (bw > maxW) maxW = bw
@@ -567,17 +567,17 @@ export function applyCondensationToMeasure(
   binding.appliedVersion = version
 
   for (const s of binding.staves) {
-    const w = layout.weights[s.staffIdx] ?? 1
-    applyVisibilityOpacity(s.el, w)
-    if (w > 0.002) {
+    const op = layout.opacities[s.staffIdx] ?? layout.weights[s.staffIdx] ?? 1
+    applyVisibilityOpacity(s.el, op)
+    if (op > 0.002) {
       applyTranslateY(s.el, s.baseTransform, layout.deltaY[s.staffIdx] * s.nativeScaleY)
     }
   }
 
   for (const att of binding.attachedEls) {
-    const w = layout.weights[att.staffIdx] ?? 1
-    applyVisibilityOpacity(att.el, w)
-    if (w > 0.002) {
+    const op = layout.opacities[att.staffIdx] ?? layout.weights[att.staffIdx] ?? 1
+    applyVisibilityOpacity(att.el, op)
+    if (op > 0.002) {
       applyTranslateY(att.el, att.baseTransform, layout.deltaY[att.staffIdx] * att.nativeScaleY)
     }
   }
@@ -637,9 +637,9 @@ export function applyCondensationToSystem(
     updateBarLineSegment(sysBinding.leadingPath, layout)
   }
   for (const gs of sysBinding.grpSyms) {
-    const w = layout.weights[gs.staffIdx] ?? 1
-    applyVisibilityOpacity(gs.el, w)
-    if (w > 0.002) {
+    const op = layout.opacities[gs.staffIdx] ?? layout.weights[gs.staffIdx] ?? 1
+    applyVisibilityOpacity(gs.el, op)
+    if (op > 0.002) {
       applyTranslateY(gs.el, gs.baseTransform, layout.deltaY[gs.staffIdx] * gs.nativeScaleY)
     }
   }
@@ -659,9 +659,9 @@ export function applyCondensationToMotifItem(
   if (item.appliedVersion === version) return
   item.appliedVersion = version
 
-  const w = layout.weights[item.staffIdx] ?? 1
-  applyVisibilityOpacity(item.el, w)
-  if (w > 0.002) {
+  const op = layout.opacities[item.staffIdx] ?? layout.weights[item.staffIdx] ?? 1
+  applyVisibilityOpacity(item.el, op)
+  if (op > 0.002) {
     const dy = layout.deltaY[item.staffIdx] ?? 0
     if (Math.abs(dy) < 0.05) {
       item.el.removeAttribute('transform')
