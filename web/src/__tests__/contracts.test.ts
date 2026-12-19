@@ -554,27 +554,20 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
       noteToChord: new Map([['n1', ch1], ['n2', ch1]]),
       chordToNoteIds: new Map([[ch1, ['n1', 'n2']]]),
     }
-    const colors = new Map([['n1', '#b6543d']])
 
-    let active = applyActiveHighlights(['n1', 'n2'], new Set(), idx, colors, false)
+    let active = applyActiveHighlights(['n1', 'n2'], new Set(), idx, false)
     expect(ch1.classList.contains('fm-chord-active')).toBe(true)
-    expect(ch1.style.getPropertyValue('--fm-chord-color')).toBe('#b6543d')
-    // Chord never sets --fm-note-color so uncolored active sibling n2 does not inherit n1's motif color
-    expect(ch1.style.getPropertyValue('--fm-note-color')).toBe('')
     expect(n1.classList.contains('fm-note-active')).toBe(true)
-    expect(n1.style.getPropertyValue('--fm-note-color')).toBe('#b6543d')
     expect(n2.classList.contains('fm-note-active')).toBe(true)
-    expect(n2.style.getPropertyValue('--fm-note-color')).toBe('')
 
-    // Turn off n1 while n2 still sounds -> chord must STAY active and clear motif color
-    active = applyActiveHighlights(['n2'], active, idx, colors, false)
+    // Turn off n1 while n2 still sounds -> chord must STAY active
+    active = applyActiveHighlights(['n2'], active, idx, false)
     expect(n1.classList.contains('fm-note-active')).toBe(false)
     expect(n2.classList.contains('fm-note-active')).toBe(true)
     expect(ch1.classList.contains('fm-chord-active')).toBe(true)
-    expect(ch1.style.getPropertyValue('--fm-chord-color')).toBe('')
 
     // Turn off final child n2 -> chord clears
-    active = applyActiveHighlights([], active, idx, colors, false)
+    active = applyActiveHighlights([], active, idx, false)
     expect(n2.classList.contains('fm-note-active')).toBe(false)
     expect(ch1.classList.contains('fm-chord-active')).toBe(false)
   })
@@ -1163,27 +1156,23 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
       ]),
       chordToNoteIds: new Map([[ch1, ['n1', 'n2']]]),
     }
-    const colors = new Map([['n1', '#b6543d']])
+    let active = applyActiveHighlights(['n1', 'n2'], new Set(), idx, false)
 
-    let active = applyActiveHighlights(['n1', 'n2'], new Set(), idx, colors, false)
-
-    const spyN1Style = vi.spyOn(n1.style, 'setProperty')
+    const spyN1Class = vi.spyOn(n1.classList, 'add')
     const spyN2Class = vi.spyOn(n2.classList, 'add')
-    const spyCh1Style = vi.spyOn(ch1.style, 'setProperty')
     const spyCh1Class = vi.spyOn(ch1.classList, 'add')
 
     // Sustained n1 & n2 stay active while unrelated n3 enters -> zero writes on n1, n2, ch1
-    active = applyActiveHighlights(['n1', 'n2', 'n3'], active, idx, colors, false)
-    expect(spyN1Style).not.toHaveBeenCalled()
+    active = applyActiveHighlights(['n1', 'n2', 'n3'], active, idx, false)
+    expect(spyN1Class).not.toHaveBeenCalled()
     expect(spyN2Class).not.toHaveBeenCalled()
-    expect(spyCh1Style).not.toHaveBeenCalled()
     expect(spyCh1Class).not.toHaveBeenCalled()
     expect(n3.classList.contains('fm-note-active')).toBe(true)
 
     // When forceRefresh is true, sustained notes & chords DO update
-    active = applyActiveHighlights(['n1', 'n2', 'n3'], active, idx, colors, true)
-    expect(spyN1Style).toHaveBeenCalledTimes(1)
-    expect(spyCh1Style).toHaveBeenCalledTimes(1)
+    active = applyActiveHighlights(['n1', 'n2', 'n3'], active, idx, true)
+    expect(spyN1Class).toHaveBeenCalledTimes(1)
+    expect(spyCh1Class).toHaveBeenCalledTimes(1)
   })
 
   it('preserves exact sibling order across Comment-anchored SVG virtualization and cleans highlights on detached notes', () => {
@@ -1251,17 +1240,15 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
       ]),
       chordToNoteIds: new Map([[ch, ['a', 'b']]]),
     }
-    let active = applyActiveHighlights(['a', 'b'], new Set(), idx, new Map([['a', '#2b7a9b']]), false)
+    let active = applyActiveHighlights(['a', 'b'], new Set(), idx, false)
     // Detach m1 simulating far seek, then turn off noteA while noteB sustains
     syncAnchoredVirtualList(items, (it) => it.id !== 'm1')
-    active = applyActiveHighlights(['b'], active, idx, new Map([['a', '#2b7a9b']]), false)
+    active = applyActiveHighlights(['b'], active, idx, false)
     // Re-attach m1: noteA must be clean, noteB & chord must still be active
     syncAnchoredVirtualList(items, () => true)
     expect(noteA.classList.contains('fm-note-active')).toBe(false)
-    expect(noteA.style.getPropertyValue('--fm-note-color')).toBe('')
     expect(noteB.classList.contains('fm-note-active')).toBe(true)
     expect(ch.classList.contains('fm-chord-active')).toBe(true)
-    expect(ch.style.getPropertyValue('--fm-chord-color')).toBe('')
   })
 
   it('enforces zero stroke-bbox reflow in active note CSS and bounds computeStripWidth across DPR/viewports', () => {
@@ -1274,28 +1261,40 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
       body: m[2],
     }))
 
-    // No rule with `stroke:` may target .note.fm-note-active itself, any `use`, or bare chord containers
+    // No rule with `stroke:` may target .note.fm-note-* itself, any `use`, or bare chord containers
     for (const block of blocks) {
       if (!/\bstroke\s*:/.test(block.body)) continue
       for (const sel of block.selectors) {
-        if (!sel.includes('fm-note-active') && !sel.includes('fm-chord-active')) continue
-        expect(sel).not.toMatch(/\.note\.fm-note-active\s*$/)
+        if (
+          !sel.includes('fm-note-active') &&
+          !sel.includes('fm-chord-active') &&
+          !sel.includes('fm-note-motif') &&
+          !sel.includes('fm-chord-motif') &&
+          !sel.includes('fm-beam-motif')
+        ) {
+          continue
+        }
+        expect(sel).not.toMatch(/\.note\.fm-note-(active|motif)\s*$/)
         expect(sel).not.toMatch(/\buse\s*$/)
         expect(sel).not.toMatch(/>\s*\.(stem|flag|dots|artic)\s*$/)
       }
     }
 
-    // Native-stroke rules must cover all 5 Verovio stroke primitives on .note.fm-note-active
+    // Native-stroke rules must cover all 5 Verovio stroke primitives on both active and persistent motif notes/chords
     const strokeSelectors = blocks
       .filter((b) => /\bstroke\s*:/.test(b.body))
       .flatMap((b) => b.selectors)
     for (const prim of ['path', 'rect', 'ellipse', 'polygon', 'polyline']) {
       expect(strokeSelectors.some((s) => s.includes(`.note.fm-note-active ${prim}`))).toBe(true)
       expect(strokeSelectors.some((s) => s.includes(`.chord.fm-chord-active > .stem ${prim}`))).toBe(true)
+      expect(strokeSelectors.some((s) => s.includes(`.note.fm-note-motif ${prim}`))).toBe(true)
+      expect(strokeSelectors.some((s) => s.includes(`.chord.fm-chord-motif > .stem ${prim}`))).toBe(true)
     }
 
-    // Fill rule must not flood-fill path[fill="none"]
+    // Fill rules must not flood-fill path[fill="none"]
     expect(css).toContain('.note.fm-note-active path:not([fill="none"])')
+    expect(css).toContain('.note.fm-note-motif path:not([fill="none"])')
+    expect(css).toContain('.beam.fm-beam-motif > polygon')
 
     // computeStripWidth bounds: >= scoreAreaW + 128, forward slack <= 1024, and <= 10240 device px
     for (const [scoreAreaW, dpr] of [

@@ -199,10 +199,14 @@ export interface MotifOccurrence {
   id: string
   start: ScoreAnchor
   end: ScoreAnchor
+  /** Authoritative physical full-score MusicXML StaffRefs (`P11`, `P14#1`). */
+  staves?: StaffRef[]
+  /** Optional MusicXML `<voice>` filter per StaffRef (`{ "P14#1": ["1"] }`). */
+  voices?: Record<StaffRef, string[]>
+  /** Canonical semantic target derived from `staves` (used for Study Score & BeatMap projection). */
   target: SemanticTarget
   role?: MotifRole
   note?: string
-  allowSparse?: boolean
   tickStart: number
   tickEnd: number
 }
@@ -213,6 +217,8 @@ export interface MotifDef {
   name: string
   color: string
   description: string
+  /** Occurrence ID serving as this motif's canonical musical prototype. */
+  prototypeId?: string
   occurrences: MotifOccurrence[]
 }
 
@@ -470,6 +476,8 @@ export interface MovementBundle {
   isExternalImport?: boolean
   form: FormSection[]
   motifs: MotifDef[]
+  /** 16-hex structural fingerprint of the authoritative full-score roster bound to `motifs`. */
+  motifStaffRosterHash?: string
   commentary: CommentaryEntry[]
   beatmapFamilies: BeatMapFamily[]
   beatmapEvents: BeatMapEvent[]

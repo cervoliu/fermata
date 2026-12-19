@@ -12,12 +12,11 @@ Validates:
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
-import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
-import math
 from typing import Any
 
 from invariants import validate_against_schema
@@ -33,9 +32,19 @@ from meter import (
     total_movement_ticks,
     validate_meter_spec,
 )
+from motif_matcher import is_exact_interval_rhythm_match
 from repeat_structure import load_musicxml_root as parse_musicxml_root
 from repeat_structure import total_segments_ticks, validate_segments
+from score_events import (
+    LogicalAttack,
+    build_logical_attacks,
+    extract_score_events,
+    resolve_score_anchor,
+    slice_attacks_in_span,
+    sounding_coverage_in_span,
+)
 from score_roster import (
+    derive_semantic_target,
     extract_score_roster,
     extract_staff_sounding_intervals,
     validate_direction_file,
@@ -358,7 +367,26 @@ def validate_mvt_overlay(
                 check_str_dict(lobj, LYRIC_KEYS, f"overlay {ctx}.lyrics.{lid}", issues)
 
 
-def check_movement(mvt_dir: Path) -> int:
+MAX_MOTIF_SPAN_BARS = 16
+MIN_MOTIF_STAFF_COVERAGE = 0.35
+MAX_LEADING_SILENCE_TICKS = 120
+
+
+def _intersected_measures(start_tick: int, end_tick: int, grid: CompiledMeasureGrid) -> list[int]:
+    """Return canonical measure numbers strictly intersected by half-open `[start_tick, end_tick)`."""
+    out: list[int] = []
+    for idx in range(len(grid.dur_ticks)):
+        m_start = grid.start_ticks[idx]
+        m_end = grid.start_ticks[idx + 1]
+        if m_end <= start_tick:
+            continue
+        if m_start >= end_tick:
+            break
+        out.append(grid.min_m + idx)
+    return out
+
+
+def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
     score_path = mvt_dir / "score/study.musicxml"
     form_path = mvt_dir / "guide/form.json"
     commentary_path = mvt_dir / "guide/commentary.json"
@@ -429,7 +457,6 @@ def check_movement(mvt_dir: Path) -> int:
     lead_in_bars = 0
     has_pickup = min_m == 0
     active_meter: dict[str, Any] = score_meter
-    meter_num = int(score_meter["numerator"])
     if work_manifest_path.exists():
         manifest_obj = json.loads(work_manifest_path.read_text(encoding="utf-8"))
         for m_entry in manifest_obj.get("movements", []):
@@ -442,7 +469,6 @@ def check_movement(mvt_dir: Path) -> int:
                     issues.extend(m_issues)
                     if not m_issues:
                         active_meter = m_meter
-                        meter_num = int(m_meter["numerator"])
                         has_pickup = has_pickup_measure(m_meter)
                         if normalize_meter_for_compare(m_meter) != normalize_meter_for_compare(score_meter):
                             issues.append(
@@ -496,91 +522,253 @@ def check_movement(mvt_dir: Path) -> int:
                     f"demo.alignment.json: terminal tick={last_tick} != expected total ticks={expected_end_tick}"
                 )
 
-    active_by_inst, active_by_fam, present_instruments = extract_score_activity(
-        truth_score_path, lead_in_bars=lead_in_bars, has_pickup=has_pickup
+    truth_root = parse_musicxml_root(truth_score_path)
+    truth_roster = extract_score_roster(truth_root, classify_part)
+    truth_events = (
+        extract_score_events(
+            truth_root,
+            truth_roster,
+            active_grid,
+            lead_in_bars=lead_in_bars,
+            has_pickup=has_pickup,
+        )
+        if active_grid is not None
+        else []
     )
+    attacks_by_line = build_logical_attacks(truth_events, merge_ties=True)
 
-    motifs = motifs_doc["motifs"]
+    motifs = motifs_doc.get("motifs", [])
     motif_ids: set[str] = set()
+    motif_codes: set[str] = set()
+    all_occ_ids: set[str] = set()
     motif_occs_by_motif: dict[str, set[str]] = {}
+
+    # 1. Roster hash & structural validation for Motif Schema v3
+    authored_roster_hash = motifs_doc.get("staffRosterHash")
+    if authored_roster_hash != truth_roster.roster_hash:
+        issues.append(
+            f"motifs.json: staffRosterHash '{authored_roster_hash}' does not match "
+            f"{truth_score_path.name} roster hash '{truth_roster.roster_hash}'"
+        )
+
+    # Track per-motif prototype attacks for cross-prototype duplicate identity detection,
+    # and claimed `(staffRef, voice, onsetTick)` keys for note-level conflict rejection.
+    motif_proto_attacks: dict[str, list[LogicalAttack]] = {}
+    parsed_occs: list[tuple[str, str, int, int, list[str], dict[str, list[str]]]] = []
+    claimed_notes: dict[tuple[str, str, int], tuple[str, str]] = {}
+
     for motif in motifs:
         mid = motif.get("id", "")
         check_unique(mid, motif_ids, "motif", issues)
+        mcode = motif.get("code", "")
+        check_unique(mcode, motif_codes, "motif code", issues)
+        proto_id = motif.get("prototypeId", "")
         occ_ids: set[str] = set()
+        prev_order_key: tuple[int, str] | None = None
+
         for occ in motif.get("occurrences", []):
             oid = occ.get("id", "")
             check_unique(oid, occ_ids, f"motif {mid} occurrence", issues)
-            m_start = occ["start"]["m"]
-            m_end = occ["end"]["m"]
-            s_beat = float(occ["start"].get("beat", 1))
-            raw_e_beat = occ["end"].get("beat")
-            if active_grid is not None:
-                start_bar_ticks = measure_ticks(m_start, active_grid)
-                start_tpb = ticks_per_beat(active_grid, m_start)
-                s_offset = int(math.floor((s_beat - 1.0) * start_tpb + 0.5))
-                if s_beat < 1 or s_offset < 0 or s_offset >= start_bar_ticks:
+            check_unique(oid, all_occ_ids, "movement motif occurrence", issues)
+
+            if active_grid is None:
+                continue
+
+            start_tick = resolve_score_anchor(
+                occ.get("start", {}),
+                is_end=False,
+                grid=active_grid,
+                context=f"motif {mid}/{oid}.start",
+                issues=issues,
+            )
+            end_tick = resolve_score_anchor(
+                occ.get("end", {}),
+                is_end=True,
+                grid=active_grid,
+                context=f"motif {mid}/{oid}.end",
+                issues=issues,
+            )
+            if start_tick is None or end_tick is None:
+                continue
+            if end_tick <= start_tick:
+                issues.append(
+                    f"motif {mid}/{oid}: half-open end tick ({end_tick}) must be strictly after start tick ({start_tick})"
+                )
+                continue
+
+            order_key = (start_tick, oid)
+            if prev_order_key is not None and order_key < prev_order_key:
+                issues.append(
+                    f"motif {mid}/{oid}: occurrences must be ordered chronologically by (startTick, id)"
+                )
+            prev_order_key = order_key
+
+            span_bars = _intersected_measures(start_tick, end_tick, active_grid)
+            if len(span_bars) > MAX_MOTIF_SPAN_BARS:
+                issues.append(
+                    f"motif {mid}/{oid}: spans {len(span_bars)} measures (max {MAX_MOTIF_SPAN_BARS}; "
+                    f"split section-level spans into individual motif statements)"
+                )
+
+            staves: list[str] = occ.get("staves", [])
+            valid_staves: list[str] = []
+            for sref in staves:
+                if sref not in truth_roster.staff_by_ref:
                     issues.append(
-                        f"motif {mid}/{oid}: start.beat {s_beat} out of range for m.{m_start} ({start_bar_ticks} ticks)"
+                        f"motif {mid}/{oid}: unknown physical StaffRef '{sref}' in {truth_score_path.name}"
                     )
-                if raw_e_beat is not None:
-                    e_beat = float(raw_e_beat)
-                    end_bar_ticks = measure_ticks(m_end, active_grid)
-                    end_tpb = ticks_per_beat(active_grid, m_end)
-                    e_offset = int(math.floor((e_beat - 1.0) * end_tpb + 0.5))
-                    if e_beat < 1 or e_offset < 0 or e_offset >= end_bar_ticks:
-                        issues.append(
-                            f"motif {mid}/{oid}: end.beat {e_beat} out of range for m.{m_end} ({end_bar_ticks} ticks)"
-                        )
-                    if m_start > m_end or (m_start == m_end and s_offset > e_offset):
-                        issues.append(
-                            f"motif {mid}/{oid}: inverted range m.{m_start}:{s_beat}-m.{m_end}:{e_beat}"
-                        )
-                elif m_start > m_end:
-                    issues.append(f"motif {mid}/{oid}: inverted range m.{m_start}-m.{m_end}")
-            else:
-                e_beat = float(raw_e_beat) if raw_e_beat is not None else float(meter_num)
-                if s_beat < 1 or s_beat > float(meter_num):
-                    issues.append(f"motif {mid}/{oid}: start.beat {s_beat} outside [1, {meter_num}] for m.{m_start}")
-                if e_beat < 1 or e_beat > float(meter_num):
-                    issues.append(f"motif {mid}/{oid}: end.beat {e_beat} outside [1, {meter_num}] for m.{m_end}")
-                if m_start > m_end or (m_start == m_end and s_beat > e_beat):
-                    issues.append(f"motif {mid}/{oid}: inverted range m.{m_start}:{s_beat}-m.{m_end}:{e_beat}")
-            if m_start < min_m or m_end > max_m:
-                issues.append(f"motif {mid}/{oid}: m.{m_start}-{m_end} out of range [{min_m}, {max_m}]")
-            target = occ["target"]
+                else:
+                    valid_staves.append(sref)
+
+            raw_voices: dict[str, list[str]] = occ.get("voices") or {}
+            for v_sref in raw_voices:
+                if v_sref not in staves:
+                    issues.append(
+                        f"motif {mid}/{oid}: voices key '{v_sref}' is not listed in staves {staves}"
+                    )
+
+            # Verify target equals canonical derivation from staves + roster (zero drift)
+            target = occ.get("target", {})
             for fam in target.get("families", []):
                 if fam not in CANONICAL_FAMILIES:
                     issues.append(f"motif {mid}/{oid}: unknown family '{fam}'")
             for inst in target.get("instruments", []):
                 if inst not in CANONICAL_INSTRUMENTS:
                     issues.append(f"motif {mid}/{oid}: unknown instrument '{inst}'")
+            if len(valid_staves) == len(staves) and valid_staves:
+                derived = derive_semantic_target(valid_staves, truth_roster)
+                if set(target.get("families", [])) != set(derived["families"]) or set(
+                    target.get("instruments") or []
+                ) != set(derived.get("instruments") or []):
+                    issues.append(
+                        f"motif {mid}/{oid}: target {target} disagrees with staves {staves} "
+                        f"(expected derived target {derived})"
+                    )
 
-            # Ground-truth score note-presence invariant (per-family resolution mirroring timemapIndex.ts)
-            if not occ.get("allowSparse", False) and m_start <= m_end:
-                active_bars: set[int] = set()
-                insts = target.get("instruments") or []
-                for fam in target.get("families", []):
-                    fam_insts = [i for i in insts if INSTRUMENT_TO_FAMILY.get(i) == fam]
-                    matched_present = [i for i in fam_insts if i in present_instruments]
-                    if matched_present:
-                        for i in matched_present:
-                            active_bars |= active_by_inst.get(i, set())
-                    else:
-                        active_bars |= active_by_fam.get(fam, set())
-                span_bars = list(range(m_start, m_end + 1))
-                hits = [b for b in span_bars if b in active_bars]
-                coverage = len(hits) / float(len(span_bars))
-                if coverage < 0.5:
+            # Independent per-staff / per-voice musical gates
+            local_end_m = span_bars[-1] if span_bars else active_grid.max_m
+            max_trailing_silence = max(240, ticks_per_beat(active_grid, local_end_m))
+            max_bar_dur = max(
+                (measure_ticks(b, active_grid) for b in span_bars),
+                default=measure_ticks(local_end_m, active_grid),
+            )
+            max_internal_gap = int(round(1.5 * max_bar_dur))
+
+            occ_first_line_attacks: list[LogicalAttack] | None = None
+            for sref in valid_staves:
+                selected_voices = set(raw_voices[sref]) if sref in raw_voices else None
+                present_voices = sorted({v for (sr, v) in attacks_by_line if sr == sref})
+                if selected_voices is not None:
+                    active_in_span_voices: set[str] = set()
+                    for v in selected_voices:
+                        sliced_v = slice_attacks_in_span(attacks_by_line.get((sref, v), []), start_tick, end_tick)
+                        if sliced_v:
+                            active_in_span_voices.add(v)
+                    missing_voices = sorted(selected_voices - active_in_span_voices)
+                    if missing_voices:
+                        issues.append(
+                            f"motif {mid}/{oid}: staff '{sref}' has no sounding attacks for voice(s) {missing_voices} "
+                            f"in [{start_tick}, {end_tick}) (available voices on staff: {present_voices})"
+                        )
+
+                cov, gap, merged_ivs = sounding_coverage_in_span(
+                    truth_events, sref, selected_voices, start_tick, end_tick
+                )
+                line_voices = sorted(selected_voices) if selected_voices is not None else present_voices
+                staff_attacks: list[LogicalAttack] = []
+                for v in line_voices:
+                    v_attacks = slice_attacks_in_span(attacks_by_line.get((sref, v), []), start_tick, end_tick)
+                    staff_attacks.extend(v_attacks)
+                    for atk in v_attacks:
+                        ckey = (sref, v, atk.onset_tick)
+                        prev_owner = claimed_notes.get(ckey)
+                        if prev_owner is not None and prev_owner != (mid, oid):
+                            issues.append(
+                                f"motif {mid}/{oid}: note overlap conflict at {sref} v{v} m.{atk.measure} "
+                                f"(tick {atk.onset_tick}) already claimed by {prev_owner[0]}/{prev_owner[1]}"
+                            )
+                        else:
+                            claimed_notes[ckey] = (mid, oid)
+
+                if not merged_ivs or len(staff_attacks) < 2:
                     issues.append(
-                        f"motif {mid}/{oid} (m.{m_start}-{m_end}): target {target} has only "
-                        f"{len(hits)}/{len(span_bars)} ({coverage:.0%}) non-rest bars in {truth_score_path.name}"
+                        f"motif {mid}/{oid}: staff '{sref}' has insufficient musical evidence "
+                        f"({len(staff_attacks)} attack(s) in [{start_tick}, {end_tick}); need >= 2)"
                     )
-                elif len(span_bars) >= 3 and all(b not in active_bars for b in span_bars[:3]):
+                    continue
+
+                leading_silence = merged_ivs[0][0] - start_tick
+                if leading_silence > MAX_LEADING_SILENCE_TICKS:
                     issues.append(
-                        f"motif {mid}/{oid} (m.{m_start}-{m_end}): target {target} is silent for "
-                        f"the first 3+ bars in {truth_score_path.name}"
+                        f"motif {mid}/{oid}: staff '{sref}' has {leading_silence} ticks of leading silence "
+                        f"(max {MAX_LEADING_SILENCE_TICKS}); tighten start anchor or split staggered entry"
                     )
+
+                trailing_silence = end_tick - merged_ivs[-1][1]
+                if trailing_silence > max_trailing_silence:
+                    issues.append(
+                        f"motif {mid}/{oid}: staff '{sref}' has {trailing_silence} ticks of trailing silence "
+                        f"(max {max_trailing_silence}); tighten end anchor"
+                    )
+
+                if cov < MIN_MOTIF_STAFF_COVERAGE:
+                    issues.append(
+                        f"motif {mid}/{oid}: staff '{sref}' sounding coverage is {cov:.0%} "
+                        f"(min {MIN_MOTIF_STAFF_COVERAGE:.0%})"
+                    )
+
+                if gap > max_internal_gap:
+                    issues.append(
+                        f"motif {mid}/{oid}: staff '{sref}' has internal silent gap of {gap} ticks "
+                        f"(max {max_internal_gap}); split across rest gap"
+                    )
+
+                if occ_first_line_attacks is None:
+                    # Prefer first selected voice (or voice "1") for prototype signature
+                    primary_v = (
+                        raw_voices[sref][0]
+                        if sref in raw_voices and raw_voices[sref]
+                        else ("1" if "1" in line_voices else (line_voices[0] if line_voices else "1"))
+                    )
+                    occ_first_line_attacks = slice_attacks_in_span(
+                        attacks_by_line.get((sref, primary_v), []), start_tick, end_tick
+                    )
+
+            if oid == proto_id and occ_first_line_attacks:
+                motif_proto_attacks[mid] = occ_first_line_attacks
+            parsed_occs.append((mid, oid, start_tick, end_tick, valid_staves, raw_voices))
+
+        if proto_id not in occ_ids:
+            issues.append(f"motif {mid}: prototypeId '{proto_id}' not found among occurrences {sorted(occ_ids)}")
         motif_occs_by_motif[mid] = occ_ids
+
+    # Cross-prototype exact duplicate identity rejection (catches e.g. M1 reprise mislabeled as M5)
+    for mid, oid, start_tick, end_tick, valid_staves, raw_voices in parsed_occs:
+        own_proto = motif_proto_attacks.get(mid)
+        for sref in valid_staves:
+            sel_v = raw_voices.get(sref)
+            candidate_voices = (
+                sel_v
+                if sel_v
+                else sorted({v for (sr, v) in attacks_by_line if sr == sref})
+            )
+            for v in candidate_voices:
+                cand_attacks = slice_attacks_in_span(attacks_by_line.get((sref, v), []), start_tick, end_tick)
+                if len(cand_attacks) < 4:
+                    continue
+                matches_own = bool(own_proto and is_exact_interval_rhythm_match(own_proto, cand_attacks))
+                for other_mid, other_proto in motif_proto_attacks.items():
+                    if other_mid == mid:
+                        continue
+                    if is_exact_interval_rhythm_match(other_proto, cand_attacks):
+                        if not matches_own or oid == next(
+                            (m.get("prototypeId") for m in motifs if m.get("id") == mid), None
+                        ):
+                            issues.append(
+                                f"motif {mid}/{oid} ({sref} v{v}): exact interval-rhythm duplicate of "
+                                f"motif '{other_mid}' prototype; reclassify under '{other_mid}' instead of inventing '{mid}'"
+                            )
+                            break
 
     family_ids: set[str] = set()
     if beatmap_path.exists():
@@ -677,11 +865,9 @@ def check_movement(mvt_dir: Path) -> int:
             for err in dir_schema_errs:
                 issues.append(f"schema direction.json: {err}")
             if not dir_schema_errs and active_grid is not None:
-                truth_root = parse_musicxml_root(truth_score_path)
-                roster = extract_score_roster(truth_root, classify_part)
                 sounding_ivs, _ = extract_staff_sounding_intervals(
                     truth_root,
-                    roster,
+                    truth_roster,
                     active_grid,
                     lead_in_bars=lead_in_bars,
                     has_pickup=has_pickup,
@@ -689,13 +875,30 @@ def check_movement(mvt_dir: Path) -> int:
                 align_segs = align_doc.get("segments") if isinstance(align_doc, dict) else None
                 dir_issues, dir_warns = validate_direction_file(
                     direction_doc,
-                    roster,
+                    truth_roster,
                     sounding_ivs,
                     active_grid,
                     align_segments=align_segs if isinstance(align_segs, list) else None,
                 )
                 issues.extend(dir_issues)
                 direction_warnings.extend(dir_warns)
+
+    if json_output:
+        report = {
+            "ok": len(issues) == 0,
+            "movement": str(mvt_dir),
+            "staffRosterHash": truth_roster.roster_hash,
+            "measureRange": [min_m, max_m],
+            "formSectionCount": len(form),
+            "motifCount": len(motifs),
+            "occurrenceCount": len(all_occ_ids),
+            "commentaryCount": len(entries),
+            "overlaysChecked": overlays_checked,
+            "warnings": direction_warnings,
+            "issues": issues,
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 1 if issues else 0
 
     if direction_warnings:
         print(f"[xcheck] {len(direction_warnings)} direction warning(s):")
@@ -710,14 +913,15 @@ def check_movement(mvt_dir: Path) -> int:
 
     print(
         f"[xcheck] OK: {len(raw_measures)} measures ({min_m}..{max_m}), "
-        f"{len(form)} contiguous form sections, {len(motifs)} motifs, "
+        f"{len(form)} contiguous form sections, {len(motifs)} motifs ({len(all_occ_ids)} occurrences), "
         f"{len(entries)} commentary entries, {overlays_checked} locale overlay(s) verified."
     )
     return 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: uv run python xcheck_cards.py <path/to/movements/<mvt>>", file=sys.stderr)
-        raise SystemExit(2)
-    raise SystemExit(check_movement(Path(sys.argv[1])))
+    parser = argparse.ArgumentParser(description="Validate Fermata movement guide bundles against MusicXML.")
+    parser.add_argument("movement", type=Path, help="Path to movements/<mvt>")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON verification report")
+    cli_args = parser.parse_args()
+    raise SystemExit(check_movement(cli_args.movement, json_output=cli_args.json))

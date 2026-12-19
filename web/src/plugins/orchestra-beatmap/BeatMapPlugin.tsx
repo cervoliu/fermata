@@ -7,6 +7,7 @@ import {
   buildPerformanceTimeline,
   projectBeatmapToPerformance,
 } from '../../core/performanceTimeline'
+import { projectScoreIntervalToTimeline } from '../score-verovio/continuousScoreProjection'
 
 export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const { controller, actions } = useFermata()
@@ -43,12 +44,39 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
     [bundle.beatmapFamilies]
   )
 
-  // Fall back gracefully to family coloring when no motif-tagged beatmap events exist
+  // Project verified motif occurrences onto performance timeline per family so BeatMap motif coloring
+  // stays 100% grounded in motifs.json even when beatmap.json events omit manual motifId tags.
+  const motifSpansByFamily = useMemo(() => {
+    const map = new Map<string, Array<{ tickStart: number; tickEnd: number; motifId: string; color: string }>>()
+    for (const motif of bundle.motifs) {
+      for (const occ of motif.occurrences) {
+        const performed = projectScoreIntervalToTimeline(occ, timeline)
+        for (const famId of occ.target.families) {
+          let list = map.get(famId)
+          if (!list) {
+            list = []
+            map.set(famId, list)
+          }
+          for (const span of performed) {
+            list.push({
+              tickStart: span.tickStart,
+              tickEnd: span.tickEnd,
+              motifId: motif.id,
+              color: motif.color,
+            })
+          }
+        }
+      }
+    }
+    return map
+  }, [bundle.motifs, timeline])
+
   const hasUsableMotifEvents = useMemo(
     () =>
       bundle.motifs.length > 0 &&
-      bundle.beatmapEvents.some((ev) => Boolean(ev.motifId && motifColorMap.has(ev.motifId))),
-    [bundle.motifs.length, bundle.beatmapEvents, motifColorMap]
+      (motifSpansByFamily.size > 0 ||
+        bundle.beatmapEvents.some((ev) => Boolean(ev.motifId && motifColorMap.has(ev.motifId)))),
+    [bundle.motifs.length, bundle.beatmapEvents, motifColorMap, motifSpansByFamily]
   )
   const effectiveColorBy =
     ui.beatmapColorBy === 'motif' && hasUsableMotifEvents ? 'motif' : 'family'
@@ -105,36 +133,22 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
       const maxBarH = Math.max(1.5, laneH - lanePad * 2)
       const minBarH = Math.max(1, maxBarH * 0.45)
 
-      for (const ev of projectedEvents) {
-        const famIdx = familyIdxMap.get(ev.familyId)
-        if (famIdx === undefined) continue
-
-        const x0 = Math.max(0, Math.min(width, (ev.tickStart / safeTotalTicks) * width))
-        const x1 = Math.max(0, Math.min(width, (ev.tickEnd / safeTotalTicks) * width))
+      const drawSegment = (
+        segStartTick: number,
+        segEndTick: number,
+        cy: number,
+        barH: number,
+        articulation: string,
+        fill: string,
+        alpha: number
+      ) => {
+        const x0 = Math.max(0, Math.min(width, (segStartTick / safeTotalTicks) * width))
+        const x1 = Math.max(0, Math.min(width, (segEndTick / safeTotalTicks) * width))
         const w = Math.max(2, x1 - x0)
-        const cy = famIdx * laneH + laneH / 2
-        const barH = minBarH + ev.intensity * (maxBarH - minBarH)
-
-        let fill = familyColorMap.get(ev.familyId) ?? '#2b7a9b'
-        let alpha = 0.35 + ev.intensity * 0.5
-        if (effectiveColorBy === 'motif') {
-          if (ev.motifId && motifColorMap.has(ev.motifId)) {
-            fill = motifColorMap.get(ev.motifId)!
-            alpha = 0.85
-          } else {
-            fill = '#9a978d'
-            alpha = 0.25
-          }
-        }
-        if (ui.activeMotifId && ev.motifId !== ui.activeMotifId) {
-          alpha *= 0.25
-        }
-
         ctx.fillStyle = fill
         ctx.globalAlpha = alpha
-
-        if (ev.articulation === 'pizz' || ev.articulation === 'spiccato') {
-          const step = ev.articulation === 'pizz' ? 6 : 4.5
+        if (articulation === 'pizz' || articulation === 'spiccato') {
+          const step = articulation === 'pizz' ? 6 : 4.5
           const dotR = Math.max(0.8, Math.min(barH * 0.42, laneH * 0.38))
           for (let px = x0 + 2; px < x1; px += step) {
             ctx.beginPath()
@@ -145,6 +159,52 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
           ctx.beginPath()
           ctx.roundRect(x0, cy - barH / 2, w, barH, Math.min(1.5, barH * 0.45))
           ctx.fill()
+        }
+      }
+
+      for (const ev of projectedEvents) {
+        const famIdx = familyIdxMap.get(ev.familyId)
+        if (famIdx === undefined) continue
+
+        const cy = famIdx * laneH + laneH / 2
+        const barH = minBarH + ev.intensity * (maxBarH - minBarH)
+        const baseFill = familyColorMap.get(ev.familyId) ?? '#2b7a9b'
+        const baseAlpha = 0.35 + ev.intensity * 0.5
+
+        if (effectiveColorBy === 'motif') {
+          const famMotifSpans = motifSpansByFamily.get(ev.familyId) ?? []
+          // First draw neutral background activity across the event span
+          const bgAlpha = ui.activeMotifId ? 0.1 : 0.22
+          drawSegment(ev.tickStart, ev.tickEnd, cy, barH, ev.articulation, '#9a978d', bgAlpha)
+
+          // Overlay every verified motif occurrence intersecting this family event
+          let drewAny = false
+          for (const ms of famMotifSpans) {
+            if (ms.tickEnd <= ev.tickStart || ms.tickStart >= ev.tickEnd) continue
+            const lo = Math.max(ev.tickStart, ms.tickStart)
+            const hi = Math.min(ev.tickEnd, ms.tickEnd)
+            if (hi <= lo) continue
+            drewAny = true
+            const alpha = ui.activeMotifId && ms.motifId !== ui.activeMotifId ? 0.22 : 0.88
+            drawSegment(lo, hi, cy, barH, ev.articulation, ms.color, alpha)
+          }
+          if (!drewAny && ev.motifId && motifColorMap.has(ev.motifId)) {
+            const alpha = ui.activeMotifId && ev.motifId !== ui.activeMotifId ? 0.22 : 0.85
+            drawSegment(ev.tickStart, ev.tickEnd, cy, barH, ev.articulation, motifColorMap.get(ev.motifId)!, alpha)
+          }
+        } else {
+          let alpha = baseAlpha
+          if (ui.activeMotifId) {
+            const famMotifSpans = motifSpansByFamily.get(ev.familyId) ?? []
+            const hasActive = famMotifSpans.some(
+              (ms) =>
+                ms.motifId === ui.activeMotifId &&
+                ms.tickEnd > ev.tickStart &&
+                ms.tickStart < ev.tickEnd
+            )
+            if (!hasActive) alpha *= 0.28
+          }
+          drawSegment(ev.tickStart, ev.tickEnd, cy, barH, ev.articulation, baseFill, alpha)
         }
       }
 
@@ -174,6 +234,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
     ui.activeMotifId,
     safeTotalTicks,
     motifColorMap,
+    motifSpansByFamily,
     familyColorMap,
     familyIdxMap,
   ])

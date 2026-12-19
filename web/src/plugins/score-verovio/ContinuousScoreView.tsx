@@ -26,7 +26,6 @@ import {
   buildPartStaffMap,
   findLastIndexAtOrBefore,
   PartStaffMap,
-  resolveTargetStaffIndices,
   TimemapTables,
 } from './timemapIndex'
 import {
@@ -51,7 +50,6 @@ import {
 } from './staffGutter'
 import {
   applyActiveHighlights,
-  ChordNoteIndex,
   engraveContinuousScore,
   extractFallbackStaffLabels,
   isValidCoord,
@@ -91,7 +89,6 @@ import {
 } from './trajectorySampler'
 import {
   applyCondensationToMeasure,
-  applyCondensationToMotifItem,
   applyCondensationToSystem,
   attachCrossMeasureBarlineTextGaps,
   indexMeasureCondenseBinding,
@@ -99,6 +96,15 @@ import {
   MeasureCondenseBinding,
   SystemCondenseBinding,
 } from './staffSceneBindings'
+import {
+  applyPersistentMotifPaint,
+  buildNoteMotifColorMap,
+  createEmptyMotifPaintedState,
+  type MeasureMotifSlice,
+  type MotifPaintedState,
+  type MotifPaintIndex,
+  type StaffRosterLookup,
+} from './motifNoteBindings'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -115,17 +121,6 @@ interface MeasureCullItem {
   parent: Node | null
   anchor: Comment | null
   attached: boolean
-}
-
-interface MotifCullItem {
-  left: number
-  right: number
-  staffIdx: number
-  el: SVGRectElement
-  parent: Node | null
-  anchor: Comment | null
-  attached: boolean
-  appliedVersion: number
 }
 
 type InteractionState = 'idle' | 'pointer' | 'drag' | 'wheel' | 'coast'
@@ -346,11 +341,9 @@ interface WorldScene {
   clipEl: HTMLDivElement
   stripSvg: SVGSVGElement
   worldEl: SVGGElement
-  motifLayer: SVGGElement
   playheadLineEl: HTMLDivElement
   gutter: StaffGutterController
   measures: MeasureCullItem[]
-  motifItems: MotifCullItem[]
   measureGeoms: MeasureGeom[]
   measureByNum: Map<number, MeasureGeom>
   measureStaffNoteIds: Map<number, string[][]>
@@ -358,12 +351,14 @@ interface WorldScene {
   inkTable: MeasureInkTable
   inkGeometry: SceneInkGeometry
   rosterHash: string
+  staffRosterLookup: StaffRosterLookup
   systemBinding: SystemCondenseBinding
   condenseLayout: FrameLayout
   condenseVersion: number
   directedPlan: PresentationPlan | null
   passageModelCache: {
     motifs: readonly MotifDef[] | undefined
+    motifStaffRosterHash: string | undefined
     commentary: readonly CommentaryEntry[] | undefined
     partStaffMap: PartStaffMap
     alignment: readonly AlignmentPoint[]
@@ -380,8 +375,8 @@ interface WorldScene {
   openingHeaderUnits: number
   worldCamera: ScrollCamera
   timemap: TimemapTables
-  noteIndex: ChordNoteIndex
-  colorMap: Map<string, string>
+  noteIndex: MotifPaintIndex
+  motifPainted: MotifPaintedState
   activeNoteIds: Set<string>
   lastStateIdx: number
   lastBadgeText: string | null
@@ -617,6 +612,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     commentary: bundle.commentary,
     commentaryLevel: ui.commentaryLevel,
     motifs: bundle.motifs,
+    motifStaffRosterHash: bundle.motifStaffRosterHash,
     partStaffMap,
     showMotifOverlay: ui.showMotifOverlay,
     activeMotifId: ui.activeMotifId,
@@ -625,6 +621,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     commentary: bundle.commentary,
     commentaryLevel: ui.commentaryLevel,
     motifs: bundle.motifs,
+    motifStaffRosterHash: bundle.motifStaffRosterHash,
     partStaffMap,
     showMotifOverlay: ui.showMotifOverlay,
     activeMotifId: ui.activeMotifId,
@@ -644,8 +641,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       forceCull = false,
       forceRebake = false
     ) => {
-      const { layout, bakedStrip, stripSvg, measures, motifItems, condenseLayout, condenseVersion } =
-        scene
+      const { layout, bakedStrip, stripSvg, measures, condenseLayout, condenseVersion } = scene
       const scoreAreaW = Math.max(1, layout.hostW - layout.gutterWidth)
       const requiredWorldTopY = Math.min(condenseLayout.worldTopY, condenseLayout.inkWorldTopY)
       const requiredWorldBottomY = Math.max(
@@ -701,7 +697,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
 
       if (shouldRebake || forceCull) {
-        // Virtualize out-of-window measures & motif rects via Comment-anchored DOM detach/attach,
+        // Virtualize out-of-window measures via Comment-anchored DOM detach/attach,
         // stamping the latest vertical condensation layout BEFORE re-inserting detached nodes (M10).
         const stripWorldLeft = bakedStrip.culledWorldLeft
         const stripWorldRight = bakedStrip.culledWorldRight
@@ -711,23 +707,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           (m) => m.geom.inkRight >= stripWorldLeft && m.geom.inkLeft <= stripWorldRight,
           (m) => applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
         )
-        syncAnchoredVirtualList(
-          motifItems,
-          (item) => item.right >= stripWorldLeft && item.left <= stripWorldRight,
-          (item) => applyCondensationToMotifItem(item, condenseLayout, condenseVersion)
-        )
 
         if (forceCull) {
           for (let i = 0; i < measures.length; i++) {
             const m = measures[i]
             if (m.attached && m.binding.appliedVersion !== condenseVersion) {
               applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
-            }
-          }
-          for (let i = 0; i < motifItems.length; i++) {
-            const item = motifItems[i]
-            if (item.attached && item.appliedVersion !== condenseVersion) {
-              applyCondensationToMotifItem(item, condenseLayout, condenseVersion)
             }
           }
         }
@@ -806,7 +791,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     ) => {
       const scene = sceneRef.current
       if (!scene) return
-      const { layout, timemap, noteIndex, colorMap, gutter } = scene
+      const { layout, timemap, noteIndex, gutter } = scene
       if (layout.hostW <= 0 || layout.scale <= 0) return
 
       if (deterministic || isCaptureSurface) {
@@ -918,23 +903,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           (m) => m.geom.inkRight >= stripWorldLeft && m.geom.inkLeft <= stripWorldRight,
           (m) => applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
         )
-        syncAnchoredVirtualList(
-          scene.motifItems,
-          (item) => item.right >= stripWorldLeft && item.left <= stripWorldRight,
-          (item) => applyCondensationToMotifItem(item, condenseLayout, condenseVersion)
-        )
 
         applyCondensationToSystem(scene.systemBinding, condenseLayout, condenseVersion)
         for (let i = 0; i < scene.measures.length; i++) {
           const m = scene.measures[i]
           if (m.attached) {
             applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
-          }
-        }
-        for (let i = 0; i < scene.motifItems.length; i++) {
-          const item = scene.motifItems[i]
-          if (item.attached) {
-            applyCondensationToMotifItem(item, condenseLayout, condenseVersion)
           }
         }
 
@@ -1025,12 +999,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
                 applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
               }
             }
-            for (let i = 0; i < scene.motifItems.length; i++) {
-              const item = scene.motifItems[i]
-              if (item.attached && item.appliedVersion !== condenseVersion) {
-                applyCondensationToMotifItem(item, condenseLayout, condenseVersion)
-              }
-            }
           }
 
           const scaleDriftedFromBaked =
@@ -1096,7 +1064,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           nextNotes,
           scene.activeNoteIds,
           noteIndex,
-          colorMap,
           forceHighlightRefresh
         )
       }
@@ -1211,6 +1178,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (
         cached &&
         cached.motifs === focusMeta.motifs &&
+        cached.motifStaffRosterHash === focusMeta.motifStaffRosterHash &&
         cached.commentary === focusMeta.commentary &&
         cached.partStaffMap === focusMeta.partStaffMap
       ) {
@@ -1248,12 +1216,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           rosterHash: scene.rosterHash,
           partStaffMap: focusMeta.partStaffMap,
           motifs: focusMeta.motifs,
+          motifStaffRosterHash: focusMeta.motifStaffRosterHash,
           commentary: focusMeta.commentary,
           soundingStates: scene.timemap.soundingStates,
           noteToStaffIdx: scene.noteToStaffIdx,
         })
         scene.passageModelCache = {
           motifs: focusMeta.motifs,
+          motifStaffRosterHash: focusMeta.motifStaffRosterHash,
           commentary: focusMeta.commentary,
           partStaffMap: focusMeta.partStaffMap,
           alignment: planAlignment,
@@ -1342,12 +1312,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const m = scene.measures[i]
       if (m.attached) {
         applyCondensationToMeasure(m.binding, scene.condenseLayout, scene.condenseVersion)
-      }
-    }
-    for (let i = 0; i < scene.motifItems.length; i++) {
-      const item = scene.motifItems[i]
-      if (item.attached) {
-        applyCondensationToMotifItem(item, scene.condenseLayout, scene.condenseVersion)
       }
     }
 
@@ -1593,11 +1557,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     worldEl.setAttribute('class', 'fm-score-world')
     worldEl.setAttribute('color', 'var(--fm-ink)')
 
-    const motifLayer = document.createElementNS(SVG_NS, 'g')
-    motifLayer.setAttribute('class', 'fm-motif-layer')
-    motifLayer.setAttribute('pointer-events', 'none')
-    worldEl.appendChild(motifLayer)
-
     for (const child of Array.from(defScaleSvg.children)) {
       if (child.tagName.toLowerCase() === 'defs' || child.tagName.toLowerCase() === 'style') continue
       worldEl.appendChild(child)
@@ -1728,10 +1687,13 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     const medianStaffHeight = medianFinite(staffGeoms.map((s) => s.height)) ?? 720
 
-    // 2. Measure musical boundaries, ink bounds, and index all notes + shared chords + condensation bindings
+    // 2. Measure musical boundaries, ink bounds, and index all notes + chords + beams + voices + condensation bindings
     const noteMap = new Map<string, SVGGElement>()
     const noteToChord = new Map<string, SVGGElement>()
     const chordToNoteIds = new Map<SVGGElement, string[]>()
+    const noteToBeam = new Map<string, SVGGElement>()
+    const beamToNoteIds = new Map<SVGGElement, string[]>()
+    const noteToVoice = new Map<string, string>()
     const noteToStaffIdx = new Map<string, number>()
     const restToStaffIdx = new Map<string, number>()
     const measureStaffNoteIds = new Map<number, string[][]>()
@@ -1803,6 +1765,19 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
             }
             list.push(nid)
           }
+          const beamEl = nEl.closest<SVGGElement>('g.beam')
+          if (beamEl) {
+            noteToBeam.set(nid, beamEl)
+            let bList = beamToNoteIds.get(beamEl)
+            if (!bList) {
+              bList = []
+              beamToNoteIds.set(beamEl, bList)
+            }
+            bList.push(nid)
+          }
+          const layerEl = nEl.closest<SVGGElement>('g.layer')
+          const voiceN = layerEl?.getAttribute('data-n')?.trim()
+          noteToVoice.set(nid, voiceN && voiceN.length > 0 ? voiceN : '1')
         })
         sEl.querySelectorAll<SVGGElement>('g.rest, g.mRest').forEach((rEl) => {
           const rid = rEl.getAttribute('id')
@@ -2232,6 +2207,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
     }
 
+    const staffIndexByRef = new Map<string, number>()
+    for (const st of stageRoster.staves) {
+      staffIndexByRef.set(st.ref, st.flatIndex)
+    }
+
     sceneRef.current = {
       projection,
       sourceMusicXml: musicXml,
@@ -2239,11 +2219,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       clipEl,
       stripSvg,
       worldEl,
-      motifLayer,
       playheadLineEl,
       gutter,
       measures,
-      motifItems: [],
       measureGeoms,
       measureByNum,
       measureStaffNoteIds,
@@ -2251,6 +2229,10 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       inkTable,
       inkGeometry,
       rosterHash: engravedRosterHashRef.current,
+      staffRosterLookup: {
+        rosterHash: engravedRosterHashRef.current,
+        staffIndexByRef,
+      },
       systemBinding,
       condenseLayout: initialCondenseLayout,
       condenseVersion: 0,
@@ -2265,8 +2247,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       openingHeaderUnits,
       worldCamera,
       timemap: engraved.timemap,
-      noteIndex: { noteMap, noteToChord, chordToNoteIds },
-      colorMap: new Map(),
+      noteIndex: { noteMap, noteToChord, chordToNoteIds, noteToBeam, beamToNoteIds, noteToVoice },
+      motifPainted: createEmptyMotifPaintedState(),
       activeNoteIds: new Set(),
       lastStateIdx: -1,
       lastBadgeText: null,
@@ -2300,94 +2282,53 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     scene.gutter.updateLabels(scene.staffGeoms.map((g) => localizeStaffLabel(g.label, t)))
   }, [sceneVersion, t])
 
-  // Stage 3: Update motif background bands & note colors purely from cached geometry (no getBBox!)
+  // Stage 3: Paint persistent note-level motif ink directly on Verovio SVG notes/chords/beams (zero getBBox, zero background bands!)
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
 
-    scene.motifLayer.replaceChildren()
-    const nextColorMap = new Map<string, string>()
-    const nextMotifItems: MotifCullItem[] = []
-
-    if (ui.showMotifOverlay) {
-      const noteOnsetTick = new Map<string, number>()
+    const noteOnsetTick = new Map<string, number>()
+    if (ui.showMotifOverlay && bundle.motifs.length > 0) {
       for (const anchor of scene.timemap.onsetAnchors) {
         for (const nid of anchor.attackIds) {
           if (!noteOnsetTick.has(nid)) noteOnsetTick.set(nid, anchor.tick)
         }
       }
+    }
 
+    const slices: MeasureMotifSlice[] = []
+    if (ui.showMotifOverlay && bundle.motifs.length > 0) {
       for (const mItem of scene.measures) {
-        const mGeom = mItem.geom
-        const occ = findOccurrenceByLinearM(scene.projection, mGeom.mNum)
+        const occ = findOccurrenceByLinearM(scene.projection, mItem.geom.mNum)
         if (!occ) continue
-        const perStaffNotes = scene.measureStaffNoteIds.get(mGeom.mNum) ?? []
-
-        for (const motif of bundle.motifs) {
-          if (ui.activeMotifId && ui.activeMotifId !== motif.id) continue
-          for (const motifOcc of motif.occurrences) {
-            if (occ.urtextM < motifOcc.start.m || occ.urtextM > motifOcc.end.m) continue
-            const isBoundaryBar = occ.urtextM === motifOcc.start.m || occ.urtextM === motifOcc.end.m
-            const projected = isBoundaryBar
-              ? projectScoreIntervalToOccurrence(motifOcc.tickStart, motifOcc.tickEnd, occ)
-              : null
-            if (isBoundaryBar && !projected) continue
-            const staffIndices = resolveTargetStaffIndices(motifOcc.target, partStaffMap)
-            for (const staffIdx of staffIndices) {
-              const sg = scene.staffGeoms[staffIdx]
-              if (!sg) continue
-              const staffNotes = perStaffNotes[staffIdx] ?? []
-              // Render-time guard: never paint a motif band over an all-rest staff measure
-              if (staffNotes.length === 0) continue
-
-              const rectLeft = mGeom.left + 12
-              const rectW = Math.max(40, mGeom.right - mGeom.left - 24)
-              const rect = document.createElementNS(SVG_NS, 'rect')
-              rect.setAttribute('x', String(rectLeft))
-              rect.setAttribute('y', String(sg.topY - 120))
-              rect.setAttribute('width', String(rectW))
-              rect.setAttribute('height', String(sg.height + 240))
-              rect.setAttribute('rx', '60')
-              rect.setAttribute('fill', motif.color)
-              rect.setAttribute('fill-opacity', ui.activeMotifId === motif.id ? '0.18' : '0.11')
-              // Inline style overrides Verovio's #<verovioId> rect { stroke: currentColor }
-              rect.style.stroke = 'none'
-              const anchor = document.createComment('')
-              scene.motifLayer.appendChild(anchor)
-              nextMotifItems.push({
-                left: rectLeft,
-                right: rectLeft + rectW,
-                staffIdx,
-                el: rect,
-                parent: scene.motifLayer,
-                anchor,
-                attached: false,
-                appliedVersion: -1,
-              })
-
-              for (const nid of staffNotes) {
-                if (projected) {
-                  const nTick = noteOnsetTick.get(nid)
-                  if (nTick !== undefined && (nTick < projected.tickStart || nTick >= projected.tickEnd)) {
-                    continue
-                  }
-                }
-                if (!nextColorMap.has(nid) || ui.activeMotifId === motif.id) {
-                  nextColorMap.set(nid, motif.color)
-                }
-              }
-            }
-          }
-        }
+        const perStaffNotes = scene.measureStaffNoteIds.get(mItem.geom.mNum) ?? []
+        slices.push({
+          scoreTickStart: occ.scoreTickStart,
+          scoreTickEnd: occ.scoreTickEnd,
+          project: (s, e) => projectScoreIntervalToOccurrence(s, e, occ),
+          getStaffNoteIds: (staffIdx) => perStaffNotes[staffIdx] ?? [],
+        })
       }
     }
 
-    scene.motifItems = nextMotifItems
-    scene.colorMap = nextColorMap
-    applyFrameToDom(controller.getFrame(), true, true)
+    const nextColorMap = buildNoteMotifColorMap({
+      motifs: bundle.motifs,
+      motifStaffRosterHash: bundle.motifStaffRosterHash,
+      showMotifOverlay: ui.showMotifOverlay,
+      activeMotifId: ui.activeMotifId,
+      partStaffMap,
+      staffRoster: scene.staffRosterLookup,
+      noteOnsetTick,
+      noteToVoice: scene.noteIndex.noteToVoice,
+      measures: slices,
+    })
+
+    scene.motifPainted = applyPersistentMotifPaint(nextColorMap, scene.motifPainted, scene.noteIndex)
+    applyFrameToDom(controller.getFrame(), true, false)
   }, [
     sceneVersion,
     bundle.motifs,
+    bundle.motifStaffRosterHash,
     partStaffMap,
     ui.showMotifOverlay,
     ui.activeMotifId,

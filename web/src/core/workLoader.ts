@@ -18,7 +18,7 @@ import {
   SemanticTarget,
   WorkManifest,
 } from './types'
-import { barBeatToTick, measureEndTick, upsertAlignmentPin } from './tickMapper'
+import { barBeatToTick, measureEndTick, resolveScoreAnchor, upsertAlignmentPin } from './tickMapper'
 import { buildPerformanceTimeline, scoreTickToPerfTick } from './performanceTimeline'
 import { assertAlignmentPointsValid, assertMeterSpecValid } from './invariants'
 import {
@@ -53,15 +53,23 @@ interface RawMotifDef {
   name: string
   color: string
   description: string
+  prototypeId?: string
   occurrences: Array<{
     id: string
     start: ScoreAnchor
     end: ScoreAnchor
+    staves?: string[]
+    voices?: Record<string, string[]>
     target: SemanticTarget
     role?: MotifRole
     note?: string
-    allowSparse?: boolean
   }>
+}
+
+interface RawMotifsFile {
+  schemaVersion?: number
+  staffRosterHash?: string
+  motifs: RawMotifDef[]
 }
 
 interface RawCommentaryEntry {
@@ -184,17 +192,25 @@ function compileMotifs(raw: RawMotifDef[], meter: MeterSpec): MotifDef[] {
   return raw.map((motif) => ({
     ...motif,
     occurrences: motif.occurrences.map((occ) => {
-      const startBeat = occ.start.beat ?? 1
-      const tickStart = barBeatToTick(occ.start.m, startBeat, meter)
-      const mEndTick = measureEndTick(occ.end.m, meter)
-      const tickEnd =
-        occ.end.beat !== undefined
-          ? Math.min(mEndTick, barBeatToTick(occ.end.m, occ.end.beat + 1, meter))
-          : mEndTick
+      const tickStart = resolveScoreAnchor(occ.start, meter, 'start')
+      const tickEnd = resolveScoreAnchor(occ.end, meter, 'end')
+      if (tickEnd <= tickStart) {
+        throw new Error(
+          `Invalid motif span for ${motif.id}/${occ.id}: half-open end (${tickEnd}) must be strictly after start (${tickStart})`
+        )
+      }
       return {
         ...occ,
+        ...(occ.staves ? { staves: [...occ.staves] } : {}),
+        ...(occ.voices
+          ? {
+              voices: Object.fromEntries(
+                Object.entries(occ.voices).map(([k, v]) => [k, [...v]])
+              ),
+            }
+          : {}),
         tickStart,
-        tickEnd: Math.max(tickStart + 1, tickEnd),
+        tickEnd,
       }
     }),
   }))
@@ -397,7 +413,7 @@ export async function loadMovementBundle(
         return r.text()
       }),
       fetchJson<{ sections: RawFormSection[] }>(`${mvtBase}/${mvt.paths.form}`),
-      fetchJson<{ motifs: RawMotifDef[] }>(`${mvtBase}/${mvt.paths.motifs}`),
+      fetchJson<RawMotifsFile>(`${mvtBase}/${mvt.paths.motifs}`),
       fetchJson<{ entries: RawCommentaryEntry[] }>(`${mvtBase}/${mvt.paths.commentary}`),
       fetchJson<AlignmentFile>(`${mvtBase}/${mvt.paths.alignment}`),
       mvt.paths.beatmap
@@ -482,6 +498,10 @@ export async function loadMovementBundle(
     isExternalImport: false,
     form: compileForm(formRaw.sections, mvt.meter),
     motifs: compileMotifs(motifsRaw.motifs, mvt.meter),
+    ...(typeof motifsRaw.staffRosterHash === 'string' &&
+    /^[0-9a-f]{16}$/.test(motifsRaw.staffRosterHash)
+      ? { motifStaffRosterHash: motifsRaw.staffRosterHash }
+      : {}),
     commentary: compileCommentary(commentaryRaw.entries, mvt.meter),
     beatmapFamilies: beatmapRaw.families,
     beatmapEvents: compileBeatmap(beatmapRaw, mvt.meter),

@@ -76,12 +76,21 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
         ...o,
         start: { ...o.start },
         end: { ...o.end },
+        ...(o.staves ? { staves: [...o.staves] } : {}),
+        ...(o.voices
+          ? {
+              voices: Object.fromEntries(
+                Object.entries(o.voices).map(([k, v]) => [k, [...v]])
+              ),
+            }
+          : {}),
         target: {
           families: [...o.target.families],
           ...(o.target.instruments ? { instruments: [...o.target.instruments] } : {}),
         },
       })),
     })),
+    ...(bundle.motifStaffRosterHash ? { motifStaffRosterHash: bundle.motifStaffRosterHash } : {}),
     commentary: bundle.commentary.map((c) => ({
       ...c,
       focus: {

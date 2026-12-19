@@ -10,28 +10,37 @@ description: Author or revise score-grounded classical music movement guides for
 ## 核心原则
 
 - **主观判断归 Agent，客观事实归总谱**：动机的取舍、命名、戏剧角色与导赏叙事由音乐学判断决定；但**每一个小节号、调号变化、排练号、乐器进入点都必须来自真实总谱**，严禁凭记忆猜“第 17 小节木管进入”。
-- **语义寻址 vs 精确导演寻址严格分层**：
-  - `motifs.json` 与 `commentary.json` 只使用 [schemas/common.schema.json](../../../schemas/common.schema.json) 定义的标准 `OrchestralFamilyId` 和 `InstrumentId`，确保同一份导赏在缩编谱与完整总谱上都能投影；
-  - 可选 `guide/direction.json`（Schema v2）专门负责完整总谱的**精确导演意图**（仅接受来自 `inspect_score_facts.py` 的 MusicXML `StaffRef`，如 `P14` / `P14#1`，并用 `staffRosterHash` 绑定总谱版本）。
+- **语义寻址 vs 精确声部寻址严格分层**：
+  - `commentary.json` 继续使用 [schemas/common.schema.json](../../../schemas/common.schema.json) 定义的标准 `OrchestralFamilyId` 和 `InstrumentId`；
+  - `motifs.json`（Schema v3）与可选 `guide/direction.json`（Schema v2）统一使用来自 `inspect_score_facts.py` 的精确 MusicXML 物理 `StaffRef`（如 `P11` / `P14#1`），并用 `staffRosterHash` 绑定总谱版本；`motifs.json` 同时携带由 `staves` 严格推导的 `target`（供缩编谱与 BeatMap 投影，`xcheck_cards.py` 强制校验二者零漂移）。
 - **英文为规范默认源**：所有 `guide/*.json` 均以英文编写；中文内容严格放在稀疏纯文本 sidecar `i18n/zh-CN.json` 中，绝不写入任何结构字段（`direction.json` 不进 i18n）。
 
 ---
 
-## 1. 先提取总谱客观事实（强制第一步）
+## 1. 先提取总谱客观事实、转译音高并检索动机（强制第一步）
 
-动手写任何 JSON 前，先对权威总谱（优先 `score/full.mxl` + `score/study.reduction-map.json`，若无则用 `score/study.musicxml`）跑事实提取（加 `--json` 可获得完整 `staffRoster` 与 `staffRosterHash`）：
+动手写任何 JSON 前，先用 `inspect_score_facts.py` 的三个确定性子命令提取真实总谱事实（严禁仅凭“非休止小节区间”猜动机）：
 
 ```bash
-uv --directory pipeline run --frozen python inspect_score_facts.py \
-  <movement_dir>/score/full.mxl \
-  --reduction-map <movement_dir>/score/study.reduction-map.json --json
+# 1) 提取 staffRosterHash、物理 StaffRef、拍号/调号变化与非休止区间
+uv --directory pipeline run --frozen python inspect_score_facts.py roster \
+  --movement <movement_dir> --json
+
+# 2) 转译关键乐段的真实演奏音高、时值与分声部（voice）时间线
+uv --directory pipeline run --frozen python inspect_score_facts.py transcribe \
+  --movement <movement_dir> --staves P11,P14 --start 138:3 --end 150:1 --pitch concert --ties merge
+
+# 3) 用原型动机在全总谱全声部做确定性检索（interval-rhythm / exact / contour-rhythm / rhythm / approximate）
+uv --directory pipeline run --frozen python inspect_score_facts.py match \
+  --movement <movement_dir> --seed-staff P14 --seed-voice 1 --start 0:1 --end 12:1 \
+  --mode interval-rhythm --transposition any
 ```
 
 重点核对输出中的：
 - 规范小节范围（含弱起 `m.0` 或从 `m.1` 起）及末尾哨兵 `terminalEndAnchor`（`m = totalMeasures + 1`）
-- `staffRosterHash` 与 `staffRoster`（每条谱表的精确 `ref`、`topology`、`rigidGroup` 与非桥接发声区间 `exactActiveRuns`）
+- `staffRosterHash` 与 `staffRoster`（每条物理谱表的精确 `ref`、`topology`、`rigidGroup` 与非桥接发声区间 `exactActiveRuns`）
 - 拍号/调号变化小节与排练号（作为 `form.json` 与 `commentary.json` 的锚点）
-- 每件标准乐器的非休止连续区间（作为 `motifs.json` 每个 `occurrence` 的硬边界）
+- `transcribe` 与 `match` 给出的逐音符演奏声部、精确起始/终止拍位（含弱起分数拍如 `138:3`、`138:3.75`）与所有齐奏/再现声部
 
 ---
 
@@ -42,16 +51,24 @@ uv --directory pipeline run --frozen python inspect_score_facts.py \
 
 ---
 
-## 3. 编写 `guide/motifs.json`（Schema v2）
+## 3. 编写 `guide/motifs.json`（Schema v3 · 音符级精确动机标注）
 
-严格遵守 [schemas/guide.schema.json](../../../schemas/guide.schema.json) 的 `MotifsFile`（`schemaVersion: 2`）：
-- **数量克制**：单个乐章提炼 **3–6 个**听众一听就能辨认、贯穿全乐章的视觉/听觉动机，避免堆砌琐碎分析标签。
+严格遵守 [schemas/guide.schema.json](../../../schemas/guide.schema.json) 的 `MotifsFile`（`schemaVersion: 3`）：
+- **动机 vs 曲式严格分离**：只标**可凭音高/音程/节奏轮廓直接辨认的乐思、主题或节奏细胞**；严禁把 20–50 小节的整段曲式、织体或情绪高潮当成一条动机（单条 `occurrence` 硬上限 ≤ 16 小节）。
+- **数量克制**：单个乐章提炼 **3–5 个**核心动机，每条动机指定一个规范原型 `prototypeId`（必须是本动机 `occurrences` 内的某条 ID）。
 - **字段规范**：
-  - `occurrences`（非 `spans`），每个条目包含稳定的 `id`（如 `M1-1`, `M1-2`）；
-  - `start` / `end` 使用 `ScoreAnchor`（`{ "m": <int>, "beat"?: <number> }`，拍号采用 1-based，弱起小节 `m: 0` 同样从 `beat: 1` 起）；
-  - `target` 使用 `SemanticTarget`（`{ "families": [...], "instruments"?: [...] }`），严格从 `common.schema.json` 的 28 个标准 `InstrumentId` 中取值；
+  - 顶层必填 `"schemaVersion": 3` 与来自 Step 1 的 16 位 hex `"staffRosterHash"`；
+  - `occurrences` 须按 `(startTick, id)` 时间顺序排列，且 `id` 在整个乐章内全局唯一；
+  - `start` / `end` 严格采用**左闭右开半开区间 `[start, end)`**（缺省 `beat` 恒为 `1`，支持分数拍如 `3.5`，末尾哨兵为 `{ "m": totalMeasures + 1, "beat": 1 }`）；
+  - `staves` 必填精确物理 `StaffRef[]`（如 `["P11", "P14"]`、`["P14#1"]`，仅列真正演奏该动机的谱表，绝不把伴奏声部或未独奏的同组乐器混入）；
+  - `voices`（可选）：当同一谱表存在多声部（如双声部木管/弦乐）且仅部分声部演奏动机时，显式指定 `{ "P9": ["1"] }`；
+  - `target`：由 `staves` + `staffRoster` 严格推导的 `SemanticTarget`（`xcheck_cards.py` 硬校验二者一致）；
   - `role` 标明音乐学角色（`exposition` / `response` / `variation` / `counterpoint` / `fragmentation` / `climax` / `reminiscence` / `coda`）。
-- **事实对照**：逐条核对每个 `occurrence` 的 `start.m..end.m` 在 Step 1 的 `Instrument Active Measure Runs` 中确实有音（非休止覆盖率 ≥ 50%，开头不得连续 3+ 小节全休止；极少数刻意留白段落才允许标 `"allowSparse": true`）。
+- **硬事实对照**：
+  - 每一条 `staves` 独立核验发声（覆盖率 ≥ 35%、开头无超 120 tick 空休止、结尾无冗余空小节、内部无 >1.5 小节静默断层）；
+  - 同一音符 `(staffRef, voice, onsetTick)` 严禁被两条 occurrence 冲突认领；
+  - 若某段音乐是已有原型的精确再现，必须归入原动机，严禁另起新动机 ID（`xcheck_cards.py` 会直接拦截跨原型重复）；
+  - 渲染端直接为所属音符（含一致和弦符干与一致连音符杠）着色，不再铺五线谱底色带；避免与实时播放朱砂红高亮（`#d43d1a`）混淆，动机色优先从博物墨色系（`#2b7a9b` / `#8b5a3c` / `#4f7356` / `#9a6d1f` / `#754c78`）中选取。
 
 ---
 
@@ -89,7 +106,7 @@ uv --directory pipeline run --frozen python inspect_score_facts.py \
 ## 7. 硬门禁闭环校验（完成前必跑）
 
 ```bash
-uv --directory pipeline run --frozen python xcheck_cards.py <movement_dir>
+uv --directory pipeline run --frozen python xcheck_cards.py <movement_dir> --json
 ```
 
-**必须退出码为 0（`[xcheck] OK`）才算完成。** 若报任何 Schema、连续性、声部覆盖率不足、开头空休止、`direction.json` 指纹/重叠/静默主角或 i18n 孤立键错误，立即对照 Step 1 的 Score Fact Sheet 修正并重跑直到全绿。
+**必须退出码为 0（`"ok": true`）才算完成。** 若报任何 Schema v3、曲式连续性、单谱表发声覆盖率/首尾静默/跨原型重复/音符重叠冲突、`direction.json` 指纹/重叠/静默主角或 i18n 孤立键错误，立即对照 Step 1 的 `transcribe`/`match` 客观事实修正并重跑直到全绿。

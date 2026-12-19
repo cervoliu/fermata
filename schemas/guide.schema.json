@@ -45,15 +45,19 @@
     },
     "MotifsFile": {
       "type": "object",
-      "required": ["schemaVersion", "motifs"],
+      "required": ["schemaVersion", "staffRosterHash", "motifs"],
       "additionalProperties": false,
       "properties": {
-        "schemaVersion": { "const": 2 },
+        "schemaVersion": { "const": 3 },
+        "staffRosterHash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        },
         "motifs": {
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["id", "code", "name", "color", "description", "occurrences"],
+            "required": ["id", "code", "name", "color", "description", "prototypeId", "occurrences"],
             "additionalProperties": false,
             "properties": {
               "id": { "type": "string", "minLength": 1 },
@@ -61,21 +65,40 @@
               "name": { "type": "string", "minLength": 1 },
               "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
               "description": { "type": "string", "minLength": 1 },
+              "prototypeId": { "type": "string", "minLength": 1 },
               "occurrences": {
                 "type": "array",
                 "minItems": 1,
                 "items": {
                   "type": "object",
-                  "required": ["id", "start", "end", "target"],
+                  "required": ["id", "start", "end", "staves", "target"],
                   "additionalProperties": false,
                   "properties": {
                     "id": { "type": "string", "minLength": 1 },
                     "start": { "$ref": "common.schema.json#/$defs/ScoreAnchor" },
                     "end": { "$ref": "common.schema.json#/$defs/ScoreAnchor" },
+                    "staves": {
+                      "type": "array",
+                      "minItems": 1,
+                      "uniqueItems": true,
+                      "items": { "$ref": "#/$defs/StaffRef" }
+                    },
+                    "voices": {
+                      "type": "object",
+                      "minProperties": 1,
+                      "additionalProperties": false,
+                      "patternProperties": {
+                        "^[^#\\s]+(?:#[1-9][0-9]*)?$": {
+                          "type": "array",
+                          "minItems": 1,
+                          "uniqueItems": true,
+                          "items": { "type": "string", "minLength": 1, "pattern": "\\S" }
+                        }
+                      }
+                    },
                     "target": { "$ref": "common.schema.json#/$defs/SemanticTarget" },
                     "role": { "$ref": "common.schema.json#/$defs/MotifRole" },
-                    "note": { "type": "string" },
-                    "allowSparse": { "type": "boolean" }
+                    "note": { "type": "string" }
                   }
                 }
               }

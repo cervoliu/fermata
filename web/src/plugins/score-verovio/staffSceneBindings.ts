@@ -94,12 +94,6 @@ export interface SystemCondenseBinding {
   appliedVersion: number
 }
 
-export interface MotifCondenseItem {
-  staffIdx: number
-  el: SVGRectElement
-  appliedVersion: number
-}
-
 const TOP_PINNED_CLASSES = new Set(['mNum', 'tempo', 'reh'])
 
 const VERTICAL_PATH_RE =
@@ -948,28 +942,5 @@ export function applyCondensationToSystem(
   }
   for (const pinned of sysBinding.topPinnedEls) {
     applyTranslateY(pinned.el, pinned.baseTransform, layout.topAnchorDeltaY * pinned.nativeScaleY)
-  }
-}
-
-/**
- * Apply vertical FrameLayout to one motif background band rect.
- */
-export function applyCondensationToMotifItem(
-  item: MotifCondenseItem,
-  layout: FrameLayout,
-  version: number
-): void {
-  if (item.appliedVersion === version) return
-  item.appliedVersion = version
-
-  const op = layout.visible[item.staffIdx] ? (layout.opacity[item.staffIdx] ?? 1) : 0
-  applyVisibilityOpacity(item.el, op)
-  if (op > 0.002) {
-    const dy = layout.deltaY[item.staffIdx] ?? 0
-    if (Math.abs(dy) < 0.05) {
-      item.el.removeAttribute('transform')
-    } else {
-      item.el.setAttribute('transform', `translate(0, ${dy.toFixed(1)})`)
-    }
   }
 }
