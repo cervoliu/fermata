@@ -14,6 +14,8 @@ export interface TopPinnedElementBinding {
   el: SVGGElement
   baseTransform: string
   nativeScaleY: number
+  /** Original uncondensed world-space bottom Y of this top-pinned element (for collision clearance). */
+  origBottomY?: number
 }
 
 export interface BarLineSegmentBinding {
@@ -36,6 +38,8 @@ export interface MeasureCondenseBinding {
   attachedEls: AttachedElementBinding[]
   topPinnedEls: TopPinnedElementBinding[]
   barLineSegments: BarLineSegmentBinding[]
+  /** Per-staff upper ink top Y in this specific measure (populated only when topPinnedEls is non-empty). */
+  staffUpperInkTopY?: Float32Array
   /** Per-staff flag indicating required non-note notation (dynamics, hairpins, ties, etc.) */
   staffHasRequiredNotation: boolean[]
   /** Any cross-staff endpoint pairs discovered (e.g. cross-staff slur/tie) */
@@ -268,10 +272,12 @@ export function indexMeasureCondenseBinding(
     }
 
     if (TOP_PINNED_CLASSES.has(cls)) {
+      const box = mapBBox(gEl)
       topPinnedEls.push({
         el: gEl,
         baseTransform: gEl.getAttribute('transform') ?? '',
         nativeScaleY: computeNativeScaleY(gEl, mapPoint),
+        origBottomY: box && Number.isFinite(box.bottom) ? box.bottom : undefined,
       })
       continue
     }
@@ -327,11 +333,32 @@ export function indexMeasureCondenseBinding(
     }
   }
 
+  let staffUpperInkTopY: Float32Array | undefined
+  if (topPinnedEls.length > 0 && staffCount > 0) {
+    staffUpperInkTopY = new Float32Array(staffCount)
+    for (let i = 0; i < staffCount; i++) {
+      staffUpperInkTopY[i] = staffGeoms[i].topY
+    }
+    for (const s of staves) {
+      const box = mapBBox(s.el)
+      if (box && Number.isFinite(box.top)) {
+        staffUpperInkTopY[s.staffIdx] = Math.min(staffUpperInkTopY[s.staffIdx], box.top)
+      }
+    }
+    for (const att of attachedEls) {
+      const box = mapBBox(att.el)
+      if (box && Number.isFinite(box.top)) {
+        staffUpperInkTopY[att.staffIdx] = Math.min(staffUpperInkTopY[att.staffIdx], box.top)
+      }
+    }
+  }
+
   return {
     staves,
     attachedEls,
     topPinnedEls,
     barLineSegments,
+    ...(staffUpperInkTopY ? { staffUpperInkTopY } : {}),
     staffHasRequiredNotation,
     coupledPairs,
     appliedVersion: -1,
@@ -555,8 +582,39 @@ export function applyCondensationToMeasure(
     }
   }
 
+  const TOP_PINNED_CLEARANCE_WORLD = 160
   for (const pinned of binding.topPinnedEls) {
-    applyTranslateY(pinned.el, pinned.baseTransform, layout.topAnchorDeltaY * pinned.nativeScaleY)
+    let topDeltaY = layout.topAnchorDeltaY
+    if (
+      !layout.isIdentity &&
+      pinned.origBottomY !== undefined &&
+      binding.staffUpperInkTopY &&
+      binding.staffUpperInkTopY.length === layout.weights.length
+    ) {
+      // Smoothly lift top-pinned tempo/rehearsal markings above the topmost visible staff's
+      // actual local upper ink (beams, ledger lines, above-staff dir text) in this measure.
+      let remaining = 1
+      let liftSum = 0
+      let liftWeightSum = 0
+      const placedBottomY = pinned.origBottomY + layout.topAnchorDeltaY
+      for (let s = 0; s < layout.weights.length && remaining > 1e-6; s++) {
+        const w = layout.weights[s]
+        if (w <= 0) continue
+        const share = Math.min(remaining, w)
+        const staffInkTopY = binding.staffUpperInkTopY[s] + layout.deltaY[s]
+        const clearanceNeeded = Math.max(
+          0,
+          placedBottomY - (staffInkTopY - TOP_PINNED_CLEARANCE_WORLD)
+        )
+        liftSum += clearanceNeeded * share
+        liftWeightSum += share
+        remaining -= share
+      }
+      if (liftWeightSum > 0) {
+        topDeltaY -= liftSum / liftWeightSum
+      }
+    }
+    applyTranslateY(pinned.el, pinned.baseTransform, topDeltaY * pinned.nativeScaleY)
   }
 
   for (const seg of binding.barLineSegments) {

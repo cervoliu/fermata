@@ -5,6 +5,11 @@ import type {
   FramePlan,
 } from '../../src/export/contracts'
 
+export type VideoFilterPlan = Pick<
+  FramePlan,
+  'viewportWidth' | 'viewportHeight' | 'deviceScaleFactor' | 'outputWidth' | 'outputHeight'
+>
+
 export interface EncoderSpec {
   readonly id: ExportEncoder
   readonly codec: ExportVideoCodec
@@ -13,7 +18,7 @@ export interface EncoderSpec {
   readonly mp4Tag?: 'hvc1'
   readonly defaultWorkerCap?: number
   buildDeviceArgs(): string[]
-  buildVideoFilter(): string
+  buildVideoFilter(plan?: VideoFilterPlan): string
   buildCodecArgs(plan: Pick<FramePlan, 'outputWidth' | 'fps'>): string[]
 }
 
@@ -27,9 +32,19 @@ function targetBitrate(plan: Pick<FramePlan, 'outputWidth' | 'fps'>, codec: Expo
   return plan.fps >= 60 ? '18M' : '12M'
 }
 
-const BT709_YUV420P_VF = 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p'
-const BT709_NV12_VF = 'scale=out_color_matrix=bt709:out_range=tv,format=nv12'
-const BT709_VAAPI_VF = 'scale=out_color_matrix=bt709:out_range=tv,format=nv12,hwupload'
+function buildBt709Filter(
+  pixelFormat: 'yuv420p' | 'nv12',
+  plan?: VideoFilterPlan,
+  extraTail?: string
+): string {
+  const needsDownscale =
+    plan !== undefined &&
+    (plan.viewportWidth * plan.deviceScaleFactor !== plan.outputWidth ||
+      plan.viewportHeight * plan.deviceScaleFactor !== plan.outputHeight)
+  const scalePrefix = needsDownscale ? `scale=${plan.outputWidth}:${plan.outputHeight}:` : 'scale='
+  const tail = extraTail ? `,${extraTail}` : ''
+  return `${scalePrefix}flags=lanczos+accurate_rnd+full_chroma_int:out_color_matrix=bt709:out_range=tv,format=${pixelFormat}${tail}`
+}
 
 const ENCODER_REGISTRY: Record<ExportEncoder, EncoderSpec> = {
   libx264: {
@@ -38,14 +53,14 @@ const ENCODER_REGISTRY: Record<ExportEncoder, EncoderSpec> = {
     hardware: false,
     platforms: ['darwin', 'linux', 'win32'],
     buildDeviceArgs: () => [],
-    buildVideoFilter: () => BT709_YUV420P_VF,
+    buildVideoFilter: (plan) => buildBt709Filter('yuv420p', plan),
     buildCodecArgs: () => [
       '-c:v',
       'libx264',
       '-preset',
-      'fast',
+      'medium',
       '-crf',
-      '16',
+      '14',
       '-x264-params',
       'open-gop=0:scenecut=0',
       '-profile:v',
@@ -63,7 +78,7 @@ const ENCODER_REGISTRY: Record<ExportEncoder, EncoderSpec> = {
     hardware: true,
     platforms: ['darwin'],
     buildDeviceArgs: () => [],
-    buildVideoFilter: () => BT709_YUV420P_VF,
+    buildVideoFilter: (plan) => buildBt709Filter('yuv420p', plan),
     buildCodecArgs: (plan) => [
       '-c:v',
       'h264_videotoolbox',
@@ -87,7 +102,7 @@ const ENCODER_REGISTRY: Record<ExportEncoder, EncoderSpec> = {
     platforms: ['linux', 'win32'],
     defaultWorkerCap: 1,
     buildDeviceArgs: () => [],
-    buildVideoFilter: () => BT709_YUV420P_VF,
+    buildVideoFilter: (plan) => buildBt709Filter('yuv420p', plan),
     buildCodecArgs: () => [
       '-c:v',
       'h264_nvenc',
@@ -117,7 +132,7 @@ const ENCODER_REGISTRY: Record<ExportEncoder, EncoderSpec> = {
     platforms: ['linux', 'win32'],
     defaultWorkerCap: 1,
     buildDeviceArgs: () => [],
-    buildVideoFilter: () => BT709_NV12_VF,
+    buildVideoFilter: (plan) => buildBt709Filter('nv12', plan),
     buildCodecArgs: (plan) => [
       '-c:v',
       'h264_qsv',
@@ -144,7 +159,7 @@ const ENCODER_REGISTRY: Record<ExportEncoder, EncoderSpec> = {
       '-vaapi_device',
       process.env.FERMATA_VAAPI_DEVICE?.trim() || '/dev/dri/renderD128',
     ],
-    buildVideoFilter: () => BT709_VAAPI_VF,
+    buildVideoFilter: (plan) => buildBt709Filter('nv12', plan, 'hwupload'),
     buildCodecArgs: (plan) => [
       '-c:v',
       'h264_vaapi',
@@ -165,7 +180,7 @@ const ENCODER_REGISTRY: Record<ExportEncoder, EncoderSpec> = {
     mp4Tag: 'hvc1',
     defaultWorkerCap: 2,
     buildDeviceArgs: () => [],
-    buildVideoFilter: () => BT709_YUV420P_VF,
+    buildVideoFilter: (plan) => buildBt709Filter('yuv420p', plan),
     buildCodecArgs: (plan) => [
       '-c:v',
       'libx265',
@@ -191,7 +206,7 @@ const ENCODER_REGISTRY: Record<ExportEncoder, EncoderSpec> = {
     platforms: ['darwin'],
     mp4Tag: 'hvc1',
     buildDeviceArgs: () => [],
-    buildVideoFilter: () => BT709_YUV420P_VF,
+    buildVideoFilter: (plan) => buildBt709Filter('yuv420p', plan),
     buildCodecArgs: (plan) => [
       '-c:v',
       'hevc_videotoolbox',
@@ -218,7 +233,7 @@ const ENCODER_REGISTRY: Record<ExportEncoder, EncoderSpec> = {
     mp4Tag: 'hvc1',
     defaultWorkerCap: 1,
     buildDeviceArgs: () => [],
-    buildVideoFilter: () => BT709_YUV420P_VF,
+    buildVideoFilter: (plan) => buildBt709Filter('yuv420p', plan),
     buildCodecArgs: () => [
       '-c:v',
       'hevc_nvenc',

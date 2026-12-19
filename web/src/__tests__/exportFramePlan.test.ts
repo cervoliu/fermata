@@ -58,6 +58,22 @@ describe('export/framePlan', () => {
     expect(r30.plan.outputAudioSamples).toBe(600 * 1600)
     expect(r30.plan.sourceAudioSamples).toBe(20 * 48_000)
 
+    const r1080Ss = computeFramePlan({
+      meter: METER_4_4_NO_PICKUP,
+      alignment: ALIGN_4_4,
+      durationSec: 20.0,
+      globalDelayMs: 0,
+      resolution: '1080p',
+      supersample: true,
+      fps: 60,
+      scope: { kind: 'full' },
+    })
+    expect(r1080Ss.ok).toBe(true)
+    if (!r1080Ss.ok) return
+    expect(r1080Ss.plan.deviceScaleFactor).toBe(2)
+    expect(r1080Ss.plan.outputWidth).toBe(1920)
+    expect(r1080Ss.plan.outputHeight).toBe(1080)
+
     const r4k60 = computeFramePlan({
       meter: METER_4_4_NO_PICKUP,
       alignment: ALIGN_4_4,

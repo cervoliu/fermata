@@ -182,6 +182,8 @@ export interface ExportRequest {
   schemaVersion: 3
   sessionId: string
   resolution: ExportResolution
+  /** Optional 2x Retina supersampling for 1080p (captures 3840x2160 and Lanczos-downscales to 1920x1080). */
+  supersample?: boolean
   fps: ExportFps
   encoder: ExportEncoder
   scope: ExportScope

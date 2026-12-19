@@ -158,6 +158,7 @@ export interface SubmitExportParams {
   audioFile?: File
   workAudioRef?: WorkAudioRef
   resolution: ExportResolution
+  supersample?: boolean
   fps: ExportFps
   encoder: ExportEncoder
   scope: ExportScope
@@ -256,6 +257,7 @@ export async function submitExportJob(params: SubmitExportParams): Promise<Expor
       schemaVersion: EXPORT_SCHEMA_VERSION,
       sessionId,
       resolution: params.resolution,
+      ...(params.supersample ? { supersample: true } : {}),
       fps: params.fps,
       encoder: params.encoder,
       scope: params.scope,

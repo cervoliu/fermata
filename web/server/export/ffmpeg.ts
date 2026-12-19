@@ -87,7 +87,7 @@ export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): str
     'pipe:0',
     '-an',
     '-vf',
-    spec.buildVideoFilter(),
+    spec.buildVideoFilter(plan),
     ...spec.buildCodecArgs(plan),
     '-g',
     String(gopSize),

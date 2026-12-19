@@ -38,6 +38,7 @@ import {
 } from '../../server/export/cliRunStore'
 import {
   buildEncoderProbeArgs,
+  computeWorkerBudget,
   probeEncoderRuntime,
 } from '../../server/export/capabilities'
 import {
@@ -765,8 +766,42 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
     const inputIdx = vaapiProbe.indexOf('-i')
     expect(devIdx).toBeGreaterThan(-1)
     expect(devIdx).toBeLessThan(inputIdx)
-    expect(vaapiProbe).toContain('scale=out_color_matrix=bt709:out_range=tv,format=nv12,hwupload')
+    expect(vaapiProbe).toContain(
+      'scale=flags=lanczos+accurate_rnd+full_chroma_int:out_color_matrix=bt709:out_range=tv,format=nv12,hwupload'
+    )
     expect(vaapiProbe).not.toContain('-pix_fmt')
+
+    // 1080p supersampled plan (2x Retina capture -> 1920x1080 Lanczos downscale)
+    const supersampled1080Plan: FramePlan = {
+      startSec: 0,
+      endSec: 1,
+      fps: 60,
+      introFrames: 0,
+      scoreFrames: 60,
+      outroFrames: 0,
+      introFadeOutFrames: 0,
+      outroFadeInFrames: 0,
+      frameCount: 60,
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+      deviceScaleFactor: 2,
+      outputWidth: 1920,
+      outputHeight: 1080,
+      introAudioSamples: 0,
+      sourceAudioSamples: 48_000,
+      outputAudioSamples: 48_000,
+      outputDurationSec: 1,
+    }
+    const x264Supersampled = buildFfmpegVideoOnlyChunkArgs({
+      plan: supersampled1080Plan,
+      chunk: { index: 0, startFrame: 0, endFrame: 60, frameCount: 60, startSec: 0, durationSec: 1 },
+      encoder: 'libx264',
+      outputChunkTmpPath: '/tmp/c0.mp4.tmp',
+    })
+    expect(x264Supersampled).toContain(
+      'scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int:out_color_matrix=bt709:out_range=tv,format=yuv420p'
+    )
+    expect(computeWorkerBudget('1080p', 2)).toEqual(computeWorkerBudget('4k', 2))
 
     const hevcPlan: FramePlan = {
       startSec: 0,

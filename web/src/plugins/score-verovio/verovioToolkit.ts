@@ -48,6 +48,7 @@ export const CONTINUOUS_VEROVIO_OPTIONS: Record<string, unknown> = {
   svgAdditionalAttribute: [
     'measure@n',
     'staff@n',
+    'note@grace',
     'dynam@staff',
     'dir@staff',
     'hairpin@staff',

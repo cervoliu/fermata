@@ -353,6 +353,34 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     expect(notes[2].querySelector('duration')?.textContent).toBe('2')
   })
 
+  it('strips hidden and isolated-punctuation playback-hack <direction> markings while keeping real tempo words', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+      <score-partwise version="3.1">
+        <part-list><score-part id="P1"><part-name>Flute</part-name></score-part></part-list>
+        <part id="P1">
+          <measure number="1">
+            <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+            <direction placement="above">
+              <direction-type><words font-weight="bold">Sehr langsam</words></direction-type>
+              <sound tempo="29"/>
+            </direction>
+            <direction placement="above">
+              <direction-type><words font-weight="bold">.</words></direction-type>
+              <sound tempo="15"/>
+            </direction>
+            <direction placement="above" print-object="no">
+              <direction-type><words>hidden note</words></direction-type>
+            </direction>
+            <note><rest/><duration>16</duration><voice>1</voice></note>
+          </measure>
+        </part>
+      </score-partwise>`
+    const norm = normalizeFullScoreMusicXml(xml, { numerator: 4, denominator: 4, totalMeasures: 1 })
+    const doc = new DOMParser().parseFromString(norm, 'application/xml')
+    const words = Array.from(doc.querySelectorAll('direction words')).map((w) => w.textContent?.trim())
+    expect(words).toEqual(['Sehr langsam'])
+  })
+
   it('H-R1: rejects full 4/8 bar as pickup at divisions=1 and rejects fractional durations like 1.9', () => {
     const fullBarAtDiv1 = `<?xml version="1.0" encoding="UTF-8"?>
       <score-partwise version="3.1">

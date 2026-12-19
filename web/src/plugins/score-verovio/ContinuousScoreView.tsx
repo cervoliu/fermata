@@ -2227,27 +2227,36 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const condenser = new StaffCondensationController(activityIndex)
 
     // 3. Extract onset anchor median notehead X in world space & fit PCHIP scroll camera
-    // Sample up to 5 evenly-distributed attacks per simultaneous Tutti column to keep Stage 2 crisp
+    // Sample up to 5 evenly-distributed non-grace attacks per simultaneous Tutti column to keep
+    // Stage 2 crisp while preventing zero-duration ornaments (e.g. trailing 32nd grace notes near
+    // barlines) from pinning the playhead into freeze-then-teleport plateaus.
     const rawOnsets: RawOnsetPoint[] = engraved.timemap.onsetAnchors.map((entry) => {
       const ids = entry.attackIds
       if (ids.length > 0) {
-        const xs: number[] = []
-        const sampleCount = Math.min(5, ids.length)
-        const step = sampleCount < ids.length ? (ids.length - 1) / (sampleCount - 1) : 1
-        for (let k = 0; k < sampleCount; k++) {
-          const noteId = ids[sampleCount < ids.length ? Math.round(k * step) : k]
-          const noteEl = noteMap.get(noteId)
+        const nonGraceEls: SVGGraphicsElement[] = []
+        for (let k = 0; k < ids.length; k++) {
+          const noteEl = noteMap.get(ids[k])
           if (!noteEl) continue
-          const headEl = noteEl.querySelector<SVGGraphicsElement>('g.notehead') ?? noteEl
-          const wb = mapBBoxForEl(headEl)
-          if (wb) xs.push(wb.centerX)
+          if (noteEl.hasAttribute('data-grace')) continue
+          nonGraceEls.push(noteEl)
         }
-        const med = medianFinite(xs)
-        return {
-          tick: entry.tick,
-          mNum: entry.mNum,
-          x: med,
-          hasRealAttack: med !== null,
+        if (nonGraceEls.length > 0) {
+          const xs: number[] = []
+          const sampleCount = Math.min(5, nonGraceEls.length)
+          const step = sampleCount < nonGraceEls.length ? (nonGraceEls.length - 1) / (sampleCount - 1) : 1
+          for (let k = 0; k < sampleCount; k++) {
+            const noteEl = nonGraceEls[sampleCount < nonGraceEls.length ? Math.round(k * step) : k]
+            const headEl = noteEl.querySelector<SVGGraphicsElement>('g.notehead') ?? noteEl
+            const wb = mapBBoxForEl(headEl)
+            if (wb) xs.push(wb.centerX)
+          }
+          const med = medianFinite(xs)
+          return {
+            tick: entry.tick,
+            mNum: entry.mNum,
+            x: med,
+            hasRealAttack: med !== null,
+          }
         }
       }
       return {

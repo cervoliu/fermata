@@ -878,6 +878,23 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
     expect(plateauCam.xAtTick(960)).toBe(500)
     expect(plateauCam.tickAtX(500, 'earliest')).toBe(480)
     expect(plateauCam.tickAtX(500, 'latest')).toBe(960)
+
+    // Micro-tick trailing ornament near barEnd-1 must not freeze-then-teleport across the barline
+    const graceLeapKnots = [
+      { tick: 0, x: 0, mNum: 1 },
+      { tick: 1800, x: 1800, mNum: 1 },
+      { tick: 1892, x: 1800, mNum: 1 }, // trailing 32nd grace note clamped near barEnd
+      { tick: 1920, x: 2400, mNum: 2 }, // wide barline leap over only 28 ticks
+      { tick: 3840, x: 4320, mNum: 3 },
+    ]
+    const graceCam = createSmoothScrollCamera(createPchipScrollCamera(graceLeapKnots), 500, {
+      attacks: graceLeapKnots.slice(1, 4),
+      maxSpacingFraction: 0.15,
+    })
+    // Between tick 1800 and 1892 the camera must keep gliding smoothly instead of freezing at 1800
+    expect(graceCam.xAtTick(1860) - graceCam.xAtTick(1800)).toBeGreaterThan(80)
+    // And across the final 28 ticks (1892..1920) it must not teleport hundreds of world units
+    expect(graceCam.xAtTick(1920) - graceCam.xAtTick(1892)).toBeLessThan(260)
   })
 
   it('interpolates live audio smoothly via PLL without breaking deterministic window.__renderAt', async () => {

@@ -204,6 +204,59 @@ describe('M2.3 staffCondensation deterministic smooth condensation', () => {
       const actualGap = layout.compactedTopY[2] - layout.compactedBottomY[0]
       expect(actualGap).toBeGreaterThanOrEqual(envelopes[0].bottomPad + envelopes[2].topPad)
     })
+
+    it('lifts top-pinned tempo markings above the topmost visible staff local upper ink when staff 0 collapses', () => {
+      const svgNs = 'http://www.w3.org/2000/svg'
+      const { staffGeoms, origWorldTopY, origWorldBottomY } = makeStaffGeoms([1000], 720, 0, 520)
+      const mEl = document.createElementNS(svgNs, 'g')
+      mEl.setAttribute('class', 'measure')
+
+      // Staff 0 (Flute rest) and Staff 1 (Violin I with tall upper beam + dir reaching 500 units above topY)
+      const s0 = document.createElementNS(svgNs, 'g')
+      s0.setAttribute('class', 'staff')
+      s0.setAttribute('data-n', '1')
+      const s1 = document.createElementNS(svgNs, 'g')
+      s1.setAttribute('class', 'staff')
+      s1.setAttribute('data-n', '2')
+      const tempoEl = document.createElementNS(svgNs, 'g')
+      tempoEl.setAttribute('class', 'tempo')
+      mEl.append(s0, s1, tempoEl)
+
+      const boxMap = new Map<Element, { top: number; bottom: number; centerY: number }>([
+        [s0, { top: staffGeoms[0].topY, bottom: staffGeoms[0].bottomY, centerY: staffGeoms[0].centerY }],
+        [s1, { top: staffGeoms[1].topY - 500, bottom: staffGeoms[1].bottomY, centerY: staffGeoms[1].centerY }],
+        // Tempo originally sat cozy 120 units above empty Flute staff 0
+        [tempoEl, { top: staffGeoms[0].topY - 320, bottom: staffGeoms[0].topY - 120, centerY: staffGeoms[0].topY - 220 }],
+      ])
+
+      const binding = indexMeasureCondenseBinding(
+        mEl,
+        staffGeoms,
+        new Map(),
+        new Map(),
+        (_e, x, y) => ({ x, y }),
+        (el) => boxMap.get(el) ?? null
+      )
+
+      // Collapse staff 0 so Violin I (staff 1) becomes the top visible staff at staffGeoms[0].topY
+      const layout = computeCompactedVerticalLayout(
+        staffGeoms,
+        origWorldTopY,
+        origWorldBottomY,
+        new Float32Array([0, 1]),
+        undefined,
+        new Int32Array([0, 1])
+      )
+      applyCondensationToMeasure(binding, layout, 1)
+
+      const tf = tempoEl.getAttribute('transform') ?? ''
+      const match = /translate\(0,\s*([+-]?[\d.]+)\)/.exec(tf)
+      expect(match).not.toBeNull()
+      const appliedDy = Number(match![1])
+      // Placed tempo bottom must clear Violin I's upper ink (staff0.topY - 500) by >= 160 world units
+      const placedBottom = staffGeoms[0].topY - 120 + appliedDy
+      expect(placedBottom).toBeLessThanOrEqual(staffGeoms[0].topY - 500 - 160 + 1)
+    })
   })
 
   describe('buildDeterministicCondensationPlan preimages, curve & fallback', () => {

@@ -34,6 +34,7 @@ export interface StartExportArgs {
   locale: LocaleCode
   activeRecording: RecordingSlot
   resolution: ExportResolution
+  supersample?: boolean
   fps: ExportFps
   encoder: ExportEncoder
   scope: ExportScope
@@ -170,6 +171,7 @@ export function useExportJobs(enabled = true) {
           audioFile: built.audioFile,
           workAudioRef: built.workAudioRef,
           resolution: args.resolution,
+          supersample: args.supersample,
           fps: args.fps,
           encoder: args.encoder,
           scope: args.scope,

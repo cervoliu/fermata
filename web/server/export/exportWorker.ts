@@ -407,7 +407,7 @@ export async function runExportWorker(
         }
       }
 
-      const budget = computeWorkerBudget(resolutionTag)
+      const budget = computeWorkerBudget(resolutionTag, plan.deviceScaleFactor)
       const defaultWorkers =
         encoderSpec.defaultWorkerCap !== undefined
           ? Math.min(budget.defaultWorkers, encoderSpec.defaultWorkerCap)
@@ -770,12 +770,18 @@ export async function runExportWorker(
 
                   if (!checkedPngDimensions) {
                     checkedPngDimensions = true
+                    const expectedCaptureWidth = plan.viewportWidth * plan.deviceScaleFactor
+                    const expectedCaptureHeight = plan.viewportHeight * plan.deviceScaleFactor
                     const dims = parsePngDimensions(png)
-                    if (!dims || dims.width !== plan.outputWidth || dims.height !== plan.outputHeight) {
+                    if (
+                      !dims ||
+                      dims.width !== expectedCaptureWidth ||
+                      dims.height !== expectedCaptureHeight
+                    ) {
                       failPool(
                         makeFailure(
                           'FRAME_MISMATCH',
-                          `Captured PNG dimensions ${dims ? `${dims.width}x${dims.height}` : 'invalid'} did not match expected ${plan.outputWidth}x${plan.outputHeight}.`,
+                          `Captured PNG dimensions ${dims ? `${dims.width}x${dims.height}` : 'invalid'} did not match expected ${expectedCaptureWidth}x${expectedCaptureHeight}.`,
                           false,
                           { frameIndex: frameIdx }
                         )

@@ -324,6 +324,7 @@ export class ExportJobManager {
       durationSec: rec.snapshot.recording.durationSec,
       globalDelayMs: rec.snapshot.recording.globalDelayMs,
       resolution: req.resolution,
+      supersample: req.supersample,
       fps: req.fps,
       scope: req.scope,
       editorial: rec.snapshot.editorial,
