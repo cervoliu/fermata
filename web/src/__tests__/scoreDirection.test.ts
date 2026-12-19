@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import type { AlignmentPoint, DirectionFile, MeterSpec } from '../core/types'
+import type { AlignmentPoint, DirectionFile, MeasureSegment, MeterSpec } from '../core/types'
 import { barBeatToTick } from '../core/tickMapper'
+import { buildPerformanceTimeline } from '../core/performanceTimeline'
 import { buildStaffActivityIndex } from '../plugins/score-verovio/staffActivity'
 import { buildDefaultInkEnvelopes } from '../plugins/score-verovio/staffSceneBindings'
 import type { StaffGeom } from '../plugins/score-verovio/staffGutter'
@@ -372,5 +373,105 @@ describe('scoreDirection prototype planner & stateless sampler', () => {
     for (const sh of plan.shots) {
       expect(sh.mEnd - sh.mStart + 1).toBeGreaterThanOrEqual(3)
     }
+  })
+
+  it('unfolds shots identically across Pass 1 and Pass 2 of a repeated exposition and resolves post-repeat measures accurately', () => {
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 12 }
+    const segments: MeasureSegment[] = [
+      [1, 6],
+      [1, 6],
+      [7, 12],
+    ]
+    const timeline = buildPerformanceTimeline(meter, segments)
+    const staffGeoms = makeStaffGeoms()
+    // 18 unfolded measures: [m1..6 (Pass 1), m1..6 (Pass 2), m7..12 (Dev)]
+    const measureGeoms = makeMeasures(18)
+    // m1..3: Flutes (0,1); m4..6: Strings (10..13); m7..12: Horns (8,9)
+    const barRow = (m: number) =>
+      LABELS.map((_, s) => (m <= 3 ? s <= 1 : m <= 6 ? s >= 10 && s <= 13 : s === 8 || s === 9))
+    const unfoldedNotes = [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(barRow)
+    const activityIndex = buildStaffActivityIndex(15, 18, undefined, unfoldedNotes)
+
+    // 2s per bar across 18 unfolded bars -> 36s total
+    const alignment: AlignmentPoint[] = [
+      { m: 1, beat: 1, tick: 0, timeSec: 0 },
+      { m: 13, beat: 1, tick: timeline.totalPerfTicks, timeSec: 36 },
+    ]
+
+    const direction: DirectionFile = {
+      schemaVersion: 1,
+      shots: [
+        { id: 'expo-a', start: { m: 1, beat: 1 }, end: { m: 4, beat: 1 }, primary: ['Flute 1', 'Flute 2'], intent: 'focus' },
+        { id: 'expo-b', start: { m: 4, beat: 1 }, end: { m: 7, beat: 1 }, primary: ['Violin 1', 'Violin 2', 'Viola', 'Violoncello'], intent: 'focus' },
+        { id: 'dev', start: { m: 7, beat: 1 }, end: { m: 13, beat: 1 }, primary: ['C Horn 1', 'C Horn 2'], intent: 'focus' },
+      ],
+    }
+
+    const plan = buildDirectedPresentationPlan({
+      staffGeoms,
+      measureGeoms,
+      activityIndex,
+      alignment,
+      durationSec: 36,
+      globalDelayMs: 0,
+      hostW: 1920,
+      hostH: 950,
+      gutterWidth: 192,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 1200,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[14].bottomY + 600,
+      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
+      meter,
+      timeline,
+      direction,
+    })
+
+    // Expect 5 unfolded shots: expo-a (Pass 1), expo-b (Pass 1), expo-a (Pass 2), expo-b (Pass 2), dev
+    expect(plan.shots).toHaveLength(5)
+    // Pass 1 expo-a (t=2s) and Pass 2 expo-a (t=14s) must show identical Flutes
+    const p1a = sampleDirectedPresentation(plan, 2.0)
+    const p2a = sampleDirectedPresentation(plan, 14.0)
+    expect(Array.from(p1a.weights)).toEqual(Array.from(p2a.weights))
+    expect(p2a.weights[0]).toBe(1)
+    expect(p2a.weights[10]).toBe(0)
+
+    // Pass 1 expo-b (t=8s) and Pass 2 expo-b (t=20s) must show identical Strings
+    const p1b = sampleDirectedPresentation(plan, 8.0)
+    const p2b = sampleDirectedPresentation(plan, 20.0)
+    expect(Array.from(p1b.weights)).toEqual(Array.from(p2b.weights))
+    expect(p2b.weights[10]).toBe(1)
+    expect(p2b.weights[0]).toBe(0)
+
+    // Development after repeat (t=30s) shows Horns cleanly
+    const dev = sampleDirectedPresentation(plan, 30.0)
+    expect(dev.weights[8]).toBe(1)
+    expect(dev.weights[10]).toBe(0)
+
+    // Also verify automatic planner (no direction.json) unfolds Pass 2 & reads post-repeat activity cleanly
+    const autoPlan = buildDirectedPresentationPlan({
+      staffGeoms,
+      measureGeoms,
+      activityIndex,
+      alignment,
+      durationSec: 36,
+      globalDelayMs: 0,
+      hostW: 1920,
+      hostH: 950,
+      gutterWidth: 192,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 1200,
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: staffGeoms[14].bottomY + 600,
+      inkEnvelopes: buildDefaultInkEnvelopes(staffGeoms),
+      meter,
+      timeline,
+    })
+    expect(sampleDirectedPresentation(autoPlan, 30.0).weights[8]).toBe(1) // post-repeat Horns!
+    expect(sampleDirectedPresentation(autoPlan, 30.0).weights[10]).toBe(0)
   })
 })

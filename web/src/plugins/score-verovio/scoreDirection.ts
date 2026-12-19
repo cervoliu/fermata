@@ -8,8 +8,13 @@ import type {
   MeterSpec,
   MotifDef,
 } from '../../core/types'
-import { barBeatToTick, minMeasureOf, tickToTime, totalMovementTicks } from '../../core/tickMapper'
-import { scoreTickToPerfTick, type PerformanceTimeline } from '../../core/performanceTimeline'
+import {
+  barBeatToTick,
+  minMeasureOf,
+  tickToTime,
+  totalMovementTicks,
+} from '../../core/tickMapper'
+import type { PerformanceTimeline } from '../../core/performanceTimeline'
 import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
 import { queryActiveStavesInRange, type StaffActivityIndex } from './staffActivity'
@@ -29,11 +34,11 @@ import {
 import { planAutomaticDirection } from './autoDirectionPlanner'
 
 /** Visual ergonomics targets (5-line staff height in CSS px at 1x viewport scale). */
-export const DIRECTED_MIN_FOCUS_STAFF_PX = 25
-export const DIRECTED_CONTEXT_ADMIT_STAFF_PX = 32
-export const DIRECTED_TARGET_FOCUS_STAFF_PX = 36
+export const DIRECTED_MIN_FOCUS_STAFF_PX = 24
+export const DIRECTED_CONTEXT_ADMIT_STAFF_PX = 28
+export const DIRECTED_TARGET_FOCUS_STAFF_PX = 34
 export const DIRECTED_MAX_FOCUS_STAFF_PX = 44
-export const DIRECTED_REUSE_MIN_STAFF_PX = 28
+export const DIRECTED_REUSE_MIN_STAFF_PX = 26
 export const DIRECTED_REUSE_MAX_STAFF_PX = 44
 export const DIRECTED_REUSE_REL_TOLERANCE = 0.14
 export const DIRECTED_DEFAULT_TRANSITION_SEC = 0.85
@@ -214,27 +219,129 @@ function resolveStaffSpecTokens(
   return out
 }
 
-function resolveAnchorPerfTick(
-  anchor: { m: number; beat?: number },
-  meter: MeterSpec,
-  timeline?: PerformanceTimeline
+/**
+ * Map a canonical Urtext measure number to its first unfolded 0-based measure sequence index
+ * inside `activityIndex` (handles repeat/volta-unfolded continuous scores accurately).
+ */
+export function urtextMeasureToUnfoldedSeq(
+  m: number,
+  minM: number,
+  timeline: PerformanceTimeline | undefined,
+  maxSeq: number
 ): number {
-  const maxTick = totalMovementTicks(meter)
-  const rawScoreTick = clamp(barBeatToTick(anchor.m, anchor.beat ?? 1, meter), 0, maxTick)
-  return timeline ? scoreTickToPerfTick(rawScoreTick, meter, timeline) : rawScoreTick
+  if (maxSeq <= 0) return 0
+  if (!timeline || timeline.isIdentity || timeline.segments.length === 0) {
+    return clamp(m - minM, 0, maxSeq)
+  }
+  let segOffset = 0
+  for (const seg of timeline.segments) {
+    if (m >= seg.startM && m <= seg.endM) {
+      return clamp(segOffset + (m - seg.startM), 0, maxSeq)
+    }
+    segOffset += seg.endM - seg.startM + 1
+  }
+  return clamp(m - minM, 0, maxSeq)
 }
 
-function resolveAnchorTimeSec(
-  anchor: { m: number; beat?: number },
+interface ProjectedTimedShot {
+  readonly spec: DirectionShotSpec
+  readonly id: string
+  readonly startPerfTick: number
+  readonly endPerfTick: number
+  startSec: number
+  endSec: number
+  readonly mStart: number
+  readonly mEnd: number
+  readonly seqStart: number
+  readonly seqEnd: number
+}
+
+/**
+ * Project Urtext score-anchored shot specs onto every performed segment of `PerformanceTimeline`
+ * (including Pass 1, Pass 2 repeats, and volta skips) in exact chronological `perfTick` order.
+ */
+function projectShotSpecsToTimeline(
+  rawSpecs: readonly DirectionShotSpec[],
   meter: MeterSpec,
   alignment: readonly AlignmentPoint[],
   delaySec: number,
   durationSec: number,
+  maxSeq: number,
   timeline?: PerformanceTimeline
-): number {
-  const perfTick = resolveAnchorPerfTick(anchor, meter, timeline)
-  const alignedSec = tickToTime(perfTick, alignment as AlignmentPoint[])
-  return clamp(alignedSec - delaySec, 0, durationSec)
+): ProjectedTimedShot[] {
+  const maxScoreTick = totalMovementTicks(meter)
+  const minM = minMeasureOf(meter)
+  const alignPts = alignment as AlignmentPoint[]
+  const out: ProjectedTimedShot[] = []
+
+  if (!timeline || timeline.isIdentity || timeline.segments.length === 0) {
+    for (const spec of rawSpecs) {
+      const startTick = clamp(barBeatToTick(spec.start.m, spec.start.beat ?? 1, meter), 0, maxScoreTick)
+      const endTick = clamp(barBeatToTick(spec.end.m, spec.end.beat ?? 1, meter), startTick, maxScoreTick)
+      const mStart = spec.start.m
+      const mEnd = Math.max(mStart, spec.end.m - (spec.end.beat === undefined || spec.end.beat <= 1 ? 1 : 0))
+      const effectiveMStart = (spec.start.beat ?? 1) > 1 && mStart < mEnd ? mStart + 1 : mStart
+      out.push({
+        spec,
+        id: spec.id,
+        startPerfTick: startTick,
+        endPerfTick: endTick,
+        startSec: clamp(tickToTime(startTick, alignPts) - delaySec, 0, durationSec),
+        endSec: clamp(tickToTime(endTick, alignPts) - delaySec, 0, durationSec),
+        mStart,
+        mEnd,
+        seqStart: clamp(effectiveMStart - minM, 0, maxSeq),
+        seqEnd: clamp(mEnd - minM, 0, maxSeq),
+      })
+    }
+    out.sort((a, b) => a.startPerfTick - b.startPerfTick)
+  } else {
+    let segOffset = 0
+    for (const seg of timeline.segments) {
+      for (const spec of rawSpecs) {
+        const rawStart = clamp(barBeatToTick(spec.start.m, spec.start.beat ?? 1, meter), 0, maxScoreTick)
+        const rawEnd = clamp(barBeatToTick(spec.end.m, spec.end.beat ?? 1, meter), rawStart, maxScoreTick)
+        const ovStart = Math.max(seg.scoreTickStart, rawStart)
+        const ovEnd = Math.min(seg.scoreTickEnd, rawEnd)
+        if (ovEnd <= ovStart) continue
+
+        const startPerfTick = seg.perfTickStart + (ovStart - seg.scoreTickStart)
+        const endPerfTick = seg.perfTickStart + (ovEnd - seg.scoreTickStart)
+        const specMEnd = Math.max(
+          spec.start.m,
+          spec.end.m - (spec.end.beat === undefined || spec.end.beat <= 1 ? 1 : 0)
+        )
+        const mStart = Math.max(spec.start.m, seg.startM)
+        const mEnd = Math.max(mStart, Math.min(specMEnd, seg.endM))
+        const effectiveMStart =
+          spec.start.m === mStart && (spec.start.beat ?? 1) > 1 && mStart < mEnd ? mStart + 1 : mStart
+
+        out.push({
+          spec,
+          id: timeline.segments.length > 1 ? `${spec.id}#seg${seg.index}` : spec.id,
+          startPerfTick,
+          endPerfTick,
+          startSec: clamp(tickToTime(startPerfTick, alignPts) - delaySec, 0, durationSec),
+          endSec: clamp(tickToTime(endPerfTick, alignPts) - delaySec, 0, durationSec),
+          mStart,
+          mEnd,
+          seqStart: clamp(segOffset + (effectiveMStart - seg.startM), 0, maxSeq),
+          seqEnd: clamp(segOffset + (mEnd - seg.startM), 0, maxSeq),
+        })
+      }
+      segOffset += seg.endM - seg.startM + 1
+    }
+    out.sort((a, b) => a.startPerfTick - b.startPerfTick)
+  }
+
+  if (out.length > 0) {
+    out[0].startSec = 0
+    for (let i = 0; i < out.length - 1; i++) {
+      out[i].endSec = out[i + 1].startSec
+    }
+    out[out.length - 1].endSec = durationSec
+  }
+  return out
 }
 
 function computeSoundingMaskForTickRange(
@@ -349,7 +456,6 @@ export function buildDirectedPresentationPlan(
   const availH = Math.max(1, input.hostH - input.topPadPx - input.bottomPadPx)
   const safeMedianStaffH = Math.max(1, input.medianStaffHeight)
   const delaySec = (Number.isFinite(input.globalDelayMs) ? input.globalDelayMs : 0) / 1000
-  const minM = minMeasureOf(input.meter)
 
   const minFocusScale = quantizeScaleFloor(DIRECTED_MIN_FOCUS_STAFF_PX / safeMedianStaffH)
   const contextAdmitScale = quantizeScaleFloor(DIRECTED_CONTEXT_ADMIT_STAFF_PX / safeMedianStaffH)
@@ -397,47 +503,25 @@ export function buildDirectedPresentationPlan(
     return w
   }
 
-  // Resolve shot time boundaries cleanly and guarantee contiguous coverage over [0, safeDuration]
-  const timedSpecs = rawSpecs
-    .map((spec) => {
-      const startSec = resolveAnchorTimeSec(
-        spec.start,
-        input.meter,
-        input.alignment,
-        delaySec,
-        safeDuration,
-        input.timeline
-      )
-      const endSec = resolveAnchorTimeSec(
-        spec.end,
-        input.meter,
-        input.alignment,
-        delaySec,
-        safeDuration,
-        input.timeline
-      )
-      return { spec, startSec, endSec }
-    })
-    .sort((a, b) => a.startSec - b.startSec)
-
-  if (timedSpecs.length > 0) {
-    timedSpecs[0].startSec = 0
-    for (let i = 0; i < timedSpecs.length - 1; i++) {
-      timedSpecs[i].endSec = timedSpecs[i + 1].startSec
-    }
-    timedSpecs[timedSpecs.length - 1].endSec = safeDuration
-  }
+  // Project score-space shot specs across every performed segment (including Pass 1 & Pass 2 repeats)
+  const maxSeq = Math.max(0, input.activityIndex.measureCount - 1)
+  const timedSpecs = projectShotSpecsToTimeline(
+    rawSpecs,
+    input.meter,
+    input.alignment,
+    delaySec,
+    safeDuration,
+    maxSeq,
+    input.timeline
+  )
 
   const shots: ResolvedDirectionShot[] = []
   let maxPlanScale = minFocusScale
 
   for (let i = 0; i < timedSpecs.length; i++) {
-    const { spec, startSec, endSec } = timedSpecs[i]
+    const { spec, id, startPerfTick, endPerfTick, startSec, endSec, mStart, mEnd, seqStart, seqEnd } =
+      timedSpecs[i]
     const intent: DirectionShotIntent = spec.intent ?? 'focus'
-    const mStart = spec.start.m
-    const mEnd = Math.max(mStart, spec.end.m - (spec.end.beat === undefined || spec.end.beat <= 1 ? 1 : 0))
-    const startPerfTick = resolveAnchorPerfTick(spec.start, input.meter, input.timeline)
-    const endPerfTick = resolveAnchorPerfTick(spec.end, input.meter, input.timeline)
 
     let soundingMask: Uint8Array
     if (input.soundingStates && input.soundingStates.length > 0 && input.noteToStaffIdx) {
@@ -449,11 +533,7 @@ export function buildDirectedPresentationPlan(
         input.noteToStaffIdx
       )
     } else if (input.activityIndex.measureCount > 0) {
-      const effectiveMStart =
-        (spec.start.beat ?? 1) > 1 && mStart < mEnd ? mStart + 1 : mStart
-      const firstSeq = clamp(effectiveMStart - minM, 0, Math.max(0, input.activityIndex.measureCount - 1))
-      const lastSeq = clamp(mEnd - minM, firstSeq, Math.max(0, input.activityIndex.measureCount - 1))
-      soundingMask = queryActiveStavesInRange(input.activityIndex, firstSeq, lastSeq)
+      soundingMask = queryActiveStavesInRange(input.activityIndex, seqStart, Math.max(seqStart, seqEnd))
     } else {
       soundingMask = new Uint8Array(staffCount).fill(1)
     }
@@ -624,7 +704,7 @@ export function buildDirectedPresentationPlan(
     const omissions = computeOmittedGapsForMask(visibleMask, soundingMask, input.staffGeoms)
 
     shots.push({
-      id: spec.id,
+      id,
       intent,
       startSec,
       endSec,

@@ -22,6 +22,7 @@ import {
   DIRECTED_MAX_FOCUS_STAFF_PX,
   DIRECTED_MIN_FOCUS_STAFF_PX,
   DIRECTED_TARGET_FOCUS_STAFF_PX,
+  urtextMeasureToUnfoldedSeq,
 } from './scoreDirection'
 
 const MIN_AUTO_SHOT_SEC = 7.0
@@ -175,13 +176,16 @@ function buildPhraseSpans(
   }
 
   // 3. Sharp orchestration texture shifts (works even on unannotated external scores)
+  const maxSeq = Math.max(0, activityRows.length - 1)
   if (activityRows.length >= 6 && staffCount > 1) {
-    for (let seq = 2; seq < activityRows.length - 2; seq++) {
+    for (let m = minM + 2; m <= maxM - 2; m++) {
+      const seq = urtextMeasureToUnfoldedSeq(m, minM, timeline, maxSeq)
+      if (seq < 2 || seq + 1 > maxSeq) continue
       const before = measureRangeMask(activityRows, staffCount, seq - 2, seq - 1)
       const after = measureRangeMask(activityRows, staffCount, seq, seq + 1)
       const dist = jaccardDistance(before, after)
       if (dist >= ORCHESTRATION_SHIFT_JACCARD) {
-        addBoundary(minM + seq, 1 + dist * 0.5)
+        addBoundary(m, 1 + dist * 0.5)
       }
     }
   }
@@ -233,9 +237,12 @@ function buildPhraseSpans(
       for (let m = a.m + MIN_SPLIT_HALF_BARS; m <= b.m - MIN_SPLIT_HALF_BARS; m++) {
         const t = resolveMeasureSec(m, meter, alignment, delaySec, durationSec, timeline)
         if (t - a.timeSec < MIN_SPLIT_HALF_SEC || b.timeSec - t < MIN_SPLIT_HALF_SEC) continue
-        const seq = clamp(m - minM, 1, activityRows.length - 1)
-        const leftMask = measureRangeMask(activityRows, staffCount, Math.max(0, a.m - minM), seq - 1)
-        const rightMask = measureRangeMask(activityRows, staffCount, seq, Math.min(activityRows.length - 1, b.m - minM - 1))
+        const seqStartA = urtextMeasureToUnfoldedSeq(a.m, minM, timeline, maxSeq)
+        const seq = urtextMeasureToUnfoldedSeq(m, minM, timeline, maxSeq)
+        const seqEndB = urtextMeasureToUnfoldedSeq(Math.max(m, b.m - 1), minM, timeline, maxSeq)
+        if (seq <= seqStartA || seqEndB < seq) continue
+        const leftMask = measureRangeMask(activityRows, staffCount, seqStartA, seq - 1)
+        const rightMask = measureRangeMask(activityRows, staffCount, seq, seqEndB)
         const dist = jaccardDistance(leftMask, rightMask)
         if (dist > bestDist) {
           bestDist = dist
@@ -273,17 +280,18 @@ function scoreGroupsForPhrase(
   input: AutoDirectionPlannerInput,
   activityRows: readonly Uint8Array[]
 ): { groupScores: Float64Array; groupActiveFrac: Float64Array; activeStaffCount: number } {
-  const { staffGeoms, activityIndex, meter, motifs, commentary, partStaffMap } = input
+  const { staffGeoms, activityIndex, meter, timeline, motifs, commentary, partStaffMap } = input
   const staffCount = staffGeoms.length
   const groupCount = activityIndex.staffGroups.length
   const minM = minMeasureOf(meter)
-  const firstSeq = clamp(span.mStart - minM, 0, Math.max(0, activityRows.length - 1))
-  const lastSeq = clamp(span.mEnd - minM, firstSeq, Math.max(0, activityRows.length - 1))
-  const barCount = Math.max(1, lastSeq - firstSeq + 1)
+  const maxSeq = Math.max(0, activityRows.length - 1)
+  const barCount = Math.max(1, span.mEnd - span.mStart + 1)
 
   const staffActiveBars = new Int32Array(staffCount)
-  for (let m = firstSeq; m <= lastSeq && m < activityRows.length; m++) {
-    const row = activityRows[m]
+  for (let m = span.mStart; m <= span.mEnd; m++) {
+    const seq = urtextMeasureToUnfoldedSeq(m, minM, timeline, maxSeq)
+    const row = activityRows[seq]
+    if (!row) continue
     for (let s = 0; s < staffCount; s++) {
       if (row[s]) staffActiveBars[s]++
     }
@@ -291,12 +299,14 @@ function scoreGroupsForPhrase(
 
   // Fresh entrance bonus: silent in previous 2 bars and active at start of this phrase
   const staffFreshEntrance = new Uint8Array(staffCount)
+  const firstSeq = urtextMeasureToUnfoldedSeq(span.mStart, minM, timeline, maxSeq)
+  const nextSeq = urtextMeasureToUnfoldedSeq(Math.min(span.mEnd, span.mStart + 1), minM, timeline, maxSeq)
   if (firstSeq >= 2 && firstSeq < activityRows.length) {
     for (let s = 0; s < staffCount; s++) {
       const wasSilent = !activityRows[firstSeq - 1][s] && !activityRows[firstSeq - 2][s]
       const nowEnters =
         Boolean(activityRows[firstSeq][s]) ||
-        (firstSeq + 1 <= lastSeq && firstSeq + 1 < activityRows.length && Boolean(activityRows[firstSeq + 1][s]))
+        (span.mEnd > span.mStart && nextSeq < activityRows.length && Boolean(activityRows[nextSeq][s]))
       if (wasSilent && nowEnters) staffFreshEntrance[s] = 1
     }
   }
@@ -357,12 +367,13 @@ function scoreGroupsForPhrase(
       if (frac > maxFrac) maxFrac = frac
 
       const label = staffGeoms[s].label
-      let score = 1.0 + 2.2 * frac + staffMotifBonus[s] + staffCommentaryBonus[s]
-      if (staffFreshEntrance[s]) score += 1.2
-      if (LEAD_CHAIR_RE.test(label)) score += 1.4
-      else if (BASS_FOUNDATION_RE.test(label) && frac >= 0.35) score += 1.0
+      const motifWeight = staffMotifBonus[s] * (0.35 + 0.65 * frac)
+      let score = 1.0 + 2.6 * frac + motifWeight + staffCommentaryBonus[s] * (0.5 + 0.5 * frac)
+      if (staffFreshEntrance[s]) score += 1.0
+      if (LEAD_CHAIR_RE.test(label)) score += 1.3
+      else if (BASS_FOUNDATION_RE.test(label) && frac >= 0.35) score += 0.45
       else if (SECONDARY_CHAIR_RE.test(label) && !STRING_CHOIR_RE.test(label)) score -= 0.6
-      if (STRING_CHOIR_RE.test(label) && frac >= 0.5) score += 1.1
+      if (STRING_CHOIR_RE.test(label) && frac >= 0.5) score += 1.4
 
       if (score > bestScore) bestScore = score
     }
@@ -475,6 +486,25 @@ export function planAutomaticDirection(input: AutoDirectionPlannerInput): Direct
       }
     }
 
+    // Precompute per-measure sounding string groups in this phrase so no measure shows
+    // exclusively resting strings while hiding the strings actually playing in that bar.
+    const minM = minMeasureOf(input.meter)
+    const maxSeq = Math.max(0, activityRows.length - 1)
+    const barActiveStringGroups: number[][] = []
+    for (let m = span.mStart; m <= span.mEnd; m++) {
+      const seq = urtextMeasureToUnfoldedSeq(m, minM, input.timeline, maxSeq)
+      const row = activityRows[seq]
+      if (!row) continue
+      const strGroups: number[] = []
+      for (const g of activeGroups) {
+        const grp = activityIndex.staffGroups[g]
+        if (grp.some((s) => row[s] && STRING_CHOIR_RE.test(staffGeoms[s].label))) {
+          strGroups.push(g)
+        }
+      }
+      if (strGroups.length > 0) barActiveStringGroups.push(strGroups)
+    }
+
     const scoreCandidate = (
       visibleMask: Uint8Array,
       intent: DirectionShotIntent
@@ -494,12 +524,23 @@ export function planAutomaticDirection(input: AutoDirectionPlannerInput): Direct
       }
       const omittedFrac = totalSalience > 0 ? omittedSalience / totalSalience : 0
 
+      // Penalize any measure where sounding strings are completely omitted while other staves show rests
+      let uncoveredStringBars = 0
+      for (const strGroups of barActiveStringGroups) {
+        const anyCovered = strGroups.some((g) => visibleMask[activityIndex.staffGroups[g][0]] > 0)
+        if (!anyCovered) uncoveredStringBars++
+      }
+      const stringGapPenalty =
+        barActiveStringGroups.length > 0
+          ? (uncoveredStringBars / barActiveStringGroups.length) * 6.0
+          : 0
+
       let legibilityCost = 0
       if (intent === 'focus') {
         if (staffPx < DIRECTED_MIN_FOCUS_STAFF_PX) {
           legibilityCost += (DIRECTED_MIN_FOCUS_STAFF_PX - staffPx) * 1.4
-        } else if (staffPx < 29) {
-          legibilityCost += (29 - staffPx) * 0.18
+        } else if (staffPx < 28) {
+          legibilityCost += (28 - staffPx) * 0.14
         }
       } else {
         // Overview is deliberate for genuine massive tutti; mildly discouraged otherwise
@@ -509,23 +550,29 @@ export function planAutomaticDirection(input: AutoDirectionPlannerInput): Direct
         }
       }
 
-      const nodeCost = omittedFrac * 9.5 + legibilityCost
+      const nodeCost = omittedFrac * 9.5 + stringGapPenalty + legibilityCost
       return { scale, nodeCost }
     }
 
-    const greedyFill = (targetScale: number): Uint8Array => {
-      const picked: number[] = [sortedGroups[0]]
-      let curMask = buildMaskFromGroups(staffCount, activityIndex.staffGroups, picked)
-      for (let k = 1; k < sortedGroups.length; k++) {
-        const g = sortedGroups[k]
-        const trialMask = new Uint8Array(curMask)
-        for (const s of activityIndex.staffGroups[g]) trialMask[s] = 1
-        if (evalReqH(trialMask) * targetScale <= availH + 0.5) {
-          curMask = trialMask
+    const greedyFill = (targetScale: number, seedGroups?: readonly number[]): Uint8Array => {
+      const picked: number[] = []
+      const seen = new Set<number>()
+      const tryAdd = (g: number, force = false) => {
+        if (seen.has(g)) return
+        const trialMask = buildMaskFromGroups(staffCount, activityIndex.staffGroups, [...picked, g])
+        if (force || picked.length === 0 || evalReqH(trialMask) * targetScale <= availH + 0.5) {
           picked.push(g)
+          seen.add(g)
         }
       }
-      return curMask
+      if (seedGroups) {
+        for (const g of seedGroups) tryAdd(g)
+      }
+      tryAdd(sortedGroups[0], picked.length === 0)
+      for (let k = 0; k < sortedGroups.length; k++) {
+        tryAdd(sortedGroups[k])
+      }
+      return buildMaskFromGroups(staffCount, activityIndex.staffGroups, picked)
     }
 
     // Candidate 1: All active staves in this phrase (ideal whenever it stays readable!)
@@ -542,7 +589,7 @@ export function planAutomaticDirection(input: AutoDirectionPlannerInput): Direct
       })
     }
 
-    // Candidate 2: Crisp readable focus (~32px staff height, ~7–10 staves)
+    // Candidate 2: Crisp readable focus (~28px staff height)
     const coreMask = greedyFill(admitFocusScale)
     {
       const { scale, nodeCost } = scoreCandidate(coreMask, 'focus')
@@ -555,7 +602,7 @@ export function planAutomaticDirection(input: AutoDirectionPlannerInput): Direct
       })
     }
 
-    // Candidate 3: Expanded readable focus (~25px staff height) when dense passages omit many voices
+    // Candidate 3: Expanded readable focus (~24px staff height) when dense passages omit many voices
     const expandedMask = greedyFill(minFocusScale)
     if (!maskEqual(expandedMask, coreMask)) {
       const { scale, nodeCost } = scoreCandidate(expandedMask, 'focus')
@@ -566,6 +613,34 @@ export function planAutomaticDirection(input: AutoDirectionPlannerInput): Direct
         scale,
         nodeCost,
       })
+    }
+
+    // Candidate 3b: Per-bar string-coverage seed when any bar in the phrase has 0 sounding strings
+    // covered by coreMask (e.g. Mahler 9 m.63 where Violin I/Cello rest and Violin II/Viola sing).
+    if (barActiveStringGroups.length > 0) {
+      const coverSeeds: number[] = []
+      const coverSeen = new Set<number>()
+      for (const strGroups of barActiveStringGroups) {
+        const covered = strGroups.some((g) => coreMask[activityIndex.staffGroups[g][0]] > 0)
+        if (!covered) {
+          const bestForBar = [...strGroups].sort((a, b) => groupScores[b] - groupScores[a])[0]
+          if (bestForBar !== undefined && !coverSeen.has(bestForBar)) {
+            coverSeeds.push(bestForBar)
+            coverSeen.add(bestForBar)
+          }
+        }
+      }
+      if (coverSeeds.length > 0) {
+        const seededMask = greedyFill(minFocusScale, [sortedGroups[0], ...coverSeeds])
+        const { scale, nodeCost } = scoreCandidate(seededMask, 'focus')
+        pushUnique({
+          intent: 'focus',
+          visibleMask: seededMask,
+          primaryMask: seededMask,
+          scale,
+          nodeCost,
+        })
+      }
     }
 
     // Candidate 4: Deliberate full-orchestra overview ONLY when the full orchestra still renders
