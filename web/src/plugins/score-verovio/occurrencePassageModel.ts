@@ -170,12 +170,21 @@ function findDirectChild(parent: Element | null, tagName: string): Element | nul
   return null
 }
 
-/**
- * Extract ordered parts, flat staff identities, rigid grand-staff blocks, and canonical hash input
- * from MusicXML, matching `pipeline/score_roster.py` identically.
- */
-export function extractScoreRosterFromXml(
-  musicXml: string,
+function parseScorePartwiseDoc(musicXml: string): Document | null {
+  if (!musicXml || typeof DOMParser === 'undefined') return null
+  try {
+    const parsed = new DOMParser().parseFromString(musicXml, 'application/xml')
+    if (!parsed.querySelector('parsererror') && parsed.documentElement?.localName === 'score-partwise') {
+      return parsed
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function extractScoreRosterFromDoc(
+  doc: Document | null,
   staffGeoms: readonly StaffGeom[] = []
 ): ExtractedScoreRoster {
   const parts: PartRosterInfo[] = []
@@ -183,18 +192,6 @@ export function extractScoreRosterFromXml(
   const blocks: RigidBlock[] = []
   const partById = new Map<string, PartRosterInfo>()
   const canonicalLines: string[] = []
-
-  let doc: Document | null = null
-  if (musicXml && typeof DOMParser !== 'undefined') {
-    try {
-      const parsed = new DOMParser().parseFromString(musicXml, 'application/xml')
-      if (!parsed.querySelector('parsererror') && parsed.documentElement?.localName === 'score-partwise') {
-        doc = parsed
-      }
-    } catch {
-      doc = null
-    }
-  }
 
   if (doc) {
     const partElsById = new Map<string, Element>()
@@ -371,6 +368,17 @@ export function extractScoreRosterFromXml(
 }
 
 /**
+ * Extract ordered parts, flat staff identities, rigid grand-staff blocks, and canonical hash input
+ * from MusicXML, matching `pipeline/score_roster.py` identically.
+ */
+export function extractScoreRosterFromXml(
+  musicXml: string,
+  staffGeoms: readonly StaffGeom[] = []
+): ExtractedScoreRoster {
+  return extractScoreRosterFromDoc(parseScorePartwiseDoc(musicXml), staffGeoms)
+}
+
+/**
  * Resolve a v2 canonical StaffRef (`P12` or `P12#k`) against an extracted roster.
  */
 export function resolveStaffRefToBlockIds(
@@ -483,26 +491,17 @@ export function computeStaffDoublingSimilarity(
 }
 
 /**
- * Extract per-`(seq, staff)` exact concert-pitch note events directly from unfolded normalized MusicXML.
+ * Extract per-`(seq, staff)` exact concert-pitch note events directly from an already-parsed
+ * unfolded normalized MusicXML Document (avoids redundant DOMParser passes).
  */
-function extractNotesFromUnfoldedXml(
-  musicXml: string,
+function extractNotesFromUnfoldedDoc(
+  doc: Document | null,
   occurrences: readonly ScoreOccurrence[],
   roster: ExtractedScoreRoster
 ): RawBarNote[][] | null {
   const M = occurrences.length
   const S = roster.staves.length
-  if (!musicXml || M === 0 || S === 0 || typeof DOMParser === 'undefined') return null
-
-  let doc: Document
-  try {
-    doc = new DOMParser().parseFromString(musicXml, 'application/xml')
-    if (doc.querySelector('parsererror') || doc.documentElement?.localName !== 'score-partwise') {
-      return null
-    }
-  } catch {
-    return null
-  }
+  if (!doc || M === 0 || S === 0) return null
 
   const root = doc.documentElement
   const partElsById = new Map<string, Element>()
@@ -819,7 +818,8 @@ export function buildOccurrencePassageModel(
   const safeDuration = Math.max(0, Number.isFinite(input.durationSec) ? input.durationSec : 0)
   const delaySec = (Number.isFinite(input.globalDelayMs) ? input.globalDelayMs : 0) / 1000
 
-  const roster = extractScoreRosterFromXml(projection.musicXml, staffGeoms)
+  const xmlDoc = parseScorePartwiseDoc(projection.musicXml)
+  const roster = extractScoreRosterFromDoc(xmlDoc, staffGeoms)
   const rosterHash = input.rosterHash ?? ''
 
   const soundingFrac = new Float32Array(M * S)
@@ -832,7 +832,7 @@ export function buildOccurrencePassageModel(
   const concertOnsetPcs: number[][] = Array.from({ length: M * S }, () => [])
   const intervalContours: number[][] = Array.from({ length: M * S }, () => [])
 
-  const xmlNotes = extractNotesFromUnfoldedXml(projection.musicXml, occurrences, roster)
+  const xmlNotes = extractNotesFromUnfoldedDoc(xmlDoc, occurrences, roster)
 
   if (xmlNotes) {
     // 1. Per-bar soundingFrac, concert pitch, onset PC sets, interval contours, and outer-voice L(t)/H(t)
@@ -1194,6 +1194,26 @@ export function buildOccurrencePassageModel(
     secAtPerfTick,
     soundingMaskForPerfInterval,
     resolveStaffRefToBlocks: (ref: StaffRef) => resolveStaffRefToBlockIds(ref, roster),
+  }
+}
+
+/**
+ * O(1) timing rebind for a cached `OccurrencePassageModel` when switching recordings or nudging
+ * `globalDelayMs` without re-parsing MusicXML or recomputing per-bar musical analysis.
+ */
+export function rebindPassageModelTiming(
+  model: OccurrencePassageModel,
+  alignment: readonly AlignmentPoint[],
+  durationSec: number,
+  globalDelayMs: number
+): OccurrencePassageModel {
+  const safeDuration = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0)
+  const delaySec = (Number.isFinite(globalDelayMs) ? globalDelayMs : 0) / 1000
+  return {
+    ...model,
+    durationSec: safeDuration,
+    secAtPerfTick: (perfTick: number) =>
+      clamp(tickToTime(perfTick, alignment as AlignmentPoint[]) - delaySec, 0, safeDuration),
   }
 }
 

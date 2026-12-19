@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { AlignmentPoint, DirectionFile, MeterSpec, MotifDef } from '../core/types'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import { buildPartStaffMap } from '../plugins/score-verovio/timemapIndex'
@@ -14,6 +14,7 @@ import {
   buildOccurrencePassageModel,
   computeStaffDoublingSimilarity,
   extractScoreRosterFromXml,
+  rebindPassageModelTiming,
 } from '../plugins/score-verovio/occurrencePassageModel'
 import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
 import { samplePresentationPlan } from '../plugins/score-verovio/trajectorySampler'
@@ -489,5 +490,38 @@ describe('Directed Score v3 four-layer architecture', () => {
     const y2 = Number.parseFloat(match![2])
     expect(y2 - y1).toBeGreaterThan(720 * 1.5)
     expect(grpBracket.style.display).toBe('none')
+  })
+
+  it('parses MusicXML only once in buildOccurrencePassageModel and rebinds timing in O(1) without re-parsing', () => {
+    const xml = buildScoreXml(4, [
+      { id: 'P1', name: 'Flute', barBuilder: () => noteXml('C', 5, 16) },
+      { id: 'P2', name: 'Violoncello', barBuilder: () => noteXml('C', 3, 16) },
+    ])
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 4 }
+    const projection = buildContinuousScoreProjection({ musicXml: xml, meter })
+    const staffGeoms = makeStaffGeoms(['Flute', 'Violoncello'])
+
+    const parseSpy = vi.spyOn(DOMParser.prototype, 'parseFromString')
+    try {
+      const model = buildOccurrencePassageModel({
+        projection,
+        staffGeoms,
+        measureGeoms: makeMeasureGeoms(4),
+        inkTable: buildDefaultMeasureInkTable(staffGeoms, 4),
+        alignment: makeLinearAlignment(4, 3),
+        durationSec: 12,
+        globalDelayMs: 0,
+        meter,
+      })
+      expect(parseSpy).toHaveBeenCalledTimes(1)
+
+      const rebound = rebindPassageModelTiming(model, makeLinearAlignment(4, 5), 20, 500)
+      expect(parseSpy).toHaveBeenCalledTimes(1)
+      expect(rebound.melodicScore).toBe(model.melodicScore)
+      expect(rebound.durationSec).toBe(20)
+      expect(rebound.secAtPerfTick(1920)).toBeCloseTo(4.5, 4)
+    } finally {
+      parseSpy.mockRestore()
+    }
   })
 })

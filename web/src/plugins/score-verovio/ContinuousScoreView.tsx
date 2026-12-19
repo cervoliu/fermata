@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { PluginProps, RenderFrame } from '../../core/types'
+import {
+  AlignmentPoint,
+  CommentaryEntry,
+  MotifDef,
+  PluginProps,
+  RenderFrame,
+} from '../../core/types'
 import { useFermata } from '../../core/context'
 import type { ScrollFramingMode } from '../../export/contracts'
 import { useCaptureCoordinator, useCaptureSettings } from '../../render/CaptureProvider'
@@ -19,6 +25,7 @@ import { formatPassBadge, type PerformanceTimeline } from '../../core/performanc
 import {
   buildPartStaffMap,
   findLastIndexAtOrBefore,
+  PartStaffMap,
   resolveTargetStaffIndices,
   TimemapTables,
 } from './timemapIndex'
@@ -63,6 +70,8 @@ import {
 import {
   buildOccurrencePassageModel,
   extractScoreRosterFromXml,
+  OccurrencePassageModel,
+  rebindPassageModelTiming,
 } from './occurrencePassageModel'
 import { planDirectedPresentation } from './directorPlanner'
 import {
@@ -341,6 +350,15 @@ interface WorldScene {
   condenseLayout: FrameLayout
   condenseVersion: number
   directedPlan: PresentationPlan | null
+  passageModelCache: {
+    motifs: readonly MotifDef[] | undefined
+    commentary: readonly CommentaryEntry[] | undefined
+    partStaffMap: PartStaffMap
+    alignment: readonly AlignmentPoint[]
+    durationSec: number
+    globalDelayMs: number
+    model: OccurrencePassageModel
+  } | null
   noteToStaffIdx: Map<string, number>
   baseScale: number
   basePlayheadX: number
@@ -1163,22 +1181,62 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     if (scrollFraming === 'directed' && planAlignment) {
       const focusMeta = focusMetaRef.current
-      const passageModel = buildOccurrencePassageModel({
-        projection: scene.projection,
-        staffGeoms: scene.staffGeoms,
-        measureGeoms: scene.measureGeoms,
-        inkTable: scene.inkTable,
-        alignment: planAlignment,
-        durationSec: planDurationSec,
-        globalDelayMs: planGlobalDelayMs,
-        meter: bundle.meter,
-        rosterHash: scene.rosterHash,
-        partStaffMap: focusMeta.partStaffMap,
-        motifs: focusMeta.motifs,
-        commentary: focusMeta.commentary,
-        soundingStates: scene.timemap.soundingStates,
-        noteToStaffIdx: scene.noteToStaffIdx,
-      })
+      let passageModel: OccurrencePassageModel
+      const cached = scene.passageModelCache
+      if (
+        cached &&
+        cached.motifs === focusMeta.motifs &&
+        cached.commentary === focusMeta.commentary &&
+        cached.partStaffMap === focusMeta.partStaffMap
+      ) {
+        if (
+          cached.alignment === planAlignment &&
+          cached.durationSec === planDurationSec &&
+          cached.globalDelayMs === planGlobalDelayMs
+        ) {
+          passageModel = cached.model
+        } else {
+          passageModel = rebindPassageModelTiming(
+            cached.model,
+            planAlignment,
+            planDurationSec,
+            planGlobalDelayMs
+          )
+          scene.passageModelCache = {
+            ...cached,
+            alignment: planAlignment,
+            durationSec: planDurationSec,
+            globalDelayMs: planGlobalDelayMs,
+            model: passageModel,
+          }
+        }
+      } else {
+        passageModel = buildOccurrencePassageModel({
+          projection: scene.projection,
+          staffGeoms: scene.staffGeoms,
+          measureGeoms: scene.measureGeoms,
+          inkTable: scene.inkTable,
+          alignment: planAlignment,
+          durationSec: planDurationSec,
+          globalDelayMs: planGlobalDelayMs,
+          meter: bundle.meter,
+          rosterHash: scene.rosterHash,
+          partStaffMap: focusMeta.partStaffMap,
+          motifs: focusMeta.motifs,
+          commentary: focusMeta.commentary,
+          soundingStates: scene.timemap.soundingStates,
+          noteToStaffIdx: scene.noteToStaffIdx,
+        })
+        scene.passageModelCache = {
+          motifs: focusMeta.motifs,
+          commentary: focusMeta.commentary,
+          partStaffMap: focusMeta.partStaffMap,
+          alignment: planAlignment,
+          durationSec: planDurationSec,
+          globalDelayMs: planGlobalDelayMs,
+          model: passageModel,
+        }
+      }
       const solver = createPlacementSolver({
         staffGeoms: scene.staffGeoms,
         blocks: passageModel.roster.blocks,
@@ -2064,6 +2122,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       condenseLayout: initialCondenseLayout,
       condenseVersion: 0,
       directedPlan: null,
+      passageModelCache: null,
       noteToStaffIdx,
       baseScale: 0.055,
       basePlayheadX: 400,
