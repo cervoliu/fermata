@@ -16,7 +16,12 @@ import { isValidSessionId } from './sessionStore'
 const execFileAsync = promisify(execFile)
 const DISALLOWED_FORMATS = new Set(['hls', 'applehttp', 'concat', 'm3u8', 'dash'])
 const VALID_CONDENSATION_TRANSITIONS = new Set(['smooth', 'snap'])
-const VALID_SCROLL_FRAMING_MODES = new Set(['fit-peak', 'adaptive-zoom', 'vertical-follow'])
+const VALID_SCROLL_FRAMING_MODES = new Set([
+  'fit-peak',
+  'adaptive-zoom',
+  'vertical-follow',
+  'directed',
+])
 const VALID_PRESET_IDS = new Set([
   'workbench-current',
   'concert-score',

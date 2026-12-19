@@ -573,6 +573,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
                   { value: 'fit-peak', label: t('export.framingFitPeak') },
                   { value: 'adaptive-zoom', label: t('export.framingAdaptiveZoom') },
                   { value: 'vertical-follow', label: t('export.framingVerticalFollow') },
+                  { value: 'directed', label: t('export.framingDirected') },
                 ]}
                 onChange={actions.setScrollFraming}
                 disabled={submitting}

@@ -7,6 +7,7 @@ import {
 } from '../../core/instrumentAssets'
 import { findLastIndexAtOrBefore } from './timemapIndex'
 import type { CompactedVerticalLayout } from './staffCondensation'
+import type { OmittedStaffGap } from './scoreDirection'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const XLINK_NS = 'http://www.w3.org/1999/xlink'
@@ -99,6 +100,14 @@ export interface StaffGutterController {
   ) => void
   /** Force exact icon/label/signature metrics on visible rows once interactive zoom settles. */
   settleScaleMetrics: (scale: number) => void
+  /** Render quiet Urtext omission indicators (`⋮ +N`) for omitted sounding staves in directed mode. */
+  updateOmissions: (
+    omissions: readonly OmittedStaffGap[] | undefined,
+    scale: number,
+    offsetY: number,
+    svgH: number,
+    layout: Pick<CompactedVerticalLayout, 'compactedTopY' | 'compactedBottomY'>
+  ) => void
   updateLabels: (labels: readonly string[]) => void
   updateForTick: (tick: number) => void
 }
@@ -854,6 +863,10 @@ export function createStaffGutterController(
     }
   })
 
+  const omissionsGroup = document.createElementNS(SVG_NS, 'g')
+  omissionsGroup.setAttribute('class', 'fm-gutter-omissions')
+  rootGroup.appendChild(omissionsGroup)
+
   gutterSvg.appendChild(rootGroup)
   stageEl.appendChild(gutterSvg)
 
@@ -1147,6 +1160,96 @@ export function createStaffGutterController(
     syncScaleMetricsIfNeeded(scale, true)
   }
 
+  let lastOmissionKey = ''
+  const updateOmissions = (
+    omissions: readonly OmittedStaffGap[] | undefined,
+    scale: number,
+    offsetY: number,
+    svgH: number,
+    layout: Pick<CompactedVerticalLayout, 'compactedTopY' | 'compactedBottomY'>
+  ) => {
+    if (!omissions || omissions.length === 0) {
+      if (lastOmissionKey !== '') {
+        omissionsGroup.replaceChildren()
+        lastOmissionKey = ''
+      }
+      return
+    }
+
+    const labelRightX = showSignatures ? curGutterW - sigColWidth - 10 : curGutterW - 10
+    const parts: string[] = []
+    const items: Array<{ y: number; text: string; title: string; opacity: number }> = []
+
+    for (const gap of omissions) {
+      if (gap.soundingCount <= 0 || gap.opacity <= 0.01) continue
+      let y: number
+      if (
+        gap.position === 'between' &&
+        gap.prevVisibleStaffIdx >= 0 &&
+        gap.nextVisibleStaffIdx >= 0
+      ) {
+        const prevBotPx = layout.compactedBottomY[gap.prevVisibleStaffIdx] * scale + offsetY
+        const nextTopPx = layout.compactedTopY[gap.nextVisibleStaffIdx] * scale + offsetY
+        y = (prevBotPx + nextTopPx) * 0.5
+      } else if (gap.position === 'above' && gap.nextVisibleStaffIdx >= 0) {
+        const nextTopPx = layout.compactedTopY[gap.nextVisibleStaffIdx] * scale + offsetY
+        y = Math.max(10, nextTopPx - 14)
+      } else if (gap.position === 'below' && gap.prevVisibleStaffIdx >= 0) {
+        const prevBotPx = layout.compactedBottomY[gap.prevVisibleStaffIdx] * scale + offsetY
+        y = Math.min(svgH - 8, prevBotPx + 14)
+      } else {
+        continue
+      }
+
+      const text = `⋮ +${gap.soundingCount}`
+      const title = gap.soundingLabels.join(', ')
+      const op = Number(gap.opacity.toFixed(2))
+      parts.push(`${y.toFixed(1)}:${text}:${op}`)
+      items.push({ y, text, title, opacity: op })
+    }
+
+    const nextKey = `${labelRightX}|${parts.join('|')}`
+    if (nextKey === lastOmissionKey) return
+    lastOmissionKey = nextKey
+    omissionsGroup.replaceChildren()
+
+    for (const item of items) {
+      const g = document.createElementNS(SVG_NS, 'g')
+      g.setAttribute('transform', `translate(0, ${item.y.toFixed(1)})`)
+      g.setAttribute('opacity', (item.opacity * 0.78).toFixed(3))
+      g.setAttribute('pointer-events', 'auto')
+
+      // Subtle archival hairline tick connecting to the gutter divider
+      const tick = document.createElementNS(SVG_NS, 'line')
+      tick.setAttribute('x1', String(Math.max(labelRightX + 6, curGutterW - 18)))
+      tick.setAttribute('x2', String(curGutterW - 2))
+      tick.setAttribute('y1', '0')
+      tick.setAttribute('y2', '0')
+      tick.setAttribute('stroke', 'var(--fm-hairline-strong)')
+      tick.setAttribute('stroke-width', '0.75')
+      tick.setAttribute('stroke-dasharray', '2 2')
+      g.appendChild(tick)
+
+      const txt = document.createElementNS(SVG_NS, 'text')
+      txt.setAttribute('x', String(labelRightX))
+      txt.setAttribute('y', '3.2')
+      txt.setAttribute('text-anchor', 'end')
+      txt.setAttribute('font-family', 'var(--fm-font-mono)')
+      txt.setAttribute('font-size', '10')
+      txt.setAttribute('letter-spacing', '0.02em')
+      txt.setAttribute('fill', 'var(--fm-ink-muted)')
+      txt.style.stroke = 'none'
+      txt.textContent = item.text
+      g.appendChild(txt)
+
+      const titleEl = document.createElementNS(SVG_NS, 'title')
+      titleEl.textContent = item.title
+      g.appendChild(titleEl)
+
+      omissionsGroup.appendChild(g)
+    }
+  }
+
   const updateLabels = (labels: readonly string[]) => {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]
@@ -1190,6 +1293,7 @@ export function createStaffGutterController(
     updatePlacement,
     updateScaleAndPlacement,
     settleScaleMetrics,
+    updateOmissions,
     updateLabels,
     updateForTick,
   }

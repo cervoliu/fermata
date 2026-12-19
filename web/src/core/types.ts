@@ -6,7 +6,7 @@ export type AppMode = 'workbench' | 'broadcast'
 export type PresentationSurface = 'interactive' | 'capture'
 export type CommentaryLevel = 'beginner' | 'advanced'
 export type ScoreScrollMode = 'scroll' | 'paged'
-export type ScrollFramingMode = 'fit-peak' | 'adaptive-zoom' | 'vertical-follow'
+export type ScrollFramingMode = 'fit-peak' | 'adaptive-zoom' | 'vertical-follow' | 'directed'
 export type ScoreEdition = 'study' | 'full'
 export type BeatMapColorBy = 'family' | 'motif'
 
@@ -402,6 +402,27 @@ export interface RecordingSlot {
   syncError?: string
 }
 
+export type DirectionShotIntent = 'focus' | 'overview'
+
+export interface DirectionShotSpec {
+  id: string
+  start: ScoreAnchor
+  end: ScoreAnchor
+  /** Required musical subject staves (by full-score part/staff label or MusicXML part ID). */
+  primary: string[]
+  /** Optional priority-ordered supporting/context staves added while readability budget allows. */
+  context?: string[]
+  intent?: DirectionShotIntent
+  /** Optional lead time in seconds to complete transition ahead of `start` (default 0.05s finish, 0.70s span). */
+  transitionLeadSec?: number
+  note?: string
+}
+
+export interface DirectionFile {
+  schemaVersion: 1
+  shots: DirectionShotSpec[]
+}
+
 export interface MovementBundle {
   work: WorkManifest
   movementId: string
@@ -430,6 +451,8 @@ export interface MovementBundle {
   beatmapFamilies: BeatMapFamily[]
   beatmapEvents: BeatMapEvent[]
   lyrics: LyricLine[]
+  /** Optional curated or agent-authored score direction timeline (`guide/direction.json`). */
+  direction?: DirectionFile
   defaultAlignment: AlignmentFile
 }
 

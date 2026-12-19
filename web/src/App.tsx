@@ -117,7 +117,12 @@ function writeStoredScrollMode(mode: 'scroll' | 'paged'): void {
 function readStoredScrollFraming(): ScrollFramingMode {
   try {
     const raw = window.localStorage.getItem('fermata.scrollFraming')
-    if (raw === 'fit-peak' || raw === 'adaptive-zoom' || raw === 'vertical-follow') {
+    if (
+      raw === 'fit-peak' ||
+      raw === 'adaptive-zoom' ||
+      raw === 'vertical-follow' ||
+      raw === 'directed'
+    ) {
       return raw
     }
   } catch {

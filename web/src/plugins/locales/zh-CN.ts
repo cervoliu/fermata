@@ -182,6 +182,7 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'export.framingFitPeak': '全景定焦',
   'export.framingAdaptiveZoom': '动态缩放',
   'export.framingVerticalFollow': '纵向跟随',
+  'export.framingDirected': '导播聚焦',
   'export.cards': '片头 / 片尾',
   'export.cardsNone': '无卡片',
   'export.cardsTitleOutro': '片头 + 片尾',

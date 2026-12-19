@@ -252,6 +252,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     { value: 'fit-peak', label: t('export.framingFitPeak') },
                     { value: 'adaptive-zoom', label: t('export.framingAdaptiveZoom') },
                     { value: 'vertical-follow', label: t('export.framingVerticalFollow') },
+                    { value: 'directed', label: t('export.framingDirected') },
                   ]}
                   onChange={(next) => actions.setScrollFraming(next)}
                 />

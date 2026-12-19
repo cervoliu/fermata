@@ -4,6 +4,7 @@ import {
   BeatMapEvent,
   BeatMapFamily,
   CommentaryEntry,
+  DirectionFile,
   DiscoveredWorkRecording,
   FormSection,
   LyricLine,
@@ -407,6 +408,22 @@ export async function loadMovementBundle(
         : Promise.resolve({ lines: [] }),
     ])
 
+  // Optional curated/agent-authored score direction (`guide/direction.json`): never fail loading if absent
+  const direction: DirectionFile | undefined = await fetch(`${mvtBase}/guide/direction.json`)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((raw: unknown) => {
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        (raw as DirectionFile).schemaVersion === 1 &&
+        Array.isArray((raw as DirectionFile).shots)
+      ) {
+        return raw as DirectionFile
+      }
+      return undefined
+    })
+    .catch(() => undefined)
+
   // Optional reduction-map timing metadata: never fail Study loading if absent or invalid
   const reductionMap: ReductionMapMeta | undefined = mvt.paths.reductionMap
     ? await fetch(`${mvtBase}/${mvt.paths.reductionMap}`)
@@ -454,6 +471,7 @@ export async function loadMovementBundle(
     beatmapFamilies: beatmapRaw.families,
     beatmapEvents: compileBeatmap(beatmapRaw, mvt.meter),
     lyrics: compileLyrics(lyricsRaw.lines, mvt.meter),
+    ...(direction ? { direction } : {}),
     defaultAlignment: {
       ...alignmentRaw,
       points: normalizedPoints,

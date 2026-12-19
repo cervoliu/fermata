@@ -176,6 +176,7 @@ export const EN_MESSAGES = {
   'export.framingFitPeak': 'Fit Peak',
   'export.framingAdaptiveZoom': 'Adaptive Zoom',
   'export.framingVerticalFollow': 'Vertical Follow',
+  'export.framingDirected': 'Directed',
   'export.cards': 'Title / Outro',
   'export.cardsNone': 'None',
   'export.cardsTitleOutro': 'Title + Outro',

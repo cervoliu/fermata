@@ -99,6 +99,20 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
     beatmapFamilies: bundle.beatmapFamilies.map((f) => ({ ...f })),
     beatmapEvents: bundle.beatmapEvents.map((e) => ({ ...e })),
     lyrics: bundle.lyrics.map((l) => ({ ...l })),
+    ...(bundle.direction
+      ? {
+          direction: {
+            schemaVersion: bundle.direction.schemaVersion,
+            shots: bundle.direction.shots.map((sh) => ({
+              ...sh,
+              start: { ...sh.start },
+              end: { ...sh.end },
+              primary: [...sh.primary],
+              ...(sh.context ? { context: [...sh.context] } : {}),
+            })),
+          },
+        }
+      : {}),
   }
 }
 

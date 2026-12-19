@@ -89,6 +89,11 @@ import {
   sampleAdaptiveZoomScale,
   VerticalFollowPlan,
 } from './scrollFraming'
+import {
+  buildDirectedPresentationPlan,
+  DirectedPresentationPlan,
+  sampleDirectedPresentation,
+} from './scoreDirection'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -355,6 +360,7 @@ interface WorldScene {
   deterministicCondensationPlan: DeterministicCondensationPlan | null
   adaptiveZoomPlan: AdaptiveZoomPlan | null
   verticalFollowPlan: VerticalFollowPlan | null
+  directedPlan: DirectedPresentationPlan | null
   noteToStaffIdx: Map<string, number>
   baseScale: number
   basePlayheadX: number
@@ -545,7 +551,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const needsFramingPlan =
     isCaptureSurface ||
     scrollFraming === 'adaptive-zoom' ||
-    scrollFraming === 'vertical-follow'
+    scrollFraming === 'vertical-follow' ||
+    scrollFraming === 'directed'
   const activeRecording = actions.getActiveRecording() ??
     ui.recordings.find(r => r.id === ui.activeRecordingId) ?? null
   const effectiveSegments = activeRecording ? activeRecording.segments : bundle.defaultAlignment.segments
@@ -977,90 +984,110 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         stopCondenseRaf()
         scene.bakedStrip.initialized = false
         const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
+        let directedOmissions: readonly import('./scoreDirection').OmittedStaffGap[] | undefined
+        let projection: import('./scrollFraming').CanonicalFrameProjection
 
-        if (scene.staffGeoms.length > 1) {
-          if (
-            adaptiveCondenseRef.current &&
-            condensationTransition === 'smooth' &&
-            scene.deterministicCondensationPlan
-          ) {
-            const nextWeights = sampleDeterministicCondensation(
-              scene.deterministicCondensationPlan,
-              effectiveTimeSec
-            )
-            scene.condenseVersion += 1
-            scene.condenseLayout = computeCompactedVerticalLayout(
-              scene.staffGeoms,
-              scene.origWorldTopY,
-              scene.origWorldBottomY,
-              nextWeights,
-              scene.inkEnvelopes,
-              scene.activityIndex.staffToGroupIdx
-            )
-          } else {
-            const probeScale =
-              scrollFraming === 'adaptive-zoom' && scene.adaptiveZoomPlan
-                ? sampleAdaptiveZoomScale(scene.adaptiveZoomPlan, effectiveTimeSec)
-                : scrollFraming === 'vertical-follow' && scene.verticalFollowPlan
-                  ? scene.verticalFollowPlan.scale
-                  : scene.baseScale
-            const probePlayheadX =
-              scrollFraming === 'adaptive-zoom' && scene.adaptiveZoomPlan
-                ? scene.adaptiveZoomPlan.playheadX
-                : scrollFraming === 'vertical-follow' && scene.verticalFollowPlan
-                  ? scene.verticalFollowPlan.playheadX
-                  : scene.basePlayheadX
-            const aggressiveCondense =
-              scrollFraming === 'vertical-follow' ||
-              scene.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
-            const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
-              probePlayheadX,
-              layout.gutterWidth,
-              layout.hostW,
-              probeScale,
-              aggressiveCondense
-            )
-            const { first, last } = findVisibleMeasureRange(
-              scene.measureGeoms,
-              worldX - leftMarginWorld,
-              worldX + rightMarginWorld
-            )
-            scene.condenser.updateTarget(first, last, 0, {
-              enabled: adaptiveCondenseRef.current,
-              deterministic: true,
-              reducedMotion: true,
-              snapImmediate: true,
-            })
-            scene.lastCondenserVersion = scene.condenser.getVersion()
-            scene.condenseVersion += 1
-            scene.condenseLayout = computeCompactedVerticalLayout(
-              scene.staffGeoms,
-              scene.origWorldTopY,
-              scene.origWorldBottomY,
-              scene.condenser.getCurrentWeights(),
-              scene.inkEnvelopes,
-              scene.activityIndex.staffToGroupIdx
-            )
+        if (scrollFraming === 'directed' && scene.directedPlan) {
+          const sampled = sampleDirectedPresentation(scene.directedPlan, effectiveTimeSec)
+          scene.condenseVersion += 1
+          scene.condenseLayout = sampled.layout
+          directedOmissions = sampled.omissions
+          const tx = sampled.playheadX - worldX * sampled.scale
+          projection = {
+            scale: sampled.scale,
+            svgH: sampled.svgH,
+            offsetY: sampled.offsetY,
+            scrollTop: 0,
+            playheadX: sampled.playheadX,
+            tx,
+            visLeftPx: layout.gutterWidth - tx,
+            visRightPx: layout.hostW - tx,
           }
-        }
+        } else {
+          if (scene.staffGeoms.length > 1) {
+            if (
+              adaptiveCondenseRef.current &&
+              condensationTransition === 'smooth' &&
+              scene.deterministicCondensationPlan
+            ) {
+              const nextWeights = sampleDeterministicCondensation(
+                scene.deterministicCondensationPlan,
+                effectiveTimeSec
+              )
+              scene.condenseVersion += 1
+              scene.condenseLayout = computeCompactedVerticalLayout(
+                scene.staffGeoms,
+                scene.origWorldTopY,
+                scene.origWorldBottomY,
+                nextWeights,
+                scene.inkEnvelopes,
+                scene.activityIndex.staffToGroupIdx
+              )
+            } else {
+              const probeScale =
+                scrollFraming === 'adaptive-zoom' && scene.adaptiveZoomPlan
+                  ? sampleAdaptiveZoomScale(scene.adaptiveZoomPlan, effectiveTimeSec)
+                  : scrollFraming === 'vertical-follow' && scene.verticalFollowPlan
+                    ? scene.verticalFollowPlan.scale
+                    : scene.baseScale
+              const probePlayheadX =
+                scrollFraming === 'adaptive-zoom' && scene.adaptiveZoomPlan
+                  ? scene.adaptiveZoomPlan.playheadX
+                  : scrollFraming === 'vertical-follow' && scene.verticalFollowPlan
+                    ? scene.verticalFollowPlan.playheadX
+                    : scene.basePlayheadX
+              const aggressiveCondense =
+                scrollFraming === 'vertical-follow' ||
+                scene.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
+              const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+                probePlayheadX,
+                layout.gutterWidth,
+                layout.hostW,
+                probeScale,
+                aggressiveCondense
+              )
+              const { first, last } = findVisibleMeasureRange(
+                scene.measureGeoms,
+                worldX - leftMarginWorld,
+                worldX + rightMarginWorld
+              )
+              scene.condenser.updateTarget(first, last, 0, {
+                enabled: adaptiveCondenseRef.current,
+                deterministic: true,
+                reducedMotion: true,
+                snapImmediate: true,
+              })
+              scene.lastCondenserVersion = scene.condenser.getVersion()
+              scene.condenseVersion += 1
+              scene.condenseLayout = computeCompactedVerticalLayout(
+                scene.staffGeoms,
+                scene.origWorldTopY,
+                scene.origWorldBottomY,
+                scene.condenser.getCurrentWeights(),
+                scene.inkEnvelopes,
+                scene.activityIndex.staffToGroupIdx
+              )
+            }
+          }
 
-        const projection = computeCanonicalFrameProjection({
-          mode: scrollFraming,
-          layout: scene.condenseLayout,
-          worldX,
-          timeSec: effectiveTimeSec,
-          hostW: layout.hostW,
-          hostH: layout.hostH,
-          gutterWidth: layout.gutterWidth,
-          topPadPx: PLAYHEAD_TOP_PAD_PX,
-          bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
-          baseScale: scene.baseScale,
-          basePlayheadX: scene.basePlayheadX,
-          deterministic: true,
-          isCaptureSurface,
-          adaptiveZoomPlan: scene.adaptiveZoomPlan,
-          verticalFollowPlan: scene.verticalFollowPlan,
-        })
+          projection = computeCanonicalFrameProjection({
+            mode: scrollFraming,
+            layout: scene.condenseLayout,
+            worldX,
+            timeSec: effectiveTimeSec,
+            hostW: layout.hostW,
+            hostH: layout.hostH,
+            gutterWidth: layout.gutterWidth,
+            topPadPx: PLAYHEAD_TOP_PAD_PX,
+            bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+            baseScale: scene.baseScale,
+            basePlayheadX: scene.basePlayheadX,
+            deterministic: true,
+            isCaptureSurface,
+            adaptiveZoomPlan: scene.adaptiveZoomPlan,
+            verticalFollowPlan: scene.verticalFollowPlan,
+          })
+        }
 
         layout.scale = projection.scale
         layout.svgH = projection.svgH
@@ -1123,6 +1150,13 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           condenseLayout,
           { exactMetrics: true }
         )
+        gutter.updateOmissions(
+          directedOmissions,
+          projection.scale,
+          projection.offsetY,
+          projection.svgH,
+          condenseLayout
+        )
         layout.lastGutterOffsetY = projection.offsetY
         syncFixedPlayheadEl(
           scene.playheadLineEl,
@@ -1134,6 +1168,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           hostRef.current.scrollTop = projection.scrollTop
         }
       } else if (
+        (scrollFraming === 'directed' && scene.directedPlan) ||
         (scrollFraming === 'adaptive-zoom' && scene.adaptiveZoomPlan) ||
         (scrollFraming === 'vertical-follow' && scene.verticalFollowPlan)
       ) {
@@ -1151,67 +1186,90 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         } else {
           const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
           let condenseChanged = false
+          let directedOmissions: readonly import('./scoreDirection').OmittedStaffGap[] | undefined
+          let projection: import('./scrollFraming').CanonicalFrameProjection
 
-          if (scene.staffGeoms.length > 1) {
-            if (adaptiveCondenseRef.current && scene.deterministicCondensationPlan) {
-              const nextWeights = sampleDeterministicCondensation(
-                scene.deterministicCondensationPlan,
-                effectiveTimeSec
-              )
-              if (weightsDiffer(nextWeights, scene.condenseLayout.weights)) {
-                scene.condenseVersion += 1
-                scene.condenseLayout = computeCompactedVerticalLayout(
-                  scene.staffGeoms,
-                  scene.origWorldTopY,
-                  scene.origWorldBottomY,
-                  nextWeights,
-                  scene.inkEnvelopes,
-                  scene.activityIndex.staffToGroupIdx
+          if (scrollFraming === 'directed' && scene.directedPlan) {
+            const sampled = sampleDirectedPresentation(scene.directedPlan, effectiveTimeSec)
+            directedOmissions = sampled.omissions
+            if (weightsDiffer(sampled.weights, scene.condenseLayout.weights)) {
+              scene.condenseVersion += 1
+              scene.condenseLayout = sampled.layout
+              condenseChanged = true
+            }
+            const tx = sampled.playheadX - worldX * sampled.scale
+            projection = {
+              scale: sampled.scale,
+              svgH: sampled.svgH,
+              offsetY: sampled.offsetY,
+              scrollTop: 0,
+              playheadX: sampled.playheadX,
+              tx,
+              visLeftPx: layout.gutterWidth - tx,
+              visRightPx: layout.hostW - tx,
+            }
+          } else {
+            if (scene.staffGeoms.length > 1) {
+              if (adaptiveCondenseRef.current && scene.deterministicCondensationPlan) {
+                const nextWeights = sampleDeterministicCondensation(
+                  scene.deterministicCondensationPlan,
+                  effectiveTimeSec
                 )
-                condenseChanged = true
-              }
-            } else {
-              let needsReset = false
-              const curW = scene.condenseLayout.weights
-              for (let i = 0; i < curW.length; i++) {
-                if (Math.abs(curW[i] - 1) > 1e-6) {
-                  needsReset = true
-                  break
+                if (weightsDiffer(nextWeights, scene.condenseLayout.weights)) {
+                  scene.condenseVersion += 1
+                  scene.condenseLayout = computeCompactedVerticalLayout(
+                    scene.staffGeoms,
+                    scene.origWorldTopY,
+                    scene.origWorldBottomY,
+                    nextWeights,
+                    scene.inkEnvelopes,
+                    scene.activityIndex.staffToGroupIdx
+                  )
+                  condenseChanged = true
+                }
+              } else {
+                let needsReset = false
+                const curW = scene.condenseLayout.weights
+                for (let i = 0; i < curW.length; i++) {
+                  if (Math.abs(curW[i] - 1) > 1e-6) {
+                    needsReset = true
+                    break
+                  }
+                }
+                if (needsReset) {
+                  const allOne = new Float32Array(scene.staffGeoms.length).fill(1)
+                  scene.condenseVersion += 1
+                  scene.condenseLayout = computeCompactedVerticalLayout(
+                    scene.staffGeoms,
+                    scene.origWorldTopY,
+                    scene.origWorldBottomY,
+                    allOne,
+                    scene.inkEnvelopes,
+                    scene.activityIndex.staffToGroupIdx
+                  )
+                  condenseChanged = true
                 }
               }
-              if (needsReset) {
-                const allOne = new Float32Array(scene.staffGeoms.length).fill(1)
-                scene.condenseVersion += 1
-                scene.condenseLayout = computeCompactedVerticalLayout(
-                  scene.staffGeoms,
-                  scene.origWorldTopY,
-                  scene.origWorldBottomY,
-                  allOne,
-                  scene.inkEnvelopes,
-                  scene.activityIndex.staffToGroupIdx
-                )
-                condenseChanged = true
-              }
             }
-          }
 
-          const projection = computeCanonicalFrameProjection({
-            mode: scrollFraming,
-            layout: scene.condenseLayout,
-            worldX,
-            timeSec: effectiveTimeSec,
-            hostW: layout.hostW,
-            hostH: layout.hostH,
-            gutterWidth: layout.gutterWidth,
-            topPadPx: PLAYHEAD_TOP_PAD_PX,
-            bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
-            baseScale: scene.baseScale,
-            basePlayheadX: scene.basePlayheadX,
-            deterministic: false,
-            isCaptureSurface: false,
-            adaptiveZoomPlan: scene.adaptiveZoomPlan,
-            verticalFollowPlan: scene.verticalFollowPlan,
-          })
+            projection = computeCanonicalFrameProjection({
+              mode: scrollFraming,
+              layout: scene.condenseLayout,
+              worldX,
+              timeSec: effectiveTimeSec,
+              hostW: layout.hostW,
+              hostH: layout.hostH,
+              gutterWidth: layout.gutterWidth,
+              topPadPx: PLAYHEAD_TOP_PAD_PX,
+              bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+              baseScale: scene.baseScale,
+              basePlayheadX: scene.basePlayheadX,
+              deterministic: false,
+              isCaptureSurface: false,
+              adaptiveZoomPlan: scene.adaptiveZoomPlan,
+              verticalFollowPlan: scene.verticalFollowPlan,
+            })
+          }
 
           const scaleChanged = Math.abs(projection.scale - layout.scale) > 1e-5
           const svgHChanged = projection.svgH !== layout.svgH
@@ -1266,6 +1324,13 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
             )
             layout.lastGutterOffsetY = projection.offsetY
           }
+          gutter.updateOmissions(
+            directedOmissions,
+            projection.scale,
+            projection.offsetY,
+            projection.svgH,
+            scene.condenseLayout
+          )
 
           if (scaleChanged) {
             scheduleZoomSettle(true)
@@ -1287,6 +1352,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         }
       } else {
         // Interactive fit-peak mode
+        gutter.updateOmissions(undefined, layout.scale, layout.offsetY, layout.svgH, scene.condenseLayout)
         // 1. Smoothly moving score world via GPU-composited sliding SVG strip (playhead stays strictly fixed)
         const tx = layout.playheadX - worldX * layout.scale
         layout.lastTx = tx
@@ -1544,10 +1610,50 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     }
 
     let playheadX = localPlayheadXForScale(scale)
-    if (
+    if (scrollFraming === 'directed' && planAlignment) {
+      const focusMeta = focusMetaRef.current
+      const directedPlan = buildDirectedPresentationPlan({
+        staffGeoms: scene.staffGeoms,
+        measureGeoms: scene.measureGeoms,
+        activityIndex: scene.activityIndex,
+        alignment: planAlignment,
+        durationSec: planDurationSec,
+        globalDelayMs: planGlobalDelayMs,
+        hostW,
+        hostH,
+        gutterWidth,
+        topPadPx: PLAYHEAD_TOP_PAD_PX,
+        bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+        openingHeaderUnits: scene.openingHeaderUnits,
+        medianStaffHeight: scene.medianStaffHeight,
+        origWorldTopY: scene.origWorldTopY,
+        origWorldBottomY: scene.origWorldBottomY,
+        inkEnvelopes: scene.inkEnvelopes,
+        meter: bundle.meter,
+        timeline: controller.getTimeline(),
+        direction: bundle.direction,
+        form: bundle.form,
+        motifs: focusMeta.motifs,
+        partStaffMap: focusMeta.partStaffMap,
+        soundingStates: scene.timemap.soundingStates,
+        noteToStaffIdx: scene.noteToStaffIdx,
+      })
+      const initialSample = sampleDirectedPresentation(directedPlan, controller.getFrame().timeSec)
+      scene.directedPlan = directedPlan
+      scene.adaptiveZoomPlan = null
+      scene.verticalFollowPlan = null
+      scene.deterministicCondensationPlan = null
+      scene.condenseVersion += 1
+      scene.condenseLayout = initialSample.layout
+      scale = initialSample.scale
+      playheadX = directedPlan.playheadX
+      scene.baseScale = scale
+      scene.basePlayheadX = playheadX
+    } else if (
       (scrollFraming === 'adaptive-zoom' || scrollFraming === 'vertical-follow') &&
       planAlignment
     ) {
+      scene.directedPlan = null
       const commonFramingInput = {
         staffGeoms: scene.staffGeoms,
         measureGeoms: scene.measureGeoms,
@@ -1608,6 +1714,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     } else {
       scene.adaptiveZoomPlan = null
       scene.verticalFollowPlan = null
+      scene.directedPlan = null
       scene.deterministicCondensationPlan = nextPlan
       scene.baseScale = scale
       scene.basePlayheadX = playheadX
@@ -1626,7 +1733,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         )
       : activeWorldH
     const svgH =
-      scrollFraming === 'vertical-follow'
+      scrollFraming === 'vertical-follow' || scrollFraming === 'directed'
         ? hostH
         : Math.max(hostH, Math.ceil(captureSpanWorldH * scale + verticalPadPx))
     const offsetY = needsFramingPlan
@@ -1701,6 +1808,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     }
   }, [
     applyFrameToDom,
+    bundle.direction,
+    bundle.form,
     bundle.meter,
     captureCoordinator,
     clearZoomSettleTimer,
@@ -2388,6 +2497,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       deterministicCondensationPlan: null,
       adaptiveZoomPlan: null,
       verticalFollowPlan: null,
+      directedPlan: null,
       noteToStaffIdx,
       baseScale: 0.055,
       basePlayheadX: 400,
