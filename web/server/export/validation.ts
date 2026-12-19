@@ -221,6 +221,9 @@ export function validateExportRequest(
   if (raw.resolution !== '1080p' && raw.resolution !== '4k') {
     return { ok: false, message: 'resolution must be 1080p or 4k.' }
   }
+  if (raw.supersample !== undefined && typeof raw.supersample !== 'boolean') {
+    return { ok: false, message: 'supersample must be a boolean.' }
+  }
   if (raw.fps !== 30 && raw.fps !== 60) {
     return { ok: false, message: 'fps must be 30 or 60.' }
   }

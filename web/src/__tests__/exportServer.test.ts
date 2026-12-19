@@ -668,6 +668,24 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: '../bad' }).ok).toBe(false)
     expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: 'ses_abc123456789', workers: 3 }).ok).toBe(true)
     expect(validateExportRequest({ ...baseReq, schemaVersion: 3, sessionId: 'ses_abc123456789', workers: 99 }).ok).toBe(false)
+    expect(
+      validateExportRequest({
+        ...baseReq,
+        resolution: '1080p',
+        schemaVersion: 3,
+        sessionId: 'ses_abc123456789',
+        supersample: true,
+      }).ok
+    ).toBe(true)
+    expect(
+      validateExportRequest({
+        ...baseReq,
+        resolution: '1080p',
+        schemaVersion: 3,
+        sessionId: 'ses_abc123456789',
+        supersample: 'yes',
+      }).ok
+    ).toBe(false)
   })
 
   it('persists sealed sessions, refuses public DELETE, protects from GC, and catches SHA-256 disk tampering', () => {

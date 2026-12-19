@@ -64,6 +64,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   const maxMeasure = bundle.meter.totalMeasures
 
   const [resolution, setResolution] = useState<ExportResolution>('1080p')
+  const [supersample, setSupersample] = useState(false)
   const [fps, setFps] = useState<ExportFps>(60)
   const [encoder, setEncoder] = useState<ExportEncoder>('libx264')
   const [workersChoice, setWorkersChoice] = useState<WorkersChoice>('auto')
@@ -189,6 +190,8 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     }
   }, [cardsChoice])
 
+  const effectiveSupersample = resolution === '1080p' && supersample
+
   const planEstimate = useMemo(() => {
     if (!activeRecording) return null
     return computeFramePlan({
@@ -198,11 +201,12 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       durationSec: activeRecording.durationSec,
       globalDelayMs: activeRecording.globalDelayMs,
       resolution,
+      supersample: effectiveSupersample,
       fps,
       scope,
       editorial,
     })
-  }, [activeRecording, bundle.meter, resolution, fps, scope, editorial])
+  }, [activeRecording, bundle.meter, resolution, effectiveSupersample, fps, scope, editorial])
 
   if (!open) return null
 
@@ -266,6 +270,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       locale,
       activeRecording,
       resolution,
+      supersample: effectiveSupersample || undefined,
       fps,
       encoder,
       scope,
@@ -455,6 +460,29 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
               disabled={submitting}
             />
           </div>
+
+          {resolution === '1080p' && (
+            <div className="space-y-1">
+              <div className="flex min-h-[30px] items-center justify-between gap-2">
+                <span className="text-[var(--fm-ink-secondary)]">{t('export.supersample')}</span>
+                <SegmentedRadio
+                  name={t('export.supersample')}
+                  value={supersample ? 'on' : 'off'}
+                  options={[
+                    { value: 'off', label: t('export.supersampleOff') },
+                    { value: 'on', label: t('export.supersampleOn') },
+                  ]}
+                  onChange={(v) => setSupersample(v === 'on')}
+                  disabled={submitting}
+                />
+              </div>
+              {supersample && (
+                <div className="text-right text-[10.5px] leading-snug text-[var(--fm-ink-muted)]">
+                  {t('export.supersampleHint')}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="flex min-h-[30px] items-center justify-between gap-2">
             <span className="text-[var(--fm-ink-secondary)]">{t('export.fps')}</span>
