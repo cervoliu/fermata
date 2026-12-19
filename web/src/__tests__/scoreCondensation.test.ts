@@ -206,6 +206,23 @@ describe('Full score normalization & MXL extraction (C2, C3, M14, M15)', () => {
     expect(harp1Group).toEqual([2, 3])
   })
 
+  it('couples only grand-staff instruments (Harp/Piano) while keeping orchestral multi-staff sections independent', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+      <score-partwise version="3.1">
+        <part-list>
+          <score-part id="P1"><part-name>Horn 1–4 in F</part-name></score-part>
+          <score-part id="P2"><part-name>Harp</part-name></score-part>
+          <score-part id="P3"><part-name>Viola</part-name></score-part>
+        </part-list>
+        <part id="P1"><measure number="1"><attributes><staves>4</staves></attributes></measure></part>
+        <part id="P2"><measure number="1"><attributes><staves>2</staves></attributes></measure></part>
+        <part id="P3"><measure number="1"><attributes><staves>2</staves></attributes></measure></part>
+      </score-partwise>`
+    const groups = extractStaffGroups(xml)
+    // Horn 1-4 -> 4 independent staves [0],[1],[2],[3]; Harp -> coupled [4,5]; Viola -> 2 independent staves [6],[7]
+    expect(groups).toEqual([[0], [1], [2], [3], [4, 5], [6], [7]])
+  })
+
   it('rejects lead-in trim atomically when a dropped bar contains a sounding note', () => {
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
       <score-partwise version="3.1">
@@ -1119,6 +1136,9 @@ describe('Full-score instrument label distinctions (M13)', () => {
     expect(localizeStaffLabel('Harp I (1)', tZh)).toBe('竖琴 I (1)')
     expect(localizeStaffLabel('Harp I (2)', tZh)).toBe('竖琴 I (2)')
     expect(localizeStaffLabel('Harp II', tZh)).toBe('竖琴 II')
+    expect(localizeStaffLabel('Trombone 1–2', tZh)).toBe('长号 1–2')
+    expect(localizeStaffLabel('Trombone 2–3', tZh)).toBe('长号 2–3')
+    expect(localizeStaffLabel('Horn 1–4 in F (1)', tZh)).toBe('圆号 1–4 in F (1)')
 
     const xml = `<score-partwise><part-list><score-part id="P13"><part-name>Harp I</part-name></score-part></part-list><part id="P13"><measure number="1"><attributes><staves>2</staves></attributes></measure></part></score-partwise>`
     expect(extractFallbackStaffLabels(xml)).toEqual(['Harp I (1)', 'Harp I (2)'])

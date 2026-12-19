@@ -207,6 +207,20 @@ def split_expressible_ticks(ticks: int) -> List[int]:
     return parts
 
 
+def _ticks_fully_expressible(ticks: int) -> bool:
+    if ticks <= 0:
+        return True
+    for step in split_expressible_ticks(ticks):
+        if duration.Duration(Fraction(step, TICKS_PER_QUARTER)).type in ("complex", "inexpressible"):
+            return False
+    return True
+
+
+def _snap_to_grid(ticks: int, grid: int, limit: int) -> int:
+    snapped = ((ticks + grid // 2) // grid) * grid
+    return max(0, min(limit, snapped))
+
+
 def parse_key_timeline(spec: Optional[str]) -> Optional[List[Tuple[int, int]]]:
     """Parse segmented key-signature timeline like '0:-4,39:5,86:-4,133:5,210:-4' -> sorted (m, fifths)."""
     if not spec:
@@ -289,8 +303,16 @@ def extract_concert_key_timeline(
 def detect_leadin_and_pickup(
     parts_measures: List[List[stream.Measure]],
     trim_leadin: bool,
+    infer_rest_pickup: Optional[bool] = None,
 ) -> Tuple[int, bool, float, float]:
-    """Return (start_index, has_pickup, pickup_trim_ql, pickup_padding_left_ql)."""
+    """Return (start_index, has_pickup, pickup_trim_ql, pickup_padding_left_ql).
+
+    `infer_rest_pickup`:
+      - None (default): only infer a rest-padded pickup when all-rest MIDI lead-in bars were
+        trimmed (`start_idx > 0`), so counted full-length MusicXML bars starting on a rest
+        (e.g. Mahler 9 IV, Beethoven 5 I) are never misclassified as uncounted `m=0`.
+      - True / False: explicitly force rest-padded pickup inference on or off.
+    """
     n_measures = max((len(ms) for ms in parts_measures), default=0)
     start_idx = 0
     if trim_leadin:
@@ -319,6 +341,10 @@ def detect_leadin_and_pickup(
         if m.number == 0 or pad_left > 1e-4 or (0.0 < actual_ql < bar_ql - 1e-4):
             pad = pad_left if pad_left > 1e-4 else max(0.0, bar_ql - actual_ql)
             return start_idx, True, 0.0, pad
+
+    allow_rest_pickup = (start_idx > 0) if infer_rest_pickup is None else infer_rest_pickup
+    if not allow_rest_pickup:
+        return start_idx, False, 0.0, 0.0
 
     # MIDI-import shared leading rest across ALL sounding notes/voices
     earliest_offsets: List[float] = []
@@ -427,10 +453,43 @@ def build_condensed_measure(
     chordified = mini_score.chordify()
     flat_elems = list(chordified.recurse().notesAndRests)
 
-    cursor_tk = 0
+    # Precompute raw (off_tk, ql_tk, el) spans; if any cross-tuplet subdivision produces an
+    # inexpressible sub-15-tick residual (e.g. simultaneous 14/8 vs 7/4), quantize that bar's
+    # events onto the 15-tick (128th-note) grid so MusicXML export and bar-duration conservation hold.
+    raw_spans: List[Tuple[int, int, note.GeneralNote]] = []
+    probe_cursor = 0
+    needs_grid_snap = False
     for el in flat_elems:
         off_tk = _round_half_up(float(el.getOffsetInHierarchy(chordified)) * TICKS_PER_QUARTER)
         ql_tk = _round_half_up(float(el.quarterLength) * TICKS_PER_QUARTER)
+        if off_tk < probe_cursor:
+            ql_tk -= probe_cursor - off_tk
+            off_tk = probe_cursor
+        if off_tk >= target_ticks or ql_tk <= 0:
+            continue
+        gap_tk = off_tk - probe_cursor
+        ql_tk = min(ql_tk, target_ticks - off_tk)
+        if not _ticks_fully_expressible(gap_tk) or not _ticks_fully_expressible(ql_tk):
+            needs_grid_snap = True
+        raw_spans.append((off_tk, ql_tk, el))
+        probe_cursor = off_tk + ql_tk
+    if probe_cursor < target_ticks and not _ticks_fully_expressible(target_ticks - probe_cursor):
+        needs_grid_snap = True
+
+    if needs_grid_snap and target_ticks % 15 == 0:
+        snapped_spans: List[Tuple[int, int, note.GeneralNote]] = []
+        snap_cursor = 0
+        for off_tk, ql_tk, el in raw_spans:
+            s_off = max(snap_cursor, _snap_to_grid(off_tk, 15, target_ticks))
+            s_end = _snap_to_grid(off_tk + ql_tk, 15, target_ticks)
+            if s_off >= target_ticks or s_end <= s_off:
+                continue
+            snapped_spans.append((s_off, s_end - s_off, el))
+            snap_cursor = s_end
+        raw_spans = snapped_spans
+
+    cursor_tk = 0
+    for off_tk, ql_tk, el in raw_spans:
         if off_tk < cursor_tk:
             ql_tk -= cursor_tk - off_tk
             off_tk = cursor_tk
@@ -598,6 +657,7 @@ def reduce_score(
     max_staves: int = 5,
     max_chord_notes: int = 3,
     trim_leadin: bool = True,
+    infer_rest_pickup: Optional[bool] = None,
     key_fifths: Optional[int] = None,
     key_timeline: Optional[List[Tuple[int, int]]] = None,
     title: Optional[str] = None,
@@ -615,7 +675,9 @@ def reduce_score(
             raise ValueError(f"No parts found in {input_path}")
         parts_measures_pre = [list(p.getElementsByClass(stream.Measure)) for p in parts]
         total_src_measures = max(len(ms) for ms in parts_measures_pre)
-        start_idx_pre, has_pickup_pre, _, _ = detect_leadin_and_pickup(parts_measures_pre, trim_leadin)
+        start_idx_pre, has_pickup_pre, _, _ = detect_leadin_and_pickup(
+            parts_measures_pre, trim_leadin, infer_rest_pickup=infer_rest_pickup
+        )
         ks_by_idx, key_source = extract_concert_key_timeline(
             parts,
             parts_measures_pre,
@@ -633,7 +695,7 @@ def reduce_score(
         parts_measures = [list(p.getElementsByClass(stream.Measure)) for p in parts]
 
     start_idx, has_pickup, pickup_trim_ql, pickup_pad_left_ql = detect_leadin_and_pickup(
-        parts_measures, trim_leadin
+        parts_measures, trim_leadin, infer_rest_pickup=infer_rest_pickup
     )
     kept_indices = list(range(start_idx, total_src_measures))
     log.info(
@@ -664,7 +726,9 @@ def reduce_score(
             bar_target_ql[src_idx] = max(1 / TICKS_PER_QUARTER, nominal_ql - trim_val)
         else:
             ref_m = ref_measures[src_idx] if src_idx < len(ref_measures) else None
-            if ref_m is not None and 0 < float(ref_m.duration.quarterLength) < nominal_ql - 1e-4:
+            # Treat only genuine short bars (> 0.05 qL below nominal) as irregular; ignore sub-tuplet
+            # integer rounding residuals (e.g. 14/8 tuplet summing to 476/480 qL on a full 4/4 bar).
+            if ref_m is not None and 0 < float(ref_m.duration.quarterLength) < nominal_ql - 0.05:
                 bar_target_ql[src_idx] = float(ref_m.duration.quarterLength)
             else:
                 bar_target_ql[src_idx] = nominal_ql
@@ -857,6 +921,20 @@ def main() -> None:
     parser.add_argument("--max-staves", type=int, default=5, help="Maximum staves in condensed Study Score (default: 5)")
     parser.add_argument("--max-chord-notes", type=int, default=3, help="Max simultaneous notes per chord per staff (default: 3)")
     parser.add_argument("--keep-empty-leadin", action="store_true", help="Do not trim all-rest leading MIDI bars")
+    pickup_group = parser.add_mutually_exclusive_group()
+    pickup_group.add_argument(
+        "--infer-rest-pickup",
+        dest="infer_rest_pickup",
+        action="store_true",
+        default=None,
+        help="Force inferring an uncounted pickup (m=0) from a shared leading rest inside measure 1",
+    )
+    pickup_group.add_argument(
+        "--no-rest-pickup",
+        dest="infer_rest_pickup",
+        action="store_false",
+        help="Disable inferring an uncounted pickup (m=0) from a shared leading rest even after trimmed MIDI lead-in",
+    )
     parser.add_argument("--key-fifths", type=int, default=None, help="Authoritative concert key fifths override (e.g. -4 for Ab major)")
     parser.add_argument(
         "--key-timeline",
@@ -876,6 +954,7 @@ def main() -> None:
         max_staves=args.max_staves,
         max_chord_notes=args.max_chord_notes,
         trim_leadin=not args.keep_empty_leadin,
+        infer_rest_pickup=args.infer_rest_pickup,
         key_fifths=args.key_fifths,
         key_timeline=parse_key_timeline(args.key_timeline),
         title=args.title,

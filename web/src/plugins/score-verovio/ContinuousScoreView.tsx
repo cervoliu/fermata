@@ -57,9 +57,11 @@ import {
   StaffActivityIndex,
 } from './staffActivity'
 import {
+  AGGRESSIVE_CONDENSE_STAFF_THRESHOLD,
   buildDeterministicCondensationPlan,
   CompactedVerticalLayout,
   computeCompactedVerticalLayout,
+  computeCondensationWindowMargins,
   computeContinuousScoreScale,
   computePeakCondensedWorldHForPlan,
   DeterministicCondensationPlan,
@@ -373,13 +375,11 @@ interface WorldScene {
   bakedStrip: BakedStripState
 }
 
-const PLAYHEAD_BADGE_TOP_PX = 5
-const PLAYHEAD_BADGE_HEIGHT_PX = 20
-const PLAYHEAD_INK_CLEARANCE_PX = 8
-const PLAYHEAD_TOP_PAD_PX = PLAYHEAD_BADGE_TOP_PX + PLAYHEAD_BADGE_HEIGHT_PX + PLAYHEAD_INK_CLEARANCE_PX // 33
-const PLAYHEAD_BOTTOM_PAD_PX = 16
-const PLAYHEAD_LINE_TOP_PX = PLAYHEAD_BADGE_TOP_PX + PLAYHEAD_BADGE_HEIGHT_PX // 25
-const PLAYHEAD_BOTTOM_INSET_PX = 10
+const PLAYHEAD_BADGE_TOP_PX = 2
+const PLAYHEAD_TOP_PAD_PX = 8
+const PLAYHEAD_BOTTOM_PAD_PX = 12
+const PLAYHEAD_LINE_TOP_PX = 0
+const PLAYHEAD_BOTTOM_INSET_PX = 0
 
 function syncFixedPlayheadEl(
   playheadLineEl: HTMLDivElement,
@@ -1010,13 +1010,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
                 : scrollFraming === 'vertical-follow' && scene.verticalFollowPlan
                   ? scene.verticalFollowPlan.playheadX
                   : scene.basePlayheadX
-            const probeTx = probePlayheadX - worldX * probeScale
-            const visWorldLeft = (layout.gutterWidth - probeTx) / probeScale
-            const visWorldRight = (layout.hostW - probeTx) / probeScale
+            const aggressiveCondense =
+              scrollFraming === 'vertical-follow' ||
+              scene.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
+            const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+              probePlayheadX,
+              layout.gutterWidth,
+              layout.hostW,
+              probeScale,
+              aggressiveCondense
+            )
             const { first, last } = findVisibleMeasureRange(
               scene.measureGeoms,
-              visWorldLeft,
-              visWorldRight
+              worldX - leftMarginWorld,
+              worldX + rightMarginWorld
             )
             scene.condenser.updateTarget(first, last, 0, {
               enabled: adaptiveCondenseRef.current,
@@ -1296,12 +1303,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         scene.lastWorldX = worldX
 
         if (scene.staffGeoms.length > 1 && interactionStateRef.current !== 'drag') {
-          const visWorldLeft = (layout.gutterWidth - tx) / layout.scale
-          const visWorldRight = (layout.hostW - tx) / layout.scale
+          const aggressiveCondense =
+            scrollFraming === 'vertical-follow' ||
+            scene.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
+          const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+            layout.playheadX,
+            layout.gutterWidth,
+            layout.hostW,
+            layout.scale,
+            aggressiveCondense
+          )
           const { first, last } = findVisibleMeasureRange(
             scene.measureGeoms,
-            visWorldLeft,
-            visWorldRight
+            worldX - leftMarginWorld,
+            worldX + rightMarginWorld
           )
           const nowMs = performance.now()
           scene.condenser.updateTarget(first, last, nowMs, {
@@ -1486,6 +1501,15 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const floorScale6 = (v: number) => Math.max(0.001, Number((Math.floor(v * 1e6) / 1e6).toFixed(6)))
       const buildPlanForScale = (s: number) => {
         const phX = localPlayheadXForScale(s)
+        const aggressiveCondense =
+          scene.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
+        const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+          phX,
+          gutterWidth,
+          hostW,
+          s,
+          aggressiveCondense
+        )
         return buildDeterministicCondensationPlan({
           staffGeoms: scene.staffGeoms,
           measureGeoms: scene.measureGeoms,
@@ -1494,8 +1518,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           durationSec: planDurationSec,
           globalDelayMs: planGlobalDelayMs,
           worldXAtTick: (tick) => scene.worldCamera.xAtTick(tick),
-          leftMarginWorld: Math.max(0, (phX - gutterWidth) / s),
-          rightMarginWorld: Math.max(0, (hostW - phX) / s),
+          leftMarginWorld,
+          rightMarginWorld,
           origWorldTopY: scene.origWorldTopY,
           origWorldBottomY: scene.origWorldBottomY,
           inkEnvelopes: scene.inkEnvelopes,
@@ -2999,6 +3023,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div
+        aria-hidden="true"
+        className={`fm-playhead-ruler ${loading || displayError ? 'hidden' : ''}`}
+      >
+        <div
+          ref={playheadBadgeRef}
+          data-playhead-measure-badge
+          style={{
+            minWidth: `max(32px, calc(${badgeDigits}ch + 12px))`,
+            visibility: 'hidden',
+          }}
+          className="fm-playhead-badge"
+        />
+      </div>
+      <div
         ref={hostRef}
         title={!isBroadcast ? t('score.scrubHint') : undefined}
         className="fermata-verovio-host relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
@@ -3018,16 +3056,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           className={loading || displayError ? 'hidden' : 'block w-full'}
         />
       </div>
-      <div
-        ref={playheadBadgeRef}
-        data-playhead-measure-badge
-        aria-hidden="true"
-        style={{
-          minWidth: `max(32px, calc(${badgeDigits}ch + 12px))`,
-          visibility: 'hidden',
-        }}
-        className={`fm-playhead-badge ${loading || displayError ? 'hidden' : ''}`}
-      />
     </div>
   )
 })

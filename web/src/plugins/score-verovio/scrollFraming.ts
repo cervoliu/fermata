@@ -5,7 +5,7 @@ import type {
   MeterSpec,
   MotifDef,
 } from '../../core/types'
-import { timeToTick } from '../../core/tickMapper'
+import { minMeasureOf, tickToBarBeat, timeToTick } from '../../core/tickMapper'
 import type { PerformanceTimeline } from '../../core/performanceTimeline'
 import { projectScoreIntervalToTimeline } from './continuousScoreProjection'
 import type { CondensationTransitionMode, ScrollFramingMode } from '../../export/contracts'
@@ -13,9 +13,11 @@ import type { MeasureGeom } from './scrollCamera'
 import type { StaffGeom } from './staffGutter'
 import { findVisibleMeasureRange, StaffActivityIndex } from './staffActivity'
 import {
+  AGGRESSIVE_CONDENSE_STAFF_THRESHOLD,
   buildDeterministicCondensationPlan,
   CompactedVerticalLayout,
   computeCompactedVerticalLayout,
+  computeCondensationWindowMargins,
   deriveDeterministicActiveMask,
   DeterministicCondensationPlan,
   sampleDeterministicCondensation,
@@ -94,6 +96,8 @@ export interface VerticalFollowPlan {
   readonly smoothRadiusSec: number
   readonly timesSec: Float64Array
   readonly cameraTopWorldY: Float64Array
+  readonly origCenterY: Float64Array
+  readonly focusOrigY: Float64Array
   readonly condensationPlan: DeterministicCondensationPlan | null
 }
 
@@ -270,8 +274,16 @@ function buildSmoothPlanForScale(
   input: BaseFramingPlanInput,
   playheadX: number,
   scale: number,
-  durationSec: number
+  durationSec: number,
+  aggressiveCondense = input.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
 ): DeterministicCondensationPlan {
+  const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+    playheadX,
+    input.gutterWidth,
+    input.hostW,
+    scale,
+    aggressiveCondense
+  )
   return buildDeterministicCondensationPlan({
     staffGeoms: input.staffGeoms,
     measureGeoms: input.measureGeoms,
@@ -280,8 +292,8 @@ function buildSmoothPlanForScale(
     durationSec,
     globalDelayMs: input.globalDelayMs,
     worldXAtTick: input.worldXAtTick,
-    leftMarginWorld: Math.max(0, (playheadX - input.gutterWidth) / scale),
-    rightMarginWorld: Math.max(0, (input.hostW - playheadX) / scale),
+    leftMarginWorld,
+    rightMarginWorld,
     origWorldTopY: input.origWorldTopY,
     origWorldBottomY: input.origWorldBottomY,
     inkEnvelopes: input.inkEnvelopes,
@@ -293,12 +305,20 @@ function sampleSnapWeights(
   wx: number,
   playheadX: number,
   scale: number,
-  out: Float32Array
+  out: Float32Array,
+  aggressiveCondense = input.staffGeoms.length >= AGGRESSIVE_CONDENSE_STAFF_THRESHOLD
 ): Float32Array {
+  const { leftMarginWorld, rightMarginWorld } = computeCondensationWindowMargins(
+    playheadX,
+    input.gutterWidth,
+    input.hostW,
+    scale,
+    aggressiveCondense
+  )
   const { first, last } = findVisibleMeasureRange(
     input.measureGeoms,
-    wx - (playheadX - input.gutterWidth) / scale,
-    wx + (input.hostW - playheadX) / scale
+    wx - leftMarginWorld,
+    wx + rightMarginWorld
   )
   const mask = deriveDeterministicActiveMask(input.activityIndex, first, last)
   for (let s = 0; s < out.length; s++) out[s] = mask[s] ? 1 : 0
@@ -521,7 +541,7 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
 
   const condensationPlan =
     canCondense && input.condensationTransition === 'smooth'
-      ? buildSmoothPlanForScale(input, playheadX, scale, safeDuration)
+      ? buildSmoothPlanForScale(input, playheadX, scale, safeDuration, true)
       : null
 
   if (staffCount === 0 || safeDuration <= 0) {
@@ -533,6 +553,8 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
       smoothRadiusSec: VERTICAL_FOLLOW_SMOOTH_RADIUS_SEC,
       timesSec: Float64Array.from([0]),
       cameraTopWorldY: Float64Array.from([input.origWorldTopY]),
+      origCenterY: new Float64Array(0),
+      focusOrigY: Float64Array.from([input.origWorldTopY]),
       condensationPlan,
     }
   }
@@ -568,24 +590,38 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
     : []
 
   const { timesSec, n, actualFps } = makeTimeLattice(safeDuration)
-  const rawCameraTopY = new Float64Array(n)
-  const spanTops = new Float64Array(n)
-  const spanBots = new Float64Array(n)
+  const rawFocusOrigY = new Float64Array(n)
+  const hasFocusOrigY = new Uint8Array(n)
   const scratchWeights = new Float32Array(staffCount)
   const allOneWeights = new Float32Array(staffCount).fill(1)
   const noteCounts = new Int32Array(staffCount)
   const layoutCache = createLayoutCache(input)
   const soundingStates = input.soundingStates ?? []
+  const origCenterY = new Float64Array(staffCount)
+  for (let s = 0; s < staffCount; s++) {
+    origCenterY[s] = (input.staffGeoms[s].topY + input.staffGeoms[s].bottomY) * 0.5
+  }
 
-  const centerOfStaves = (staves: Iterable<number>, layout: CompactedVerticalLayout): number | null => {
-    let minTop = Number.POSITIVE_INFINITY
-    let maxBot = Number.NEGATIVE_INFINITY
+  /**
+   * Compute focal target in FIXED uncompacted world-Y coordinates (`origCenterY`), gated by
+   * actual current-measure activity so a multi-bar commentary/motif focus never points the camera
+   * at a wall of whole-bar rests when those instruments drop out mid-section.
+   */
+  const origCenterOfActiveStaves = (
+    staves: Iterable<number>,
+    weights: Float32Array,
+    measureRow: Uint8Array | undefined,
+    requireActiveInBar: boolean
+  ): number | null => {
+    let sum = 0
+    let count = 0
     for (const s of staves) {
-      if (s < 0 || s >= staffCount || layout.weights[s] <= 0.05) continue
-      if (layout.compactedTopY[s] < minTop) minTop = layout.compactedTopY[s]
-      if (layout.compactedBottomY[s] > maxBot) maxBot = layout.compactedBottomY[s]
+      if (s < 0 || s >= staffCount || weights[s] <= 0.05) continue
+      if (requireActiveInBar && measureRow && !measureRow[s]) continue
+      sum += origCenterY[s]
+      count++
     }
-    return Number.isFinite(minTop) && Number.isFinite(maxBot) ? (minTop + maxBot) * 0.5 : null
+    return count > 0 ? sum / count : null
   }
 
   const collectMotifStaves = (list: readonly ResolvedIntervalFocus[], tick: number, out: Set<number>) => {
@@ -596,6 +632,37 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
     }
   }
 
+  const hasMeasureActivity = input.measureGeoms.length > 0 && input.activityIndex.measureCount > 0
+  const maxActivityMeasureIdx = Math.max(0, input.activityIndex.measureCount - 1)
+  const meterMinM = input.meter ? minMeasureOf(input.meter) : 1
+
+  /** Resolve 0-based activity measure index strictly from musical `perfTick` so measure-activity
+   * gating switches on the exact same tick as commentary/motif focus (avoiding 1–2s premature
+   * transitions when geometric `wx` crosses barlines/clef-change headers ahead of beat 1). */
+  const resolveActivityMeasureIdx = (perfTick: number, wx: number): number => {
+    if (input.meter) {
+      if (timeline && timeline.segments.length > 0) {
+        let segOffset = 0
+        for (let si = 0; si < timeline.segments.length; si++) {
+          const seg = timeline.segments[si]
+          const isLast = si === timeline.segments.length - 1
+          if (perfTick < seg.perfTickEnd || isLast) {
+            const clampedPerf = clamp(perfTick, seg.perfTickStart, Math.max(seg.perfTickStart, seg.perfTickEnd - 1e-6))
+            const scoreTick = seg.scoreTickStart + (clampedPerf - seg.perfTickStart)
+            const m = clamp(tickToBarBeat(scoreTick, input.meter).m, seg.startM, seg.endM)
+            return clamp(segOffset + (m - seg.startM), 0, maxActivityMeasureIdx)
+          }
+          segOffset += seg.endM - seg.startM + 1
+        }
+      }
+      const m = tickToBarBeat(Math.max(0, perfTick), input.meter).m
+      return clamp(m - meterMinM, 0, maxActivityMeasureIdx)
+    }
+    const { first, last } = findVisibleMeasureRange(input.measureGeoms, wx, wx)
+    return clamp(first <= last ? first : 0, 0, maxActivityMeasureIdx)
+  }
+
+  // Pass 1: Resolve musical focal target in fixed uncompacted Y so condensation never injects jitter.
   for (let i = 0; i < n; i++) {
     const t = timesSec[i]
     const perfTick = timeToTick(Math.max(0, t + delaySec), alignPoints)
@@ -604,53 +671,57 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
       ? allOneWeights
       : condensationPlan
         ? sampleDeterministicCondensation(condensationPlan, t)
-        : sampleSnapWeights(input, wx, playheadX, scale, scratchWeights)
-    const layout = layoutCache.eval(weights)
+        : sampleSnapWeights(input, wx, playheadX, scale, scratchWeights, true)
 
-    const spanTop = Math.min(layout.worldTopY, layout.inkWorldTopY)
-    const spanBot = Math.max(layout.worldBottomY, layout.inkWorldBottomY)
-    const spanH = Math.max(1, spanBot - spanTop)
-    spanTops[i] = spanTop
-    spanBots[i] = spanBot
-
-    if (spanH <= viewWorldH) {
-      rawCameraTopY[i] = spanTop - (viewWorldH - spanH) * 0.5
-      continue
+    let measureRow: Uint8Array | undefined
+    let barHasAnyActive = false
+    if (hasMeasureActivity) {
+      measureRow = input.activityIndex.measureActivity[resolveActivityMeasureIdx(perfTick, wx)]
+      for (let s = 0; s < staffCount; s++) {
+        if (measureRow[s] && weights[s] > 0.05) {
+          barHasAnyActive = true
+          break
+        }
+      }
     }
 
-    let targetCenterY: number | null = null
+    let targetOrigY: number | null = null
 
-    // Priority 1: First matching commentary entry (matching CommentaryPlugin.tsx)
+    // Priority 1: First matching commentary entry (matching CommentaryPlugin.tsx), gated to sounding staves when bar is active
     const activeCf = commentaryFocus.find((cf) => tickMatches(perfTick, cf.tickStart, cf.tickEnd))
     if (activeCf) {
       if (activeCf.staffIndices.length > 0) {
-        targetCenterY = centerOfStaves(activeCf.staffIndices, layout)
+        targetOrigY = origCenterOfActiveStaves(activeCf.staffIndices, weights, measureRow, barHasAnyActive)
       } else if (activeCf.motifIds?.length) {
         const matched = new Set<number>()
         for (const id of activeCf.motifIds) {
           const occs = motifOccsById.get(id)
           if (occs) collectMotifStaves(occs, perfTick, matched)
         }
-        if (matched.size > 0) targetCenterY = centerOfStaves(matched, layout)
+        if (matched.size > 0) {
+          targetOrigY = origCenterOfActiveStaves(matched, weights, measureRow, barHasAnyActive)
+        }
       }
     }
 
-    // Priority 2: Active motif overlay span
-    if (targetCenterY === null && overlayMotifFocus.length > 0) {
+    // Priority 2: Active motif overlay span (similarly gated to currently active staves)
+    if (targetOrigY === null && overlayMotifFocus.length > 0) {
       const matched = new Set<number>()
       collectMotifStaves(overlayMotifFocus, perfTick, matched)
-      if (matched.size > 0) targetCenterY = centerOfStaves(matched, layout)
+      if (matched.size > 0) {
+        targetOrigY = origCenterOfActiveStaves(matched, weights, measureRow, barHasAnyActive)
+      }
     }
 
     // Priority 3: Density-weighted center of active sounding staves
-    if (targetCenterY === null && soundingStates.length > 0 && input.noteToStaffIdx) {
+    if (targetOrigY === null && soundingStates.length > 0 && input.noteToStaffIdx) {
       const sIdx = findLastIndexAtOrBefore(soundingStates, perfTick)
       if (sIdx >= 0) {
         noteCounts.fill(0)
         let total = 0
         for (const noteId of soundingStates[sIdx].notesOn) {
           const st = input.noteToStaffIdx.get(noteId)
-          if (st !== undefined && st >= 0 && st < staffCount && layout.weights[st] > 0.05) {
+          if (st !== undefined && st >= 0 && st < staffCount && weights[st] > 0.05) {
             noteCounts[st]++
             total++
           }
@@ -658,47 +729,72 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
         if (total > 0) {
           let weightedY = 0
           for (let s = 0; s < staffCount; s++) {
-            if (noteCounts[s] > 0) weightedY += noteCounts[s] * layout.compactedCenterY[s]
+            if (noteCounts[s] > 0) weightedY += noteCounts[s] * origCenterY[s]
           }
-          targetCenterY = weightedY / total
+          targetOrigY = weightedY / total
         }
       }
     }
 
-    // Fallback during rests: active staves in current measure, else all visible staves
-    if (targetCenterY === null) {
-      const avgWeightedY = (row?: Uint8Array): number | null => {
+    // Fallback: active staves in current measure, else hold previous focus during General Pauses, else visible staves midpoint
+    if (targetOrigY === null) {
+      const avgOrigY = (row?: Uint8Array): number | null => {
         let wSum = 0
         let ySum = 0
         for (let s = 0; s < staffCount; s++) {
-          if ((!row || row[s]) && layout.weights[s] > 0.05) {
-            ySum += layout.compactedCenterY[s] * layout.weights[s]
-            wSum += layout.weights[s]
+          if ((!row || row[s]) && weights[s] > 0.05) {
+            ySum += origCenterY[s] * weights[s]
+            wSum += weights[s]
           }
         }
         return wSum > 0 ? ySum / wSum : null
       }
-      let measureRow: Uint8Array | undefined
-      if (input.measureGeoms.length > 0 && input.activityIndex.measureCount > 0) {
-        const { first, last } = findVisibleMeasureRange(input.measureGeoms, wx, wx)
-        measureRow = input.activityIndex.measureActivity[clamp(first <= last ? first : 0, 0, input.activityIndex.measureCount - 1)]
-      }
-      targetCenterY = (measureRow ? avgWeightedY(measureRow) : null) ?? avgWeightedY() ?? (spanTop + spanBot) * 0.5
+      targetOrigY =
+        (measureRow ? avgOrigY(measureRow) : null) ??
+        (i > 0 && hasFocusOrigY[i - 1] ? rawFocusOrigY[i - 1] : null) ??
+        avgOrigY() ??
+        (input.origWorldTopY + input.origWorldBottomY) * 0.5
     }
 
-    rawCameraTopY[i] = clamp(targetCenterY - viewWorldH * 0.5, spanTop, spanBot - viewWorldH)
+    rawFocusOrigY[i] = targetOrigY
+    hasFocusOrigY[i] = 1
   }
 
-  const smoothed = convolveReplicate(
-    rawCameraTopY,
+  // Smooth strictly in fixed uncompacted coordinates (zero cross-talk with 0.24s condensation ramps).
+  const smoothedFocusOrigY = convolveReplicate(
+    rawFocusOrigY,
     buildRaisedCosineKernel(Math.max(1, Math.round(VERTICAL_FOLLOW_SMOOTH_RADIUS_SEC * actualFps)), false)
   )
+
+  // Pass 2: Project smooth musical focus into each frame's compacted layout and clamp to score bounds.
+  // Because off-screen staff collapse/expand shifts both `layout.compactedCenterY` and `targetCompactedY`
+  // identically, visible focal staves stay rock-steady on screen with zero pre-drift or whiplash.
+  const cameraTopWorldY = new Float64Array(n)
   for (let i = 0; i < n; i++) {
-    const spanH = Math.max(1, spanBots[i] - spanTops[i])
-    smoothed[i] =
-      spanH <= viewWorldH
-        ? spanTops[i] - (viewWorldH - spanH) * 0.5
-        : clamp(smoothed[i], spanTops[i], spanBots[i] - viewWorldH)
+    const t = timesSec[i]
+    const perfTick = timeToTick(Math.max(0, t + delaySec), alignPoints)
+    const wx = input.worldXAtTick(perfTick)
+    const weights = !canCondense
+      ? allOneWeights
+      : condensationPlan
+        ? sampleDeterministicCondensation(condensationPlan, t)
+        : sampleSnapWeights(input, wx, playheadX, scale, scratchWeights, true)
+    const layout = layoutCache.eval(weights)
+    const spanTop = Math.min(layout.worldTopY, layout.inkWorldTopY)
+    const spanBot = Math.max(layout.worldBottomY, layout.inkWorldBottomY)
+    const spanH = Math.max(1, spanBot - spanTop)
+
+    if (spanH <= viewWorldH) {
+      cameraTopWorldY[i] = spanTop - (viewWorldH - spanH) * 0.5
+    } else {
+      const targetCompactedY = projectOrigYToCompactedY(
+        smoothedFocusOrigY[i],
+        origCenterY,
+        layout.compactedCenterY,
+        layout.weights
+      )
+      cameraTopWorldY[i] = clamp(targetCompactedY - viewWorldH * 0.5, spanTop, spanBot - viewWorldH)
+    }
   }
 
   return {
@@ -708,9 +804,56 @@ export function buildVerticalFollowPlan(input: BuildVerticalFollowPlanInput): Ve
     hostH: input.hostH,
     smoothRadiusSec: VERTICAL_FOLLOW_SMOOTH_RADIUS_SEC,
     timesSec,
-    cameraTopWorldY: smoothed,
+    cameraTopWorldY,
+    origCenterY,
+    focusOrigY: smoothedFocusOrigY,
     condensationPlan,
   }
+}
+
+/**
+ * Strictly monotonic piecewise-linear projection from fixed uncompacted world-Y to the current
+ * frame's compacted world-Y, anchored ONLY on visible staves (`weights[s] > 0.05`).
+ * Skipping collapsed staves avoids both flat stalls and the non-monotonic `compactedCenterY`
+ * inversion that collapsed multi-staff blocks (e.g. 2-staff Harp) carry in `computeCompactedVerticalLayout`.
+ */
+function projectOrigYToCompactedY(
+  origY: number,
+  origCenterY: Float64Array,
+  compactedCenterY: ArrayLike<number>,
+  weights: ArrayLike<number>
+): number {
+  const n = origCenterY.length
+  if (n === 0) return origY
+
+  // Collect visible anchor knots with enforced monotonicity
+  let firstIdx = -1
+  let lastIdx = -1
+  let prevIdx = -1
+  let prevCompY = Number.NEGATIVE_INFINITY
+  for (let s = 0; s < n; s++) {
+    if (weights[s] <= 0.05) continue
+    const cy = Math.max(prevCompY, compactedCenterY[s])
+    if (firstIdx === -1) {
+      firstIdx = s
+      if (origY <= origCenterY[s]) {
+        return cy + (origY - origCenterY[s])
+      }
+    }
+    if (prevIdx !== -1 && origY <= origCenterY[s]) {
+      const denom = origCenterY[s] - origCenterY[prevIdx]
+      if (denom <= 1e-6) return cy
+      const alpha = (origY - origCenterY[prevIdx]) / denom
+      return prevCompY + alpha * (cy - prevCompY)
+    }
+    prevIdx = s
+    prevCompY = cy
+    lastIdx = s
+  }
+  if (lastIdx !== -1) {
+    return prevCompY + (origY - origCenterY[lastIdx])
+  }
+  return compactedCenterY[0] + (origY - origCenterY[0])
 }
 
 export function sampleVerticalFollowCameraTopWorldY(plan: VerticalFollowPlan, timeSec: number): number {
@@ -737,7 +880,21 @@ export function sampleVerticalFollowOffsetY(
     }
   }
 
-  const clampedTop = clamp(sampleVerticalFollowCameraTopWorldY(plan, timeSec), spanTop, spanBot - viewWorldH)
+  // Project the smooth uncompacted musical focus directly against this exact frame's compacted layout
+  // so 60fps condensation ramps and snap transitions cancel to 0.00px on screen with zero lattice aliasing.
+  const rawTop =
+    plan.origCenterY.length > 0 &&
+    plan.origCenterY.length === layout.compactedCenterY.length &&
+    plan.focusOrigY.length === plan.timesSec.length
+      ? projectOrigYToCompactedY(
+          samplePiecewiseLinear(plan.timesSec, plan.focusOrigY, timeSec, plan.origCenterY[0]),
+          plan.origCenterY,
+          layout.compactedCenterY,
+          layout.weights
+        ) -
+        viewWorldH * 0.5
+      : sampleVerticalFollowCameraTopWorldY(plan, timeSec)
+  const clampedTop = clamp(rawTop, spanTop, spanBot - viewWorldH)
   return { offsetY: topPadPx - clampedTop * plan.scale, scrollTop: 0, svgH: plan.hostH }
 }
 

@@ -557,6 +557,79 @@ describe('M2.4 scrollFraming canonical frame projections & plans', () => {
       expect(twoLayout.worldBottomY * twoProj.scale + twoProj.offsetY).toBeLessThanOrEqual(HOST_H - BOTTOM_PAD)
     })
 
+    it('falls back to active staves when commentary focus instruments are resting and avoids condensation whiplash', () => {
+      // Staves 0..3 (woodwinds) play only in m.1..12, then rest in m.13..36; staves 4..5 form a collapsed
+      // 2-staff block (like Harp) between woodwinds and staves 6..23 (18 staves playing throughout).
+      // Commentary entry spans m.1..24 with flute focus: during m.13..24 flute is resting, so camera falls back to active staves 6..23.
+      // When woodwinds collapse off-screen above the camera around m.13..18, the focused middle staff stays rock-steady on screen (< 0.5px drift),
+      // and panning across the collapsed 2-staff block [4, 5] around m.12->13 is strictly monotonic with zero reversals.
+      const perMeasureNotes = Array.from({ length: 36 }, (_, m) =>
+        Array.from({ length: 24 }, (_, s) => (s <= 3 ? m < 12 : s >= 6))
+      )
+      const rawGroups: number[][] = []
+      for (let s = 0; s < 24; s++) rawGroups.push(s === 4 ? [4, (s++, 5)] : [s])
+      const fixture = makeScoreFixture({
+        staffCount: 24,
+        gap: 1200,
+        measureCount: 36,
+        durationSec: 18,
+        perMeasureNotes,
+        rawGroups,
+      })
+      const hostH = 720
+      const { plan } = makeVerticalPlan(fixture, {
+        hostH,
+        adaptiveCondense: true,
+        condensationTransition: 'smooth',
+        commentary: [
+          makeCommentary('c-flute-long', 1, 24, { families: ['woodwinds'], instruments: ['flute'] }),
+          makeCommentary('c-bass-end', 25, 36, { families: ['strings_low'], instruments: ['contrabass'] }),
+        ],
+      })
+
+      const evalScreenY = (t: number, staffIdx: number): number => {
+        const w = plan.condensationPlan
+          ? sampleDeterministicCondensation(plan.condensationPlan, t)
+          : new Float32Array(24).fill(1)
+        const layout = layoutAt(fixture, w)
+        const proj = projectCanonical({
+          mode: 'vertical-follow',
+          layout,
+          worldX: fixture.worldXAtTick(timeToTick(t, fixture.alignment)),
+          timeSec: t,
+          hostH,
+          baseScale: plan.scale,
+          basePlayheadX: plan.playheadX,
+          verticalFollowPlan: plan,
+        })
+        return layout.compactedCenterY[staffIdx] * proj.scale + proj.offsetY
+      }
+
+      // At t=2s (m.4): flute IS active -> flute staff (0) is inside viewport
+      const fluteYAt2 = evalScreenY(2.0, 0)
+      expect(fluteYAt2).toBeGreaterThanOrEqual(TOP_PAD)
+      expect(fluteYAt2).toBeLessThanOrEqual(hostH - BOTTOM_PAD)
+
+      // At t=9s (m.18): commentary still names flute, but flute has been resting since m.13 -> camera tracks active staves 6..23 (center ~staff 14-15)
+      const midActiveYAt9 = evalScreenY(9.0, 15)
+      expect(midActiveYAt9).toBeGreaterThanOrEqual(TOP_PAD)
+      expect(midActiveYAt9).toBeLessThanOrEqual(hostH - BOTTOM_PAD)
+
+      // Panning across the collapsed 2-staff block [4, 5] during m.12->m.13 transition (t=5.0..7.2s) must be strictly monotonic (0 reversals)
+      let prevPanY = evalScreenY(5.0, 15)
+      for (let t = 5.05; t <= 7.2; t += 0.05) {
+        const curY = evalScreenY(t, 15)
+        expect(curY).toBeLessThanOrEqual(prevPanY + 1e-4)
+        prevPanY = curY
+      }
+
+      // Across t=7.5..10.5s (spanning off-screen woodwind condensation collapse above the camera while musical focus is steady),
+      // staff 15 remains locked on screen with < 0.5px drift (zero condensation whiplash).
+      const ys: number[] = []
+      for (let t = 7.5; t <= 10.5; t += 0.05) ys.push(evalScreenY(t, 15))
+      expect(Math.max(...ys) - Math.min(...ys)).toBeLessThan(0.5)
+    })
+
     it('clamps deterministic fit-peak vertical placement so asymmetric ink bounds never clip', () => {
       const layout = {
         worldTopY: -760,

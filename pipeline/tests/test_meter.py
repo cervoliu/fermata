@@ -616,4 +616,58 @@ def test_reducer_single_short_bar_and_32nd_closing_bar(tmp_path: Path) -> None:
     }
 
 
+def test_reducer_no_rest_pickup_and_cross_tuplet_quantization(tmp_path: Path) -> None:
+    from reduce_study_score import reduce_score
+
+    # Counted 4/4 measure 1 beginning with a quarter rest + simultaneous 14/8 vs 7/4 cross-tuplets in m.2
+    tuplet_14 = "".join(
+        '<note><pitch><step>C</step><octave>5</octave></pitch><duration>34</duration>'
+        '<type>32nd</type><time-modification><actual-notes>14</actual-notes><normal-notes>8</normal-notes></time-modification></note>'
+        for _ in range(14)
+    )
+    tuplet_7 = "".join(
+        '<note><pitch><step>E</step><octave>4</octave></pitch><duration>69</duration>'
+        '<type>16th</type><time-modification><actual-notes>7</actual-notes><normal-notes>4</normal-notes></time-modification></note>'
+        for _ in range(7)
+    )
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list>
+    <score-part id="P1"><part-name>Flute</part-name></score-part>
+    <score-part id="P2"><part-name>Oboe</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>480</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><rest/><duration>480</duration><type>quarter</type></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>1440</duration><type>half</type><dot/></note>
+    </measure>
+    <measure number="2">
+      <note><rest/><duration>1440</duration><type>half</type><dot/></note>
+      {tuplet_14}
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>480</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><rest measure="yes"/><duration>1920</duration></note>
+    </measure>
+    <measure number="2">
+      <note><rest/><duration>1440</duration><type>half</type><dot/></note>
+      {tuplet_7}
+    </measure>
+  </part>
+</score-partwise>"""
+    src = tmp_path / "cross_tuplet.musicxml"
+    out = tmp_path / "cross_tuplet.study.musicxml"
+    src.write_text(xml, encoding="utf-8")
+    # Default behavior: full-length m.1 starting with a rest (no trimmed MIDI lead-in) stays counted m.1
+    reduce_score(src, out, trim_leadin=True)
+    rmap = json.loads(out.with_suffix(".reduction-map.json").read_text(encoding="utf-8"))
+    assert rmap["hasPickup"] is False
+    assert rmap["meter"] == {"numerator": 4, "denominator": 4, "totalMeasures": 2}
+    assert out.exists() and out.stat().st_size > 0
+
+
+
 

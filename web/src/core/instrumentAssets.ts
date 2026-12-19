@@ -143,7 +143,7 @@ export function resolveStaffVisual(rawLabel: string): StaffVisualSpec {
 const LEADING_PITCH_PREFIX_RE = /^\s*([A-G](?:[b#♭♯]))\s+(?=[A-Za-z])/
 
 const TRAILING_QUALIFIER_RE =
-  /((?:\s+(?:in\s+[A-G](?:[b#♭♯]|-?flat|-?sharp)?|[IVX]+|\d+(?:\s*[,&/-]\s*\d+)*|\((?:RH|LH|upper|lower|treble|bass|\d+)\)))+)\s*$/i
+  /((?:\s+(?:in\s+[A-G](?:[b#♭♯]|-?flat|-?sharp)?|[IVX]+|\d+(?:\s*[,&/–—-]\s*\d+)*|\((?:RH|LH|upper|lower|treble|bass|\d+)\)))+)\s*$/i
 
 const GENERIC_VIOLIN_RE = /^\s*(violins?|vln\.?|geige|violino|小提琴)\b/i
 

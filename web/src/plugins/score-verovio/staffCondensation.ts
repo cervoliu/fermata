@@ -8,6 +8,32 @@ export const SMOOTH_CONDENSE_RISE_SEC = 0.24
 export const SMOOTH_CONDENSE_HOLD_SEC = 0.60
 export const SMOOTH_CONDENSE_FALL_SEC = 0.24
 
+/**
+ * Playhead-centered active condensation horizon as fractions of the visible left/right score area.
+ * Keeping the horizon focused (~0.25 behind, ~0.30 ahead — roughly 1–1.5 bars ahead at 1080p)
+ * hides instruments resting through long passages (e.g. percussion or brass entering 3–5 bars later
+ * in slow symphonic Adagios) while still opening incoming staves smoothly well before the playhead.
+ */
+export const CONDENSE_LOOKBEHIND_RATIO = 0.25
+export const CONDENSE_LOOKAHEAD_RATIO = 0.30
+export const AGGRESSIVE_CONDENSE_STAFF_THRESHOLD = 12
+
+export function computeCondensationWindowMargins(
+  playheadX: number,
+  gutterWidth: number,
+  hostW: number,
+  scale: number,
+  aggressive = false
+): { leftMarginWorld: number; rightMarginWorld: number } {
+  const safeScale = Math.max(0.001, scale)
+  const leftRatio = aggressive ? CONDENSE_LOOKBEHIND_RATIO : 1
+  const rightRatio = aggressive ? CONDENSE_LOOKAHEAD_RATIO : 1
+  return {
+    leftMarginWorld: Math.max(0, ((playheadX - gutterWidth) * leftRatio) / safeScale),
+    rightMarginWorld: Math.max(0, ((hostW - playheadX) * rightRatio) / safeScale),
+  }
+}
+
 export interface TimeInterval {
   readonly startSec: number
   readonly endSec: number
@@ -358,7 +384,9 @@ export function computeCompactedVerticalLayout(
     }
 
     // Inter-block gap: continuous blend from rawOrigGaps[end] (when next block is fully visible)
-    // toward ink-safe gap only as intervening blocks collapse (zero discontinuity at 0 or identity)
+    // toward full ink-safe clearance against the ACTUAL next visible block below (never a collapsed
+    // intervening staff) as intervening blocks collapse — guaranteeing zero discontinuity at 0 or 1
+    // and zero dynamic/tempo text overlap across collapsed staves.
     let effectiveGap = 0
     if (bi < blockCount - 1) {
       const nextVisibleWeight = suffixMaxBlockW[bi]
@@ -367,8 +395,23 @@ export function computeCompactedVerticalLayout(
         const nextDirectW = blockWeights[bi + 1]
         const skipBlend = 1 - nextDirectW
         const env = inkEnvelopes?.[end]
+        let nextTopPad = 360
+        if (inkEnvelopes) {
+          let rem = 1
+          let topPadSum = 0
+          let topPadW = 0
+          for (let k = bi + 1; k < blockCount && rem > 1e-6; k++) {
+            const kw = blockWeights[k]
+            if (kw <= 0) continue
+            const share = Math.min(rem, kw)
+            topPadSum += (inkEnvelopes[blocks[k].start]?.topPad ?? 360) * share
+            topPadW += share
+            rem -= share
+          }
+          if (topPadW > 0) nextTopPad = topPadSum / topPadW
+        }
         const safeGap = env
-          ? Math.max(medianGap, (env.bottomPad + (inkEnvelopes?.[end + 1]?.topPad ?? 360)) * 0.85)
+          ? Math.max(medianGap, env.bottomPad + nextTopPad + 160)
           : medianGap
         const rawGap = Math.max(0, staffGeoms[end + 1].topY - staffGeoms[end].bottomY)
         const targetGap = rawGap + (Math.max(rawGap, Math.max(240, safeGap)) - rawGap) * skipBlend
