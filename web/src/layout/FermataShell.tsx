@@ -320,22 +320,6 @@ export const FermataShell: React.FC = () => {
               <span className="font-serif-editorial text-[14.5px] text-[var(--fm-ink-secondary)]">
                 {bundle.work.composer.split(' / ')[0].split(' · ')[0].trim()} · {bundle.work.title} · {bundle.title}
               </span>
-              {(() => {
-                const rawTempo = (bundle.tempoMarking ?? '').trim()
-                if (!rawTempo) return null
-                const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '')
-                const titleNorm = norm(bundle.title ?? '')
-                const segs = rawTempo
-                  .split(/\s*·\s*/)
-                  .map((s) => s.trim())
-                  .filter((s) => s.length > 0 && !titleNorm.endsWith(norm(s)))
-                if (segs.length === 0) return null
-                return (
-                  <span className="font-serif-editorial hidden text-[13px] text-[var(--fm-ink-muted)] lg:inline">
-                    {segs.join(' · ')}
-                  </span>
-                )
-              })()}
             </div>
 
             <div className="flex min-w-0 items-baseline justify-end gap-4">

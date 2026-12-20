@@ -547,7 +547,6 @@ const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.m
       const rawTempo = (sec?.tempo ?? '').trim()
       const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '')
       const mastheadTitleNorm = norm(bundle.title ?? '')
-      const mastheadTempoNorm = norm(bundle.tempoMarking ?? '')
 
       const parts: string[] = []
       if (key) parts.push(key)
@@ -558,7 +557,7 @@ const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.m
           .filter((s) => {
             if (!s) return false
             const n = norm(s)
-            return n !== mastheadTempoNorm && !mastheadTitleNorm.endsWith(n)
+            return !mastheadTitleNorm.endsWith(n)
           })
         if (segs.length > 0) parts.push(segs.join(' · '))
       }
