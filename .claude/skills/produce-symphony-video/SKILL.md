@@ -150,7 +150,8 @@ uv --directory pipeline run --frozen python align_audio.py \
    ```
 2. 编写英文 `guide/form.json`、`guide/motifs.json`（v3，精确到谱表和拍位）、`guide/commentary.json`（入门、进阶）及可选歌词。常规段落交给自动导播。只有明确的导演决定才用可选的 `guide/direction.json`（v2）指定席位或反复遍次。
 3. 若 `work.json` 声明了 `"zh-CN"`，同步补齐 `<work_dir>/i18n/zh-CN.json` 与 `<mvt_dir>/i18n/zh-CN.json`（严格纯文本白名单，无结构字段、无孤立键）。
-4. **硬门禁校验（必过，退出码为 0）**：
+4. 独立审读时先记下文案对入口、交接和持续发声的具体承诺。按[短窗口取证](../author-movement-guide/SKILL.md#审读时先按听点取证)用 `inspect_score_facts.py evidence` 一次查询多组拍位，核对同组所有席位。各语言和层级分别对谱，不能只看译文是否一致。修正后重验，保留需要在目标录音上复听的问题。
+5. **硬门禁校验（必过，退出码为 0）**：
    ```bash
    uv --directory pipeline run --frozen python xcheck_cards.py "$mvt_dir" --json
    ```
@@ -179,6 +180,7 @@ cd web && npm run dev
 3. **在目标录音上复核导赏听点**。
    - 无分镜时直接打开完整总谱卷轴，开启动机着色。检查同名乐器中的指定席位、同谱内的指定声部。无需创建空分镜。缩编谱按 `target` 检查乐器或乐组的对应关系，不要求复原总谱席位。
    - 按录音的实际反复逐遍查看弱起、同小节应答和跨小节延音。按各次出现的起止拍核对，确保在新主线起音时能找到它，原主线能跟到收音。两者可共用一个镜头，无需逢起音就切换。
+   - 交接前后逐帧检查还在演奏的声部。即使报告为零硬切，同一帧里多行换位仍可能打断跟谱。需要保留接力双方时，先试覆盖整句的同一镜头。再检查相邻边界和全章，避免只把跳变移到别处。
    - 可选的批量检查见[导播基准](../../../web/bench/README.md)。在 `web/` 中运行 `node bench/run.mjs --no-direction --out <新目录> <work-id>/<movement-id>`，即使作品已有分镜，也能在隔离会话中验证自动导播。先看 `guide.verified` 与 `bound`，再查看 `guide.entries` 中各目标谱表的 `shown`。核对默认录音与目标录音一致，验收成片时保留有效分镜。
 4. **导出 15 秒样片验收**
    - 选择独奏进入或稀疏段落切入全奏的交界，预留交接前后的时间。用导出面板，或在 CLI 用 `--scope preview:60` 从第 60 秒开始预览。按实际录音替换起始秒数。

@@ -120,7 +120,7 @@ Always invoke pipeline scripts through `uv run` (for example `uv run python alig
 - `reduce_study_score.py` — `music21`-based orchestral condensation (full orchestral score → 4–6 staff concert-pitch Study Score + `*.reduction-map.json`).
 - `split_movements.py` — Adaptive RMS silence-gap detection, CUE parsing, and zero-reencode lossless splitting of continuous multi-movement recordings into verified movement tracks.
 - `align_audio.py` — SyncToolbox symbolic 50 Hz `MrMsDTW` alignment with `estimate_tuning`, HPF+AGC `ppp` resilience, sub-bar curvature refinement, `--anchors`, dual-recording `--cross-check`, and `inputBinding` provenance.
-- `inspect_score_facts.py` — Deterministic score fact extractor for score-grounded guide and direction authoring.
+- `inspect_score_facts.py` — Inspect score facts for guides and direction. Batch short passages with [`evidence --window ...`](docs/score-evidence-pilot.md) or group motif matches with `match --by-onset`.
 - `xcheck_cards.py` — Validates guide bundles (`form`, `motifs`, `commentary`, `direction`) and strict text-allowlist i18n overlays against `schemas/`.
 
 If you also use media download utilities alongside `ffmpeg` on macOS:
