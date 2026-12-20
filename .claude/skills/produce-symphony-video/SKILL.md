@@ -75,6 +75,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
         form.json                  # Stage 6 曲式分段
         motifs.json                # Stage 6 音符级动机标注（Schema v3，绑定 staffRosterHash）
         commentary.json            # Stage 6 分级导赏
+        beatmap.json               # Stage 4/6 由 generate_beatmap.py 从 full.mxl 自动生成（切勿手写）
         direction.json             # 可选：Stage 6/7 精确导播分镜覆盖（Schema v2，绑定 staffRosterHash）
         lyrics.json                # 可选：声乐/合唱乐章歌词
       i18n/zh-CN.json              # 可选：乐章级中文纯文本覆盖
@@ -149,9 +150,13 @@ uv --directory pipeline run --frozen python align_audio.py \
    uv --directory pipeline run --frozen python inspect_score_facts.py roster --movement "$mvt_dir" --json
    ```
 2. 编写英文 `guide/form.json`、`guide/motifs.json`（v3，精确到谱表和拍位）、`guide/commentary.json`（入门、进阶）及可选歌词。常规段落交给自动导播。只有明确的导演决定才用可选的 `guide/direction.json`（v2）指定席位或反复遍次。
-3. 若 `work.json` 声明了 `"zh-CN"`，同步补齐 `<work_dir>/i18n/zh-CN.json` 与 `<mvt_dir>/i18n/zh-CN.json`（严格纯文本白名单，无结构字段、无孤立键）。
-4. 独立审读时先记下文案对入口、交接和持续发声的具体承诺。按[短窗口取证](../author-movement-guide/SKILL.md#审读时先按听点取证)用 `inspect_score_facts.py evidence` 一次查询多组拍位，核对同组所有席位。各语言和层级分别对谱，不能只看译文是否一致。修正后重验，保留需要在目标录音上复听的问题。
-5. **硬门禁校验（必过，退出码为 0）**：
+3. **自动生成 `guide/beatmap.json`**（基于 `full.mxl` 逐小节提取声部活跃度、奏法与力度起伏，切勿按大乐段手写）：
+   ```bash
+   uv --directory pipeline run --frozen python generate_beatmap.py --work "$work_dir" --json
+   ```
+4. 若 `work.json` 声明了 `"zh-CN"`，同步补齐 `<work_dir>/i18n/zh-CN.json` 与 `<mvt_dir>/i18n/zh-CN.json`（严格纯文本白名单，无结构字段、无孤立键）。
+5. 独立审读时先记下文案对入口、交接和持续发声的具体承诺。按[短窗口取证](../author-movement-guide/SKILL.md#审读时先按听点取证)用 `inspect_score_facts.py evidence` 一次查询多组拍位，核对同组所有席位。各语言和层级分别对谱，不能只看译文是否一致。修正后重验，保留需要在目标录音上复听的问题。
+6. **硬门禁校验（必过，退出码为 0）**：
    ```bash
    uv --directory pipeline run --frozen python xcheck_cards.py "$mvt_dir" --json
    ```

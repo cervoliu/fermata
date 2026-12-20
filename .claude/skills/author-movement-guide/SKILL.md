@@ -115,7 +115,17 @@ uv --directory pipeline run --frozen python inspect_score_facts.py evidence \
 
 ---
 
-## 6. 可选中文 Sidecar（`i18n/zh-CN.json`）
+## 6. 自动生成 `guide/beatmap.json`（切勿手写）
+
+`guide/beatmap.json` 必须从 `full.mxl` 确定性提取（按声部活跃度、`pizz`/`spiccato`/`accent`/`legato` 奏法与力度起伏逐小节切分；按动机着色由前端从 `motifs.json` 自动投影），严禁按大乐段手工编写：
+
+```bash
+uv --directory pipeline run --frozen python generate_beatmap.py --work "$work_dir" --json
+```
+
+---
+
+## 7. 可选中文 Sidecar（`i18n/zh-CN.json`）
 
 若 `work.json` 声明了 `"zh-CN"`：
 - 严格遵循纯文本白名单（`motifs.<id>.occurrences.<occId>.note`、`commentary.<id>.{beginner,advanced}` 等），绝不复制 `mStart`/`mEnd`/`target`/`color` 等结构字段。
@@ -123,7 +133,7 @@ uv --directory pipeline run --frozen python inspect_score_facts.py evidence \
 
 ---
 
-## 7. 硬门禁闭环校验（完成前必跑）
+## 8. 硬门禁闭环校验（完成前必跑）
 
 ```bash
 uv --directory pipeline run --frozen python xcheck_cards.py "$mvt_dir" --json
