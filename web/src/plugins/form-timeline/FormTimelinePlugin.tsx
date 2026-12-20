@@ -122,28 +122,23 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   const secSpan = Math.max(1, activeSection.tickEnd - activeSection.tickStart)
 
   return (
-    <div className="font-serif-editorial bg-[var(--fm-paper)] px-7 pt-2.5 pb-4 select-none">
-      {/* Level 1: Macro Form */}
-      <div className="mb-1.5 flex items-baseline justify-between gap-3">
-        <span className="text-[15px] font-medium tracking-[0.015em] text-[var(--fm-ink)]">
-          {activeSection.label}
-        </span>
-      </div>
-
-      <div className="relative flex w-full text-[12px] tracking-[0.01em]">
+    <div className="font-serif-editorial bg-[var(--fm-paper)] px-7 pt-2 pb-3.5 select-none">
+      {/* Level 1: Macro Form (active segment surfaces full section label in place, zero extra header row) */}
+      <div className="relative flex w-full text-[12.5px] tracking-[0.01em]">
         {projectedForm.map((sec) => {
           const widthPct = ((sec.tickEnd - sec.tickStart) / safeTotalTicks) * 100
           const isActive = sec.id === activeSection.id
+          const displayLabel = isActive && widthPct >= 16 ? sec.label : sec.shortLabel
           if (isBroadcast) {
             return (
               <span
                 key={sec.id}
                 style={{ width: `${widthPct}%` }}
-                className={`truncate pb-1 text-left ${
+                className={`truncate pr-2 pb-1 text-left ${
                   isActive ? 'font-medium text-[var(--fm-accent)]' : 'text-[var(--fm-ink-muted)]'
                 }`}
               >
-                {sec.shortLabel}
+                {displayLabel}
               </span>
             )
           }
@@ -152,14 +147,15 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
               key={sec.id}
               type="button"
               onClick={() => actions.seekPerfTick(sec.tickStart)}
+              title={sec.label}
               style={{ width: `${widthPct}%` }}
-              className={`cursor-pointer truncate pb-1 text-left transition-colors ${
+              className={`cursor-pointer truncate pr-2 pb-1 text-left transition-colors ${
                 isActive
                   ? 'font-medium text-[var(--fm-accent)]'
                   : 'text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-secondary)]'
               }`}
             >
-              {sec.shortLabel}
+              {displayLabel}
             </button>
           )
         })}

@@ -18,6 +18,7 @@ import { CalibratorDrawer } from './CalibratorDrawer'
 import { ExportIndicator } from './ExportIndicator'
 import { ExportPanel } from './ExportPanel'
 import { FermataMark } from './FermataMark'
+import { MotifLegend } from './MotifLegend'
 import { SettingsPanel } from './SettingsPanel'
 import { useExportJobs } from '../export/useExportJobs'
 
@@ -309,9 +310,9 @@ export const FermataShell: React.FC = () => {
             </div>
           )}
 
-          {/* Whisper-quiet editorial masthead (pure musical metadata only) */}
-          <header className="flex shrink-0 items-baseline justify-between gap-4 px-7 pt-3.5 pb-2 [contain:layout_style]">
-            <div className="flex flex-wrap items-baseline gap-x-3.5 gap-y-1">
+          {/* Whisper-quiet editorial masthead (pure musical metadata + top-right motif legend) */}
+          <header className="flex shrink-0 items-baseline justify-between gap-x-6 gap-y-1 px-7 pt-3.5 pb-2 [contain:layout_style]">
+            <div className="flex shrink-0 flex-wrap items-baseline gap-x-3.5 gap-y-1">
               <span className="font-serif-editorial inline-flex items-center gap-1.5 text-[20px] font-medium tracking-wide text-[var(--fm-ink)]">
                 <FermataMark className="h-[0.78em] w-auto translate-y-[0.02em]" />
                 <span>fermata</span>
@@ -337,7 +338,8 @@ export const FermataShell: React.FC = () => {
               })()}
             </div>
 
-            <div className="flex items-center">
+            <div className="flex min-w-0 items-baseline justify-end gap-4">
+              <MotifLegend />
               <HeaderMeasureBadge />
             </div>
           </header>

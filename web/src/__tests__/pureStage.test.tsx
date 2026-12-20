@@ -391,7 +391,7 @@ describe('Pure Stage & 16:9 Broadcast export purity', () => {
       const stage = host.querySelector('[data-fermata-stage]')!
       const header = stage.querySelector('header')!
       const aside = stage.querySelector('aside')!
-      expect(header.querySelectorAll('button, select, input').length).toBe(0)
+      expect(header.querySelectorAll('button:not([data-motif-legend-item]), select, input').length).toBe(0)
       expect(aside.querySelectorAll('button, select, input').length).toBe(0)
       expect(stage.querySelectorAll('[role="separator"]').length).toBe(0)
 

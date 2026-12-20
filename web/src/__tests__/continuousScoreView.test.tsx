@@ -5,7 +5,7 @@ import { buildPerformanceTimeline, perfTickToScorePosition } from '../core/perfo
 import type { AppUIState, MeasureSegment, MovementBundle } from '../core/types'
 import { useFermata } from '../core/context'
 import { ContinuousScoreView } from '../plugins/score-verovio/ContinuousScoreView'
-import { ScoreVerovioPlugin } from '../plugins/score-verovio/ScoreVerovioPlugin'
+import { MotifLegend } from '../layout/MotifLegend'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import { engraveContinuousScore } from '../plugins/score-verovio/verovioToolkit'
 
@@ -123,7 +123,14 @@ it('seeks the next performed motif and wraps after pass two', async () => {
   const setActiveMotifId = vi.fn()
   const recording = { id: 'taken', segments: taken }
   let perfTick = 480
+  const bundle = {
+    work: { workId: 'test' }, movementId: '1', musicXml, meter,
+    motifs: [{ id: 'theme', code: 'M1', name: 'Theme', color: '#2b7a9b', description: 'Theme', occurrences: [{ tickStart: 480, tickEnd: 960 }] }],
+  } as unknown as MovementBundle
+  const ui = { scrollFraming: 'overview', overviewStaffPx: null, scrollMode: 'scroll' } as AppUIState
   vi.mocked(useFermata).mockReturnValue({
+    bundle,
+    ui,
     controller: {
       getFrame: () => ({ perfTick, m: 1, scoreTick: 480 }),
       getTimeline: () => buildPerformanceTimeline(meter, taken),
@@ -136,13 +143,8 @@ it('seeks the next performed motif and wraps after pass two', async () => {
       reportScoreShellBridge: vi.fn(),
     },
   } as unknown as ReturnType<typeof useFermata>)
-  const bundle = {
-    work: { workId: 'test' }, movementId: '1', musicXml, meter,
-    motifs: [{ id: 'theme', code: 'M1', name: 'Theme', color: '#2b7a9b', description: 'Theme', occurrences: [{ tickStart: 480, tickEnd: 960 }] }],
-  } as unknown as MovementBundle
-  const ui = { scrollFraming: 'overview', overviewStaffPx: null, scrollMode: 'scroll' } as AppUIState
   try {
-    await act(async () => root.render(<ScoreVerovioPlugin bundle={bundle} ui={ui} />))
+    await act(async () => root.render(<MotifLegend />))
     const buttons = Array.from(host.querySelectorAll('button'))
     expect(buttons.length).toBe(1)
     // Single click toggles motif isolation
