@@ -305,142 +305,254 @@ def extract_symbolic_notes(
     return occupancy_rows, attack_rows
 
 
+def _xml_local_tag(el) -> str:
+    tag = str(el.tag)
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _xml_iter_children(el, name: str):
+    return [c for c in el if _xml_local_tag(c) == name]
+
+
+def _xml_find_child(el, name: str):
+    for c in el:
+        if _xml_local_tag(c) == name:
+            return c
+    return None
+
+
+def _xml_child_text(el, name: str) -> Optional[str]:
+    child = _xml_find_child(el, name)
+    return child.text if child is not None else None
+
+
 def extract_fermata_events(
     score_path: Path,
     total_ql: float,
     trim_leadin_ql: float = 0.0,
     trimmed_leadin_bars: int = 0,
+    measure_grid: Optional[List[dict]] = None,
 ) -> List[dict]:
-    """Extract and deduplicate `<fermata>` markings (notes, rests, barlines) in score QL coordinates."""
-    root = load_musicxml_root(score_path)
-    raw_events: List[Tuple[float, float, str, str]] = []
+    """Extract and deduplicate `<fermata>` markings (notes, rests, barlines) in score QL coordinates.
 
-    for part in root.findall("part"):
+    When `measure_grid` is supplied, measure start offsets are anchored directly to the canonical
+    grid so empty `<measure/>` elements and cross-part tuplet float drift cannot shift fermatas.
+    """
+    root = load_musicxml_root(score_path)
+    raw_notes: List[Tuple[float, float, int, str]] = []
+    raw_rests: List[Tuple[float, float, int, str]] = []
+    raw_barlines: List[Tuple[float, int, str, str]] = []  # (ql, meas_idx, location, part_id)
+
+    for part in _xml_iter_children(root, "part"):
         part_id = str(part.get("id") or "part")
-        measures = part.findall("measure")
+        measures = _xml_iter_children(part, "measure")
         if not measures:
             continue
         start_idx = max(0, min(trimmed_leadin_bars, len(measures)))
         divisions = 1.0
+        nominal_bar_ql = 4.0
+
+        def _update_attrs(attr_el) -> None:
+            nonlocal divisions, nominal_bar_ql
+            div_txt = _xml_child_text(attr_el, "divisions")
+            if div_txt:
+                div_val = float(div_txt)
+                if div_val > 0:
+                    divisions = div_val
+            time_el = _xml_find_child(attr_el, "time")
+            if time_el is not None:
+                beats_txt = _xml_child_text(time_el, "beats")
+                btype_txt = _xml_child_text(time_el, "beat-type")
+                if beats_txt and btype_txt:
+                    try:
+                        b_num = float(beats_txt.split("+")[0])
+                        b_den = float(btype_txt)
+                        if b_num > 0 and b_den > 0:
+                            nominal_bar_ql = b_num * (4.0 / b_den)
+                    except ValueError:
+                        pass
+
         for skip_meas in measures[:start_idx]:
-            for attr in skip_meas.findall("attributes"):
-                div_txt = attr.findtext("divisions")
-                if div_txt:
-                    div_val = float(div_txt)
-                    if div_val > 0:
-                        divisions = div_val
+            for attr in _xml_iter_children(skip_meas, "attributes"):
+                _update_attrs(attr)
 
         meas_offset_ql = -float(trim_leadin_ql)
-        for meas in measures[start_idx:]:
+        for kept_idx, meas in enumerate(measures[start_idx:]):
+            if measure_grid is not None and kept_idx < len(measure_grid):
+                cur_meas_start = float(measure_grid[kept_idx]["offsetQl"])
+                cur_meas_dur = float(measure_grid[kept_idx]["durQl"])
+            else:
+                cur_meas_start = meas_offset_ql
+                cur_meas_dur = 0.0
+
             cursor_ql = 0.0
             last_note_start_ql = 0.0
             max_cursor_ql = 0.0
 
             for child in meas:
-                tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+                tag = _xml_local_tag(child)
                 if tag == "attributes":
-                    div_txt = child.findtext("divisions")
-                    if div_txt:
-                        div_val = float(div_txt)
-                        if div_val > 0:
-                            divisions = div_val
+                    _update_attrs(child)
                 elif tag == "backup":
-                    dur_txt = child.findtext("duration")
+                    dur_txt = _xml_child_text(child, "duration")
                     if dur_txt:
                         cursor_ql = max(0.0, cursor_ql - float(dur_txt) / divisions)
                 elif tag == "forward":
-                    dur_txt = child.findtext("duration")
+                    dur_txt = _xml_child_text(child, "duration")
                     if dur_txt:
                         cursor_ql += float(dur_txt) / divisions
                         max_cursor_ql = max(max_cursor_ql, cursor_ql)
                 elif tag == "note":
-                    if child.find("grace") is not None:
+                    if _xml_find_child(child, "grace") is not None:
                         continue
-                    is_chord = child.find("chord") is not None
-                    is_rest = child.find("rest") is not None
-                    dur_txt = child.findtext("duration")
+                    is_chord = _xml_find_child(child, "chord") is not None
+                    is_rest = _xml_find_child(child, "rest") is not None
+                    dur_txt = _xml_child_text(child, "duration")
                     dur_ql = (float(dur_txt) / divisions) if dur_txt else 0.0
                     note_start = last_note_start_ql if is_chord else cursor_ql
                     if not is_chord:
                         last_note_start_ql = cursor_ql
                         cursor_ql += dur_ql
                         max_cursor_ql = max(max_cursor_ql, cursor_ql)
-                    nots = child.find("notations")
-                    if nots is not None and nots.findall("fermata"):
-                        raw_events.append(
-                            (
-                                meas_offset_ql + note_start,
-                                meas_offset_ql + note_start + max(0.0, dur_ql),
-                                "rest" if is_rest else "note",
-                                part_id,
-                            )
-                        )
+                    has_ferm = any(
+                        bool(_xml_iter_children(nots, "fermata"))
+                        for nots in _xml_iter_children(child, "notations")
+                    )
+                    if has_ferm:
+                        eff_dur = dur_ql if dur_ql > 1e-4 else (cur_meas_dur if cur_meas_dur > 0 else nominal_bar_ql)
+                        s_abs = cur_meas_start + note_start
+                        e_abs = s_abs + max(0.0, eff_dur)
+                        if is_rest:
+                            raw_rests.append((s_abs, e_abs, kept_idx, part_id))
+                        else:
+                            raw_notes.append((s_abs, e_abs, kept_idx, part_id))
                 elif tag == "barline":
-                    if child.findall("fermata"):
+                    if _xml_iter_children(child, "fermata"):
                         loc = (child.get("location") or "right").lower()
-                        bl_ql = meas_offset_ql if loc == "left" else (meas_offset_ql + max_cursor_ql)
-                        raw_events.append((bl_ql, bl_ql, "barline", part_id))
+                        bar_span = cur_meas_dur if cur_meas_dur > 0 else (max_cursor_ql if max_cursor_ql > 0 else nominal_bar_ql)
+                        bl_ql = cur_meas_start if loc == "left" else (cur_meas_start + bar_span)
+                        raw_barlines.append((bl_ql, kept_idx, loc, part_id))
 
-            meas_offset_ql += max_cursor_ql
+            if measure_grid is None:
+                meas_offset_ql += max_cursor_ql if max_cursor_ql > 1e-4 else nominal_bar_ql
 
-    clipped: List[Tuple[float, float, str, str]] = []
-    for s_ql, e_ql, kind, pid in raw_events:
-        if kind == "barline":
-            if -1e-4 <= s_ql <= total_ql + 1e-4:
-                c = max(0.0, min(total_ql, s_ql))
-                clipped.append((c, c, kind, pid))
-        else:
-            if e_ql <= 1e-4 or s_ql >= total_ql - 1e-4:
-                continue
-            cs = max(0.0, s_ql)
-            ce = min(total_ql, e_ql)
-            if ce > cs + 1e-4:
-                clipped.append((cs, ce, kind, pid))
+    # Step 1: Merge overlapping pitched-note fermatas independently so rest fermatas never pull
+    # a sounding fermata's start backward or fuse two separate pitched fermatas.
+    clipped_notes: List[Tuple[float, float, int, str]] = []
+    for s_ql, e_ql, midx, pid in raw_notes:
+        if e_ql <= 1e-4 or s_ql >= total_ql - 1e-4:
+            continue
+        cs, ce = max(0.0, s_ql), min(total_ql, e_ql)
+        if ce > cs + 1e-4:
+            clipped_notes.append((cs, ce, midx, pid))
+    clipped_notes.sort(key=lambda x: (x[0], x[1]))
 
-    if not clipped:
-        return []
-
-    clipped.sort(key=lambda item: (item[0], item[1]))
-    merged: List[dict] = []
-    for s_ql, e_ql, kind, pid in clipped:
-        is_barline = kind == "barline" or (e_ql <= s_ql + 1e-6)
-        if merged and (
-            (is_barline and s_ql <= float(merged[-1]["end_ql"]) + 1e-3)
-            or (not is_barline and s_ql < float(merged[-1]["end_ql"]) - 1e-3)
-        ):
-            cur = merged[-1]
+    merged_notes: List[dict] = []
+    for s_ql, e_ql, midx, pid in clipped_notes:
+        if merged_notes and s_ql < float(merged_notes[-1]["end_ql"]) - 1e-3:
+            cur = merged_notes[-1]
             cur["end_ql"] = max(float(cur["end_ql"]), e_ql)
-            if kind == "note":
-                cur["hasNote"] = True
-            elif kind == "rest":
-                cur["hasRest"] = True
-            elif kind == "barline":
-                cur["hasBarline"] = True
             cur["_parts"].add(pid)
         else:
-            merged.append(
+            merged_notes.append(
                 {
                     "start_ql": s_ql,
                     "end_ql": e_ql,
-                    "hasNote": kind == "note",
-                    "hasRest": kind == "rest",
-                    "hasBarline": kind == "barline",
+                    "hasNote": True,
+                    "hasRest": False,
+                    "hasBarline": False,
+                    "measureIndex": midx,
                     "_parts": {pid},
                 }
             )
 
+    # Step 2: Attach overlapping rest fermatas to matching note fermatas (without extending start_ql),
+    # and merge remaining standalone rest-only fermatas.
+    unmatched_rests: List[Tuple[float, float, int, str]] = []
+    for s_ql, e_ql, midx, pid in raw_rests:
+        if e_ql <= 1e-4 or s_ql >= total_ql - 1e-4:
+            continue
+        cs, ce = max(0.0, s_ql), min(total_ql, e_ql)
+        if ce <= cs + 1e-4:
+            continue
+        attached = False
+        for nf in merged_notes:
+            if cs < float(nf["end_ql"]) - 1e-3 and ce > float(nf["start_ql"]) + 1e-3:
+                nf["hasRest"] = True
+                nf["_parts"].add(pid)
+                attached = True
+        if not attached:
+            unmatched_rests.append((cs, ce, midx, pid))
+
+    unmatched_rests.sort(key=lambda x: (x[0], x[1]))
+    merged_rests: List[dict] = []
+    for s_ql, e_ql, midx, pid in unmatched_rests:
+        if merged_rests and s_ql < float(merged_rests[-1]["end_ql"]) - 1e-3:
+            cur = merged_rests[-1]
+            cur["end_ql"] = max(float(cur["end_ql"]), e_ql)
+            cur["_parts"].add(pid)
+        else:
+            merged_rests.append(
+                {
+                    "start_ql": s_ql,
+                    "end_ql": e_ql,
+                    "hasNote": False,
+                    "hasRest": True,
+                    "hasBarline": False,
+                    "measureIndex": midx,
+                    "_parts": {pid},
+                }
+            )
+
+    # Step 3: Attach barline fermatas to matching note/rest fermatas on the same measure boundary,
+    # or preserve them as standalone barline events keyed by (measureIndex, barlineLocation).
+    standalone_barlines: Dict[Tuple[int, str], dict] = {}
+    for bl_ql, midx, loc, pid in raw_barlines:
+        if not (-1e-4 <= bl_ql <= total_ql + 1e-4):
+            continue
+        c_ql = max(0.0, min(total_ql, bl_ql))
+        attached = False
+        for ev_item in merged_notes + merged_rests:
+            if int(ev_item["measureIndex"]) == midx and (
+                float(ev_item["start_ql"]) - 1e-2 <= c_ql <= float(ev_item["end_ql"]) + 1e-2
+            ):
+                ev_item["hasBarline"] = True
+                ev_item["_parts"].add(pid)
+                attached = True
+                break
+        if not attached:
+            bkey = (midx, loc)
+            if bkey not in standalone_barlines:
+                standalone_barlines[bkey] = {
+                    "start_ql": c_ql,
+                    "end_ql": c_ql,
+                    "hasNote": False,
+                    "hasRest": False,
+                    "hasBarline": True,
+                    "measureIndex": midx,
+                    "barlineLocation": loc,
+                    "_parts": {pid},
+                }
+            else:
+                standalone_barlines[bkey]["_parts"].add(pid)
+
+    all_events = merged_notes + merged_rests + list(standalone_barlines.values())
+    all_events.sort(key=lambda item: (float(item["start_ql"]), float(item["end_ql"])))
+
     out: List[dict] = []
-    for item in merged:
-        out.append(
-            {
-                "start_ql": round(float(item["start_ql"]), 6),
-                "end_ql": round(float(item["end_ql"]), 6),
-                "hasNote": bool(item["hasNote"]),
-                "hasRest": bool(item["hasRest"]),
-                "hasBarline": bool(item["hasBarline"]),
-                "partCount": len(item["_parts"]),
-            }
-        )
+    for item in all_events:
+        rec: dict = {
+            "start_ql": round(float(item["start_ql"]), 6),
+            "end_ql": round(float(item["end_ql"]), 6),
+            "hasNote": bool(item["hasNote"]),
+            "hasRest": bool(item["hasRest"]),
+            "hasBarline": bool(item["hasBarline"]),
+            "measureIndex": int(item["measureIndex"]),
+            "partCount": len(item["_parts"]),
+        }
+        if "barlineLocation" in item:
+            rec["barlineLocation"] = str(item["barlineLocation"])
+        out.append(rec)
     return out
 
 
@@ -453,6 +565,7 @@ def project_fermata_events(
     if not urtext_fermatas:
         return []
     by_m = {int(row["m"]): row for row in urtext_grid}
+    idx_to_m = {idx: int(row["m"]) for idx, row in enumerate(urtext_grid)}
     projected: List[dict] = []
     perf_offset_ql = 0.0
 
@@ -469,7 +582,12 @@ def project_fermata_events(
             es = float(ev["start_ql"])
             ee = float(ev["end_ql"])
             if ee <= es + 1e-6:
-                if u_start - 1e-4 <= es <= u_end + 1e-4:
+                owner_idx = ev.get("measureIndex")
+                if isinstance(owner_idx, int) and owner_idx in idx_to_m:
+                    owner_m = idx_to_m[owner_idx]
+                    if start_m <= owner_m <= end_m:
+                        projected.append({**ev, "start_ql": es + shift, "end_ql": ee + shift})
+                elif u_start - 1e-4 <= es <= u_end + 1e-4:
                     projected.append({**ev, "start_ql": es + shift, "end_ql": ee + shift})
             else:
                 if es >= u_end - 1e-4 or ee <= u_start + 1e-4:
@@ -821,12 +939,20 @@ def detect_musical_window(
             )
 
     # Preserve full tail unless explicit --end-sec is provided or confirmed quiet background (>=1.5s)
-    # trails the last sustained musical activity. Estimate the tail noise floor independently so a
-    # digital-silence intro (-80 dB) cannot mask post-music hall ambience (-64 dB), while guarding
-    # against amputating quiet ppp/morendo codas by only raising the floor when the tail is quiet.
+    # trails the last sustained musical activity. Estimate the tail noise floor independently ONLY
+    # when the quietest trailing frames are genuinely atonal room ambience (spectral flatness >= 0.002),
+    # so a digital-silence intro (-80 dB) cannot mask post-music hall ambience (-64 dB) while quiet
+    # sustained tonal ppp/morendo chords (-48 to -65 dB) are never mistaken for noise.
     tail_probe_frames = min(len(rms_db), int(10.0 * FEATURE_RATE))
-    tail_p15_db = float(np.percentile(rms_db[-max(10, tail_probe_frames) :], 15))
-    tail_floor_db = max(noise_floor_db, tail_p15_db) if tail_p15_db < -45.0 else noise_floor_db
+    tail_rms_slice = rms_db[-max(10, tail_probe_frames) :]
+    tail_p15_db = float(np.percentile(tail_rms_slice, 15))
+    tail_y = y[-min(len(y), int(10.0 * sr)) :]
+    tail_sf = librosa.feature.spectral_flatness(y=tail_y, n_fft=2048, hop_length=hop)[0]
+    sf_len = min(len(tail_sf), len(tail_rms_slice))
+    quiet_mask = tail_rms_slice[-sf_len:] <= (tail_p15_db + 3.0)
+    tail_flatness = float(np.median(tail_sf[-sf_len:][quiet_mask])) if np.any(quiet_mask) else 0.0
+    is_atonal_tail_bg = tail_p15_db < -48.0 and tail_flatness >= 0.002
+    tail_floor_db = max(noise_floor_db, tail_p15_db) if is_atonal_tail_bg else noise_floor_db
     tail_gate_db = min(-38.0, tail_floor_db + 5.0)
     tail_silence_sec = 0.0
 
@@ -859,6 +985,7 @@ def detect_musical_window(
         "gateDb": round(gate_db, 1),
         "tailFloorDb": round(tail_floor_db, 1),
         "tailGateDb": round(tail_gate_db, 1),
+        "tailFlatness": round(tail_flatness, 5),
         "tailSilenceSec": round(tail_silence_sec, 3),
         "skippedTransientsSec": skipped_transients[:8],
         "startSec": round(start_sec, 3),
@@ -1577,6 +1704,42 @@ def _collect_bar_pitch_classes(attack_rows: List[dict], start_ql: float, end_ql:
     }
 
 
+def _classify_fermatas(
+    grid: List[dict],
+    attack_rows: List[dict],
+    fermata_events: List[dict],
+    total_ql: float,
+) -> Tuple[List[Tuple[float, float, float]], Optional[dict]]:
+    """Partition sounding fermatas into interior spans and an optional genuine terminal hold.
+
+    A fermata is classified as a terminal hold iff it is a sounding (`hasNote`) fermata starting
+    in the final measure with NO distinct later pitched attacks after its onset. Any other sounding
+    fermata (including an early-beat fermata in the final measure followed by ordinary notes) is
+    classified as an interior fermata over its own `[start_ql, end_ql]` span only.
+    """
+    if not grid or not fermata_events:
+        return [], None
+    last_bar_start_ql = float(grid[-1]["offsetQl"])
+    interior_spans: List[Tuple[float, float, float]] = []
+    terminal_ev: Optional[dict] = None
+
+    for ev in fermata_events:
+        if not ev.get("hasNote"):
+            continue
+        s_ql = float(ev["start_ql"])
+        e_ql = float(ev["end_ql"])
+        if e_ql - s_ql <= 1e-3:
+            continue
+        is_in_last_bar = s_ql >= last_bar_start_ql - 1e-3 and e_ql <= total_ql + 1e-3
+        has_later_attacks = any(float(r["start_ql"]) > s_ql + 0.1 for r in attack_rows)
+        if is_in_last_bar and not has_later_attacks:
+            terminal_ev = ev
+        else:
+            interior_spans.append((s_ql, e_ql, DEFAULT_INTERIOR_FERMATA_STRETCH))
+
+    return interior_spans, terminal_ev
+
+
 def refine_terminal_fermata_coda(
     grid: List[dict],
     attack_rows: List[dict],
@@ -1588,7 +1751,6 @@ def refine_terminal_fermata_coda(
     sr: int,
     start_sec: float,
     end_sec: float,
-    tail_gate_db: float,
     explicit_anchors_ql: Sequence[float] = (),
 ) -> Optional[dict]:
     """Detect terminal `<fermata>` downbeat & preceding same-harmony coda re-attacks on pre-AGC audio.
@@ -1600,23 +1762,11 @@ def refine_terminal_fermata_coda(
         return None
 
     last_bar = grid[-1]
-    last_bar_start = float(last_bar["offsetQl"])
-    # Find a sounding fermata starting in the final bar
-    term_fermatas = [
-        ev
-        for ev in fermata_events
-        if ev.get("hasNote") and float(ev["start_ql"]) >= last_bar_start - 1e-3 and float(ev["end_ql"]) <= total_ql + 1e-3
-    ]
-    if not term_fermatas:
+    _interior, term_ev = _classify_fermatas(grid, attack_rows, fermata_events, total_ql)
+    if term_ev is None:
         return None
-    term_ev = term_fermatas[-1]
     fermata_start_ql = float(term_ev["start_ql"])
     fermata_dur_ql = max(0.25, float(total_ql) - fermata_start_ql)
-
-    # Require terminal sustained hold (no distinct later pitched attacks after fermata onset)
-    later_attacks = [r for r in attack_rows if float(r["start_ql"]) > fermata_start_ql + 0.1]
-    if later_attacks:
-        return None
 
     final_pcs = _collect_bar_pitch_classes(attack_rows, fermata_start_ql, total_ql)
     if not final_pcs:
@@ -1663,7 +1813,9 @@ def refine_terminal_fermata_coda(
     local_sec_per_ql = float(np.median(pre_rates))
 
     # Build ordered coda score attack groups from anchor_ql to fermata_start_ql:
-    # all barlines + strong interior re-attacks (>= 50% of bar downbeat note count, >= 1.5 qL apart).
+    # only barlines with actual score downbeat attacks + strong interior re-attacks
+    # (>= 50% of bar downbeat note count, >= 1.5 qL apart). Silent or tied-across barlines
+    # are intentionally omitted so DP never forces a nonexistent acoustic peak.
     attack_groups: List[Tuple[float, float]] = [(anchor_ql, 1.0)]  # (ql, weight)
     for idx in range(coda_start_idx, len(grid)):
         b_s = float(grid[idx]["offsetQl"])
@@ -1673,11 +1825,12 @@ def refine_terminal_fermata_coda(
         for r in bar_att:
             q_bin = round(float(r["start_ql"]) * 20.0) / 20.0
             by_off[q_bin] = by_off.get(q_bin, 0) + 1
+        has_downbeat_attack = any(abs(q_bin - b_s) <= 0.15 for q_bin in by_off)
         downbeat_count = max(
-            (cnt for q_bin, cnt in by_off.items() if abs(q_bin - b_s) <= 0.1),
+            (cnt for q_bin, cnt in by_off.items() if abs(q_bin - b_s) <= 0.15),
             default=max(by_off.values(), default=1),
         )
-        if idx > coda_start_idx and b_s <= fermata_start_ql + 1e-4:
+        if idx > coda_start_idx and b_s <= fermata_start_ql + 1e-4 and has_downbeat_attack:
             is_term = abs(b_s - fermata_start_ql) <= 1e-3
             attack_groups.append((b_s, 1.6 if is_term else 1.0))
         if idx < last_idx:
@@ -1687,7 +1840,10 @@ def refine_terminal_fermata_coda(
                         if q_bin - attack_groups[-1][0] >= 1.49:
                             attack_groups.append((q_bin, 0.75))
     if abs(attack_groups[-1][0] - fermata_start_ql) > 1e-3:
-        attack_groups.append((fermata_start_ql, 1.6))
+        if any(abs(float(r["start_ql"]) - fermata_start_ql) <= 0.15 for r in attack_rows):
+            attack_groups.append((fermata_start_ql, 1.6))
+        else:
+            return None
 
     if len(attack_groups) < 2:
         return None
@@ -1833,9 +1989,14 @@ def refine_terminal_fermata_coda(
     best_score, best_i = final_scores[0]
     best_t_peak = candidates[best_i][1]
     runner_score = next((sc for sc, idx in final_scores[1:] if abs(candidates[idx][1] - best_t_peak) > 0.5), None)
-    margin = (best_score - runner_score) if runner_score is not None else 1.0
-    if margin < 0.15:
-        return None
+    if runner_score is None:
+        if candidates[best_i][2] < 0.85:
+            return None
+        margin = float(candidates[best_i][2])
+    else:
+        margin = float(best_score - runner_score)
+        if margin < 0.15:
+            return None
 
     # Backtrack matched attack sequence
     matched: List[Tuple[float, float]] = [(anchor_ql, anchor_t)]
@@ -1986,9 +2147,14 @@ def align_recording(
             total_ql=urtext_total_ql,
             trim_leadin_ql=trim_pickup_ql,
             trimmed_leadin_bars=feat_leadin_bars,
+            measure_grid=urtext_grid,
         )
         if not urtext_fermatas and feat_path != score_path:
-            urtext_fermatas = extract_fermata_events(score_path, total_ql=urtext_total_ql)
+            urtext_fermatas = extract_fermata_events(
+                score_path,
+                total_ql=urtext_total_ql,
+                measure_grid=urtext_grid,
+            )
         reporter.emit("parse_score", 0.12, f"{len(urtext_grid)} bars", force=True)
         log.info(
             "Parsed %d Urtext measures (%d ticks, hasRepeats=%s), %d occupancy notes, %d physical attacks, %d fermatas",
@@ -2088,14 +2254,9 @@ def align_recording(
 
         lead_rest_ql = compute_first_sounding_ql(c_att)
         c_fermatas = project_fermata_events(urtext_grid, urtext_fermatas, cand_segs)
-        last_bar_start_ql = float(c_grid[-1]["offsetQl"]) if c_grid else c_total_ql
-        interior_fermata_spans: List[Tuple[float, float, float]] = [
-            (float(ev["start_ql"]), float(ev["end_ql"]), DEFAULT_INTERIOR_FERMATA_STRETCH)
-            for ev in c_fermatas
-            if ev.get("hasNote")
-            and float(ev["end_ql"]) - float(ev["start_ql"]) > 1e-3
-            and float(ev["start_ql"]) < last_bar_start_ql - 1e-3
-        ]
+        interior_fermata_spans, c_terminal_fermata = _classify_fermatas(
+            c_grid, c_att, c_fermatas, c_total_ql
+        )
         cand_time_map = ScoreTimeMap(
             lead_rest_ql=lead_rest_ql,
             total_ql=c_total_ql,
@@ -2121,17 +2282,20 @@ def align_recording(
                 feature_rate=FEATURE_RATE,
             )
             anchors_sec: Optional[List[Tuple[float, float]]] = None
+            accepted_manual_ql_sec: List[Tuple[float, float]] = []
             if raw_anchors:
-                converted: List[Tuple[float, float]] = []
+                converted_pairs: List[Tuple[float, float, float, float]] = []
                 for pair in raw_anchors:
                     a_tick, a_abs_sec = float(pair[0]), float(pair[1])
-                    s_sec = cand_time_map.forward(a_tick / float(TICKS_PER_QUARTER)) * sec_per_ql
+                    a_ql = a_tick / float(TICKS_PER_QUARTER)
+                    s_sec = cand_time_map.forward(a_ql) * sec_per_ql
                     r_sec = a_abs_sec - start_sec
                     if 0.2 < s_sec < win_dur - 0.2 and 0.2 < r_sec < win_dur - 0.2:
-                        converted.append((s_sec, r_sec))
-                converted.sort(key=lambda x: x[0])
-                if converted:
-                    anchors_sec = converted
+                        converted_pairs.append((s_sec, r_sec, a_ql, a_abs_sec))
+                converted_pairs.sort(key=lambda x: x[0])
+                if converted_pairs:
+                    anchors_sec = [(s, r) for s, r, _, _ in converted_pairs]
+                    accepted_manual_ql_sec = [(q, t) for _, _, q, t in converted_pairs]
 
             reporter.emit("align_dtw", c_dtw, f"dtw {cand_label}", force=True)
             wp = run_mrmsdtw(
@@ -2164,6 +2328,8 @@ def align_recording(
                     "att": c_att,
                     "fermatas": c_fermatas,
                     "interior_spans": interior_fermata_spans,
+                    "terminal_fermata": c_terminal_fermata,
+                    "accepted_manual_anchors": accepted_manual_ql_sec,
                     "time_map": cand_time_map,
                     "total_ql": c_total_ql,
                     "total_ticks": c_total_ticks,
@@ -2183,7 +2349,10 @@ def align_recording(
     best_att: List[dict] = best["att"]
     best_fermatas: List[dict] = best["fermatas"]
     best_interior_spans: List[Tuple[float, float, float]] = best["interior_spans"]
+    best_terminal_fermata: Optional[dict] = best["terminal_fermata"]
+    best_manual_anchors: List[Tuple[float, float]] = best["accepted_manual_anchors"]
     best_time_map: ScoreTimeMap = best["time_map"]
+    best_cosine: float = float(best["cosine"])
     total_ql: float = best["total_ql"]
     total_ticks: int = best["total_ticks"]
     sec_per_ql: float = best["sec_per_ql"]
@@ -2195,7 +2364,7 @@ def align_recording(
     rec_frames_sec = (wp[1] / float(FEATURE_RATE)) + start_sec
 
     # Refine terminal `<fermata>` + same-harmony coda boundaries on the winning candidate
-    explicit_anchors_ql = [float(pair[0]) / float(TICKS_PER_QUARTER) for pair in raw_anchors] if raw_anchors else []
+    explicit_anchors_ql = [q for q, _ in best_manual_anchors]
     coda_refinement = refine_terminal_fermata_coda(
         grid=grid,
         attack_rows=best_att,
@@ -2207,7 +2376,6 @@ def align_recording(
         sr=sr,
         start_sec=start_sec,
         end_sec=end_sec,
-        tail_gate_db=float(trim_evidence.get("tailGateDb", -38.0)),
         explicit_anchors_ql=explicit_anchors_ql,
     )
     fermata_qa_evidence: Optional[dict] = None
@@ -2227,73 +2395,108 @@ def align_recording(
             target_duration_sec=win_dur,
             feature_rate=FEATURE_RATE,
         )
-        merged_ql_anchors: List[Tuple[float, float]] = []
-        if raw_anchors:
-            for pair in raw_anchors:
-                merged_ql_anchors.append((float(pair[0]) / float(TICKS_PER_QUARTER), float(pair[1])))
-        merged_ql_anchors.extend(coda_refinement["anchors_ql_sec"])
-        merged_ql_anchors.sort(key=lambda x: x[0])
 
-        ref_anchors_sec: List[Tuple[float, float]] = []
-        for a_ql, a_abs_sec in merged_ql_anchors:
-            s_sec = refined_time_map.forward(a_ql) * ref_sec_per_ql
+        # Preserve every accepted manual anchor with strict precedence over automatic coda anchors
+        manual_converted: List[Tuple[float, float]] = []
+        manual_feasible = True
+        for a_ql, a_abs_sec in best_manual_anchors:
+            s_sec = max(0.05, min(win_dur - 0.05, refined_time_map.forward(a_ql) * ref_sec_per_ql))
             r_sec = a_abs_sec - start_sec
-            if 0.2 < s_sec < win_dur - 0.2 and 0.2 < r_sec < win_dur - 0.2:
+            if not (0.05 <= r_sec <= win_dur - 0.05):
+                manual_feasible = False
+                break
+            if manual_converted and (s_sec <= manual_converted[-1][0] + 0.02 or r_sec <= manual_converted[-1][1] + 0.02):
+                manual_feasible = False
+                break
+            manual_converted.append((s_sec, r_sec))
+
+        if manual_feasible:
+            # Tag manual (priority 0) vs auto (priority 1) and keep only non-conflicting auto anchors
+            tagged: List[Tuple[float, float, int]] = [(s, r, 0) for s, r in manual_converted]
+            for a_ql, a_abs_sec in coda_refinement["anchors_ql_sec"]:
+                s_sec = refined_time_map.forward(a_ql) * ref_sec_per_ql
+                r_sec = a_abs_sec - start_sec
+                if 0.2 < s_sec < win_dur - 0.2 and 0.2 < r_sec < win_dur - 0.2:
+                    if all(abs(s_sec - ms) > 0.15 and abs(r_sec - mr) > 0.15 for ms, mr in manual_converted):
+                        tagged.append((s_sec, r_sec, 1))
+            tagged.sort(key=lambda x: (x[0], x[2]))
+
+            ref_anchors_sec: List[Tuple[float, float]] = []
+            for s_sec, r_sec, prio in tagged:
                 if not ref_anchors_sec or (s_sec > ref_anchors_sec[-1][0] + 0.05 and r_sec > ref_anchors_sec[-1][1] + 0.05):
                     ref_anchors_sec.append((s_sec, r_sec))
+                elif prio == 0:
+                    manual_feasible = False
+                    break
 
-        if ref_anchors_sec:
-            ref_wp = run_mrmsdtw(
-                ref_sym_chroma,
-                ref_sym_dlnco,
-                rec_chroma,
-                rec_dlnco,
-                threshold_rec=threshold_rec,
-                anchors_sec=ref_anchors_sec,
-            )
-            sym_frames_ql = refined_time_map.inverse_array((ref_wp[0] / float(FEATURE_RATE)) / ref_sec_per_ql)
-            rec_frames_sec = (ref_wp[1] / float(FEATURE_RATE)) + start_sec
-            ref_ev: dict = coda_refinement["evidence"]
-            fermata_qa_evidence = ref_ev
-            log.info(
-                "Refined terminal fermata coda at m.%d: onset=%.3fs hold=%.2fs stretch=%.2fx (margin=%.2f)",
-                ref_ev["fermataMeasure"],
-                ref_ev["terminalOnsetSec"],
-                ref_ev["terminalHoldSec"],
-                ref_ev["inferredStretch"],
-                ref_ev["confidenceMargin"],
-            )
-    else:
-        # Fallback: if a terminal sounding fermata exists without confident acoustic onset lock,
-        # apply a conservative symbolic stretch without fabricating hard anchors.
-        last_bar_start_ql = float(grid[-1]["offsetQl"]) if grid else total_ql
-        term_spans = [
-            (float(ev["start_ql"]), float(total_ql), DEFAULT_TERMINAL_FERMATA_STRETCH)
-            for ev in best_fermatas
-            if ev.get("hasNote") and float(ev["start_ql"]) >= last_bar_start_ql - 1e-3
-        ]
-        if term_spans and not explicit_anchors_ql:
-            fb_map = ScoreTimeMap(
-                lead_rest_ql=best_lead_rest_ql,
-                total_ql=total_ql,
-                weighted_spans=list(best_interior_spans) + [term_spans[-1]],
-            )
-            fb_occ = _warp_rows_with_time_map(best_occ, fb_map)
-            fb_att = _warp_rows_with_time_map(best_att, fb_map)
-            fb_c, fb_d, fb_spq = compute_symbolic_sync_features(
-                occupancy_rows=fb_occ,
-                attack_rows=fb_att,
-                total_ql=fb_map.total_synth_ql,
-                target_duration_sec=win_dur,
-                feature_rate=FEATURE_RATE,
-            )
-            fb_wp = run_mrmsdtw(fb_c, fb_d, rec_chroma, rec_dlnco, threshold_rec=threshold_rec)
+            if manual_feasible and ref_anchors_sec:
+                ref_wp = run_mrmsdtw(
+                    ref_sym_chroma,
+                    ref_sym_dlnco,
+                    rec_chroma,
+                    rec_dlnco,
+                    threshold_rec=threshold_rec,
+                    anchors_sec=ref_anchors_sec,
+                )
+                ref_cosine = mean_path_chroma_cosine(ref_sym_chroma, rec_chroma, ref_wp)
+                if ref_cosine >= best_cosine - 0.03:
+                    sym_frames_ql = refined_time_map.inverse_array((ref_wp[0] / float(FEATURE_RATE)) / ref_sec_per_ql)
+                    rec_frames_sec = (ref_wp[1] / float(FEATURE_RATE)) + start_sec
+                    ref_ev: dict = {
+                        **coda_refinement["evidence"],
+                        "baselineCosine": round(best_cosine, 4),
+                        "refinedCosine": round(ref_cosine, 4),
+                    }
+                    fermata_qa_evidence = ref_ev
+                    log.info(
+                        "Refined terminal fermata coda at m.%d: onset=%.3fs hold=%.2fs stretch=%.2fx (margin=%.2f, cos=%.4f->%.4f)",
+                        ref_ev["fermataMeasure"],
+                        ref_ev["terminalOnsetSec"],
+                        ref_ev["terminalHoldSec"],
+                        ref_ev["inferredStretch"],
+                        ref_ev["confidenceMargin"],
+                        best_cosine,
+                        ref_cosine,
+                    )
+                else:
+                    log.warning(
+                        "Rejected terminal fermata refinement due to cosine drop (%.4f -> %.4f); keeping baseline",
+                        best_cosine,
+                        ref_cosine,
+                    )
+    elif best_terminal_fermata is not None and not best_manual_anchors:
+        # Fallback: genuine terminal sounding hold (no later pitched attacks) without confident
+        # acoustic onset lock -> conservative symbolic stretch only if cosine does not degrade.
+        fb_span = (
+            float(best_terminal_fermata["start_ql"]),
+            float(total_ql),
+            DEFAULT_TERMINAL_FERMATA_STRETCH,
+        )
+        fb_map = ScoreTimeMap(
+            lead_rest_ql=best_lead_rest_ql,
+            total_ql=total_ql,
+            weighted_spans=list(best_interior_spans) + [fb_span],
+        )
+        fb_occ = _warp_rows_with_time_map(best_occ, fb_map)
+        fb_att = _warp_rows_with_time_map(best_att, fb_map)
+        fb_c, fb_d, fb_spq = compute_symbolic_sync_features(
+            occupancy_rows=fb_occ,
+            attack_rows=fb_att,
+            total_ql=fb_map.total_synth_ql,
+            target_duration_sec=win_dur,
+            feature_rate=FEATURE_RATE,
+        )
+        fb_wp = run_mrmsdtw(fb_c, fb_d, rec_chroma, rec_dlnco, threshold_rec=threshold_rec)
+        fb_cosine = mean_path_chroma_cosine(fb_c, rec_chroma, fb_wp)
+        if fb_cosine >= best_cosine - 0.03:
             sym_frames_ql = fb_map.inverse_array((fb_wp[0] / float(FEATURE_RATE)) / fb_spq)
             rec_frames_sec = (fb_wp[1] / float(FEATURE_RATE)) + start_sec
             fermata_qa_evidence = {
                 "fermataMeasure": int(grid[-1]["m"]),
                 "inferredStretch": DEFAULT_TERMINAL_FERMATA_STRETCH,
                 "fallback": "conservative_symbolic_stretch",
+                "baselineCosine": round(best_cosine, 4),
+                "refinedCosine": round(fb_cosine, 4),
             }
 
     is_identity_segments = len(chosen_segments) == 1 and chosen_segments[0] == (min_m, max_m)

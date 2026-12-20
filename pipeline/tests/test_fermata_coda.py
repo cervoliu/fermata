@@ -16,6 +16,7 @@ if str(PIPELINE_DIR) not in sys.path:
 
 from align_audio import (  # noqa: E402
     ScoreTimeMap,
+    _classify_fermatas,
     align_recording,
     detect_musical_window,
     extract_fermata_events,
@@ -283,7 +284,7 @@ def test_refine_terminal_fermata_skips_rest_only_and_explicit_coda_anchors() -> 
         refine_terminal_fermata_coda(
             grid=grid, attack_rows=att, fermata_events=rest_only, total_ql=20.0,
             sym_frames_ql=sym_ql, rec_frames_sec=rec_sec, y_hp=y_hp, sr=22050,
-            start_sec=0.0, end_sec=20.0, tail_gate_db=-55.0,
+            start_sec=0.0, end_sec=20.0,
         )
         is None
     )
@@ -294,8 +295,113 @@ def test_refine_terminal_fermata_skips_rest_only_and_explicit_coda_anchors() -> 
         refine_terminal_fermata_coda(
             grid=grid, attack_rows=att, fermata_events=note_ferm, total_ql=20.0,
             sym_frames_ql=sym_ql, rec_frames_sec=rec_sec, y_hp=y_hp, sr=22050,
-            start_sec=0.0, end_sec=20.0, tail_gate_db=-55.0,
+            start_sec=0.0, end_sec=20.0,
             explicit_anchors_ql=[16.0],
         )
         is None
     )
+
+
+@pytest.mark.parametrize("sustain_db", [-48.0, -55.0, -65.0])
+def test_detect_musical_window_preserves_quiet_sustained_tonal_endings(sustain_db: float) -> None:
+    """Digital-silence intro + quiet sustained tonal chord (-48/-55/-65 dB) to EOF must NOT be trimmed."""
+    sr = 22050
+    dur_s = 12.0
+    n = int(dur_s * sr)
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    y = np.zeros(n, dtype=np.float64)
+    # 1s digital silence, 4s forte tone, then 7s quiet sustained tonal chord until EOF
+    y[int(1.0 * sr) : int(5.0 * sr)] = 0.25 * np.sin(2.0 * np.pi * 440.0 * t[int(1.0 * sr) : int(5.0 * sr)])
+    amp = 0.25 * (10.0 ** (sustain_db / 20.0))
+    for f in (261.63, 329.63, 392.0):
+        y[int(5.0 * sr) :] += (amp / 3.0) * np.sin(2.0 * np.pi * f * t[int(5.0 * sr) :])
+    _, end_sec, _ = detect_musical_window(
+        highpass_for_sync(y.astype(np.float32), fs=sr), sr, [9], None, None, _null_logger()
+    )
+    assert end_sec == pytest.approx(dur_s, abs=0.05)
+
+
+def test_extract_fermata_handles_empty_measure_rest_overlap_namespaces_and_barline_ownership(tmp_path: Path) -> None:
+    # Default XML namespace, empty measure 2, secondary <notations> block,
+    # overlapping whole-measure rest fermata + beat-4 note fermata, and standalone right barline fermata
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise xmlns="http://www.musicxml.org/ns/musicxml" version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Violin</part-name></score-part>
+    <score-part id="P2"><part-name>Cello</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>8</duration><type>whole</type></note>
+      <barline location="right"><fermata type="upright"/></barline>
+    </measure>
+    <measure number="2"/>
+    <measure number="3">
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>6</duration><type>half</type></note>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><type>quarter</type>
+        <notations><tied type="stop"/></notations>
+        <notations><fermata type="upright"/></notations>
+      </note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>8</duration><type>whole</type></note>
+    </measure>
+    <measure number="2"/>
+    <measure number="3">
+      <note><rest/><duration>8</duration><type>whole</type>
+        <notations><fermata type="upright"/></notations>
+      </note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    score_path = tmp_path / "edge_fermata.musicxml"
+    score_path.write_text(xml, encoding="utf-8")
+
+    ev = extract_fermata_events(score_path, total_ql=12.0)
+    assert len(ev) == 2
+    # Event 0: standalone barline fermata at end of m.1 (QL 4.0, measureIndex 0)
+    assert ev[0]["hasBarline"] is True
+    assert ev[0]["hasNote"] is False
+    assert ev[0]["start_ql"] == pytest.approx(4.0)
+    assert ev[0]["measureIndex"] == 0
+
+    # Event 1: m.3 note fermata starts at beat 4 (QL 11.0, NOT pulled back to 8.0 by P2's whole rest!)
+    assert ev[1]["hasNote"] is True
+    assert ev[1]["hasRest"] is True
+    assert ev[1]["start_ql"] == pytest.approx(11.0)
+    assert ev[1]["end_ql"] == pytest.approx(12.0)
+
+    # Adjacent segments [(1, 1), (2, 3)] must emit m.1's right-barline fermata ONCE (not twice!)
+    urtext_grid = [
+        {"m": 1, "offsetQl": 0.0, "durQl": 4.0, "tick": 0},
+        {"m": 2, "offsetQl": 4.0, "durQl": 4.0, "tick": 1920},
+        {"m": 3, "offsetQl": 8.0, "durQl": 4.0, "tick": 3840},
+    ]
+    proj = project_fermata_events(urtext_grid, ev, [(1, 1), (2, 3)])
+    barline_proj = [p for p in proj if p["hasBarline"] and not p["hasNote"]]
+    assert len(barline_proj) == 1
+    assert barline_proj[0]["start_ql"] == pytest.approx(4.0)
+
+
+def test_classify_fermatas_keeps_early_final_bar_fermata_as_interior() -> None:
+    grid = [
+        {"m": 1, "offsetQl": 0.0, "durQl": 4.0, "tick": 0},
+        {"m": 2, "offsetQl": 4.0, "durQl": 4.0, "tick": 1920},
+    ]
+    # Final bar m.2 has a beat-1 fermata [4, 5] followed by ordinary attacks at beats 2..4
+    att = [
+        {"start_ql": 0.0, "dur_ql": 4.0, "pitch": 60},
+        {"start_ql": 4.0, "dur_ql": 1.0, "pitch": 67},
+        {"start_ql": 5.0, "dur_ql": 3.0, "pitch": 60},
+    ]
+    ferms = [{"start_ql": 4.0, "end_ql": 5.0, "hasNote": True, "hasRest": False, "hasBarline": False, "partCount": 1}]
+    interior, terminal = _classify_fermatas(grid, att, ferms, total_ql=8.0)
+    assert terminal is None
+    assert len(interior) == 1
+    assert interior[0][0] == pytest.approx(4.0)
+    assert interior[0][1] == pytest.approx(5.0)
