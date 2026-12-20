@@ -118,5 +118,115 @@
     "sha256": "7b7e3c9767bf83ec822555940e400643d4749c14b6b1c72adcf3eccce9ddf976",
     "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Beach,_Amy/Symphony_in_E_minor_(Gaelic),_Op.32/2/Beach_Op.32_2.mxl",
     "gitBlob": "921523a7ed31f2516ccd67d528222dc0bc6190e2"
+  },
+  {
+    "filename": "Bach_BWV.1048_1.mxl",
+    "composer": "Johann Sebastian Bach",
+    "title": "Brandenburg Concerto No.3, BWV.1048 – I. Allegro",
+    "parts": 11,
+    "measures": 137,
+    "sha256": "750e8897580a243732415b3d452bf42872b2a52d739007efeb6108f7904b0c8f",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Bach,_Johann_Sebastian/Brandenburg_Concerto_No.3,_BWV.1048/1/Bach_BWV.1048_1.mxl",
+    "gitBlob": "9e624dad88ca86e8d89dd30e839edf7a57b58b5c"
+  },
+  {
+    "filename": "Beethoven_Op.55_2.mxl",
+    "composer": "Ludwig van Beethoven",
+    "title": "Symphony No.3, Op.55 – II. Marcia funebre. Adagio assai",
+    "parts": 19,
+    "measures": 248,
+    "sha256": "35f77448c9d43e8ab5a234186ebd5dd5f9c759e87be61cc42b4604382285fb12",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Beethoven,_Ludwig_van/Symphony_No.3,_Op.55/2/Beethoven_Op.55_2.mxl",
+    "gitBlob": "4ba9cf78e5671a5049dabd59493f867bef74c9c3"
+  },
+  {
+    "filename": "Beethoven_Op.60_4.mxl",
+    "composer": "Ludwig van Beethoven",
+    "title": "Symphony No.4, Op.60 – IV. Allegro ma non troppo",
+    "parts": 17,
+    "measures": 359,
+    "sha256": "99bd981671d5fac5b4350d2ee55cd27e3a1dfe93388324cf341c29dd8a39b94a",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Beethoven,_Ludwig_van/Symphony_No.4,_Op.60/4/Beethoven_Op.60_4.mxl",
+    "gitBlob": "5b79772f75d355c9148e421449575aab85fe43d5"
+  },
+  {
+    "filename": "Beethoven_Op.67_3.mxl",
+    "composer": "Ludwig van Beethoven",
+    "title": "Symphony No.5, Op.67 – III. Scherzo. Allegro - Trio",
+    "parts": 18,
+    "measures": 376,
+    "sha256": "af08083c5ce61850e8fbf81672b3ccadb0d81f5038fc70a099309419dca55c02",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Beethoven,_Ludwig_van/Symphony_No.5,_Op.67/3/Beethoven_Op.67_3.mxl",
+    "gitBlob": "e01d1060a9566ab18a47ff79a90bcc6e85d6788a"
+  },
+  {
+    "filename": "Beethoven_Op.68_4.mxl",
+    "composer": "Ludwig van Beethoven",
+    "title": "Symphony No.6, Op.68 – IV. Gewitter. Sturm. Allegro",
+    "parts": 21,
+    "measures": 155,
+    "sha256": "431b2758b0bfe43a6974392a08584f9b49136597a7fe1afe7d0f1bb7ac285c72",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Beethoven,_Ludwig_van/Symphony_No.6,_Op.68/4/Beethoven_Op.68_4.mxl",
+    "gitBlob": "1bc35f8f676ba4a454dca1ae8558d4b50505cc07"
+  },
+  {
+    "filename": "Beethoven_Op.92_2.mxl",
+    "composer": "Ludwig van Beethoven",
+    "title": "Symphony No.7, Op.92 – II. Allegretto",
+    "parts": 19,
+    "measures": 278,
+    "sha256": "b96058897fc65bf40286683dbac937a2c7dcff76cca8085e44be6728648bbf18",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Beethoven,_Ludwig_van/Symphony_No.7,_Op.92/2/Beethoven_Op.92_2.mxl",
+    "gitBlob": "568baec2f5105ff66e497dbfc950dd26cac59d72"
+  },
+  {
+    "filename": "Brahms_Op.73_1.mxl",
+    "composer": "Johannes Brahms",
+    "title": "Symphony No.2, Op.73 – I. Allegro non troppo",
+    "parts": 24,
+    "measures": 531,
+    "sha256": "504d4466888d5e075b95d84822aec498c1d2db70784fb5345d71d305c3a0c5b1",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Brahms,_Johannes/Symphony_No.2,_Op.73/1/Brahms_Op.73_1.mxl",
+    "gitBlob": "6d5316cf86e81d4f172f02f674f4604bf4a27ea5"
+  },
+  {
+    "filename": "Brahms_Op.98_4.mxl",
+    "composer": "Johannes Brahms",
+    "title": "Symphony No.4, Op.98 – IV. Allegro energico e passionato",
+    "parts": 24,
+    "measures": 311,
+    "sha256": "6a293d53c12b84f5436a211a1d14280c290597a42b8676e3f5cdc61dfb201406",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Brahms,_Johannes/Symphony_No.4,_Op.98/4/Brahms_Op.98_4.mxl",
+    "gitBlob": "f021b1426db199089c7f1412e4a4b5981386ce51"
+  },
+  {
+    "filename": "Dvorak_Op.95_3.musicxml",
+    "composer": "Antonín Dvořák",
+    "title": "Symphony No. 9 in E minor, Op. 95 – III",
+    "parts": 21,
+    "measures": 562,
+    "sha256": "3e5b97838388da6e39f99e878a58ad118270f87ea1e4c940a0093f71a2a8a445",
+    "source": "https://github.com/iis-mctl/mctl-symphony-dataset/blob/f845a46314fc603259bbe9bdf773a7bb2d235295/symbolic_symphony_set/dv3/sheet.xml",
+    "gitBlob": "d942ae231243ebe2b4eee4ee0e931db4f31b22c2"
+  },
+  {
+    "filename": "Mozart_K551_4.musicxml",
+    "composer": "Wolfgang Amadeus Mozart",
+    "title": "Symphony No. 41 in C major, K. 551 – IV",
+    "parts": 17,
+    "measures": 779,
+    "sha256": "b13374835e811650062e5676c03ed2855cfb59d8cc8db623a206560d61658adc",
+    "source": "https://github.com/iis-mctl/mctl-symphony-dataset/blob/f845a46314fc603259bbe9bdf773a7bb2d235295/symbolic_symphony_set/mo4/sheet.xml",
+    "gitBlob": "e75da5e8bf1e39e394ed3d22c7410f391df3703a"
+  },
+  {
+    "filename": "Tchaikovsky_Op.74_2.musicxml",
+    "composer": "Pyotr Ilyich Tchaikovsky",
+    "title": "Symphony No. 6 in B minor, Op. 74 – II",
+    "parts": 18,
+    "measures": 210,
+    "sha256": "f6593dc45f27d4349b54562f1a86d883909ea497d3c6f1e48467873ad743af0c",
+    "source": "https://github.com/iis-mctl/mctl-symphony-dataset/blob/f845a46314fc603259bbe9bdf773a7bb2d235295/symbolic_symphony_set/tc2/sheet.xml",
+    "gitBlob": "8f9d1361d2ca68bc633192cc0e6219065afb7e22"
   }
 ]
