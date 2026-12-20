@@ -300,43 +300,78 @@ function solveExchange(
     geoms[staff(id)].topY + layout.deltaY[staff(id)]
   const screen = (p: Placement, id: number) => y(p.layout, id) * p.scale + p.offsetY
 
-  // The solver already provides a tightly packed stack. Its coordinates
-  // give all the minimum separations, including the two outer ink margins.
-  const distances = (stack: ExchangeStack) => {
+  // Subtract the packed stack. Adjacent rigid blocks then have *equal*
+  // slack. Collapse each such chain before fitting either shared anchors
+  // or the intervening blocks visible on just one side.
+  const pack = (stack: ExchangeStack) => {
+    const ids = stack.resolvedBlocks
+    const chains: { first: number, last: number, from: number, to: number }[] = []
+    const locked = new Set<number>()
+    let next = 0
+    for (let first = 0; first < ids.length;) {
+      let last = first
+      while (stack.rigidGapFlags[last]) last++
+      const from = next
+      while (next < retained.length && retained[next] <= ids[last]) {
+        if (next > from) locked.add(next)
+        next++
+      }
+      chains.push({ first, last, from, to: next })
+      first = last + 1
+    }
     const edges = [stack.worldTopY, ...retained.map(id => y(stack, id)), stack.worldBottomY]
-    return edges.slice(1).map((v, i) => v - edges[i])
+    return { stack, chains, locked, gaps: edges.slice(1).map((v, i) => v - edges[i]) }
   }
-  const l = distances(left)
-  const r = distances(right)
+  const l = pack(left)
+  const r = pack(right)
   let height = 0
-  const packed = l.map((d, i) => height += Math.max(d, r[i]))
+  const packed: number[] = []
+  for (let i = 0; i <= retained.length; i++) {
+    const gap = Math.max(l.gaps[i], r.gaps[i])
+    // A locked interval cannot stretch to clear the opposite stack. No
+    // common scale fixes this conflict, so switch rosters on the beat.
+    if ((l.locked.has(i) && gap > l.gaps[i] + 1e-5) ||
+        (r.locked.has(i) && gap > r.gaps[i] + 1e-5)) return undefined
+    height += gap
+    packed.push(height)
+  }
   const scale = Math.min(a.scale, b.scale, (bottom - top) / height)
 
-  const anchors = orderedPositions(retained.map((id, i) => {
+  // If either side links two shared rows, they must share a translation.
+  // Intersect their motion intervals in the packed coordinate system.
+  const groups: { base: number, low: number, high: number }[] = []
+  const groupOf = retained.map((id, i) => {
+    if (!l.locked.has(i) && !r.locked.has(i)) groups.push({ base: 0, low: -Infinity, high: Infinity })
+    const group = groups[groups.length - 1]
     const from = screen(a, id)
     const to = screen(b, id)
-    return { base: packed[i] * scale, low: Math.min(from, to), high: Math.max(from, to) }
-  }), top, bottom - height * scale)
+    group.low = Math.max(group.low, Math.min(from, to) - packed[i] * scale)
+    group.high = Math.min(group.high, Math.max(from, to) - packed[i] * scale)
+    return groups.length - 1
+  })
+  const slack = orderedPositions(groups, top, bottom - height * scale)
+  const anchors = groupOf.map((group, i) => packed[i] * scale + slack[group])
 
-  const place = (p: Placement, stack: ExchangeStack) => {
+  const place = (p: Placement, { stack, chains }: typeof l) => {
     const positions = new Float64Array(geoms.length)
-    let run = 0
+    const ids = stack.resolvedBlocks
     let lower = top - stack.worldTopY * scale
-    for (const id of stack.resolvedBlocks) {
-      const base = y(stack, id) * scale
-      if (id === retained[run]) {
-        lower = anchors[run++] - base
+    for (const { first, last, from, to } of chains) {
+      if (from < to) {
+        lower = anchors[from] - y(stack, retained[from]) * scale
       } else {
-        const upper = run < retained.length
-          ? anchors[run] - y(stack, retained[run]) * scale
+        const upper = from < retained.length
+          ? anchors[from] - y(stack, retained[from]) * scale
           : bottom - stack.worldBottomY * scale
-        lower = clamp(screen(p, id) - base, lower, Math.max(lower, upper))
+        lower = clamp(screen(p, ids[first]) - y(stack, ids[first]) * scale, lower, Math.max(lower, upper))
       }
-      positions[staff(id)] = base + lower
+      for (let i = first; i <= last; i++) {
+        positions[staff(ids[i])] = y(stack, ids[i]) * scale + lower
+      }
     }
     return { ...stack, positions }
   }
-  return { scale, before: place(a, left), after: place(b, right) }
+  return { scale, before: place(a, l), after: place(b, r) }
 }
 
 /**
@@ -500,6 +535,7 @@ export function compileShotTransition(
       const exchange = solveExchange(
         prevShot.placement, nextPlacement, retained, blocks, staffGeoms, left, right, top, bottom
       )
+      if (!exchange) return emptyCut('cut')
       return {
         kind: 'move', exchangeSec: startSec, exchange,
         startSec: start, fadeOutEndSec: start + (left.resolvedBlocks.length < prevShot.placement.blocks.length ? fade : 0),

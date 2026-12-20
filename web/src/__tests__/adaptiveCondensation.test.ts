@@ -584,6 +584,124 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     expect(seg2Top).toBeGreaterThan(gapMidY + 100)
   })
 
+  describe('cross-staff slurs during legato exchanges', () => {
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 12 }
+    const names = ['Flute', 'Oboe', 'Horn', 'Violin', 'Viola', 'Cello']
+    const staffGeoms = makeStaves(names, 400)
+    const measureGeoms = makeMeasures(12)
+    const inkTable = buildDefaultMeasureInkTable(staffGeoms, 12)
+    const musicXml = buildXml(12, names.map((name, i) => ({
+      id: 'P' + (i + 1), name, barBuilder: () => note('C', 5),
+    })))
+    const rosterHash = 'eeee5555ffff6666'
+    const model = buildOccurrencePassageModel({
+      projection: buildContinuousScoreProjection({ musicXml, meter }),
+      staffGeoms, measureGeoms, inkTable, meter, rosterHash,
+      alignment: linearAlign(12, 3), durationSec: 36, globalDelayMs: 0,
+    })
+    const viewport = {
+      hostW: 1920, hostH: 390, topPadPx: 8, bottomPadPx: 12,
+      origWorldTopY: 400, origWorldBottomY: staffGeoms[5].bottomY + 800,
+    }
+    const geometry = { staffGeoms, measureGeoms, blocks: model.roster.blocks, medianStaffHeight: 720 }
+    const withSlurs = (...links: [number, number][]) => createPlacementSolver({
+      ...viewport, ...geometry, inkTable, gutterWidth: 180, openingHeaderUnits: 200,
+      inkGeometry: buildSyntheticSceneInkGeometry({
+        ...geometry, coarse: inkTable,
+        dependencies: links.map(([firstBlock, lastBlock]) => ({
+          firstBlock, lastBlock, xLeft: 0, xRight: 48000, kind: 'slur',
+        })),
+      }),
+    })
+    const solver = withSlurs([0, 1])
+    const plan = planDirectedPresentation({
+      ...viewport, model, solver, meter,
+      direction: {
+        schemaVersion: 2, staffRosterHash: rosterHash,
+        shots: [
+          { id: 'a', start: { m: 1 }, end: { m: 5 }, primary: ['P1', 'P2', 'P3'] },
+          { id: 'b', start: { m: 5 }, end: { m: 9 }, primary: ['P1', 'P2', 'P4', 'P5', 'P6'] },
+          { id: 'c', start: { m: 9 }, end: { m: 13 }, primary: ['P1', 'P2', 'P3', 'P4'] },
+        ],
+      },
+    })
+
+    function checkSlur(frame: ReturnType<typeof samplePresentationPlan>, i: number) {
+      const { layout, scale, offsetY } = frame
+      const y = (j: number) => (staffGeoms[j].topY + layout.deltaY[j]) * scale + offsetY
+      expect(layout.opacity[i]).toBe(1)
+      expect(layout.opacity[i + 1]).toBe(1)
+      expect(y(i + 1) - y(i)).toBeCloseTo((staffGeoms[i + 1].topY - staffGeoms[i].topY) * scale, 3)
+    }
+
+    it('keeps exact native spacing at 60fps across expansion and contraction', () => {
+      expect(plan.shots).toHaveLength(3)
+      for (const shot of plan.shots.slice(1)) {
+        const tr = shot.transition
+        expect(tr.kind).toBe('move')
+        expect(tr.exchangeSec).toBe(shot.startSec)
+        expect(tr.exchange?.before.rigidGapFlags[0]).toBe(true)
+        expect(tr.exchange?.after.rigidGapFlags[0]).toBe(true)
+        for (let k = -90; k <= 90; k++) checkSlur(samplePresentationPlan(plan, shot.startSec + k / 60), 0)
+      }
+    })
+
+    // Exercise the transition compiler with different dependency closures
+    // on the two sides. Both layouts are real placement-solver outputs.
+    function exchange(left: typeof solver, before: number[], right: typeof solver, after: number[]) {
+      const first = { ...plan.shots[0], placement: left.fit(0, 3, before)! }
+      const second = right.fit(4, 7, after)!
+      const outgoing = before.find(id => !after.includes(id))!
+      const transition = compileShotTransition(
+        first, second, 12, 24, 'auto', { earliestOutgoingFadeSec: 12 },
+        plan.blocks, staffGeoms, () => ({
+          top: viewport.topPadPx, bottom: viewport.hostH - viewport.bottomPadPx,
+          stack: ids => (ids.includes(outgoing) ? left : right).exchangeStack(ids, [0, 48000]),
+        })
+      )
+      return { ...plan, shots: [first, { ...plan.shots[1], placement: second, transition }] }
+    }
+
+    it.each([
+      { at: 'first', freeIds: [0, 3, 4, 5] },
+      { at: 'last', freeIds: [2, 3, 4, 5] },
+      { at: 'none', freeIds: [3, 4, 5] },
+    ])('moves a chain as a unit in both directions (shared member: $at)', ({ freeIds }) => {
+      const chain = withSlurs([0, 1], [1, 2])
+      const free = withSlurs()
+      const a = [0, 1, 2, 5]
+      const b = freeIds
+      for (const [i, p] of [exchange(chain, a, free, b), exchange(free, b, chain, a)].entries()) {
+        const tr = p.shots[1].transition
+        expect(tr.kind).toBe('move')
+        expect(tr.exchangeSec).toBe(12)
+        expect(tr.retained).toEqual(a.filter(id => b.includes(id)))
+        for (const id of tr.retained) {
+          expect(tr.exchange!.before.positions[id]).toBeCloseTo(tr.exchange!.after.positions[id], 4)
+        }
+        for (let k = 0; k <= 90; k++) {
+          const frame = samplePresentationPlan(p, i === 0 ? 12 - k / 60 - 1e-6 : 12 + k / 60)
+          checkSlur(frame, 0)
+          checkSlur(frame, 1)
+        }
+      }
+    })
+
+    it('cuts exactly at the beat when a hard gap cannot fit the opposite rigid distance', () => {
+      const free = withSlurs()
+      const gap = staffGeoms[1].topY - staffGeoms[0].bottomY
+      expect(free.measurePairGapForWorldWindow(0, 1, [0, 48000])).toBeGreaterThan(gap)
+      const p = exchange(solver, [0, 1, 2], free, [0, 1, 3])
+      const tr = p.shots[1].transition
+      expect(tr.kind).toBe('cut')
+      expect(tr.startSec).toBe(12)
+      const before = samplePresentationPlan(p, 12 - 1e-6)
+      checkSlur(before, 0)
+      expect(Array.from(before.layout.visible)).toEqual([1, 1, 1, 0, 0, 0])
+      expect(Array.from(samplePresentationPlan(p, 12).layout.visible)).toEqual([1, 1, 0, 1, 0, 0])
+    })
+  })
+
   it.each([210, 700])('keeps sounding inner staves readable through a tight exchange at %ipx', (hostH) => {
     const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 8 }
     const names = ['Horn', 'Flute', 'Oboe', 'Violin 1', 'Viola', 'Cello']
