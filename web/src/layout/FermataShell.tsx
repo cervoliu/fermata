@@ -22,52 +22,26 @@ import { SettingsPanel } from './SettingsPanel'
 import { useExportJobs } from '../export/useExportJobs'
 
 /**
- * Quiet editorial measure/key readout in the masthead.
- * In Scroll mode, the playhead top badge owns the live measure number, so the masthead stays calm
- * and displays only the current key signature (updating only on section/key transitions).
- * In Page mode, it displays both `m.N` and the current key signature.
+ * Quiet editorial measure readout in the masthead (Page mode only).
+ * In Scroll mode, the playhead top badge owns the live measure number and the commentary/form
+ * surfaces display the active key signature, keeping the masthead calm and uncluttered.
  */
 const HeaderMeasureBadge: React.FC = React.memo(() => {
   const { bundle, ui } = useFermata()
   const isScrollMode = ui.scrollMode === 'scroll'
 
-  const { m, currentKey } = usePlaybackSelector(
-    (f) => {
-      const sec = bundle.form.find((s) => f.m >= s.mStart && f.m <= s.mEnd)
-      const key = sec?.key ?? bundle.keySignature
-      return { m: isScrollMode ? -1 : f.m, currentKey: key }
-    },
-    (a, b) => a.m === b.m && a.currentKey === b.currentKey
-  )
+  const m = usePlaybackSelector((f) => (isScrollMode ? -1 : f.m))
 
-  const isBroadcast = ui.mode === 'broadcast'
+  if (isScrollMode) return null
+
   const measureCh = Math.max(6, String(Math.max(0, bundle.meter.totalMeasures)).length + 3)
 
-  if (isScrollMode) {
-    return (
-      <span
-        className="font-mono-tabular inline-flex max-w-[240px] items-center truncate whitespace-nowrap text-[12px] text-[var(--fm-accent)] [contain:layout_style]"
-        title={isBroadcast ? undefined : currentKey}
-      >
-        {currentKey}
-      </span>
-    )
-  }
-
   return (
-    <span className="font-mono-tabular inline-flex items-center whitespace-nowrap text-[12px] text-[var(--fm-accent)] [contain:layout_style]">
-      <span
-        className="inline-block h-[1.5em] text-right leading-[1.5em] [contain:strict]"
-        style={{ width: `${measureCh}ch` }}
-      >
-        {`m.${m}`}
-      </span>
-      <span
-        className="ml-1.5 max-w-[240px] truncate leading-[1.5em]"
-        title={isBroadcast ? undefined : currentKey}
-      >
-        {`· ${currentKey}`}
-      </span>
+    <span
+      className="font-mono-tabular inline-block h-[1.5em] text-right text-[11.5px] leading-[1.5em] text-[var(--fm-accent)] [contain:strict]"
+      style={{ width: `${measureCh}ch` }}
+    >
+      {`m.${m}`}
     </span>
   )
 })
@@ -336,7 +310,7 @@ export const FermataShell: React.FC = () => {
           )}
 
           {/* Whisper-quiet editorial masthead (pure musical metadata only) */}
-          <header className="flex shrink-0 items-baseline justify-between gap-4 border-b border-[var(--fm-hairline)] px-6 py-3 [contain:layout_style]">
+          <header className="flex shrink-0 items-baseline justify-between gap-4 px-7 pt-3.5 pb-2 [contain:layout_style]">
             <div className="flex flex-wrap items-baseline gap-x-3.5 gap-y-1">
               <span className="font-serif-editorial inline-flex items-center gap-1.5 text-[20px] font-medium tracking-wide text-[var(--fm-ink)]">
                 <FermataMark className="h-[0.78em] w-auto translate-y-[0.02em]" />
@@ -345,11 +319,22 @@ export const FermataShell: React.FC = () => {
               <span className="font-serif-editorial text-[14.5px] text-[var(--fm-ink-secondary)]">
                 {bundle.work.composer.split(' / ')[0].split(' · ')[0].trim()} · {bundle.work.title} · {bundle.title}
               </span>
-              {bundle.tempoMarking && (
-                <span className="font-serif-editorial hidden text-[12.5px] italic text-[var(--fm-ink-muted)] lg:inline">
-                  {bundle.tempoMarking}
-                </span>
-              )}
+              {(() => {
+                const rawTempo = (bundle.tempoMarking ?? '').trim()
+                if (!rawTempo) return null
+                const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '')
+                const titleNorm = norm(bundle.title ?? '')
+                const segs = rawTempo
+                  .split(/\s*·\s*/)
+                  .map((s) => s.trim())
+                  .filter((s) => s.length > 0 && !titleNorm.endsWith(norm(s)))
+                if (segs.length === 0) return null
+                return (
+                  <span className="font-serif-editorial hidden text-[13px] text-[var(--fm-ink-muted)] lg:inline">
+                    {segs.join(' · ')}
+                  </span>
+                )
+              })()}
             </div>
 
             <div className="flex items-center">
@@ -407,7 +392,7 @@ export const FermataShell: React.FC = () => {
 
       {/* Workbench-only Studio Bar (transport, production actions, Settings, Export & Broadcast) */}
       {!isBroadcast && !isCapture && (
-        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--fm-hairline)] bg-[var(--fm-paper-subtle)] px-6 py-2 text-[12px] [contain:layout_style]">
+        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 bg-[var(--fm-paper-subtle)] px-6 py-2 text-[12px] [contain:layout_style]">
           <div className="flex items-center gap-3">
             <TransportPlayButton />
             <TransportTimeReadout />

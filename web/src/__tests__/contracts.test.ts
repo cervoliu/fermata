@@ -1095,6 +1095,10 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
     expect(resolveStaffVisual('Trumpet').iconId).toBe('trumpet')
     expect(resolveStaffVisual('Trombone').iconId).toBe('trombone')
     expect(resolveStaffVisual('Organ').iconId).toBe('organ')
+    expect(resolveStaffVisual('Oboe').iconId).toBe('oboe')
+    expect(resolveStaffVisual('Viola').iconId).toBe('viola')
+    expect(resolveStaffVisual('Violoncello').iconId).toBe('cello')
+    expect(resolveStaffVisual('Contrabass').iconId).toBe('contrabass')
 
     // StaffGutterController mounts <symbol> + <use> icons and updates labels in-place
     const stage = document.createElement('div')

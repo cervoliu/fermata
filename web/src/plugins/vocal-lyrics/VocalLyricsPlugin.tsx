@@ -23,7 +23,7 @@ export const VocalLyricsPlugin: React.FC<PluginProps> = React.memo(({ bundle }) 
   if (!activeLine) return null
 
   return (
-    <div className="border-t border-[var(--fm-hairline)] bg-[var(--fm-paper-elevated)] px-6 py-2.5 text-center">
+    <div className="bg-[var(--fm-paper-elevated)] px-6 py-2.5 text-center">
       <div className="mb-0.5 text-[10px] tracking-widest text-[var(--fm-accent)] uppercase">
         {activeLine.voice}
       </div>

@@ -28,6 +28,7 @@ Always invoke Python tools via `uv run` from `pipeline/`:
 | `cd pipeline && uv run python split_movements.py --help` | Inspect pauses and losslessly split multi-movement classical audio into verified movement tracks |
 | `cd pipeline && uv run python align_audio.py --help` | SyncToolbox 50 Hz `MrMsDTW` audio-to-score alignment + `--cross-check` |
 | `cd pipeline && uv run python inspect_score_facts.py --help` | Extract deterministic score facts for guide authoring |
+| `cd pipeline && uv run python generate_beatmap.py --help` | Generate score-grounded `guide/beatmap.json` from full MusicXML/MXL scores |
 | `cd pipeline && uv run python xcheck_cards.py --help` | Validate guide bundles and i18n overlays against `schemas/` |
 
 ## Architecture

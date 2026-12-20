@@ -250,7 +250,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
   }
 
   return (
-    <div className="relative border-t border-[var(--fm-hairline)] bg-[var(--fm-paper-subtle)] px-5 py-2">
+    <div className="relative bg-[var(--fm-paper-subtle)] px-6 py-2">
       <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--fm-ink-muted)]">
         <span>{t('beatmap.title')}</span>
 

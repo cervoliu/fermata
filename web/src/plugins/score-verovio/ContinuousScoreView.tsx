@@ -537,6 +537,54 @@ export interface ContinuousScoreViewProps extends PluginProps {
   onEngraveError?: (failedMusicXml: string, message: string) => void
 }
 
+const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.memo(({ bundle }) => {
+  const { controller } = useFermata()
+  const resolveMarking = useCallback(
+    (m: number) => {
+      const form = bundle.form ?? []
+      const sec = form.find((s) => m >= s.mStart && m <= s.mEnd)
+      const key = (sec?.key ?? bundle.keySignature ?? '').trim()
+      const rawTempo = (sec?.tempo ?? '').trim()
+      const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '')
+      const mastheadTitleNorm = norm(bundle.title ?? '')
+      const mastheadTempoNorm = norm(bundle.tempoMarking ?? '')
+
+      const parts: string[] = []
+      if (key) parts.push(key)
+      if (rawTempo) {
+        const segs = rawTempo
+          .split(/\s*·\s*/)
+          .map((s) => s.trim())
+          .filter((s) => {
+            if (!s) return false
+            const n = norm(s)
+            return n !== mastheadTempoNorm && !mastheadTitleNorm.endsWith(n)
+          })
+        if (segs.length > 0) parts.push(segs.join(' · '))
+      }
+      return parts.join(' · ')
+    },
+    [bundle.form, bundle.keySignature, bundle.title, bundle.tempoMarking]
+  )
+
+  const [marking, setMarking] = useState(() => resolveMarking(controller.getFrame().m))
+
+  useEffect(() => {
+    setMarking(resolveMarking(controller.getFrame().m))
+    return controller.subscribe((frame) => {
+      const next = resolveMarking(frame.m)
+      setMarking((prev) => (prev === next ? prev : next))
+    })
+  }, [controller, resolveMarking])
+
+  if (!marking) return null
+  return (
+    <span className="font-serif-editorial pointer-events-none absolute top-0 left-7 inline-flex h-[20px] max-w-[300px] items-center truncate text-[13px] leading-[20px] tracking-[0.02em] text-[var(--fm-ink-secondary)]">
+      {marking}
+    </span>
+  )
+})
+
 export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.memo(({
   bundle,
   ui,
@@ -1164,9 +1212,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     if (hostW <= 1 || hostH <= 1) return
 
     const baseGutterW = hostW < 520 ? 84 : hostW < 760 ? 152 : 192
-    const gutterWidth =
+    const maxGutterW =
       hostW < 520 ? baseGutterW : baseGutterW + scene.gutter.extraSignatureWidth
-    const scoreAreaW = Math.max(80, hostW - gutterWidth)
 
     const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
     const availH = Math.max(1, hostH - verticalPadPx)
@@ -1176,6 +1223,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const fitAllScale = Number(
       (Math.floor(Math.max(0.001, Math.min(maxScale, availH / fullWorldH)) * 1e6) / 1e6).toFixed(6)
     )
+
+    const gutterWidth =
+      hostW < 520
+        ? baseGutterW
+        : scene.gutter.computePreferredWidth(fitAllScale, maxGutterW)
+    const scoreAreaW = Math.max(80, hostW - gutterWidth)
 
     let scale = fitAllScale
     let playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
@@ -2840,11 +2893,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div
-        aria-hidden="true"
         className={`fm-playhead-ruler ${loading || displayError ? 'hidden' : ''}`}
       >
+        <RulerSectionMarking bundle={bundle} />
         <div
           ref={playheadBadgeRef}
+          aria-hidden="true"
           data-playhead-measure-badge
           style={{
             minWidth: `max(32px, calc(${badgeDigits}ch + 12px))`,
