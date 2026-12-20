@@ -5,6 +5,8 @@ import {
   BEATMAP_HEIGHT_DEFAULT,
   BEATMAP_HEIGHT_MAX,
   BEATMAP_HEIGHT_MIN,
+  COMMENTARY_AUTOHIDE_SEC_MAX,
+  COMMENTARY_AUTOHIDE_SEC_MIN,
 } from '../core/types'
 import { useLocale } from '../i18n/context'
 import type { LocaleCode } from '../i18n/types'
@@ -27,19 +29,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   hasBeatmapPlugin,
   hasLyricsPlugin,
 }) => {
-  const { bundle, catalog, ui, scoreBridge, actions } = useFermata()
+  const { bundle, ui, scoreBridge, actions } = useFermata()
   const { locale, locales, setLocale, t } = useLocale()
   const panelRef = useRef<HTMLDivElement | null>(null)
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const titleId = useId()
   const langSelectId = useId()
-  const workSelectId = useId()
   const motifSelectId = useId()
 
-  const totalCatalogMovements = useMemo(
-    () => catalog.reduce((sum, w) => sum + w.movements.length, 0),
-    [catalog]
-  )
   const hasCommentaryContent = hasCommentaryPlugin && bundle.commentary.length > 0
   const hasLyricsContent = hasLyricsPlugin && bundle.lyrics.length > 0
   const hasMotifs = bundle.motifs.length > 0
@@ -145,44 +142,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               ))}
             </select>
           </div>
-
-          {(totalCatalogMovements > 1 || (bundle.isExternalImport && totalCatalogMovements > 0)) && (() => {
-            const currentKey = `${bundle.work.workId}::${bundle.movementId}`
-            const inCatalog = catalog.some(
-              (w) => w.workId === bundle.work.workId && w.movements.some((m) => m.id === bundle.movementId)
-            )
-            return (
-              <div className="mt-2 flex min-h-[30px] items-center justify-between gap-3">
-                <label htmlFor={workSelectId} className="shrink-0 text-[var(--fm-ink-secondary)]">
-                  {t('settings.work')}
-                </label>
-                <select
-                  id={workSelectId}
-                  value={inCatalog ? currentKey : '__external__'}
-                  onChange={(e) => {
-                    if (e.target.value === '__external__') return
-                    const [wId, mId] = e.target.value.split('::')
-                    const found = catalog.find((w) => w.workId === wId)
-                    if (found && mId) actions.selectWorkMovement(found.baseUrl, mId)
-                  }}
-                  className="max-w-[190px] cursor-pointer truncate rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2 py-1 text-[11.5px] text-[var(--fm-ink)] focus:border-[var(--fm-accent)] focus:outline-none"
-                >
-                  {!inCatalog && (
-                    <option value="__external__" disabled>
-                      {bundle.work.title}
-                    </option>
-                  )}
-                  {catalog.map((w) =>
-                    w.movements.map((m) => (
-                      <option key={`${w.workId}::${m.id}`} value={`${w.workId}::${m.id}`}>
-                        {w.composer.split(' / ')[0].trim()} · {w.title} · {m.title}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-            )
-          })()}
         </section>
 
         {/* SCORE */}
@@ -424,6 +383,55 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     )}
                   </div>
                 </div>
+
+                <label className="flex min-h-[30px] cursor-pointer items-center justify-between gap-3">
+                  <span className="text-[var(--fm-ink-secondary)]">
+                    {t('settings.commentaryAutoHide')}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={ui.commentaryAutoHide}
+                    onChange={actions.toggleCommentaryAutoHide}
+                    className="h-3.5 w-3.5 cursor-pointer accent-[var(--fm-accent)]"
+                  />
+                </label>
+
+                {ui.commentaryAutoHide && (
+                  <div className="flex min-h-[30px] items-center justify-between gap-2">
+                    <span className="shrink-0 text-[var(--fm-ink-secondary)]">
+                      {t('settings.commentaryAutoHideTime')}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => actions.setCommentaryAutoHideSec(null)}
+                        aria-pressed={ui.commentaryAutoHideSec === null}
+                        className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10.5px] transition-colors ${
+                          ui.commentaryAutoHideSec === null
+                            ? 'border-[var(--fm-accent)] bg-[var(--fm-accent-soft)] text-[var(--fm-accent)] font-medium'
+                            : 'border-[var(--fm-hairline-strong)] text-[var(--fm-ink-secondary)] hover:text-[var(--fm-ink)]'
+                        }`}
+                      >
+                        {t('settings.commentaryAutoHideAuto')}
+                      </button>
+                      <input
+                        type="range"
+                        aria-label={t('settings.commentaryAutoHideTime')}
+                        min={COMMENTARY_AUTOHIDE_SEC_MIN}
+                        max={COMMENTARY_AUTOHIDE_SEC_MAX}
+                        step={2}
+                        value={ui.commentaryAutoHideSec ?? 14}
+                        onChange={(e) => actions.setCommentaryAutoHideSec(Number(e.target.value))}
+                        className="w-[88px] cursor-pointer accent-[var(--fm-accent)]"
+                      />
+                      <span className="font-mono-tabular w-[34px] text-right text-[10.5px] text-[var(--fm-ink-muted)]">
+                        {ui.commentaryAutoHideSec === null
+                          ? t('settings.commentaryAutoHideAuto')
+                          : `${ui.commentaryAutoHideSec}s`}
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </section>

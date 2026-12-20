@@ -584,7 +584,15 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
               <span className="text-[var(--fm-ink-muted)]">{t('export.summaryCommentary')}</span>
               <span className="text-[var(--fm-ink)]">
                 {ui.sidebarOpen && bundle.commentary.length > 0
-                  ? `${ui.commentaryLevel === 'beginner' ? t('settings.levelBeginner') : t('settings.levelAdvanced')} · ${ui.sidebarWidth}px`
+                  ? `${ui.commentaryLevel === 'beginner' ? t('settings.levelBeginner') : t('settings.levelAdvanced')} · ${ui.sidebarWidth}px${
+                      ui.commentaryAutoHide && ui.scrollMode === 'scroll'
+                        ? ` · ${
+                            ui.commentaryAutoHideSec === null
+                              ? t('settings.commentaryAutoHideAuto')
+                              : `${ui.commentaryAutoHideSec}s`
+                          }`
+                        : ''
+                    }`
                   : t('export.off')}
               </span>
             </div>

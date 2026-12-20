@@ -131,6 +131,16 @@ export function validateRenderSessionSnapshot(
   if (!isFiniteInRange(s.commentaryFontScale, 0.7, 2.0)) {
     return { ok: false, message: 'Invalid settings.commentaryFontScale.' }
   }
+  if (s.commentaryAutoHide !== undefined && typeof s.commentaryAutoHide !== 'boolean') {
+    return { ok: false, message: 'Invalid settings.commentaryAutoHide.' }
+  }
+  if (
+    s.commentaryAutoHideSec !== undefined &&
+    s.commentaryAutoHideSec !== null &&
+    !isFiniteInRange(s.commentaryAutoHideSec, 6, 30)
+  ) {
+    return { ok: false, message: 'Invalid settings.commentaryAutoHideSec.' }
+  }
   if (
     s.overviewStaffPx !== null &&
     s.overviewStaffPx !== undefined &&

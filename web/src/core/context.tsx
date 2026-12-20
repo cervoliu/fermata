@@ -27,6 +27,8 @@ export interface FermataActions {
   toggleScoreEdition: () => void
   toggleCommentaryLevel: () => void
   setCommentaryLevel: (level: CommentaryLevel) => void
+  toggleCommentaryAutoHide: () => void
+  setCommentaryAutoHideSec: (sec: number | null) => void
   setActiveMotifId: (motifId: string | null) => void
   toggleMotifOverlay: () => void
   toggleSidebar: () => void

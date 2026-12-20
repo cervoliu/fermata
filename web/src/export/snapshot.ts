@@ -147,7 +147,8 @@ function freezeVisualSettings(
     | 'beatmapColorBy'
     | 'commentaryFontScale'
     | 'lyricsOpen'
-  >,
+  > &
+    Partial<Pick<AppUIState, 'commentaryAutoHide' | 'commentaryAutoHideSec'>>,
   opts?: {
     scrollFraming?: ScrollFramingMode
   }
@@ -155,6 +156,8 @@ function freezeVisualSettings(
   return {
     overviewStaffPx: ui.overviewStaffPx,
     commentaryLevel: ui.commentaryLevel,
+    commentaryAutoHide: ui.commentaryAutoHide ?? true,
+    commentaryAutoHideSec: ui.commentaryAutoHideSec ?? null,
     activeMotifId: ui.activeMotifId,
     showMotifOverlay: ui.showMotifOverlay,
     sidebarOpen: ui.sidebarOpen,

@@ -10,6 +10,9 @@ import {
   BEATMAP_HEIGHT_MAX,
   BEATMAP_HEIGHT_MIN,
   BeatMapColorBy,
+  COMMENTARY_AUTOHIDE_DEFAULT,
+  COMMENTARY_AUTOHIDE_SEC_MAX,
+  COMMENTARY_AUTOHIDE_SEC_MIN,
   DiscoveredWorkRecording,
   MeasureSegment,
   MeterSpec,
@@ -172,6 +175,54 @@ function readStoredBeatmapColorBy(): BeatMapColorBy {
 function writeStoredBeatmapColorBy(mode: BeatMapColorBy): void {
   try {
     window.localStorage.setItem('fermata.beatmapColorBy', mode)
+  } catch {
+    // Restricted storage
+  }
+}
+
+function readStoredCommentaryAutoHide(): boolean {
+  try {
+    const raw = window.localStorage.getItem('fermata.commentaryAutoHide')
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+  } catch {
+    // Restricted storage
+  }
+  return COMMENTARY_AUTOHIDE_DEFAULT
+}
+
+function writeStoredCommentaryAutoHide(enabled: boolean): void {
+  try {
+    window.localStorage.setItem('fermata.commentaryAutoHide', enabled ? 'true' : 'false')
+  } catch {
+    // Restricted storage
+  }
+}
+
+function readStoredCommentaryAutoHideSec(): number | null {
+  try {
+    const raw = window.localStorage.getItem('fermata.commentaryAutoHideSec')
+    if (!raw || raw === 'auto') return null
+    const parsed = Number(raw)
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= COMMENTARY_AUTOHIDE_SEC_MIN &&
+      parsed <= COMMENTARY_AUTOHIDE_SEC_MAX
+    ) {
+      return Math.round(parsed)
+    }
+  } catch {
+    // Restricted storage
+  }
+  return null
+}
+
+function writeStoredCommentaryAutoHideSec(sec: number | null): void {
+  try {
+    window.localStorage.setItem(
+      'fermata.commentaryAutoHideSec',
+      sec === null ? 'auto' : String(Math.round(sec))
+    )
   } catch {
     // Restricted storage
   }
@@ -954,6 +1005,8 @@ export const App: React.FC = () => {
           overviewStaffPx: readStoredOverviewStaffPx(),
           scoreEditionByMode: { scroll: 'full', paged: 'full' },
           commentaryLevel: 'beginner',
+          commentaryAutoHide: readStoredCommentaryAutoHide(),
+          commentaryAutoHideSec: readStoredCommentaryAutoHideSec(),
           activeMotifId: null,
           showMotifOverlay: true,
           sidebarOpen: true,
@@ -1325,6 +1378,23 @@ export const App: React.FC = () => {
         ),
       setCommentaryLevel: (commentaryLevel) =>
         setUi((p) => (p ? { ...p, commentaryLevel } : p)),
+      toggleCommentaryAutoHide: () =>
+        setUi((p) => {
+          if (!p) return p
+          const next = !p.commentaryAutoHide
+          writeStoredCommentaryAutoHide(next)
+          return { ...p, commentaryAutoHide: next }
+        }),
+      setCommentaryAutoHideSec: (sec) => {
+        const next =
+          sec === null
+            ? null
+            : Math.round(
+                Math.max(COMMENTARY_AUTOHIDE_SEC_MIN, Math.min(COMMENTARY_AUTOHIDE_SEC_MAX, sec))
+              )
+        writeStoredCommentaryAutoHideSec(next)
+        setUi((p) => (p ? { ...p, commentaryAutoHideSec: next } : p))
+      },
       setActiveMotifId: (activeMotifId) =>
         setUi((p) =>
           p
@@ -2194,6 +2264,8 @@ export const App: React.FC = () => {
         overviewStaffPx: readStoredOverviewStaffPx(),
         scoreEditionByMode: { scroll: 'full', paged: 'full' },
         commentaryLevel: 'beginner',
+        commentaryAutoHide: readStoredCommentaryAutoHide(),
+        commentaryAutoHideSec: readStoredCommentaryAutoHideSec(),
         activeMotifId: null,
         showMotifOverlay: true,
         sidebarOpen: true,
