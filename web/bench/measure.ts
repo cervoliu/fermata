@@ -2,8 +2,9 @@ import { planDirectedPresentation, type PlanDirectedPresentationInput } from '..
 import { samplePresentationPlan, type PresentationPlan, type PlannedShot } from '../src/plugins/score-verovio/trajectorySampler'
 import { projectScoreSpanToOccurrences } from '../src/plugins/score-verovio/occurrencePassageModel'
 import type { RecordingSlot, MovementBundle } from '../src/core/types'
+import { measureRowChange } from './rowChange'
 import { analyzeExchange } from './exchangeBounds'
-import { readCutAudit, chooseAlternative, without } from './cutAudit'
+import { instantExchangeRows, readCutAudit, chooseAlternative, without } from './cutAudit'
 
 type Input = PlanDirectedPresentationInput
 type Scene = { input: Input, plan: PresentationPlan, recording: RecordingSlot, musicXml: string, bundle: MovementBundle }
@@ -103,11 +104,14 @@ function inspect(input: Input, plan: PresentationPlan, notes: ReturnType<typeof 
       }
       for (const [k, y] of last) sampled = Math.max(sampled, (travel[k] - Math.abs(y - at(a, k))) / 2)
     }
-    return { t, tick: b.perfTickStart, m: input.model.occurrences[b.seqStart].urtextM,
+    const snap = detailed ? measureRowChange(plan, j + 1, input.model, input.solver) : undefined
+    return { t, snap, handoffRows: instantExchangeRows(plan.blocks, tr), tick: b.perfTickStart, m: input.model.occurrences[b.seqStart].urtextM,
       kind: tr.kind, shared, across, rigidError: round(rigidError), reversePx: round(reversal), geometry, rows,
       sample: detailed ? { reversePx: round(sampled), peak: round(peak), early, late, clip } : undefined }
   })
   const focus = shotsReport.filter(r => r.intent === 'focus')
+  const snaps = boundaries.flatMap(r => r.snap ? [r.snap] : [])
+  const multi = snaps.filter(s => s.rows >= 2)
   const summary = {
     shots: shots.length, boundaries: boundaries.length, authored: plan.authored,
     cuts: boundaries.filter(r => r.kind === 'cut').length,
@@ -118,6 +122,11 @@ function inspect(input: Input, plan: PresentationPlan, notes: ReturnType<typeof 
     smallFocus: focus.filter(s => s.px < 20).length,
     coverage: sounding ? round(100 * selected / sounding) : null,
     ...(detailed ? {
+      multiRow: multi.length,
+      maxRows: Math.max(0, ...snaps.map(s => s.rows)),
+      instantRows: snaps.reduce((n, s) => n + s.rows, 0),
+      acrossExits: multi.reduce((n, s) => n + (s.soundingOut?.length ?? 0), 0),
+      acrossEntries: multi.reduce((n, s) => n + (s.soundingIn?.length ?? 0), 0),
       early: boundaries.filter(r => r.sample?.early).length,
       late: boundaries.filter(r => r.sample?.late).length,
       clip: boundaries.filter(r => r.sample?.clip).length,
@@ -127,7 +136,7 @@ function inspect(input: Input, plan: PresentationPlan, notes: ReturnType<typeof 
   return { shots: shotsReport, boundaries, summary }
 }
 
-function audit(input: Input, live: PresentationPlan | undefined, replay: boolean) {
+function audit(input: Input, bundle: MovementBundle, live: PresentationPlan | undefined, replay: boolean) {
   const plan = planDirectedPresentation(input)
   if (live && JSON.stringify(plan.shots) !== JSON.stringify(live.shots)) {
     throw new Error('Observed planner diverged from live plan')
@@ -135,15 +144,20 @@ function audit(input: Input, live: PresentationPlan | undefined, replay: boolean
   const notes = intervals(input)
   const result = inspect(input, plan, notes, true)
   const reversals = result.boundaries.filter(b => b.reversePx > 10).map(b => b.tick)
-  const decisions = readCutAudit(plan, reversals)
+  const instant = new Map(result.boundaries.flatMap(b =>
+    b.snap && b.snap.atBeat && b.snap.rows >= 2 ? [[b.tick, b.snap.rows] as const] : []))
+  const decisions = readCutAudit(plan, reversals, instant)
   const alternatives = []
   if (replay) for (const d of decisions) {
     if (!d.bestAlt && !d.missingCandidate) continue
     chooseAlternative(d.tick)
     try {
-      const alt = inspect(input, planDirectedPresentation(input), notes, true)
-      alternatives.push({ tick: d.tick, summary: alt.summary,
+      const next = planDirectedPresentation(input)
+      const alt = inspect(input, next, notes, true)
+      const guide = guideEvidence({ input, bundle, plan: next })
+      alternatives.push({ tick: d.tick, summary: alt.summary, guideShown: guide?.shown,
         boundary: alt.boundaries.find(b => b.tick === d.tick) ?? null,
+        multiRow: alt.boundaries.filter(b => b.snap && b.snap.rows >= 2).map(b => b.tick),
         cuts: alt.boundaries.filter(b => b.kind === 'cut').map(b => b.tick),
         reversals: alt.boundaries.filter(b => b.reversePx > 10).map(b => b.tick) })
     } finally { chooseAlternative(null) }
@@ -152,12 +166,12 @@ function audit(input: Input, live: PresentationPlan | undefined, replay: boolean
     const alt = without(term, () => inspect(input, planDirectedPresentation(input), notes, false))
     return { term, summary: alt.summary, cuts: alt.boundaries.filter(b => b.kind === 'cut').map(b => b.t) }
   }) : undefined
-  return { ...result, decisions, alternatives, ablations }
+  return { ...result, guide: guideEvidence({ input, bundle, plan }), decisions, alternatives, ablations }
 }
 
 // Measure the guide's own physical targets, independently of which blocks
 // survived cue projection or camera planning. Repeats count once per pass.
-function guideEvidence({ input: { model }, plan, bundle }: Scene) {
+function guideEvidence({ input: { model }, plan, bundle }: Pick<Scene, 'input' | 'plan' | 'bundle'>) {
   if (!bundle.motifs.length) return undefined
   const hash = bundle.motifStaffRosterHash
   if (!hash || hash !== model.rosterHash) return { verified: false }
@@ -195,8 +209,7 @@ export async function measure(scene: Scene, replay: boolean) {
     scoreHash: Array.from(new Uint8Array(hash), v => v.toString(16).padStart(2, '0')).join(''),
     recording: recording?.fileName, host: [plan.hostW, plan.hostH], staves: plan.staffCount,
     duration: plan.durationSec, measures: input.model.measureCount,
-    guide: guideEvidence(scene),
-    ...audit(input, plan, replay),
-    automatic: input.direction ? audit({ ...input, direction: undefined }, undefined, replay) : undefined,
+    ...audit(input, scene.bundle, plan, replay),
+    automatic: input.direction ? audit({ ...input, direction: undefined }, scene.bundle, undefined, replay) : undefined,
   }
 }

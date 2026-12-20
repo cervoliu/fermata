@@ -3,15 +3,16 @@ import { readFileSync } from 'node:fs'
 import { build } from 'esbuild'
 import { JSDOM } from 'jsdom'
 import { expect, it, vi } from 'vitest'
-import { transform } from '../../bench/cutAudit'
+import type { PlannedTransition, PresentationPlan } from '../plugins/score-verovio/trajectorySampler'
+import { instantExchangeRows, transform } from '../../bench/cutAudit'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import { buildOccurrencePassageModel } from '../plugins/score-verovio/occurrencePassageModel'
 import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
 import { buildDefaultMeasureInkTable, createPlacementSolver } from '../plugins/score-verovio/placementSolver'
 
-// Three consecutive sections. Only the eighth staff plays on both sides of each change.
+// Three consecutive sections. The middle staff and optional neighbours play on both sides.
 // At this height the optimizer favours two clear lines, leaving a costlier shared option.
-function fixture(hostH: number, voices = 14) {
+function fixture(hostH: number, voices = 14, neighbours = 0) {
   const meter = { numerator: 4, denominator: 4, totalMeasures: 12 }
   const staffGeoms = Array.from({ length: voices }, (_, staffIdx) => {
     const topY = 1000 + staffIdx * 2220
@@ -24,7 +25,7 @@ function fixture(hostH: number, voices = 14) {
   const roster = staffGeoms.map(({ label }, j) => `<score-part id="P${j + 1}"><part-name>${label}</part-name></score-part>`)
   const parts = staffGeoms.map((_, j) => {
     const bars = measureGeoms.map(({ mNum }) => {
-      const active = mNum <= 4 || mNum >= 9 ? j <= voices / 2 : j >= voices / 2
+      const active = mNum <= 4 || mNum >= 9 ? j <= voices / 2 + neighbours : j >= voices / 2 - neighbours
       const pitch = `<pitch><step>${'CDEFGAB'[j % 7]}</step><octave>${3 + Math.floor(j / 7)}</octave></pitch>`
       return `<measure number="${mNum}"><attributes><divisions>4</divisions></attributes>
         <note>${active ? pitch : '<rest/>'}<duration>16</duration></note></measure>`
@@ -34,7 +35,8 @@ function fixture(hostH: number, voices = 14) {
   const musicXml = `<score-partwise version="3.1"><part-list>${roster.join('')}</part-list>${parts.join('')}</score-partwise>`
   const inkTable = buildDefaultMeasureInkTable(staffGeoms, 12)
   const model = buildOccurrencePassageModel({
-    meter, staffGeoms, measureGeoms, inkTable, projection: buildContinuousScoreProjection({ musicXml, meter }),
+    meter, staffGeoms, measureGeoms, inkTable, rosterHash: '1234567890abcdef',
+    projection: buildContinuousScoreProjection({ musicXml, meter }),
     alignment: [0, 12].map(i => ({ m: i + 1, beat: 1, tick: i * 1920, timeSec: i * 3 })),
     durationSec: 36, globalDelayMs: 0,
   })
@@ -46,7 +48,9 @@ function fixture(hostH: number, voices = 14) {
   return { ...viewport, model, solver, meter }
 }
 
-it('replays one constrained DP edge without changing the baseline or forcing another edge', async () => {
+type Probes = typeof import('../../bench/cutAudit') & { planDirectedPresentation: typeof planDirectedPresentation }
+
+async function withAudit(check: (audit: Probes) => void) {
   const bundle = await build({
     stdin: {
       contents: 'export * from "./src/plugins/score-verovio/directorPlanner"; export * from "./bench/cutAudit"',
@@ -61,12 +65,20 @@ it('replays one constrained DP edge without changing the baseline or forcing ano
   })
   const api = { exports: {} }
   new Function('module', bundle.outputFiles[0].text)(api)
-  const audit = api.exports as typeof import('../../bench/cutAudit') & { planDirectedPresentation: typeof planDirectedPresentation }
   const dom = new JSDOM()
   try {
     for (const k of ['DOMParser', 'XMLSerializer', 'Node', 'Element', 'document', 'NodeFilter'] as const) {
       vi.stubGlobal(k, dom.window[k])
     }
+    check(api.exports as Probes)
+  } finally {
+    vi.unstubAllGlobals()
+    dom.window.close()
+  }
+}
+
+it('replays one constrained DP edge without changing the baseline or forcing another edge', () =>
+  withAudit(audit => {
     const input = fixture(190)
     const baseline = planDirectedPresentation(input)
     const observed = audit.planDirectedPresentation(input)
@@ -103,8 +115,52 @@ it('replays one constrained DP edge without changing the baseline or forcing ano
     const [row] = audit.readCutAudit(tiedPlan, [tiedPlan.shots[1].perfTickStart])
     expect(row.bestAlt).toMatchObject({ deltaCost: 0, changedSpans: 1, changedRosters: 0 })
     expect(row.bestAlt!.staffPx).not.toEqual(row.selected!.staffPx)
-  } finally {
-    vi.unstubAllGlobals()
-    dom.window.close()
-  }
+  }))
+
+it('constrains the original DP to fewer physical switches than the observed handoff', () =>
+  withAudit(audit => {
+    const input = fixture(260, 6, 1)
+    const plan = audit.planDirectedPresentation(input)
+    const shot = plan.shots[1]
+    const tick = shot.perfTickStart
+    expect(instantExchangeRows(plan.blocks, shot.transition)).toBe(5)
+    const [row] = audit.readCutAudit(plan, [], new Map([[tick, 5]]))
+    expect(row.instant).toEqual({ selectedRows: 5, minRows: 4, eligiblePairs: 8, lowerPairs: 2 })
+    expect(row.bestAlt?.instantRows).toBe(4)
+    audit.chooseAlternative(tick)
+    const replay = audit.planDirectedPresentation(input)
+    audit.chooseAlternative(null)
+    expect(instantExchangeRows(replay.blocks, replay.shots[1].transition)).toBe(4)
+
+    // A refit can change the sampled count relative to the winning DP edge.
+    // Equal-turnover candidates must not be counted as improvements.
+    const [strict] = audit.readCutAudit(plan, [], new Map([[tick, 4]]))
+    expect(strict).toMatchObject({ instant: { lowerPairs: 0 }, bestAlt: null, missingCandidate: null })
+    expect(() => audit.chooseAlternative(tick)).toThrow(/No eligible DP alternative/)
+
+    const authored = audit.planDirectedPresentation({
+      ...input, direction: {
+        schemaVersion: 2, staffRosterHash: input.model.rosterHash,
+        shots: [
+          { id: 'a', start: { m: 1 }, end: { m: 5 }, primary: ['P1', 'P4'], fill: 'none' },
+          { id: 'b', start: { m: 5 }, end: { m: 9 }, primary: ['P4', 'P6'], fill: 'none' },
+        ],
+      },
+    })
+    expect(authored.authored).toBe(true)
+    expect(audit.readCutAudit(authored, [], new Map([[tick, 2]]))[0])
+      .toMatchObject({ tick, instant: null, bestAlt: null })
+  }))
+
+it('counts physical rows on the two handoff stacks, ignoring staves that can fade', () => {
+  const blocks = [{ startStaff: 0, endStaff: 1 }, { startStaff: 2, endStaff: 2 },
+    { startStaff: 3, endStaff: 3 }, { startStaff: 4, endStaff: 4 }] as unknown as PresentationPlan['blocks']
+  const move = { kind: 'move', outgoing: [0, 3], retained: [1], incoming: [2] } as unknown as PlannedTransition
+  const exchange = {
+    ...move, exchange: { before: { resolvedBlocks: [0, 1] }, after: { resolvedBlocks: [1, 2] } },
+  } as PlannedTransition
+  expect(instantExchangeRows(blocks, exchange)).toBe(3)
+  expect(instantExchangeRows(blocks, move)).toBe(0)
+  expect(instantExchangeRows(blocks, { ...move, kind: 'fade-cut' })).toBe(0)
+  expect(instantExchangeRows(blocks, { ...move, kind: 'cut' })).toBeNull()
 })

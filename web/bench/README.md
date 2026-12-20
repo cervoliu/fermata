@@ -1,6 +1,6 @@
 # 导播基准
 
-基准只读当前工作树和本地作品。不要把录音、乐谱或完整运行目录提交到仓库。设计结论和本次运行见[架构评估](../../docs/director-benchmark.md)。
+基准只读当前工作树和本地作品。不要把录音、乐谱或完整运行目录提交到仓库。先看[多行瞬换评估](../../docs/director-row-changes.md)和[早期架构评估](../../docs/director-benchmark.md)。
 
 ## 复现
 
@@ -55,3 +55,37 @@ node bench/annotations.mjs "$S" /tmp/director/external
 ```sh
 node bench/summary.mjs /tmp/director/{core,external,small,fast,blinded} > /tmp/director/results.csv
 ```
+
+## 多行瞬换
+
+[全谱交接评估](../../docs/director-row-changes.md)包含原始问题、独立留出、候选重放和取舍。基准按实际采样结果衡量可见行的变化。早已淡出的行不会因为属于旧镜头就被算作瞬退。
+
+- `boundaries[].snap` 给出本次转场内变化最大的相邻帧。按从录音起点开始的 60 Hz 网格，比较第 `frame - 1` 帧与第 `frame` 帧，帧号从零开始。同时核对跨交接拍的帧对。采样器返回的谱表不透明度从至少 0.99 降到至多 0.01 算退出，反向算进入。没有这种变化或已单列为硬切时，记录为 null。一个交接最多计一次。同一帧已计作相邻硬切时不能重复计数。
+- `rows` 为进出谱表数之和。换一行进、一行出计 2，双谱表按 2 行计，`blocks` 另计刚性块。用 `out`、`in` 核对准确席位。`fraction` 的分母是两帧中至少一帧完全可见的谱表并集。每次交接保留峰值，`instantRows` 为各次峰值之和，含单行。`multiRow` 统计至少两行的交接，`mixed` 要求有进也有出。另列四行、六行和半数以上。它们都是排查线索，不是质量门槛。
+- `atBeat` 为真时才检查交接 tick T 两侧的发声区间 `[T-1,T)`、`[T,T+1)`。两侧均有声且瞬退或瞬入的谱表列入 `soundingOut` 或 `soundingIn`。不保证为同一音。退出前已静默、进入时尚无声分别见 `silentOut`、`silentIn`。离拍时这些列表和试排均为 null。原有 `early/late` 只查各镜头自己选中的声部。
+- `unionPx` 用原求解器在左镜头末小节和右镜头首小节之间试排两帧并集。`activeUnionPx` 始终保留共享行，另选交接前有声的退出行、交接后有声的进入行。均恢复刚性约束，允许低于 24 px。不改变播放编制。试排只反映局部容量。读谱时长、邻接转场和全程可行性还需另验。
+- `handoffRows` 由最终交接两侧的实际堆栈差集计算，与采样独立核对。CSV 中 `stackMismatches` 记录不一致数。`decisions[].instant` 对多行瞬换检查合并、重排前的自动候选。仅比较有共享块且预览为 `move` 或 `none` 的组合。`selectedRows` 是原图选中边的预览值，`minRows` 是候选内最小值，`lowerPairs` 以最终采样行数为对照。无符合条件的组合时最小值为 null，分镜等不在自动段内部的交接记录为 `instant: null`。
+- `--replay` 为单纯瞬换选择另一对预览瞬换行数更少的候选，按原成本重解整段并检查最终全章。兼有明显回摆时沿用原回摆实验，避免重复归因。CSV 中 `trials` 为前一种重放数，`improved`、`cleared` 分别要求该处未变为硬切且实际瞬换减少、降至两行以下。原交接被合并时该处计零。`noNetReduction`、`lostCoverage`、`lostGuide` 等只在局部改善的试验中比较整章变化。未重放的数值留空。
+
+### 复现实验
+
+在 `web/` 下执行。将 [sources.json](sources.json) 中旧的 12 份总谱放在 `$S`。新增的 8 份 Hauptstimme 总谱放在 `$H`，从 `Bach_BWV.1048_1.mxl` 到 `Brahms_Op.98_4.mxl`。另将末尾三份 S3 原谱按清单命名后放在 `$D`。三个目录相互独立。校验原始字节指纹。按需设置新的空输出目录 `$R`。
+
+```bash
+works=(beethoven-sym2/m1 brahms-sym3/m{1,2,3,4} mahler-sym2/m2 mahler-sym9/m{1,2,3,4})
+node bench/run.mjs --out "$R/core" --replay "${works[@]}"
+node bench/run.mjs --out "$R/external" --viewport 1240x656 --replay "$S"/*.mxl
+node bench/run.mjs --out "$R/new" --viewport 1240x656 --replay --blinded "$H"/*.mxl
+node bench/run.mjs --out "$R/independent" --viewport 1240x656 --replay "$D"/*.musicxml
+node bench/run.mjs --out "$R/compact" --viewport 1320x748 "${works[@]}"
+node bench/run.mjs --out "$R/hd" --viewport 1900x1045 "${works[@]}"
+for entry in narrow:960x504:96 wide:1540x801:96 fast:1240x656:132; do
+  variant=${entry%%:*}
+  spec=${entry#*:}
+  node bench/run.mjs --out "$R/blind-$variant" --viewport "${spec%:*}" --bpm "${spec#*:}" --blinded "$H"/*.mxl
+  node bench/run.mjs --out "$R/ind-$variant" --viewport "${spec%:*}" --bpm "${spec#*:}" "$D"/*.musicxml
+done
+node bench/summary.mjs "$R"/{core,external,new,independent,compact,hd,blind-narrow,ind-narrow,blind-wide,ind-wide,blind-fast,ind-fast} > "$R/results.csv"
+```
+
+主比较只取前四组中的 `mode=auto`。若本机缺少作品包，仍可单独跑独立谱。报告缺少的文件和实际分母。核对 `host`，相同浏览器视口的谱区高度可能受文字换行影响。
