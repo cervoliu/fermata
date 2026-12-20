@@ -42,6 +42,23 @@ uv --directory pipeline run --frozen python inspect_score_facts.py match \
 - 拍号/调号变化小节与排练号（作为 `form.json` 与 `commentary.json` 的锚点）
 - `transcribe` 给出各谱内声部的起音与时值。核对跨小节延音时从原始起音之前开始，`--ties merge` 会把延音并入首次起音。用 `match` 返回的候选复核齐奏、回应和变形。
 
+### 审读时先按听点取证
+
+先只看待审文字，明确听众会期待哪件乐器在什么时候做什么。再按窗口批量核对。起止用规范小节或 `m:beat`，右端不含。可把多次查询合在一条命令里，共用一次解析。例中每个窗口分别检查席位、跨入音与接答。
+
+```bash
+uv --directory pipeline run --frozen python inspect_score_facts.py evidence \
+  --movement "$mvt_dir" \
+  --window 307 308 oboe clarinet \
+  --window 216 217 viola cello contrabass \
+  --window 173:2 174 bassoon violin_1
+```
+
+- 上例来自贝多芬第二交响曲第一乐章。按本曲替换范围与选择器。可混用精确谱表（如 `'P8#1'`）、规范乐器 ID 和乐组 ID。省略选择器查询全部谱表。同一乐器有多席时，用乐器 ID 一次查全，包括休止行。分类含混时先查名册，再用精确谱表。
+- 按谱表与 voice 看 `previous`（窗前最近已结束的音）、`carry`（从窗前延入）、`attacks`（窗内新起音）。缺少可配对起点的续音列为 `unresolved`。后三项均空才显示 `silent`。音名带八度，出现两个音名时按书面音 → 实音读取。起止旁的 `?` 表示延音在这条声部上无法配全。此时回看原谱，不推断新起音或跨声部的完整时值。括号是可确认的时值（每四分音符 480 ticks），末尾是释放拍位。延音按音高分别合并，和弦中各音可有不同结束点。
+- 查看来源音符键、MIDI 和精确 tick 时加 `--json`。普通音符查询排除装饰性小音符、提示音和休止。专门讨论这些记号、原谱拼写、换乐器或有疑义的谱表时，回看完整谱。短窗口使用书面顺序，实际反复与听觉突出程度在 Stage 7 另核。
+- 查乐思身份仍用 `match`。短音型命中很多加倍时，加 `--by-onset` 按起始 tick 归并。这只说明同时起奏，不能证明属于同一主题。已有长段转录可直接复用，不必为每句话重新读谱。
+
 ---
 
 ## 2. 编写 `guide/form.json`

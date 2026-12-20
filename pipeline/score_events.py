@@ -13,13 +13,16 @@ Single source of truth for:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import groupby
 import math
 from typing import TYPE_CHECKING, Any
 import xml.etree.ElementTree as ET
 
 from meter import (
+    TICKS_PER_QUARTER,
     CompiledMeasureGrid,
     bar_beat_to_tick,
+    measure_span_quarters,
     measure_ticks,
     ticks_per_beat,
     total_movement_ticks,
@@ -67,6 +70,7 @@ class ScoreNoteEvent:
     is_grace: bool
     is_rest: bool
     is_cue: bool
+    unpitched_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +222,7 @@ def extract_score_events(
     *,
     lead_in_bars: int = 0,
     has_pickup: bool = False,
+    pickup_trim_ql: float = 0.0,
 ) -> list[ScoreNoteEvent]:
     """Extract canonical 480-TPQ note events across all parts, staves, and voices."""
     part_els_by_id: dict[str, ET.Element] = {}
@@ -276,6 +281,14 @@ def extract_score_events(
             m_start_tick = bar_beat_to_tick(cm, 1.0, grid)
             m_dur_ticks = measure_ticks(cm, grid)
             m_end_tick = m_start_tick + m_dur_ticks
+            source_start_tick = m_start_tick
+            if cm == 0 and pickup_trim_ql > 0:
+                # Some full scores retain a rest-padded opening bar. A native
+                # short pickup already spans the canonical duration.
+                span_ql, _, _ = measure_span_quarters(m_el, divisions)
+                trim_ticks = round(pickup_trim_ql * TICKS_PER_QUARTER)
+                if round(span_ql * TICKS_PER_QUARTER) == m_dur_ticks + trim_ticks:
+                    source_start_tick -= trim_ticks
 
             cursor_div = 0
             last_onset_div = 0
@@ -344,8 +357,8 @@ def extract_score_events(
                     voice_txt = (child.findtext("voice") or "").strip()
                     voice = voice_txt if voice_txt else "1"
 
-                    on_tick = m_start_tick + int(round((onset_div / divisions) * 480.0))
-                    off_tick = m_start_tick + int(round(((onset_div + dur_div) / divisions) * 480.0))
+                    on_tick = source_start_tick + round((onset_div / divisions) * TICKS_PER_QUARTER)
+                    off_tick = source_start_tick + round(((onset_div + dur_div) / divisions) * TICKS_PER_QUARTER)
                     on_tick = max(m_start_tick, min(m_end_tick, on_tick))
                     off_tick = max(on_tick, min(m_end_tick, off_tick))
 
@@ -353,6 +366,7 @@ def extract_score_events(
                         (None, None, None) if is_rest else _parse_pitch(child, transpose_semitones)
                     )
                     tie_start, tie_stop = _parse_ties(child)
+                    instrument = child.find("instrument") if child.find("unpitched") is not None else None
 
                     key = f"{staff_ref}:m{cm}:v{voice}:n{note_seq_in_bar}"
                     note_seq_in_bar += 1
@@ -375,10 +389,48 @@ def extract_score_events(
                             is_grace=is_grace,
                             is_rest=is_rest,
                             is_cue=is_cue,
+                            unpitched_id=instrument.get("id") if instrument is not None else None,
                         )
                     )
 
     return events
+
+
+NoteChain = list[ScoreNoteEvent]
+
+
+def build_note_chains(
+    events: list[ScoreNoteEvent], *, merge_ties: bool = True
+) -> dict[tuple[str, str], list[NoteChain]]:
+    """One chain per sounding pitch, before grouping simultaneous attacks.
+
+    A tie extends only its own pitch. The other notes of a chord may release
+    sooner, or a new note may be added while that pitch is still sounding.
+    """
+    lines: dict[tuple[str, str], list[ScoreNoteEvent]] = {}
+    for ev in events:
+        if not (ev.is_rest or ev.is_grace or ev.is_cue) and ev.release_tick > ev.onset_tick:
+            lines.setdefault((ev.staff_ref, ev.voice), []).append(ev)
+
+    result: dict[tuple[str, str], list[NoteChain]] = {}
+    for key, notes in lines.items():
+        chains: list[NoteChain] = []
+        # Match contiguous ties only. A stop after a gap cannot turn a rest
+        # into sustained sound. Keep unisons separate within the same voice.
+        pending: dict[tuple[int | str, int], list[NoteChain]] = {}
+        for ev in sorted(notes, key=lambda n: n.onset_tick):
+            tone = ev.concert_midi if ev.concert_midi is not None else ev.unpitched_id
+            starts = pending.get((tone, ev.onset_tick)) if tone is not None else None
+            if ev.tie_stop and starts:
+                chain = starts.pop(0)
+                chain.append(ev)
+            else:
+                chain = [ev]
+                chains.append(chain)
+            if merge_ties and ev.tie_start and tone is not None:
+                pending.setdefault((tone, ev.release_tick), []).append(chain)
+        result[key] = chains
+    return result
 
 
 def build_logical_attacks(
@@ -386,91 +438,34 @@ def build_logical_attacks(
     *,
     merge_ties: bool = True,
 ) -> dict[tuple[str, str], list[LogicalAttack]]:
-    """Group non-rest, non-grace, non-cue note events into ordered logical attacks per `(staffRef, voice)`.
-
-    When `merge_ties=True`, tied continuations extend the preceding logical attack's release tick
-    for matching pitch(es) instead of creating duplicate attacks.
-    """
-    by_line: dict[tuple[str, str], list[ScoreNoteEvent]] = {}
-    for ev in events:
-        if ev.is_rest or ev.is_grace or ev.is_cue or ev.release_tick <= ev.onset_tick:
-            continue
-        by_line.setdefault((ev.staff_ref, ev.voice), []).append(ev)
-
+    """Preserve the chord-level timeline used by transcription and matching."""
+    source_order = {ev.source_note_key: i for i, ev in enumerate(events)}
     result: dict[tuple[str, str], list[LogicalAttack]] = {}
-    for line_key, line_events in by_line.items():
-        # Group simultaneous chord notes by onset_tick
-        by_onset: dict[int, list[ScoreNoteEvent]] = {}
-        for ev in line_events:
-            by_onset.setdefault(ev.onset_tick, []).append(ev)
-
-        sorted_onsets = sorted(by_onset.keys())
-        # Mutable builders for active attacks so tie continuations can extend release_tick
-        builders: list[dict[str, Any]] = []
-        # Map (concert_midi or -1 for unpitched) -> index of open tied builder
-        open_ties: dict[int, int] = {}
-
-        for onset in sorted_onsets:
-            group = by_onset[onset]
-            fresh_events: list[ScoreNoteEvent] = []
-            next_open_ties: dict[int, int] = {}
-
-            for ev in group:
-                pkey = ev.concert_midi if ev.concert_midi is not None else -1
-                if merge_ties and ev.tie_stop and pkey in open_ties:
-                    b_idx = open_ties[pkey]
-                    b = builders[b_idx]
-                    if ev.release_tick > b["release_tick"]:
-                        b["release_tick"] = ev.release_tick
-                    b["keys"].append(ev.source_note_key)
-                    if ev.tie_start:
-                        next_open_ties[pkey] = b_idx
-                else:
-                    fresh_events.append(ev)
-
-            if fresh_events:
-                b_idx = len(builders)
-                midis = sorted({e.concert_midi for e in fresh_events if e.concert_midi is not None})
-                pitches = tuple(e.written_pitch for e in fresh_events if e.written_pitch is not None)
-                rel_tick = max(e.release_tick for e in fresh_events)
-                builders.append(
-                    {
-                        "staff_ref": fresh_events[0].staff_ref,
-                        "flat_staff_index": fresh_events[0].flat_staff_index,
-                        "voice": fresh_events[0].voice,
-                        "measure": fresh_events[0].measure,
-                        "onset_tick": onset,
-                        "release_tick": rel_tick,
-                        "midis": tuple(midis),
-                        "pitches": pitches,
-                        "keys": [e.source_note_key for e in fresh_events],
-                    }
-                )
-                for ev in fresh_events:
-                    if ev.tie_start:
-                        pkey = ev.concert_midi if ev.concert_midi is not None else -1
-                        next_open_ties[pkey] = b_idx
-
-            # Carry forward any ties that are still open past this onset
-            for pkey, b_idx in open_ties.items():
-                if pkey not in next_open_ties and builders[b_idx]["release_tick"] > onset:
-                    next_open_ties[pkey] = b_idx
-            open_ties = next_open_ties
-
-        result[line_key] = [
-            LogicalAttack(
-                staff_ref=b["staff_ref"],
-                flat_staff_index=b["flat_staff_index"],
-                voice=b["voice"],
-                measure=b["measure"],
-                onset_tick=b["onset_tick"],
-                release_tick=b["release_tick"],
-                concert_midis=b["midis"],
-                written_pitches=b["pitches"],
-                source_note_keys=tuple(b["keys"]),
+    for key, chains in build_note_chains(events, merge_ties=merge_ties).items():
+        attacks: list[LogicalAttack] = []
+        for onset, group in groupby(chains, key=lambda chain: chain[0].onset_tick):
+            # An unmatched tie stop (e.g. after a voice change) is not
+            # evidence of a fresh attack. Split transcription still shows it.
+            chord = [chain for chain in group if not (merge_ties and chain[0].tie_stop)]
+            if not chord:
+                continue
+            heads = [chain[0] for chain in chord]
+            sources = sorted(
+                (ev for chain in chord for ev in chain),
+                key=lambda ev: (ev.onset_tick, source_order[ev.source_note_key]),
             )
-            for b in builders
-        ]
+            attacks.append(LogicalAttack(
+                staff_ref=key[0],
+                flat_staff_index=heads[0].flat_staff_index,
+                voice=key[1],
+                measure=heads[0].measure,
+                onset_tick=onset,
+                release_tick=max(chain[-1].release_tick for chain in chord),
+                concert_midis=tuple(sorted({ev.concert_midi for ev in heads if ev.concert_midi is not None})),
+                written_pitches=tuple(ev.written_pitch for ev in heads if ev.written_pitch is not None),
+                source_note_keys=tuple(ev.source_note_key for ev in sources),
+            ))
+        result[key] = attacks
     return result
 
 

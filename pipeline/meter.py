@@ -348,7 +348,7 @@ def tick_to_bar_beat(tick: float, meter: MeterLike) -> tuple[int, int, float]:
     return m, beat, beat_progress
 
 
-def _measure_span_quarters(
+def measure_span_quarters(
     ms: ET.Element, divisions: int
 ) -> tuple[Fraction, int, tuple[int, int] | None]:
     """Compute exact rational duration span (in quarter notes) across all voices, honoring mid-bar `<divisions>`."""
@@ -418,7 +418,7 @@ def extract_meter_spec_from_musicxml(root: ET.Element) -> dict[str, Any]:
         raise ValueError("MusicXML first <part> has no <measure> elements")
 
     m0 = measures[0]
-    m0_span_q, divisions, m0_sig = _measure_span_quarters(m0, 1)
+    m0_span_q, divisions, m0_sig = measure_span_quarters(m0, 1)
     opening_num, opening_den = m0_sig if m0_sig is not None else (4, 4)
 
     open_tpb = (TICKS_PER_QUARTER * 4) // opening_den
@@ -442,7 +442,7 @@ def extract_meter_spec_from_musicxml(root: ET.Element) -> dict[str, Any]:
         if idx == 0:
             continue
         m_num = idx if has_pickup else (idx + 1)
-        m_span_q, divisions, sig = _measure_span_quarters(ms, divisions)
+        m_span_q, divisions, sig = measure_span_quarters(ms, divisions)
         if sig is not None and sig != active_sig:
             changes.append({"m": m_num, "numerator": sig[0], "denominator": sig[1]})
             active_sig = sig

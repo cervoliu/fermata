@@ -5,6 +5,11 @@ from __future__ import annotations
 from fractions import Fraction
 import json
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+import inspect_score_facts as cli
 
 from meter import compile_measure_grid
 from motif_matcher import match_motif_across_score
@@ -194,6 +199,26 @@ def test_matcher_finds_octave_doubled_chord_reprise(tmp_path: Path) -> None:
     assert ("P2", "1", 0) in hit_keys
     assert ("P1", "1", 3) in hit_keys
     assert ("P2", "1", 3) in hit_keys
+
+
+def test_match_by_onset_preserves_every_hit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    movement, _ = _build_polyphonic_movement(tmp_path)
+    args = ["inspect_score_facts.py", "match", "--movement", str(movement),
+            "--seed-staff", "P2", "--start", "0", "--end", "3", "--json"]
+
+    def run(*extra: str) -> dict:
+        with patch("sys.argv", [*args, *extra]), pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 0
+        return json.loads(capsys.readouterr().out)
+
+    flat, grouped = run(), run("--by-onset")
+    groups = grouped["onsets"]
+    ticks = [g["startTick"] for g in groups]
+    assert ticks == sorted(set(ticks))
+    assert grouped["hitCount"] == flat["hitCount"]
+    assert [h for g in groups for h in g["hits"]] == sorted(flat["hits"], key=lambda h: h["startTick"])
+    assert any({h["staff"] for h in g["hits"]} == {"P1", "P2"} for g in groups)
 
 
 def test_xcheck_v3_gates_accept_valid_and_reject_errors(tmp_path: Path) -> None:
