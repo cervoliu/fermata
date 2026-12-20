@@ -12,8 +12,9 @@
     "build": "tsc -b && tsc -p tsconfig.server.json --noEmit && vite build && npm run build:cli",
     "build:cli": "node scripts/build-cli.mjs",
     "preview": "vite preview --port 4173",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
-    "test": "vitest run"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "test:render-gate": "node scripts/render-regression-gate.mjs"
   },
   "dependencies": {
     "@fontsource/cormorant-garamond": "^5.3.1",

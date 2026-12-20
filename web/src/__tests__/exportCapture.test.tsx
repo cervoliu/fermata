@@ -84,6 +84,8 @@ function makeUi(slot: RecordingSlot): AppUIState {
     beatmapHeight: 68,
     beatmapColorBy: 'family',
     commentaryFontScale: 1.0,
+    commentaryAutoHide: false,
+    commentaryAutoHideSec: 10,
     calibratorOpen: false,
     lyricsOpen: false,
     activeRecordingId: slot.id,
@@ -349,6 +351,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
     const cancelJobFixture: ExportJob = {
       id: 'exp_retry_1',
       status: 'cancelled',
+      targetKind: 'movement',
       resolution: '1080p',
       fps: 30,
       encoder: 'libx264',
@@ -495,9 +498,10 @@ describe('export/snapshot & CaptureCoordinator', () => {
     const makeJob = (id: string, status: ExportJob['status']): ExportJob => ({
       id,
       status,
+      targetKind: 'movement',
       createdAt: '2026-12-16T00:00:00.000Z',
       workTitle: 'Test Symphony',
-      movementTitle: 'I. Allegro',
+      recordingLabel: 'Rec',
       resolution: '1080p',
       fps: 30,
       encoder: 'libx264',
@@ -510,12 +514,11 @@ describe('export/snapshot & CaptureCoordinator', () => {
     const cancelledB = makeJob('exp_job_b', 'cancelled')
     const health: ExportHealth = {
       available: true,
-      nodeVersion: '22.0.0',
-      nodeSupported: true,
+      node: { version: '22.0.0', supported: true },
       browser: { available: true, name: 'chrome', source: 'installed' },
-      ffmpeg: { available: true, encoders: ['libx264'] },
-      ffprobe: { available: true },
+      ffmpeg: { available: true, ffprobeAvailable: true, encoders: ['libx264'] },
       output: { displayDirectory: 'recordings/exports', writable: true },
+      limits: { maxAudioBytes: 512 * 1024 * 1024, maxScoreBytes: 32 * 1024 * 1024, maxSnapshotBytes: 32 * 1024 * 1024, maxQueuedJobs: 8 },
       problems: [],
     }
 
@@ -641,9 +644,10 @@ describe('export/snapshot & CaptureCoordinator', () => {
     const makeJob = (status: ExportJob['status']): ExportJob => ({
       id: 'exp_slow_1',
       status,
+      targetKind: 'movement',
       createdAt: '2026-12-16T00:00:00.000Z',
       workTitle: 'Test Symphony',
-      movementTitle: 'I. Allegro',
+      recordingLabel: 'Rec',
       resolution: '1080p',
       fps: 30,
       encoder: 'libx264',
@@ -653,12 +657,11 @@ describe('export/snapshot & CaptureCoordinator', () => {
 
     const health: ExportHealth = {
       available: true,
-      nodeVersion: '22.0.0',
-      nodeSupported: true,
+      node: { version: '22.0.0', supported: true },
       browser: { available: true, name: 'chrome', source: 'installed' },
-      ffmpeg: { available: true, encoders: ['libx264'] },
-      ffprobe: { available: true },
+      ffmpeg: { available: true, ffprobeAvailable: true, encoders: ['libx264'] },
       output: { displayDirectory: 'recordings/exports', writable: true },
+      limits: { maxAudioBytes: 512 * 1024 * 1024, maxScoreBytes: 32 * 1024 * 1024, maxSnapshotBytes: 32 * 1024 * 1024, maxQueuedJobs: 8 },
       problems: [],
     }
 
@@ -923,7 +926,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       globalDelayMs: 0,
       isDemoClock: false,
       workAudioRef: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac' },
-      alignmentTarget: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac', baseSha256: sha },
+      alignmentTarget: { kind: 'work', ref: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac' }, baseSha256: sha },
       audioSha256: sha,
       syncState: 'synced',
     }
@@ -934,8 +937,8 @@ describe('export/snapshot & CaptureCoordinator', () => {
         composer: 'Brahms',
         locales: ['en'],
         movements: [
-          { id: 'm1', index: 1, title: 'I. Allegro', keySignature: 'F', timeSignature: '6/4', meter: { numerator: 6, denominator: 4, totalMeasures: 4 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
-          { id: 'm2', index: 2, title: 'II. Andante', keySignature: 'C', timeSignature: '4/4', meter: { numerator: 4, denominator: 4, totalMeasures: 4 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
+          { id: 'm1', index: 1, title: 'I. Allegro', tempoMarking: 'Allegro con brio', keySignature: 'F', timeSignature: '6/4', meter: { numerator: 6, denominator: 4, totalMeasures: 4 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
+          { id: 'm2', index: 2, title: 'II. Andante', tempoMarking: 'Andante', keySignature: 'C', timeSignature: '4/4', meter: { numerator: 4, denominator: 4, totalMeasures: 4 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
         ],
       },
       movementId: 'm1',

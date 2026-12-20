@@ -270,12 +270,16 @@ describe('Verovio 5.7 Timemap & Motif Resolution invariants', () => {
             id: 'M1-1',
             start: { m: 0, beat: 1 },
             end: { m: 2, beat: 3 },
+            tickStart: 0,
+            tickEnd: 2 * 1440 + 960,
             target: { families: ['strings_high'], instruments: ['violin_1'] },
           },
           {
             id: 'M1-2',
             start: { m: 5, beat: 1 },
             end: { m: 6, beat: 3 },
+            tickStart: 5 * 1440,
+            tickEnd: 6 * 1440 + 960,
             target: { families: ['woodwinds', 'strings_high'], instruments: ['flute', 'violin_1'] },
           },
         ],
@@ -291,6 +295,8 @@ describe('Verovio 5.7 Timemap & Motif Resolution invariants', () => {
             id: 'M4-2',
             start: { m: 3, beat: 1 },
             end: { m: 4, beat: 3 },
+            tickStart: 3 * 1440,
+            tickEnd: 4 * 1440 + 960,
             target: { families: ['woodwinds', 'brass'], instruments: ['horn'] },
           },
         ],
@@ -1045,7 +1051,8 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
       expect(ctrl.isDeterministic()).toBe(true)
       const f10 = ctrl.renderAtDeterministic(10)
       const f50b = ctrl.renderAtDeterministic(50)
-      expect(f50b.tick).toBe(f50a.tick)
+      expect(f50b.perfTick).toBe(f50a.perfTick)
+      expect(f50b.scoreTick).toBe(f50a.scoreTick)
       expect(f50b.timeSec).toBe(50)
       expect(f10.timeSec).toBe(10)
       mockAudio.dispatch('loadedmetadata')

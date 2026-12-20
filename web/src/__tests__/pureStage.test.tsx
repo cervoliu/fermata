@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { act } from 'react'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
@@ -183,7 +182,8 @@ function makeNoopActions(ui: AppUIState): FermataActions {
     toggleCalibrator: vi.fn(),
     toggleLyrics: vi.fn(),
     reportScoreShellBridge: vi.fn(),
-    seekTick: vi.fn(),
+    seekPerfTick: vi.fn(),
+    seekScoreTick: vi.fn(),
     seekMeasure: vi.fn(),
     seekTime: vi.fn(),
     togglePlay: vi.fn(),
@@ -422,7 +422,7 @@ describe('Pure Stage & 16:9 Broadcast export purity', () => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }))
       })
       expect(actions.tapSyncCurrentMeasure).not.toHaveBeenCalled()
-      expect(actions.seekTick).not.toHaveBeenCalled()
+      expect(actions.seekMeasure).not.toHaveBeenCalled()
 
       // H2: Parent rerender while interacting with a Settings slider must NOT steal focus to Close
       const slider = dialog.querySelector('input[type="range"]') as HTMLInputElement

@@ -101,6 +101,8 @@ function makeMeasures(count: number, barW = 4000): MeasureGeom[] {
 function linearAlign(totalBars: number, secPerBar: number): AlignmentPoint[] {
   return Array.from({ length: totalBars + 1 }, (_, m) => ({
     tick: m * 1920,
+    m: m + 1,
+    beat: 1,
     timeSec: m * secPerBar,
   }))
 }
@@ -357,10 +359,10 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
       origWorldTopY: 400,
       origWorldBottomY: staffGeoms[3].bottomY + 800,
       form: [
-        { id: 'f1', label: 'A', mStart: 1, mEnd: 6, color: '#287D9F' },
-        { id: 'f2', label: 'Brief Solo', mStart: 7, mEnd: 9, color: '#C94732' },
-        { id: 'f3', label: 'Return', mStart: 10, mEnd: 15, color: '#287D9F' },
-        { id: 'f4', label: 'Long Solo', mStart: 16, mEnd: 24, color: '#27835D' },
+        { id: 'f1', label: 'A', shortLabel: 'A', key: 'C', mStart: 1, mEnd: 6, tickStart: 0, tickEnd: 6 * 1920, color: '#287D9F', subs: [] },
+        { id: 'f2', label: 'Brief Solo', shortLabel: 'B', key: 'C', mStart: 7, mEnd: 9, tickStart: 6 * 1920, tickEnd: 9 * 1920, color: '#C94732', subs: [] },
+        { id: 'f3', label: 'Return', shortLabel: 'A\'', key: 'C', mStart: 10, mEnd: 15, tickStart: 9 * 1920, tickEnd: 15 * 1920, color: '#287D9F', subs: [] },
+        { id: 'f4', label: 'Long Solo', shortLabel: 'C', key: 'C', mStart: 16, mEnd: 24, tickStart: 15 * 1920, tickEnd: 24 * 1920, color: '#27835D', subs: [] },
       ],
     })
 
@@ -619,8 +621,8 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     const segments = d.match(/M[\d.]+ [\d.]+ L[\d.]+ [\d.]+/g) ?? []
     // Must split into 2 vertical subpaths leaving an unobstructed gap around "p dolce"!
     expect(segments.length).toBe(2)
-    const seg1Bot = Number.parseFloat(segments[0].split(' ').at(-1)!)
-    const seg2Top = Number.parseFloat(segments[1].split(' ')[1])
+    const seg1Bot = Number.parseFloat(segments[0]!.split(' ').at(-1)!)
+    const seg2Top = Number.parseFloat(segments[1]!.split(' ')[1]!)
     expect(seg1Bot).toBeLessThan(gapMidY - 100)
     expect(seg2Top).toBeGreaterThan(gapMidY + 100)
   })

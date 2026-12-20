@@ -111,7 +111,7 @@ function makeMeasureGeoms(count: number, barW = 4000): MeasureGeom[] {
 function makeLinearAlignment(totalBars: number, secPerBar: number): AlignmentPoint[] {
   const pts: AlignmentPoint[] = []
   for (let m = 0; m <= totalBars; m++) {
-    pts.push({ tick: m * 1920, timeSec: m * secPerBar })
+    pts.push({ tick: m * 1920, m: m + 1, beat: 1, timeSec: m * secPerBar })
   }
   return pts
 }
@@ -420,6 +420,8 @@ describe('Directed Score v3 four-layer architecture', () => {
             id: 'M4-1',
             start: { m: 5, beat: 1 },
             end: { m: 7, beat: 1 },
+            tickStart: 4 * 1920,
+            tickEnd: 6 * 1920,
             target: { families: ['brass', 'strings_low'], instruments: ['horn', 'cello'] },
             role: 'exposition',
           },
