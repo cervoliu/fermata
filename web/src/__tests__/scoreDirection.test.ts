@@ -116,6 +116,132 @@ function makeLinearAlignment(totalBars: number, secPerBar: number): AlignmentPoi
   return pts
 }
 
+describe('Performed motif handoffs', () => {
+  const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 10 }
+  const hash = 'fedcba9876543210'
+  const handoff = 4 * 1920 + 1200 // m5 beat 3.5
+  const pitch = (dur: number) => noteXml('C', 5, dur)
+  const musicXml = buildScoreXml(10, [
+    { id: 'P1', name: 'Flute 1', barBuilder: m => m < 5 ? pitch(16) : m === 5 ? pitch(10) + restXml(6) : restXml() },
+    { id: 'P2', name: 'Flute 2', barBuilder: m => m < 5 ? restXml() : m === 5 ? restXml(10) + pitch(6) : pitch(16) },
+    { id: 'P3', name: 'Cello', barBuilder: () => noteXml('G', 3, 16) },
+    { id: 'P4', name: 'Oboe', barBuilder: m => m === 5 ? restXml(12) + pitch(4) : restXml() },
+  ])
+  const motifs: MotifDef[] = [{
+    id: 'M', code: 'M', name: 'Call and answer', description: '', color: '#aa4444',
+    occurrences: [
+      { id: 'answer', start: { m: 5, beat: 4 }, end: { m: 6 }, tickStart: handoff + 240,
+        tickEnd: 5 * 1920, staves: ['P4'], target: { families: ['woodwinds'], instruments: ['oboe'] }, role: 'response' },
+      { id: 'call', start: { m: 5, beat: 3.5 }, end: { m: 7 }, tickStart: handoff,
+        tickEnd: 6 * 1920, staves: ['P2'], target: { families: ['woodwinds'], instruments: ['flute'] }, role: 'exposition' },
+    ],
+  }]
+  function fixture(rosterHash = hash, repeat = false, hostH = 620) {
+    const projection = buildContinuousScoreProjection({
+      musicXml, meter, segments: repeat ? [[1, 10], [1, 10]] : undefined,
+    })
+    const n = projection.occurrences.length
+    const staffGeoms = makeStaffGeoms(['Flute 1', 'Flute 2', 'Cello', 'Oboe'])
+    const measureGeoms = makeMeasureGeoms(n)
+    const inkTable = buildDefaultMeasureInkTable(staffGeoms, n)
+    const model = buildOccurrencePassageModel({
+      projection, meter, staffGeoms, measureGeoms, inkTable, motifs, rosterHash,
+      motifStaffRosterHash: hash, partStaffMap: buildPartStaffMap(musicXml),
+      durationSec: n * 4, alignment: makeLinearAlignment(n, 4), globalDelayMs: 0,
+    })
+    const viewport = {
+      hostW: 1600, hostH, topPadPx: 8, bottomPadPx: 12,
+      origWorldTopY: 400, origWorldBottomY: staffGeoms[3].bottomY + 800,
+    }
+    const solver = createPlacementSolver({
+      ...viewport, staffGeoms, measureGeoms, inkTable, blocks: model.roster.blocks,
+      medianStaffHeight: 720, gutterWidth: 192, openingHeaderUnits: 200,
+    })
+    return { model, meter, solver, ...viewport }
+  }
+
+  it('carries a fractional pickup into each pass and keeps the close response in the same shot', () => {
+    const input = fixture(hash, true)
+    const plan = planDirectedPresentation({
+      ...input,
+      form: [{ id: 'B', label: 'B', shortLabel: 'B', key: '', color: '', subs: [],
+        mStart: 6, mEnd: 10, tickStart: 5 * 1920, tickEnd: 10 * 1920 }],
+    })
+    for (const offset of [0, 10 * 1920]) {
+      const at = handoff + offset
+      const i = plan.shots.findIndex(s => s.perfTickStart === at)
+      expect(i).toBeGreaterThan(0)
+      expect(plan.shots[i - 1].perfTickEnd).toBe(at)
+      expect(plan.shots[i - 1].seqEnd).toBe(plan.shots[i].seqStart)
+      expect(plan.shots[i - 1].placement.blocks).toEqual([0, 2])
+      expect(plan.shots[i].placement.blocks).toEqual([1, 2, 3])
+      const sec = input.model.secAtPerfTick(at)
+      expect(samplePresentationPlan(plan, sec - 0.01).layout.opacity[0]).toBe(1)
+      expect(samplePresentationPlan(plan, sec).layout.opacity[1]).toBe(1)
+      expect(samplePresentationPlan(plan, sec + 0.5).layout.opacity[3]).toBe(1)
+    }
+    expect(input.model.cues.map(c => c.perfTickStart)).toEqual([handoff, handoff + 240, handoff + 19200, handoff + 19440])
+  })
+
+  it('keeps a line for each entrance before filling a doubling under a height limit', () => {
+    const input = fixture(hash, false, 195)
+    const [call, answer] = input.model.cues
+    const plan = planDirectedPresentation({
+      ...input,
+      model: { ...input.model, cues: [
+        { ...call, perfTickStart: 7680, requirementBlockSets: [[0], [1]] }, answer,
+      ] },
+      direction: {
+        schemaVersion: 2, staffRosterHash: hash,
+        shots: [{ id: 'cello', start: { m: 1 }, end: { m: 11 }, primary: ['P3'], fill: 'auto' }],
+      },
+    })
+    const ids = plan.shots[0].placement.blocks
+    expect(ids).toHaveLength(3)
+    expect(ids).toEqual(expect.arrayContaining([2, 3]))
+    expect(ids.some(id => id === 0 || id === 1)).toBe(true)
+  })
+
+  it('excludes a same-instrument chair whose last note ends exactly at the cue start', () => {
+    const input = fixture(hash, false, 150)
+    const [call] = input.model.cues
+    // Both flutes play in the shot. Only flute 2 plays inside this short cue.
+    const plan = planDirectedPresentation({
+      ...input,
+      model: { ...input.model, cues: [
+        { ...call, seqEnd: 4, perfTickEnd: 9600, requirementBlockSets: [[0, 1]] },
+      ] },
+      direction: {
+        schemaVersion: 2, staffRosterHash: hash,
+        shots: [{ id: 'cello', start: { m: 1 }, end: { m: 11 }, primary: ['P3'], fill: 'auto' }],
+      },
+    })
+    expect(plan.shots[0].placement.blocks).toEqual([1, 2])
+    expect(Array.from(input.model.soundingMaskForPerfInterval(handoff, handoff + 240))).toEqual([0, 1, 1, 0])
+  })
+
+  it('fills partial-measure gaps exactly and never inherits a roster that misses the answer', () => {
+    const input = fixture()
+    const direction: DirectionFile = {
+      schemaVersion: 2, staffRosterHash: hash,
+      shots: [
+        { id: 'a', start: { m: 1 }, end: { m: 5, beat: 3.5 }, primary: ['P1', 'P3'] },
+        { id: 'b', start: { m: 6 }, end: { m: 10, beat: 2 }, primary: ['P2', 'P3'] },
+      ],
+    }
+    const plan = planDirectedPresentation({ ...input, direction })
+    expect(plan.shots.map(s => [s.source, s.perfTickStart, s.perfTickEnd])).toEqual([
+      ['authored', 0, handoff], ['auto', handoff, 9600],
+      ['authored', 9600, 17760], ['auto', 17760, 19200],
+    ])
+    expect(plan.shots[1].placement.blocks).toEqual([1, 2, 3])
+    expect(samplePresentationPlan(plan, 19).layout.opacity[3]).toBe(1)
+    const unverified = planDirectedPresentation({ ...fixture(''), direction })
+    expect(unverified.authored).toBe(false)
+    expect(unverified.diagnostics[0].code).toBe('DIRECTION_ROSTER_HASH_MISMATCH')
+  })
+})
+
 describe('Directed Score v3 four-layer architecture', () => {
   it('Layer 2: local 2-bar sliding clearance isolates distant movement extremes and expands capacity', () => {
     const labels = Array.from({ length: 10 }, (_, i) => `Staff ${i + 1}`)

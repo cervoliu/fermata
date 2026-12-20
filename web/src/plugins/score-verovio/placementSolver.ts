@@ -121,12 +121,20 @@ export interface FitPlacementOptions {
   readonly extraWorldWindow?: readonly [number, number]
 }
 
+export interface ExchangeStack extends Pick<FrameLayout, 'deltaY' | 'worldTopY' | 'worldBottomY'> {
+  readonly resolvedBlocks: readonly number[]
+  readonly rigidGapFlags: readonly boolean[]
+  readonly topHead: number
+  readonly botFoot: number
+}
+
 export interface PlacementSolver {
+  exchangeStack(ids: readonly number[], window: readonly [number, number]): ExchangeStack
   readonly playheadX: number
+  readonly topPadPx: number
   readonly availH: number
   readonly medianStaffHeight: number
   readonly minFocusScale: number
-  readonly targetFocusScale: number
   readonly maxFocusScale: number
   /** Solve a local collision-free directed placement over `[seqStart, seqEnd]`. */
   fit(
@@ -315,7 +323,6 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   const availH = Math.max(1, hostH - topPadPx - bottomPadPx)
 
   const minFocusScale = quantizeScaleFloor(DIRECTED_MIN_STAFF_PX / safeMedianH)
-  const targetFocusScale = quantizeScaleFloor(DIRECTED_TARGET_STAFF_PX / safeMedianH)
   const maxFocusScale = quantizeScaleFloor(DIRECTED_MAX_STAFF_PX / safeMedianH)
 
   const clearance = Math.round(safeMedianH * INK_CLEARANCE_RATIO)
@@ -597,16 +604,9 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     return maxBot
   }
 
-  interface VerticalStackSolution {
-    readonly resolvedBlocks: readonly number[]
+  interface VerticalStackSolution extends ExchangeStack {
     readonly requiredHeight: number
     readonly hardGaps: readonly number[]
-    readonly rigidGapFlags: readonly boolean[]
-    readonly topHead: number
-    readonly botFoot: number
-    readonly deltaY: Float32Array
-    readonly worldTopY: number
-    readonly worldBottomY: number
     readonly topAnchorDeltaY: number
   }
 
@@ -883,7 +883,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     const extraWin = options?.extraWorldWindow
 
     // Start at conservative 24px viewport window; monotonically widen until fixed-point convergence
-    let evalScale = minFocusScale
+    let evalScale = Math.min(capScale, minFocusScale)
     let win = visibleWorldWindowForScale(seqStart, seqEnd, evalScale, extraWin)
     let hardStack = solveHardVerticalStack(sortedBlocks, win.visStart, win.visEnd, win.worldWindow)
     let fitScale = quantizeScaleFloor(availH / hardStack.requiredHeight)
@@ -1023,10 +1023,10 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
 
   return {
     playheadX,
+    topPadPx,
     availH,
     medianStaffHeight: safeMedianH,
     minFocusScale,
-    targetFocusScale,
     maxFocusScale,
     fit,
     fitOverview,
@@ -1034,5 +1034,9 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     visibleSeqRangeForScale,
     visibleWorldBoundsForScale,
     measurePairGapForWorldWindow,
+    exchangeStack(ids, window) {
+      const { first, last } = findVisibleMeasureRange(measureGeoms, window[0], window[1])
+      return solveHardVerticalStack(ids, first, last, window)
+    },
   }
 }

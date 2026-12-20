@@ -1,3 +1,5 @@
+import { sha256Text } from '../../core/alignClient'
+import { extractScoreRosterFromXml } from './occurrencePassageModel'
 import type { MotifDef, MotifOccurrence, StaffRef } from '../../core/types'
 import { resolveTargetStaffIndices, type PartStaffMap } from './timemapIndex'
 import type { ChordNoteIndex } from './verovioToolkit'
@@ -28,6 +30,27 @@ export function createEmptyMotifPaintedState(): MotifPaintedState {
 export interface StaffRosterLookup {
   readonly rosterHash: string
   readonly staffIndexByRef: ReadonlyMap<StaffRef, number>
+}
+
+/**
+ * Bind guide references to the actual engraving, independently of optional
+ * direction shots. A reduced score may reuse the full score's part IDs.
+ */
+export async function prepareScoreRoster(musicXml: string, verify: boolean) {
+  const roster = extractScoreRosterFromXml(musicXml)
+  let lookup: StaffRosterLookup | null = null
+  if (verify && roster.canonicalText && globalThis.crypto?.subtle) {
+    try {
+      const digest = await sha256Text(roster.canonicalText)
+      lookup = {
+        rosterHash: digest.slice(0, 16),
+        staffIndexByRef: new Map(roster.staves.map(staff => [staff.ref, staff.flatIndex])),
+      }
+    } catch {
+      // An unverifiable roster can still be addressed by semantic targets.
+    }
+  }
+  return { roster, lookup }
 }
 
 export interface MeasureMotifSlice {

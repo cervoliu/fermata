@@ -1,6 +1,6 @@
 import type { DirectionShotIntent } from '../../core/types'
 import type { StaffGeom } from './staffGutter'
-import type { FrameLayout, Placement, RigidBlock } from './placementSolver'
+import type { ExchangeStack, FrameLayout, Placement, PlacementSolver, RigidBlock } from './placementSolver'
 
 export const TRANSITION_MOVE_MIN_SEC = 0.8
 export const TRANSITION_MOVE_MAX_SEC = 2.2
@@ -27,6 +27,9 @@ export type PlannedTransitionKind = 'none' | 'move' | 'fade-cut' | 'cut'
 
 /** Musical timing guards derived from performed note intervals around a shot boundary. */
 export interface TransitionConstraints {
+  /** Per-block bounds. A missing entry in a supplied map means silence. */
+  readonly releases?: ReadonlyMap<number, number>
+  readonly attacks?: ReadonlyMap<number, number>
   /** Earliest audio time outgoing blocks may start fading without cutting off a sounding note. */
   readonly earliestOutgoingFadeSec?: number
   /** Latest audio time incoming blocks must finish fading in before their first attack. */
@@ -38,6 +41,9 @@ export interface TransitionConstraints {
 export interface PlannedTransition {
   readonly kind: PlannedTransitionKind
   readonly startSec: number
+  /** Beat where the two fitted rosters exchange places. */
+  readonly exchangeSec?: number
+  readonly exchange?: ReturnType<typeof solveExchange>
   readonly fadeOutEndSec: number
   readonly moveEndSec: number
   readonly endSec: number
@@ -205,6 +211,134 @@ function measureRetainedMaxScreenDispPx(
   return Math.max(maxDisp, scaleEquiv)
 }
 
+// Subtract the tightly packed positions. Only the spare space remains,
+// and it must be nondecreasing down the page. Propagate the bounds in
+// opposite directions. A crossed interval is minimax at its midpoint.
+function orderedPositions(
+  rows: { base: number, low: number, high: number, preferred?: number }[],
+  top: number, bottom: number
+) {
+  let lower = -Infinity
+  const lo = rows.map(r => lower = Math.max(lower, r.low - r.base))
+  let upper = Infinity
+  const out = new Float64Array(rows.length)
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i]
+    upper = Math.min(upper, r.high - r.base)
+    const slack = r.preferred === undefined || lo[i] > upper
+      ? (lo[i] + upper) / 2
+      : clamp(r.preferred - r.base, lo[i], upper)
+    out[i] = r.base + clamp(slack, top, Math.max(top, bottom))
+  }
+  return out
+}
+
+/** Fit the stationary frame between its two handoffs. For a downward
+ * move the old row must be above the handoff and the new row below it.
+ * Use the same ordered fit as the handoff, keeping optical spacing wherever
+ * it already satisfies both neighbours. Never change scale or roster here. */
+export function fitShotBetweenExchanges(
+  shots: readonly PlannedShot[], i: number, solver: PlacementSolver,
+  blocks: readonly RigidBlock[], geoms: readonly StaffGeom[]
+): Placement {
+  const p = shots[i].placement
+  const enter = shots[i].transition
+  const exit = shots[i + 1]?.transition
+  if (p.isOverviewIdentity || (!enter.exchange && !exit?.exchange)) return p
+  if ((i > 0 && enter.kind === 'none') || exit?.kind === 'none') return p
+  const stack = solver.exchangeStack(p.blocks, p.worldWindow)
+  if (stack.rigidGapFlags.some(Boolean) || stack.resolvedBlocks.length !== p.blocks.length) return p
+  const rows = p.blocks.map(id => {
+    const j = blocks[id].startStaff
+    const y = (q: Placement) => (geoms[j].topY + q.layout.deltaY[j]) * q.scale + q.offsetY
+    const preferred = y(p)
+    let low = -Infinity
+    let high = Infinity
+    for (const k of [i, i + 1]) {
+      const tr = shots[k]?.transition
+      if (!tr?.exchange || !tr.retained.includes(id)) continue
+      const other = y(shots[k === i ? i - 1 : i + 1].placement)
+      const at = tr.exchange.before.positions[j]
+      if (preferred >= other) low = Math.max(low, at)
+      if (preferred <= other) high = Math.min(high, at)
+    }
+    return { base: (geoms[j].topY + stack.deltaY[j]) * p.scale, low, high, preferred }
+  })
+  const ys = orderedPositions(rows, solver.topPadPx - stack.worldTopY * p.scale,
+    solver.topPadPx + solver.availH - stack.worldBottomY * p.scale)
+  const shifts = rows.map((r, j) => (ys[j] - r.preferred) / p.scale)
+  if (shifts.every(d => Math.abs(d) < 1)) return p
+  const l = p.layout
+  const deltaY = l.deltaY.slice()
+  p.blocks.forEach((id, k) => {
+    for (let j = blocks[id].startStaff; j <= blocks[id].endStaff; j++) deltaY[j] += shifts[k]
+  })
+  const head = shifts[0]
+  const tail = shifts[shifts.length - 1]
+  return {
+    ...p, requiredHeight: p.requiredHeight + tail - head,
+    layout: {
+      ...l, deltaY, topAnchorDeltaY: l.topAnchorDeltaY + head,
+      worldTopY: l.worldTopY + head, worldBottomY: l.worldBottomY + tail,
+      inkWorldTopY: l.inkWorldTopY + head, inkWorldBottomY: l.inkWorldBottomY + tail,
+    },
+  }
+}
+
+/**
+ * Solve both sides of a legato change at the same scale. Between two shared
+ * staves reserve the larger of the two stacks, never their sum. The two
+ * rosters swap at the beat, so no sounding staff has to fade to make room.
+ */
+function solveExchange(
+  a: Placement, b: Placement, retained: readonly number[],
+  blocks: readonly RigidBlock[], geoms: readonly StaffGeom[],
+  left: ExchangeStack, right: ExchangeStack, top: number, bottom: number
+) {
+  const staff = (id: number) => blocks[id].startStaff
+  const y = (layout: Pick<FrameLayout, 'deltaY'>, id: number) =>
+    geoms[staff(id)].topY + layout.deltaY[staff(id)]
+  const screen = (p: Placement, id: number) => y(p.layout, id) * p.scale + p.offsetY
+
+  // The solver already provides a tightly packed stack. Its coordinates
+  // give all the minimum separations, including the two outer ink margins.
+  const distances = (stack: ExchangeStack) => {
+    const edges = [stack.worldTopY, ...retained.map(id => y(stack, id)), stack.worldBottomY]
+    return edges.slice(1).map((v, i) => v - edges[i])
+  }
+  const l = distances(left)
+  const r = distances(right)
+  let height = 0
+  const packed = l.map((d, i) => height += Math.max(d, r[i]))
+  const scale = Math.min(a.scale, b.scale, (bottom - top) / height)
+
+  const anchors = orderedPositions(retained.map((id, i) => {
+    const from = screen(a, id)
+    const to = screen(b, id)
+    return { base: packed[i] * scale, low: Math.min(from, to), high: Math.max(from, to) }
+  }), top, bottom - height * scale)
+
+  const place = (p: Placement, stack: ExchangeStack) => {
+    const positions = new Float64Array(geoms.length)
+    let run = 0
+    let lower = top - stack.worldTopY * scale
+    for (const id of stack.resolvedBlocks) {
+      const base = y(stack, id) * scale
+      if (id === retained[run]) {
+        lower = anchors[run++] - base
+      } else {
+        const upper = run < retained.length
+          ? anchors[run] - y(stack, retained[run]) * scale
+          : bottom - stack.worldBottomY * scale
+        lower = clamp(screen(p, id) - base, lower, Math.max(lower, upper))
+      }
+      positions[staff(id)] = base + lower
+    }
+    return { ...stack, positions }
+  }
+  return { scale, before: place(a, left), after: place(b, right) }
+}
+
 /**
  * Compile a verified, displacement-aware, musically guarded transition between `prevShot`
  * and an incoming shot at `startSec`.
@@ -214,14 +348,19 @@ function measureRetainedMaxScreenDispPx(
  *   and respect outgoing release / incoming attack guards so sounding voices aren't erased early.
  */
 export function compileShotTransition(
-  prevShot: PlannedShot | undefined,
+  prevShot: (Pick<PlannedShot, 'placement' | 'startSec' | 'endSec'> & { transition?: PlannedTransition }) | undefined,
   nextPlacement: Placement,
   startSec: number,
   endSec: number,
   requestedPolicy: 'auto' | 'cut' = 'auto',
   constraints?: TransitionConstraints,
   blocks?: readonly RigidBlock[],
-  staffGeoms?: readonly StaffGeom[]
+  staffGeoms?: readonly StaffGeom[],
+  exchangeWindow?: (start: number, end: number) => {
+    stack: (ids: readonly number[]) => ExchangeStack
+    top: number
+    bottom: number
+  }
 ): PlannedTransition {
   const emptyCut = (kind: 'none' | 'cut'): PlannedTransition => ({
     kind,
@@ -256,7 +395,7 @@ export function compileShotTransition(
 
   const prevDur = Math.max(0, prevShot.endSec - prevShot.startSec)
   const curDur = Math.max(0, endSec - startSec)
-  const prevEndBound = prevShot.transition.endSec
+  const prevEndBound = prevShot.transition?.endSec ?? prevShot.startSec
 
   // Disjoint shots: clean direct cut at the musical boundary (zero blank-paper flash).
   // Reserve fade-cut strictly for genuine silent boundaries.
@@ -321,13 +460,11 @@ export function compileShotTransition(
     transEnd = clamp(transStart + capDur, transStart, Math.max(transStart, endSec - 0.05))
   } else {
     // Mixed exchange (both outgoing and incoming blocks):
-    // Strictly respect outgoing release & incoming attack guards so sounding voices are NEVER erased early.
-    // If the release-to-attack interval cannot safely accommodate a smooth glide, fall back cleanly to 'cut'.
     const targetEnd = clamp(latestIn ?? startSec - TRANSITION_LEAD_FINISH_SEC, prevEndBound, endSec)
     const guardedStart = earliestOut !== undefined ? Math.max(prevEndBound, earliestOut) : prevEndBound
     const guardedSpan = targetEnd - guardedStart
 
-    if (guardedSpan >= 0.45) {
+    if (guardedSpan >= Math.max(0.45, desiredTotal * 0.85)) {
       const dur = Math.min(desiredTotal, guardedSpan, Math.max(0.45, (prevDur + curDur) * 0.35))
       transEnd = targetEnd
       transStart = Math.max(guardedStart, transEnd - dur)
@@ -342,7 +479,33 @@ export function compileShotTransition(
       transEnd = targetEnd
       transStart = Math.max(prevEndBound, transEnd - compactCap)
     } else {
-      return emptyCut('cut')
+      // No silent interval. Glide through the handoff instead of making a second
+      // camera move to fit the union of the two ensembles.
+      const half = Math.min(Math.max(0.4, rawMoveDur), prevDur * 0.45, curDur * 0.45,
+        startSec - prevEndBound)
+      if (half < 0.12) return emptyCut('cut')
+      if (!blocks || !staffGeoms || !exchangeWindow) return emptyCut('cut')
+      // Remove only blocks silent throughout their fade and glide. Resolve
+      // cross-staff dependencies again so a resting linked staff stays visible.
+      const fade = Math.min(0.2, half * 0.3)
+      const start = startSec - half
+      const end = startSec + half
+      const { stack, top, bottom } = exchangeWindow(start, end)
+      const left = stack(prevShot.placement.blocks.filter(id =>
+        nextBlockSet.has(id) || !constraints?.releases || (constraints.releases.get(id) ?? -Infinity) > start
+      ))
+      const right = stack(nextPlacement.blocks.filter(id =>
+        prevBlockSet.has(id) || !constraints?.attacks || (constraints.attacks.get(id) ?? Infinity) < end + TRANSITION_LEAD_FINISH_SEC
+      ))
+      const exchange = solveExchange(
+        prevShot.placement, nextPlacement, retained, blocks, staffGeoms, left, right, top, bottom
+      )
+      return {
+        kind: 'move', exchangeSec: startSec, exchange,
+        startSec: start, fadeOutEndSec: start + (left.resolvedBlocks.length < prevShot.placement.blocks.length ? fade : 0),
+        moveEndSec: end - (right.resolvedBlocks.length < nextPlacement.blocks.length ? fade : 0), endSec: end,
+        outgoing, retained, incoming,
+      }
     }
   }
 
@@ -492,8 +655,7 @@ export function samplePresentationPlan(
     }
   }
 
-  // Regime A: `move` (3 strictly non-overlapping phases; zero mid-transition collision or scale dip;
-  // perspective-weighted convex interpolation preserves exact mathematical collision safety!)
+  // Ordinary moves fade around the glide. Tight exchanges use the entire window for motion.
   const deltaY = new Float32Array(plan.staffCount)
   const opacity = new Float32Array(plan.staffCount)
   const visible = new Uint8Array(plan.staffCount)
@@ -502,95 +664,72 @@ export function samplePresentationPlan(
   const moveSpan = tr.moveEndSec - tr.fadeOutEndSec
   const fadeInSpan = tr.endSec - tr.moveEndSec
 
-  // Phase 1: static prev geometry, departing blocks fade out cleanly in place
-  if (fadeOutSpan > 1e-6 && t <= tr.fadeOutEndSec) {
-    const outOp = 1 - smootherstep((t - tr.startSec) / fadeOutSpan)
-    deltaY.set(pA.layout.deltaY)
-    for (let i = 0; i < tr.retained.length; i++) {
-      const blk = plan.blocks[tr.retained[i]]
-      for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-        opacity[s] = 1
-        visible[s] = 1
-      }
+  // During a fade the score is stationary. Only staves absent from the
+  // moving stack can fade. A sustained note keeps its full opacity.
+  const leaving = fadeOutSpan > 1e-6 && t <= tr.fadeOutEndSec
+  if (leaving || (fadeInSpan > 1e-6 && t >= tr.moveEndSec)) {
+    const source = leaving ? prev : shot
+    const p = source.placement
+    const held = (leaving ? tr.exchange?.before : tr.exchange?.after)?.resolvedBlocks ?? tr.retained
+    const alpha = leaving
+      ? 1 - smootherstep((t - tr.startSec) / fadeOutSpan)
+      : smootherstep((t - tr.moveEndSec) / fadeInSpan)
+    for (const id of p.blocks) {
+      const block = plan.blocks[id]
+      const value = held.includes(id) ? 1 : alpha
+      opacity.fill(value, block.startStaff, block.endStaff + 1)
+      visible.fill(value > 0.002 ? 1 : 0, block.startStaff, block.endStaff + 1)
     }
-    const outVis = outOp > 0.002 ? 1 : 0
-    for (let i = 0; i < tr.outgoing.length; i++) {
-      const blk = plan.blocks[tr.outgoing[i]]
-      for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-        opacity[s] = outOp
-        visible[s] = outVis
-      }
-    }
-    const omissions: OmittedStaffGap[] =
-      outOp > 0.02 ? prev.omissions.map((g) => ({ ...g, opacity: g.opacity * outOp })) : []
     return {
-      layout: {
-        deltaY,
-        opacity,
-        visible,
-        topAnchorDeltaY: pA.layout.topAnchorDeltaY,
-        worldTopY: pA.layout.worldTopY,
-        worldBottomY: pA.layout.worldBottomY,
-        inkWorldTopY: pA.layout.inkWorldTopY,
-        inkWorldBottomY: pA.layout.inkWorldBottomY,
-        isIdentity: false,
-      },
-      scale: pA.scale,
-      offsetY: pA.offsetY,
-      svgH: plan.hostH,
-      playheadX: plan.playheadX,
-      omissions,
-      activeShotId: prev.id,
-      intent: prev.intent,
-      inTransition: true,
+      layout: { ...p.layout, opacity, visible, isIdentity: false },
+      scale: p.scale, offsetY: p.offsetY, svgH: plan.hostH, playheadX: plan.playheadX,
+      omissions: tr.exchange ? source.omissions :
+        alpha > 0.02 ? source.omissions.map(g => ({ ...g, opacity: g.opacity * alpha })) : [],
+      activeShotId: source.id, intent: source.intent, inTransition: true,
     }
   }
 
-  // Phase 3: static next geometry, entering blocks fade in cleanly at their destination Y
-  if (fadeInSpan > 1e-6 && t >= tr.moveEndSec) {
-    const inOp = smootherstep((t - tr.moveEndSec) / fadeInSpan)
-    deltaY.set(pB.layout.deltaY)
-    for (let i = 0; i < tr.retained.length; i++) {
-      const blk = plan.blocks[tr.retained[i]]
-      for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-        opacity[s] = 1
-        visible[s] = 1
+  if (tr.exchange && tr.exchangeSec !== undefined) {
+    const before = t < tr.exchangeSec
+    const source = before ? prev : shot
+    const p = source.placement
+    const stack = before ? tr.exchange.before : tr.exchange.after
+    const ids = stack.resolvedBlocks
+    const progress = before
+      ? (t - tr.fadeOutEndSec) / (tr.exchangeSec - tr.fadeOutEndSec)
+      : (tr.moveEndSec - t) / (tr.moveEndSec - tr.exchangeSec)
+    const weight = smootherstep(progress)
+    const scale = p.scale + (tr.exchange.scale - p.scale) * weight
+    // Both endpoints respect ink gaps. Interpolate their screen positions
+    // and scale together to preserve those inequalities throughout the move.
+    for (const id of ids) {
+      const block = plan.blocks[id]
+      const j = block.startStaff
+      const orig = plan.staffGeoms[j].topY
+      const start = (orig + p.layout.deltaY[j]) * p.scale + p.offsetY
+      const shift = (start + (stack.positions[j] - start) * weight - p.offsetY) / scale - orig
+      for (let s = j; s <= block.endStaff; s++) {
+        deltaY[s] = shift
+        opacity[s] = visible[s] = 1
       }
     }
-    const inVis = inOp > 0.002 ? 1 : 0
-    for (let i = 0; i < tr.incoming.length; i++) {
-      const blk = plan.blocks[tr.incoming[i]]
-      for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-        opacity[s] = inOp
-        visible[s] = inVis
-      }
-    }
-    const omissions: OmittedStaffGap[] =
-      inOp > 0.02 ? shot.omissions.map((g) => ({ ...g, opacity: g.opacity * inOp })) : []
+    const first = plan.blocks[ids[0]].startStaff
+    const last = plan.blocks[ids[ids.length - 1]].endStaff
+    const head = deltaY[first] - p.layout.deltaY[first]
+    const worldTopY = plan.staffGeoms[first].topY + deltaY[first] - stack.topHead
+    const worldBottomY = plan.staffGeoms[last].bottomY + deltaY[last] + stack.botFoot
     return {
       layout: {
-        deltaY,
-        opacity,
-        visible,
-        topAnchorDeltaY: pB.layout.topAnchorDeltaY,
-        worldTopY: pB.layout.worldTopY,
-        worldBottomY: pB.layout.worldBottomY,
-        inkWorldTopY: pB.layout.inkWorldTopY,
-        inkWorldBottomY: pB.layout.inkWorldBottomY,
-        isIdentity: false,
+        deltaY, opacity, visible, isIdentity: false,
+        topAnchorDeltaY: p.layout.topAnchorDeltaY + head,
+        worldTopY, worldBottomY, inkWorldTopY: worldTopY, inkWorldBottomY: worldBottomY,
       },
-      scale: pB.scale,
-      offsetY: pB.offsetY,
-      svgH: plan.hostH,
-      playheadX: plan.playheadX,
-      omissions,
-      activeShotId: shot.id,
-      intent: shot.intent,
-      inTransition: true,
+      scale, offsetY: p.offsetY, svgH: plan.hostH, playheadX: plan.playheadX,
+      omissions: source.omissions, activeShotId: source.id, intent: source.intent, inTransition: true,
     }
   }
 
-  // Phase 2: only shared blocks visible — perspective-weighted (1/sqrt(scale)) convex screen-Y & scale glide.
+  // Phase 2: shared blocks glide — perspective-weighted (1/sqrt(scale)) convex screen-Y & scale glide.
   // Because both `scale` and every retained block's `screenY` share the identical convex parameter `w ∈ [0,1]`,
   // `y_j(w) - y_i(w) >= s(w) * D` remains mathematically guaranteed while eliminating solo<->tutti snap!
   const g = smootherstep((t - tr.fadeOutEndSec) / Math.max(1e-6, moveSpan))

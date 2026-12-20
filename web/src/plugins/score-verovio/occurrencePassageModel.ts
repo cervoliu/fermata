@@ -9,7 +9,7 @@ import type {
   StaffRef,
 } from '../../core/types'
 import { barBeatToTick, tickToTime, ticksPerBeat, totalMovementTicks } from '../../core/tickMapper'
-import type { ContinuousScoreProjection, ScoreOccurrence } from './continuousScoreProjection'
+import { findOccurrenceAtPerfTick, type ContinuousScoreProjection, type ScoreOccurrence } from './continuousScoreProjection'
 import type { StaffGeom } from './staffGutter'
 import type { MeasureGeom } from './scrollCamera'
 import type { PartStaffMap, SoundingStateEntry } from './timemapIndex'
@@ -866,8 +866,6 @@ export function buildOccurrencePassageModel(
   const occurrences = projection.occurrences
   const M = occurrences.length
   const S = staffGeoms.length
-  const safeDuration = Math.max(0, Number.isFinite(input.durationSec) ? input.durationSec : 0)
-  const delaySec = (Number.isFinite(input.globalDelayMs) ? input.globalDelayMs : 0) / 1000
 
   const xmlDoc = parseScorePartwiseDoc(projection.musicXml)
   const roster = extractScoreRosterFromDoc(xmlDoc, staffGeoms)
@@ -1227,11 +1225,13 @@ export function buildOccurrencePassageModel(
     }
   }
 
-  const secAtPerfTick = (perfTick: number): number =>
-    clamp(tickToTime(perfTick, alignment as AlignmentPoint[]) - delaySec, 0, safeDuration)
+  // One performed timeline, independent of guide grouping and repeat order.
+  cues.sort((a, b) => a.perfTickStart - b.perfTickStart || b.weight - a.weight ||
+    a.perfTickEnd - b.perfTickEnd || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 
   const soundingMaskForPerfInterval = (startPerfTick: number, endPerfTick: number): Uint8Array => {
     const mask = new Uint8Array(S)
+    if (endPerfTick <= startPerfTick) return mask
     const states = input.soundingStates
     const noteMap = input.noteToStaffIdx
     if (states && states.length > 0 && noteMap) {
@@ -1260,34 +1260,21 @@ export function buildOccurrencePassageModel(
       }
       return mask
     }
-    // Fallback to exact occurrence soundingFlag union
+    // The first and last measures may only partly belong to this shot.
     for (let seq = 0; seq < M; seq++) {
       const occ = occurrences[seq]
       if (occ.perfTickEnd <= startPerfTick) continue
       if (occ.perfTickStart >= endPerfTick) break
       const base = seq * S
       for (let s = 0; s < S; s++) {
-        if (soundingFlag[base + s]) mask[s] = 1
+        if (soundingIntervals[base + s].some(([a, b]) => a < endPerfTick && b > startPerfTick)) mask[s] = 1
       }
     }
     return mask
   }
 
-  const findFirstSeqIntersectingTick = (tick: number): number => {
-    let lo = 0
-    let hi = M - 1
-    let ans = M
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1
-      if (occurrences[mid].perfTickEnd > tick) {
-        ans = mid
-        hi = mid - 1
-      } else {
-        lo = mid + 1
-      }
-    }
-    return ans
-  }
+  const findFirstSeqIntersectingTick = (tick: number) =>
+    findOccurrenceAtPerfTick(projection, Math.max(0, tick))?.seq ?? M
 
   const latestReleaseInInterval = (
     staffIdx: number,
@@ -1331,6 +1318,56 @@ export function buildOccurrencePassageModel(
     return null
   }
 
+  return rebindPassageModelTiming({
+    projection,
+    occurrences,
+    measureGeoms,
+    staffGeoms,
+    inkTable,
+    roster,
+    rosterHash,
+    staffCount: S,
+    blockCount: roster.blocks.length,
+    measureCount: M,
+    soundingFrac,
+    soundingFlag,
+    melodicScore,
+    lowerContourFrac,
+    upperContourFrac,
+    meanConcertMidi,
+    unpitchedFlag,
+    firstOnsetTick,
+    lastOffTick,
+    soundingIntervals,
+    concertOnsetPcs,
+    intervalContours,
+    cues,
+    soundingMaskForPerfInterval,
+    latestReleaseInInterval,
+    earliestAttackInInterval,
+    resolveStaffRefToBlocks: (ref: StaffRef) => resolveStaffRefToBlockIds(ref, roster),
+  }, alignment, input.durationSec, input.globalDelayMs)
+}
+
+/**
+ * O(1) timing rebind for a cached `OccurrencePassageModel` when switching recordings or nudging
+ * `globalDelayMs` without re-parsing MusicXML or recomputing per-bar musical analysis.
+ */
+export function rebindPassageModelTiming(
+  model: Omit<OccurrencePassageModel, 'durationSec' | 'secAtPerfTick' | 'hasSilenceAround'>,
+  alignment: readonly AlignmentPoint[],
+  durationSec: number,
+  globalDelayMs: number
+): OccurrencePassageModel {
+  const safeDuration = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0)
+  const delaySec = (Number.isFinite(globalDelayMs) ? globalDelayMs : 0) / 1000
+  const secAtPerfTick = (perfTick: number) =>
+    clamp(tickToTime(perfTick, alignment as AlignmentPoint[]) - delaySec, 0, safeDuration)
+
+  // Bind every seconds-based query together, including the guard for
+  // silent transitions. A cached score can be played at a different tempo.
+  const { projection, measureCount: M, staffCount: S, occurrences, soundingIntervals } = model
+  const firstSeqAt = (tick: number) => findOccurrenceAtPerfTick(projection, tick)?.seq ?? M
   const hasSilenceAround = (
     boundaryPerfTick: number,
     beforeSec: number,
@@ -1338,7 +1375,7 @@ export function buildOccurrencePassageModel(
   ): boolean => {
     if (M === 0 || S === 0) return true
     const bSec = secAtPerfTick(boundaryPerfTick)
-    const startSeq = Math.min(M - 1, findFirstSeqIntersectingTick(boundaryPerfTick))
+    const startSeq = Math.min(M - 1, firstSeqAt(boundaryPerfTick))
 
     // Walk backward across as many measures as needed until proving `beforeSec` of true silence
     for (let seq = startSeq; seq >= 0; seq--) {
@@ -1383,57 +1420,6 @@ export function buildOccurrencePassageModel(
     return true
   }
 
-  return {
-    projection,
-    occurrences,
-    measureGeoms,
-    staffGeoms,
-    inkTable,
-    roster,
-    rosterHash,
-    staffCount: S,
-    blockCount: roster.blocks.length,
-    measureCount: M,
-    durationSec: safeDuration,
-    soundingFrac,
-    soundingFlag,
-    melodicScore,
-    lowerContourFrac,
-    upperContourFrac,
-    meanConcertMidi,
-    unpitchedFlag,
-    firstOnsetTick,
-    lastOffTick,
-    soundingIntervals,
-    concertOnsetPcs,
-    intervalContours,
-    cues,
-    secAtPerfTick,
-    soundingMaskForPerfInterval,
-    latestReleaseInInterval,
-    earliestAttackInInterval,
-    hasSilenceAround,
-    resolveStaffRefToBlocks: (ref: StaffRef) => resolveStaffRefToBlockIds(ref, roster),
-  }
-}
-
-/**
- * O(1) timing rebind for a cached `OccurrencePassageModel` when switching recordings or nudging
- * `globalDelayMs` without re-parsing MusicXML or recomputing per-bar musical analysis.
- */
-export function rebindPassageModelTiming(
-  model: OccurrencePassageModel,
-  alignment: readonly AlignmentPoint[],
-  durationSec: number,
-  globalDelayMs: number
-): OccurrencePassageModel {
-  const safeDuration = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0)
-  const delaySec = (Number.isFinite(globalDelayMs) ? globalDelayMs : 0) / 1000
-  return {
-    ...model,
-    durationSec: safeDuration,
-    secAtPerfTick: (perfTick: number) =>
-      clamp(tickToTime(perfTick, alignment as AlignmentPoint[]) - delaySec, 0, safeDuration),
-  }
+  return { ...model, durationSec: safeDuration, secAtPerfTick, hasSilenceAround }
 }
 

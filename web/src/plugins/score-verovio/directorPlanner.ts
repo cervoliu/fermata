@@ -7,6 +7,7 @@ import type {
   FormSection,
   MeterSpec,
 } from '../../core/types'
+import { findOccurrenceAtPerfTick } from './continuousScoreProjection'
 import { barBeatToTick, totalMovementTicks } from '../../core/tickMapper'
 import {
   computeStaffDoublingSimilarity,
@@ -22,6 +23,7 @@ import {
 } from './placementSolver'
 import {
   compileShotTransition,
+  fitShotBetweenExchanges,
   computeOmittedGapsForMask,
   TRANSITION_LEAD_FINISH_SEC,
   type DirectionDiagnostic,
@@ -37,14 +39,13 @@ const MIN_SPLIT_HALF_SEC = 8.0
 const MIN_SPLIT_HALF_BARS = 3
 const ORCHESTRATION_SHIFT_JACCARD = 0.45
 const DOUBLING_CLUSTER_THRESHOLD = 0.65
+const COMFORTABLE_STAFF_PX = 28
 const SCALE_REUSE_REL_TOL = 0.14
 const SHORT_GAP_INHERIT_SEC = 4.0
 /** Minimum useful stationary reading time for an isolated solo bracketed by returning ensemble forces. */
 const MIN_SOLO_STABLE_READ_SEC = 4.5
 /** Estimated combined entry + exit transition overhead for evaluating short-solo churn. */
 const SOLO_ROUNDTRIP_TRANSITION_SEC = 3.2
-/** Minimum staff height (CSS px) required to insert a smooth union-bridge on tight legato exchanges. */
-const MIN_UNION_BRIDGE_STAFF_PX = 18
 
 export interface PlanDirectedPresentationInput {
   readonly model: OccurrencePassageModel
@@ -61,6 +62,7 @@ export interface PlanDirectedPresentationInput {
 }
 
 interface CandidateBoundary {
+  readonly tick: number
   readonly seq: number
   readonly timeSec: number
   readonly priority: number // 3 = form, 2.5 = motif, 1 = orchestration shift
@@ -155,27 +157,21 @@ function blockMeanPitchInRange(
   return cnt > 0 ? sum / cnt : -1000
 }
 
-function blockRangeSoundingBars(
-  model: OccurrencePassageModel,
-  bId: number,
-  seqStart: number,
-  seqEnd: number
-): number {
-  const blk = model.roster.blocks[bId]
-  const S = model.staffCount
-  let cnt = 0
-  for (let seq = seqStart; seq <= seqEnd; seq++) {
-    const base = seq * S
-    let hit = false
-    for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-      if (model.soundingFlag[base + s]) {
-        hit = true
-        break
+// Duration inside the exact cue/shot intersection, including notes held
+// across a boundary. For a grand staff rank the most active hand.
+function soundingTicks(model: OccurrencePassageModel, id: number, span: TickSpan): number {
+  const block = model.roster.blocks[id]
+  let best = 0
+  for (let s = block.startStaff; s <= block.endStaff; s++) {
+    let ticks = 0
+    for (let seq = span.seqStart; seq <= span.seqEnd; seq++) {
+      for (const [on, off] of model.soundingIntervals[seq * model.staffCount + s]) {
+        ticks += Math.max(0, Math.min(off, span.perfTickEnd) - Math.max(on, span.perfTickStart))
       }
     }
-    if (hit) cnt++
+    best = Math.max(best, ticks)
   }
-  return cnt
+  return best
 }
 
 function jaccardBlocks(a: readonly number[], b: readonly number[]): number {
@@ -203,6 +199,17 @@ function barRangeActiveBlocks(
   return out
 }
 
+type TickSpan = Pick<AutoSpan, 'perfTickStart' | 'perfTickEnd' | 'seqStart' | 'seqEnd'>
+
+// Geometry includes every touched measure. Adjacent shots may share a
+// measure, but their half-open performance intervals must never overlap.
+function tickSpan(model: OccurrencePassageModel, start: number, end: number): TickSpan {
+  const first = findOccurrenceAtPerfTick(model.projection, start)
+  const last = findOccurrenceAtPerfTick(model.projection, end - 1)
+  if (!first || !last || start >= end) throw new Error('Invalid performance interval')
+  return { perfTickStart: start, perfTickEnd: end, seqStart: first.seq, seqEnd: last.seq }
+}
+
 /**
  * Segment an uncovered performance occurrence range `[gapSeqStart, gapSeqEnd]` into musically
  * coherent phrases using form sections, motif entrances, and sharp orchestration shifts.
@@ -210,24 +217,16 @@ function barRangeActiveBlocks(
 function segmentGapIntoSpans(
   model: OccurrencePassageModel,
   meter: MeterSpec,
-  gapSeqStart: number,
-  gapSeqEnd: number,
+  gap: TickSpan,
   form?: readonly FormSection[]
 ): AutoSpan[] {
   const occs = model.occurrences
-  const gapStartSec = model.secAtPerfTick(occs[gapSeqStart].perfTickStart)
-  const gapEndSec = model.secAtPerfTick(occs[gapSeqEnd].perfTickEnd)
-  const bySeq = new Map<number, CandidateBoundary>()
-
-  const addBoundary = (seq: number, priority: number) => {
-    if (seq <= gapSeqStart || seq > gapSeqEnd) return
-    const existing = bySeq.get(seq)
-    if (existing && existing.priority >= priority) return
-    bySeq.set(seq, {
-      seq,
-      timeSec: model.secAtPerfTick(occs[seq].perfTickStart),
-      priority,
-    })
+  const { seqStart: gapSeqStart, seqEnd: gapSeqEnd, perfTickStart, perfTickEnd } = gap
+  const byTick = new Map<number, CandidateBoundary>()
+  const addBoundary = (seq: number, priority: number, tick = occs[seq].perfTickStart) => {
+    if (tick <= perfTickStart || tick >= perfTickEnd) return
+    if ((byTick.get(tick)?.priority ?? -Infinity) >= priority) return
+    byTick.set(tick, { tick, seq, timeSec: model.secAtPerfTick(tick), priority })
   }
 
   // 1. Form section & subsection starts projected onto every performed occurrence
@@ -254,7 +253,12 @@ function segmentGapIntoSpans(
   // 2. Active motif entrances (already projected onto performance occurrences!)
   for (const cue of model.cues) {
     if (cue.kind === 'motif') {
-      addBoundary(cue.seqStart, cue.weight >= 1.0 ? 2.6 : 2.2)
+      // A pickup may introduce the next formal section before its barline.
+      // Give that entrance the same priority so the earlier beat wins.
+      const bar = occs[cue.seqStart]
+      const pickup = cue.perfTickStart > bar.perfTickStart && cue.perfTickEnd > bar.perfTickEnd &&
+        byTick.get(bar.perfTickEnd)?.priority === 3
+      addBoundary(cue.seqStart, pickup ? 3 : cue.weight >= 1 ? 2.6 : 2.2, cue.perfTickStart)
     }
   }
 
@@ -271,12 +275,12 @@ function segmentGapIntoSpans(
     }
   }
 
-  const sortedByPrio = Array.from(bySeq.values()).sort((a, b) =>
+  const sortedByPrio = Array.from(byTick.values()).sort((a, b) =>
     b.priority !== a.priority ? b.priority - a.priority : a.timeSec - b.timeSec
   )
   const chosen: CandidateBoundary[] = [
-    { seq: gapSeqStart, timeSec: gapStartSec, priority: 10 },
-    { seq: gapSeqEnd + 1, timeSec: gapEndSec, priority: 10 },
+    { tick: perfTickStart, seq: gapSeqStart, timeSec: model.secAtPerfTick(perfTickStart), priority: 10 },
+    { tick: perfTickEnd, seq: gapSeqEnd + 1, timeSec: model.secAtPerfTick(perfTickEnd), priority: 10 },
   ]
 
   for (const cand of sortedByPrio) {
@@ -292,7 +296,7 @@ function segmentGapIntoSpans(
     }
     if (!tooClose) chosen.push(cand)
   }
-  chosen.sort((a, b) => a.seq - b.seq)
+  chosen.sort((a, b) => a.tick - b.tick)
 
   // Split overly long spans (>28s) only at genuine internal orchestration shifts
   const refined: CandidateBoundary[] = [chosen[0]]
@@ -318,6 +322,7 @@ function segmentGapIntoSpans(
       }
       if (bestSeq !== -1) {
         refined.push({
+          tick: occs[bestSeq].perfTickStart,
           seq: bestSeq,
           timeSec: model.secAtPerfTick(occs[bestSeq].perfTickStart),
           priority: 1,
@@ -329,14 +334,10 @@ function segmentGapIntoSpans(
 
   const spans: AutoSpan[] = []
   for (let i = 0; i < refined.length - 1; i++) {
-    const seqStart = refined[i].seq
-    const seqEnd = Math.max(seqStart, refined[i + 1].seq - 1)
+    const span = tickSpan(model, refined[i].tick, refined[i + 1].tick)
     spans.push({
-      id: `auto-s${seqStart}-${seqEnd}`,
-      seqStart,
-      seqEnd,
-      perfTickStart: occs[seqStart].perfTickStart,
-      perfTickEnd: occs[seqEnd].perfTickEnd,
+      id: `auto-s${span.seqStart}-${span.seqEnd}-t${span.perfTickStart}`,
+      ...span,
       startSec: refined[i].timeSec,
       endSec: refined[i + 1].timeSec,
     })
@@ -386,11 +387,15 @@ function buildCompleteLinkClusters(
   return clusters
 }
 
+// One performed occurrence may need multiple instruments. Each instrument
+// resolves to a single verified block or a list of semantic alternatives.
+type MotifEntrance = readonly (readonly number[])[]
+
 interface PassageScoringContext {
   readonly seqStart: number
   readonly seqEnd: number
   readonly activeBlocks: readonly number[]
-  readonly motifRequirements: readonly (readonly number[])[]
+  readonly entrances: readonly MotifEntrance[]
   readonly commentaryPreferredBlocks: ReadonlySet<number>
   readonly lowerContourBestBlock: number
   readonly upperContourBestBlock: number
@@ -399,21 +404,21 @@ interface PassageScoringContext {
   /** Per-block peak melodic score across active subwindow, normalized. */
   readonly blockPeakScore: Float64Array
   readonly blockMeanPitch: Float64Array
-  readonly blockActiveBars: Int32Array
   /** Upper bound F(activeBlocks) for normalized coverage regret. */
   readonly maxObjective: number
 }
 
 function buildPassageScoringContext(
   model: OccurrencePassageModel,
-  seqStart: number,
-  seqEnd: number
+  span: TickSpan
 ): PassageScoringContext {
+  const { seqStart, seqEnd, perfTickStart, perfTickEnd } = span
   const B = model.blockCount
-  const activeBlocks = barRangeActiveBlocks(model, seqStart, seqEnd)
+  const activeBlocks = model.roster.blocks
+    .filter(block => soundingTicks(model, block.id, span) > 0)
+    .map(block => block.id)
   const blockPeakScore = new Float64Array(B)
   const blockMeanPitch = new Float64Array(B)
-  const blockActiveBars = new Int32Array(B)
 
   const lowerSum = new Float64Array(B)
   const upperSum = new Float64Array(B)
@@ -421,7 +426,6 @@ function buildPassageScoringContext(
 
   for (const b of activeBlocks) {
     blockMeanPitch[b] = blockMeanPitchInRange(model, b, seqStart, seqEnd)
-    blockActiveBars[b] = blockRangeSoundingBars(model, b, seqStart, seqEnd)
     const blk = model.roster.blocks[b]
     let peak = 0
     for (let seq = seqStart; seq <= seqEnd; seq++) {
@@ -451,17 +455,18 @@ function buildPassageScoringContext(
     }
   }
 
-  // Collect independent per-instrument motif requirements overlapping [seqStart, seqEnd]
-  const motifRequirements: number[][] = []
-  const seenReqKeys = new Set<string>()
+  // Keep simultaneous and successive entrances distinct, including within a single bar.
+  const entrances: MotifEntrance[] = []
   const commentaryPreferredBlocks = new Set<number>()
   const activeSet = new Set<number>(activeBlocks)
 
   for (const cue of model.cues) {
-    if (cue.seqEnd < seqStart || cue.seqStart > seqEnd) continue
-    const ovStart = Math.max(seqStart, cue.seqStart)
-    const ovEnd = Math.min(seqEnd, cue.seqEnd)
+    const start = Math.max(perfTickStart, cue.perfTickStart)
+    const end = Math.min(perfTickEnd, cue.perfTickEnd)
+    if (start >= end) continue
     if (cue.kind === 'motif') {
+      const overlap = tickSpan(model, start, end)
+      const requirements: number[][] = []
       const reqLists =
         cue.requirementBlockSets.length > 0
           ? cue.requirementBlockSets
@@ -469,27 +474,23 @@ function buildPassageScoringContext(
             ? [cue.familyBlockIds]
             : []
       for (const req of reqLists) {
-        // Restrict to candidates actually sounding during the cue overlap, ordered best-chair-first:
-        // (1) sounding coverage in cue overlap -> (2) peak melodic distinctiveness -> (3) concert pitch -> (4) earlier staff order (Chair 1)
+        const sounding = new Map(req.map(b => [b, soundingTicks(model, b, overlap)]))
         const eligible = req
-          .filter((b) => activeSet.has(b) && blockRangeSoundingBars(model, b, ovStart, ovEnd) > 0)
+          .filter(b => sounding.get(b)! > 0)
           .sort((a, b) => {
-            const covA = blockRangeSoundingBars(model, a, ovStart, ovEnd)
-            const covB = blockRangeSoundingBars(model, b, ovStart, ovEnd)
-            if (covB !== covA) return covB - covA
+            const diff = sounding.get(b)! - sounding.get(a)!
+            if (diff !== 0) return diff
             const qDiff = blockPeakScore[b] - blockPeakScore[a]
             if (Math.abs(qDiff) > 0.05) return qDiff
             const pDiff = blockMeanPitch[b] - blockMeanPitch[a]
             if (Math.abs(pDiff) > 1.0) return pDiff
             return a - b
           })
-        if (eligible.length === 0) continue
-        const key = eligible.join(',')
-        if (!seenReqKeys.has(key)) {
-          seenReqKeys.add(key)
-          motifRequirements.push(eligible)
-        }
+        // Distinct occurrences are independent listening tasks, even when
+        // a single steady shot can cover all of their entrances.
+        if (eligible.length) requirements.push(eligible)
       }
+      if (requirements.length) entrances.push(requirements)
     } else {
       for (const req of cue.requirementBlockSets) {
         for (const b of req) if (activeSet.has(b)) commentaryPreferredBlocks.add(b)
@@ -503,7 +504,8 @@ function buildPassageScoringContext(
   // Per-bar complete-link doubling clusters
   const barClusters: number[][][] = []
   for (let seq = seqStart; seq <= seqEnd; seq++) {
-    const barActive = activeBlocks.filter((b) => blockActiveInRange(model, b, seq, seq))
+    const bar = { ...span, seqStart: seq, seqEnd: seq }
+    const barActive = activeBlocks.filter(b => soundingTicks(model, b, bar) > 0)
     barClusters.push(buildCompleteLinkClusters(model, seq, barActive))
   }
 
@@ -511,14 +513,13 @@ function buildPassageScoringContext(
     seqStart,
     seqEnd,
     activeBlocks,
-    motifRequirements,
+    entrances,
     commentaryPreferredBlocks,
     lowerContourBestBlock,
     upperContourBestBlock,
     barClusters,
     blockPeakScore,
     blockMeanPitch,
-    blockActiveBars,
     maxObjective: 1,
   }
   const maxObjective = Math.max(1e-6, evaluateMusicalCoverage(model, ctx, activeBlocks))
@@ -566,11 +567,14 @@ function evaluateMusicalCoverage(
   const fPeak = ctx.activeBlocks.length > 0 ? peakSum / Math.max(1, Math.min(ctx.activeBlocks.length, 8)) : 0
 
   // Explicit motif requirement & outer-contour satisfaction bonuses
-  let motifSat = 0
-  for (const req of ctx.motifRequirements) {
-    if (req.some((b) => selected.has(b))) motifSat++
+  // A tutti statement must not outweigh a solo response simply because
+  // it is doubled on more staves.
+  let motifFrac = 0
+  for (const entrance of ctx.entrances) {
+    const hits = entrance.filter(req => req.some(b => selected.has(b))).length
+    motifFrac += hits / entrance.length
   }
-  const motifFrac = ctx.motifRequirements.length > 0 ? motifSat / ctx.motifRequirements.length : 0
+  if (ctx.entrances.length) motifFrac /= ctx.entrances.length
 
   const outerBonus =
     (ctx.lowerContourBestBlock >= 0 && selected.has(ctx.lowerContourBestBlock) ? 0.35 : 0) +
@@ -616,11 +620,16 @@ function selectBlocksLexicographically(
   // Step 1: Mandatory authored blocks
   for (const b of mandatoryBlocks) addBlock(b, true)
 
-  // Step 2: Satisfy each independent motif instrument requirement where feasible
-  for (const req of ctx.motifRequirements) {
-    if (req.some((b) => pickedSet.has(b))) continue
-    for (const candidate of req) {
-      if (addBlock(candidate, false)) break
+  // Step 2: Give each entrance a representative before filling doublings.
+  // This also covers overlapping cues too close for separate shots.
+  const represented = (entry: MotifEntrance, except?: number) =>
+    entry.some(req => req.some(b => b !== except && pickedSet.has(b)))
+  for (const entry of ctx.entrances) {
+    if (!represented(entry)) entry.some(req => req.some(b => addBlock(b)))
+  }
+  for (const entry of ctx.entrances) {
+    for (const req of entry) {
+      if (!req.some(b => pickedSet.has(b))) req.some(b => addBlock(b))
     }
   }
 
@@ -681,10 +690,15 @@ function selectBlocksLexicographically(
       for (let i = 0; i < picked.length; i++) {
         const outB = picked[i]
         if (mandatorySet.has(outB)) continue
+        // An exchange may replace a doubling, but not the only visible
+        // representative of an entrance with unrelated accompaniment.
+        const dependent = ctx.entrances.filter(entry =>
+          represented(entry) && !represented(entry, outB)
+        )
         let bestIn = -1
         let bestScore = curScore + 0.015
         for (const inB of ctx.activeBlocks) {
-          if (pickedSet.has(inB)) continue
+          if (pickedSet.has(inB) || dependent.some(entry => !entry.some(req => req.includes(inB)))) continue
           const trial = [...picked]
           trial[i] = inB
           if (!fitsWith(trial)) continue
@@ -725,12 +739,18 @@ function measurePlacementScreenDrift(
   return shared > 0 ? driftSum / shared : 120
 }
 
+// Keep this continuous at the readability threshold. A quantized 23.999px
+// staff must not score better than a 27px one.
+function focusCost(px: number): number {
+  return Math.max(0, COMFORTABLE_STAFF_PX - px) * 0.12 + Math.max(0, DIRECTED_MIN_STAFF_PX - px) * 1.4
+}
+
 function buildAutoCandidatesForSpan(
   model: OccurrencePassageModel,
   solver: PlacementSolver,
   span: AutoSpan
 ): PlacementCandidate[] {
-  const ctx = buildPassageScoringContext(model, span.seqStart, span.seqEnd)
+  const ctx = buildPassageScoringContext(model, span)
   if (ctx.activeBlocks.length === 0) {
     return [
       {
@@ -770,16 +790,9 @@ function buildAutoCandidatesForSpan(
     const cov = evaluateMusicalCoverage(model, ctx, placement.blocks)
     const regret = clamp((ctx.maxObjective - cov) / ctx.maxObjective, 0, 1)
 
-    let legibilityCost = 0
-    if (intent === 'focus') {
-      if (placement.staffPx < DIRECTED_MIN_STAFF_PX) {
-        legibilityCost += (DIRECTED_MIN_STAFF_PX - placement.staffPx) * 1.4
-      } else if (placement.staffPx < 28) {
-        legibilityCost += (28 - placement.staffPx) * 0.12
-      }
-    } else {
-      legibilityCost += placement.staffPx < 20 ? 6.0 : 1.2
-    }
+    const legibilityCost = intent === 'focus'
+      ? focusCost(placement.staffPx)
+      : placement.staffPx < 20 ? 6.0 : 1.2
 
     candidates.push({
       intent,
@@ -800,21 +813,17 @@ function buildAutoCandidatesForSpan(
     )
   }
 
-  // Candidate 2: Preferred crisp focus (~34px target)
-  const targetMaxH = solver.availH / solver.targetFocusScale
-  const crispBlocks = selectBlocksLexicographically(model, solver, ctx, visStart, visEnd, targetMaxH)
-  if (crispBlocks.length > 0) {
-    pushCandidate(crispBlocks, DIRECTED_TARGET_STAFF_PX, 'focus')
+  // Evaluate the knee of the readability cost as well as both extremes.
+  // All three use the same musical priorities and screen-height budget.
+  let denseBlocks: number[] = []
+  for (const px of [COMFORTABLE_STAFF_PX, DIRECTED_TARGET_STAFF_PX, DIRECTED_MIN_STAFF_PX]) {
+    const budget = solver.availH * solver.medianStaffHeight / px
+    const ids = selectBlocksLexicographically(model, solver, ctx, visStart, visEnd, budget)
+    if (ids.length) pushCandidate(ids, px, 'focus')
+    if (px === DIRECTED_MIN_STAFF_PX) denseBlocks = ids
   }
 
-  // Candidate 3: Dense readable focus (~24px floor) admitting more independent lines in large tuttis
-  const minMaxH = solver.availH / solver.minFocusScale
-  const denseBlocks = selectBlocksLexicographically(model, solver, ctx, visStart, visEnd, minMaxH)
-  if (denseBlocks.length > 0) {
-    pushCandidate(denseBlocks, DIRECTED_MIN_STAFF_PX, 'focus')
-  }
-
-  // Candidate 4: Deliberate overview ONLY when the full orchestra remains >= 20px (never microscopic tutti)
+  // Deliberate overview ONLY when the full orchestra remains >= 20px (never microscopic tutti)
   if (ctx.activeBlocks.length / Math.max(1, model.blockCount) >= 0.72) {
     const ovw = solver.fitOverview(span.seqStart, span.seqEnd)
     if (ovw.staffPx >= 20) {
@@ -844,16 +853,9 @@ function buildAutoCandidatesForSpan(
   return candidates
 }
 
-interface RawScheduledSegment {
-  readonly id: string
+interface RawScheduledSegment extends AutoSpan {
   readonly source: 'authored' | 'auto'
   readonly intent: DirectionShotIntent
-  readonly seqStart: number
-  readonly seqEnd: number
-  readonly perfTickStart: number
-  readonly perfTickEnd: number
-  readonly startSec: number
-  readonly endSec: number
   readonly placement: Placement
   readonly primaryBlocks: readonly number[]
   readonly transitionPolicy: DirectionTransitionPolicy
@@ -867,21 +869,22 @@ function planAutoGap(
   model: OccurrencePassageModel,
   solver: PlacementSolver,
   meter: MeterSpec,
-  gapSeqStart: number,
-  gapSeqEnd: number,
+  gap: TickSpan,
   leftNeighbor: Placement | undefined,
   rightNeighbor: Placement | undefined,
   form?: readonly FormSection[]
 ): RawScheduledSegment[] {
-  const occs = model.occurrences
-  const gapStartSec = model.secAtPerfTick(occs[gapSeqStart].perfTickStart)
-  const gapEndSec = model.secAtPerfTick(occs[gapSeqEnd].perfTickEnd)
+  const { seqStart: gapSeqStart, seqEnd: gapSeqEnd, perfTickStart, perfTickEnd } = gap
+  const gapStartSec = model.secAtPerfTick(perfTickStart)
+  const gapEndSec = model.secAtPerfTick(perfTickEnd)
   const gapDur = Math.max(0, gapEndSec - gapStartSec)
 
   // Very short uncovered gap adjacent to an authored focus placement: inherit compatible neighbor
   if (gapDur < SHORT_GAP_INHERIT_SEC && (leftNeighbor || rightNeighbor)) {
     const inheritFrom = leftNeighbor ?? rightNeighbor!
-    if (!inheritFrom.isOverviewIdentity) {
+    const compatible = !inheritFrom.isOverviewIdentity && buildPassageScoringContext(model, gap)
+      .entrances.every(entry => entry.every(req => req.some(b => inheritFrom.blocks.includes(b))))
+    if (compatible) {
       const refit = solver.fit(gapSeqStart, gapSeqEnd, inheritFrom.blocks, {
         targetStaffPx: inheritFrom.staffPx,
         preferredScale: inheritFrom.scale,
@@ -891,13 +894,10 @@ function planAutoGap(
       if (refit) {
         return [
           {
-            id: `auto-bridge-s${gapSeqStart}-${gapSeqEnd}`,
+            id: `auto-bridge-s${gapSeqStart}-${gapSeqEnd}-t${perfTickStart}`,
             source: 'auto',
             intent: 'focus',
-            seqStart: gapSeqStart,
-            seqEnd: gapSeqEnd,
-            perfTickStart: occs[gapSeqStart].perfTickStart,
-            perfTickEnd: occs[gapSeqEnd].perfTickEnd,
+            ...gap,
             startSec: gapStartSec,
             endSec: gapEndSec,
             placement: refit,
@@ -909,7 +909,7 @@ function planAutoGap(
     }
   }
 
-  const spans = segmentGapIntoSpans(model, meter, gapSeqStart, gapSeqEnd, form)
+  const spans = segmentGapIntoSpans(model, meter, gap, form)
   const candsPerSpan = spans.map((sp) => buildAutoCandidatesForSpan(model, solver, sp))
   const P = spans.length
 
@@ -919,6 +919,28 @@ function planAutoGap(
     const driftNorm = Math.min(1, measurePlacementScreenDrift(model, prevP, nextP) / 140)
     const intentSwitch = prevInt !== nextInt ? 0.9 : 0
     return churn * 2.2 + driftNorm * 0.6 + (scaleRel > 0.12 ? scaleRel * 3.2 : 0) + intentSwitch
+  }
+
+  // Score the actual handoff while the whole sequence is still selectable.
+  // A readable shot in isolation may require a much smaller scale next to
+  // another roster. Count only the additional loss incurred by this edge.
+  const handoffCost = (i: number, a: Placement, b: Placement) => {
+    const prev = spans[i - 1]
+    const next = spans[i]
+    const tr = planTransition(model, solver, { ...prev, placement: a }, next, b, 'auto')
+    if (!tr.exchange) return 0
+    const { before, scale } = tr.exchange
+    const px = scale * solver.medianStaffHeight
+    let reversal = 0
+    for (const id of tr.retained) {
+      const j = model.roster.blocks[id].startStaff
+      const y = model.staffGeoms[j].topY
+      const from = (y + a.layout.deltaY[j]) * a.scale + a.offsetY
+      const to = (y + b.layout.deltaY[j]) * b.scale + b.offsetY
+      const at = before.positions[j]
+      reversal = Math.max(reversal, Math.min(from, to) - at, at - Math.max(from, to))
+    }
+    return focusCost(px) - focusCost(Math.min(a.staffPx, b.staffPx)) + reversal / px
   }
 
   const dpCost: number[][] = candsPerSpan.map((cs) => new Array<number>(cs.length).fill(Number.POSITIVE_INFINITY))
@@ -942,6 +964,7 @@ function planAutoGap(
         const total =
           dpCost[i - 1][p] +
           edgeTransitionCost(prev.placement, cur.placement, prev.intent, cur.intent) +
+          handoffCost(i, prev.placement, cur.placement) +
           cur.nodeCost
         if (total < dpCost[i][c]) {
           dpCost[i][c] = total
@@ -1125,9 +1148,9 @@ function retainShortSolosInAutoSegments(
  */
 function computeBoundaryTransitionConstraints(
   model: OccurrencePassageModel,
-  prevSeg: RawScheduledSegment,
+  prevSeg: AutoSpan,
   prevBlocks: readonly number[],
-  curSeg: RawScheduledSegment,
+  curSeg: AutoSpan,
   nextBlocks: readonly number[],
   boundarySec: number
 ): TransitionConstraints {
@@ -1135,6 +1158,8 @@ function computeBoundaryTransitionConstraints(
   const nextSet = new Set<number>(nextBlocks)
 
   // 1. Latest release time of any outgoing block strictly inside prevSeg's [perfTickStart, perfTickEnd)
+  const releases = new Map<number, number>()
+  const attacks = new Map<number, number>()
   let latestOutgoingReleaseSec: number | undefined
   for (const b of prevBlocks) {
     if (nextSet.has(b)) continue
@@ -1143,6 +1168,7 @@ function computeBoundaryTransitionConstraints(
       const offTick = model.latestReleaseInInterval(s, prevSeg.perfTickStart, prevSeg.perfTickEnd)
       if (offTick !== null) {
         const sec = model.secAtPerfTick(offTick)
+        releases.set(b, Math.max(releases.get(b) ?? -Infinity, sec))
         if (latestOutgoingReleaseSec === undefined || sec > latestOutgoingReleaseSec) {
           latestOutgoingReleaseSec = sec
         }
@@ -1159,6 +1185,7 @@ function computeBoundaryTransitionConstraints(
       const onTick = model.earliestAttackInInterval(s, curSeg.perfTickStart, curSeg.perfTickEnd)
       if (onTick !== null) {
         const sec = model.secAtPerfTick(onTick)
+        attacks.set(b, Math.min(attacks.get(b) ?? Infinity, sec))
         if (earliestIncomingAttackSec === undefined || sec < earliestIncomingAttackSec) {
           earliestIncomingAttackSec = sec
         }
@@ -1170,6 +1197,7 @@ function computeBoundaryTransitionConstraints(
   const silentBoundary = model.hasSilenceAround(curSeg.perfTickStart, 0.35, 0.35)
 
   return {
+    releases, attacks,
     earliestOutgoingFadeSec: latestOutgoingReleaseSec,
     latestIncomingReadySec:
       earliestIncomingAttackSec !== undefined
@@ -1180,6 +1208,31 @@ function computeBoundaryTransitionConstraints(
         : undefined,
     silentBoundary,
   }
+}
+
+/** Candidate scoring and playback must use the same timing and ink geometry. */
+function planTransition(
+  model: OccurrencePassageModel, solver: PlacementSolver,
+  prev: (AutoSpan & Pick<PlannedShot, 'placement'> & Partial<Pick<PlannedShot, 'transition'>>) | undefined,
+  next: AutoSpan, placement: Placement, policy: DirectionTransitionPolicy
+) {
+  const constraints = prev && computeBoundaryTransitionConstraints(
+    model, prev, prev.placement.blocks, next, placement.blocks, next.startSec
+  )
+  return compileShotTransition(
+    prev, placement, next.startSec, next.endSec, policy, constraints,
+    model.roster.blocks, model.staffGeoms,
+    (start, end) => {
+      const scale = Math.min(prev?.placement.scale ?? placement.scale, placement.scale)
+      const window = solver.visibleWorldBoundsForScale(
+        findSeqAtTimeSec(model, start), findSeqAtTimeSec(model, end), scale
+      )
+      return {
+        top: solver.topPadPx, bottom: solver.topPadPx + solver.availH,
+        stack: ids => solver.exchangeStack(ids, window),
+      }
+    }
+  )
 }
 
 /**
@@ -1250,10 +1303,10 @@ function solveAuthoredShotPlacement(
   solver: PlacementSolver,
   spec: DirectionShotSpec,
   shotId: string,
-  seqStart: number,
-  seqEnd: number,
+  span: TickSpan,
   diagnostics: DirectionDiagnostic[]
 ): { placement: Placement; primaryBlocks: number[]; intent: DirectionShotIntent } {
+  const { seqStart, seqEnd } = span
   if (spec.intent === 'overview') {
     return {
       placement: solver.fitOverview(seqStart, seqEnd),
@@ -1355,7 +1408,7 @@ function solveAuthoredShotPlacement(
       const isMultiDivisi = resolved.length > 1
       for (const b of resolved) {
         if (seen.has(b)) continue
-        if (isMultiDivisi && !blockActiveInRange(model, b, seqStart, seqEnd)) continue
+        if (isMultiDivisi && !soundingTicks(model, b, span)) continue
         const trial = [...admitted, b]
         if (solver.measureBlocksHeight(visStart, visEnd, trial) <= minMaxH + 0.5) {
           admitted.push(b)
@@ -1368,7 +1421,7 @@ function solveAuthoredShotPlacement(
   // Optional fill === 'auto': let the lexicographic planner complete remaining musical coverage >= 24px
   let finalBlocks = admitted
   if (focusSpec.fill === 'auto') {
-    const ctx = buildPassageScoringContext(model, seqStart, seqEnd)
+    const ctx = buildPassageScoringContext(model, span)
     finalBlocks = selectBlocksLexicographically(
       model,
       solver,
@@ -1422,8 +1475,7 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
   let activeDirection: DirectionFile | undefined = input.direction
   if (
     activeDirection &&
-    model.rosterHash &&
-    activeDirection.staffRosterHash !== model.rosterHash
+    (!model.rosterHash || activeDirection.staffRosterHash !== model.rosterHash)
   ) {
     diagnostics.push({
       code: 'DIRECTION_ROSTER_HASH_MISMATCH',
@@ -1434,21 +1486,7 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
   }
 
   // 1. Project authored shots onto performance occurrences
-  interface AuthoredProjectedItem {
-    readonly id: string
-    readonly spec: DirectionShotSpec
-    readonly seqStart: number
-    readonly seqEnd: number
-    readonly perfTickStart: number
-    readonly perfTickEnd: number
-    readonly startSec: number
-    readonly endSec: number
-    readonly placement: Placement
-    readonly primaryBlocks: readonly number[]
-    readonly intent: DirectionShotIntent
-  }
-
-  const authoredItems: AuthoredProjectedItem[] = []
+  const authoredItems: RawScheduledSegment[] = []
   const maxScoreTick = totalMovementTicks(meter)
 
   if (activeDirection && activeDirection.shots.length > 0) {
@@ -1480,13 +1518,13 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
           solver,
           spec,
           shotId,
-          span.seqStart,
-          span.seqEnd,
+          span,
           diagnostics
         )
         authoredItems.push({
           id: shotId,
-          spec,
+          source: 'authored',
+          transitionPolicy: spec.transition ?? 'auto',
           seqStart: span.seqStart,
           seqEnd: span.seqEnd,
           perfTickStart: span.perfTickStart,
@@ -1504,129 +1542,23 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
 
   // 2. Partition timeline into interleaved authored segments and auto-planned uncovered gaps
   const rawSegments: RawScheduledSegment[] = []
-  if (authoredItems.length === 0) {
-    rawSegments.push(...planAutoGap(model, solver, meter, 0, M - 1, undefined, undefined, form))
-  } else {
-    let cursorSeq = 0
-    for (let i = 0; i < authoredItems.length; i++) {
-      const item = authoredItems[i]
-      if (item.seqStart > cursorSeq) {
-        const leftNeighbor = i > 0 ? authoredItems[i - 1].placement : undefined
-        rawSegments.push(
-          ...planAutoGap(
-            model,
-            solver,
-            meter,
-            cursorSeq,
-            item.seqStart - 1,
-            leftNeighbor,
-            item.placement,
-            form
-          )
-        )
-      }
-      rawSegments.push({
-        id: item.id,
-        source: 'authored',
-        intent: item.intent,
-        seqStart: item.seqStart,
-        seqEnd: item.seqEnd,
-        perfTickStart: item.perfTickStart,
-        perfTickEnd: item.perfTickEnd,
-        startSec: item.startSec,
-        endSec: item.endSec,
-        placement: item.placement,
-        primaryBlocks: item.primaryBlocks,
-        transitionPolicy: item.spec.transition ?? 'auto',
-      })
-      cursorSeq = Math.max(cursorSeq, item.seqEnd + 1)
-    }
-    if (cursorSeq < M) {
-      const leftNeighbor = authoredItems[authoredItems.length - 1].placement
-      rawSegments.push(
-        ...planAutoGap(model, solver, meter, cursorSeq, M - 1, leftNeighbor, undefined, form)
-      )
-    }
+  let cursor = 0
+  const fillUntil = (end: number, right?: Placement) => {
+    if (end <= cursor) return
+    const left = rawSegments[rawSegments.length - 1]?.placement
+    rawSegments.push(...planAutoGap(model, solver, meter, tickSpan(model, cursor, end), left, right, form))
   }
-
-  // 2b. Legato union-bridge insertion: when a tight legato mixed exchange (both outgoing and incoming
-  // blocks with shared forces) has < 0.45s between outgoing release and incoming attack, insert a
-  // verified collision-free union layout (A ∪ B) at the boundary so the camera smoothly expands
-  // before the attack (zero early fade-out!) and condenses right after the outgoing release!
-  const bridgedSegments: RawScheduledSegment[] = []
-  for (let i = 0; i < rawSegments.length; i++) {
-    const seg = rawSegments[i]
-    const prev = bridgedSegments[bridgedSegments.length - 1]
-    if (
-      prev &&
-      prev.intent === 'focus' &&
-      seg.intent === 'focus' &&
-      seg.transitionPolicy !== 'cut' &&
-      prev.endSec - prev.startSec >= 1.2 &&
-      seg.endSec - seg.startSec >= 1.2
-    ) {
-      const prevSet = new Set<number>(prev.placement.blocks)
-      const nextSet = new Set<number>(seg.placement.blocks)
-      let shared = 0
-      let outCount = 0
-      let inCount = 0
-      for (const b of prev.placement.blocks) {
-        if (nextSet.has(b)) shared++
-        else outCount++
-      }
-      for (const b of seg.placement.blocks) {
-        if (!prevSet.has(b)) inCount++
-      }
-
-      if (shared > 0 && outCount > 0 && inCount > 0) {
-        const boundarySec = seg.startSec
-        const probeConstraints = computeBoundaryTransitionConstraints(
-          model,
-          prev,
-          prev.placement.blocks,
-          seg,
-          seg.placement.blocks,
-          boundarySec
-        )
-        const targetEnd = probeConstraints.latestIncomingReadySec ?? boundarySec - TRANSITION_LEAD_FINISH_SEC
-        const guardedStart = probeConstraints.earliestOutgoingFadeSec
-        const guardedSpan = guardedStart !== undefined ? targetEnd - guardedStart : Number.POSITIVE_INFINITY
-
-        if (guardedStart !== undefined && guardedSpan < 0.45) {
-          const unionBlocks = Array.from(
-            new Set<number>([...prev.placement.blocks, ...seg.placement.blocks])
-          ).sort((a, b) => a - b)
-          const bridgePlacement = solver.fit(prev.seqEnd, seg.seqStart, unionBlocks, {
-            targetStaffPx: Math.min(prev.placement.staffPx, seg.placement.staffPx),
-            allowBelowMin: true,
-            anchorTo: prev.placement,
-          })
-          if (bridgePlacement && bridgePlacement.staffPx >= MIN_UNION_BRIDGE_STAFF_PX) {
-            bridgedSegments.push({
-              id: `${seg.id}~bridge`,
-              source: 'auto',
-              intent: 'focus',
-              seqStart: prev.seqEnd,
-              seqEnd: seg.seqStart,
-              perfTickStart: seg.perfTickStart,
-              perfTickEnd: seg.perfTickStart,
-              startSec: boundarySec,
-              endSec: boundarySec,
-              placement: bridgePlacement,
-              primaryBlocks: unionBlocks,
-              transitionPolicy: 'auto',
-            })
-          }
-        }
-      }
-    }
-    bridgedSegments.push(seg)
+  for (const item of authoredItems) {
+    fillUntil(item.perfTickStart, item.placement)
+    rawSegments.push(item)
+    cursor = item.perfTickEnd
   }
+  fillUntil(model.projection.totalPerfTicks)
 
   // 3. Multi-pass convergence: accumulate neighboring transition windows per shot and resolve
   // placements to fixed-point convergence BEFORE final transition, omission, and diagnostic emission.
-  const N = bridgedSegments.length
-  const primaryMasks: Uint8Array[] = bridgedSegments.map((seg) => {
+  const N = rawSegments.length
+  const primaryMasks: Uint8Array[] = rawSegments.map((seg) => {
     const mask = new Uint8Array(model.staffCount)
     for (const b of seg.primaryBlocks) {
       const blk = model.roster.blocks[b]
@@ -1634,8 +1566,8 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     }
     return mask
   })
-  const startSecs: number[] = bridgedSegments.map((seg, i) => (i === 0 ? 0 : seg.startSec))
-  const endSecs: number[] = bridgedSegments.map((seg, i) => (i === N - 1 ? model.durationSec : seg.endSec))
+  const startSecs: number[] = rawSegments.map((seg, i) => (i === 0 ? 0 : seg.startSec))
+  const endSecs: number[] = rawSegments.map((seg, i) => (i === N - 1 ? model.durationSec : seg.endSec))
 
   const unionWindow = (
     a: readonly [number, number] | undefined,
@@ -1643,12 +1575,13 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
   ): readonly [number, number] =>
     a ? [Math.min(a[0], b[0]), Math.max(a[1], b[1])] : b
 
+  const scaleCaps = new Float64Array(N).fill(Infinity)
   const solveShotWithExtraWindow = (
     i: number,
     prevPlacement: Placement | undefined,
     extraWin: readonly [number, number] | undefined
   ): Placement => {
-    const seg = bridgedSegments[i]
+    const seg = rawSegments[i]
     if (seg.intent !== 'focus') return seg.placement
     let preferredScale: number | undefined
     if (prevPlacement && !prevPlacement.isOverviewIdentity) {
@@ -1662,6 +1595,7 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     return (
       solver.fit(seg.seqStart, seg.seqEnd, seg.placement.blocks, {
         targetStaffPx: seg.placement.staffPx,
+        maxScale: Math.min(solver.maxFocusScale, scaleCaps[i]),
         preferredScale,
         allowBelowMin: true,
         anchorTo: prevPlacement,
@@ -1680,27 +1614,11 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
   const compileAllTransitions = (curPlacements: readonly Placement[]) => {
     const tentative: PlannedShot[] = []
     for (let i = 0; i < N; i++) {
-      const seg = bridgedSegments[i]
+      const seg = rawSegments[i]
       const prevShot = i > 0 ? tentative[i - 1] : undefined
-      const constraints = prevShot
-        ? computeBoundaryTransitionConstraints(
-            model,
-            bridgedSegments[i - 1],
-            curPlacements[i - 1].blocks,
-            seg,
-            curPlacements[i].blocks,
-            startSecs[i]
-          )
-        : undefined
-      const transition = compileShotTransition(
-        prevShot,
-        curPlacements[i],
-        startSecs[i],
-        endSecs[i],
-        seg.transitionPolicy,
-        constraints,
-        model.roster.blocks,
-        model.staffGeoms
+      const transition = planTransition(
+        model, solver, prevShot, { ...seg, startSec: startSecs[i], endSec: endSecs[i] },
+        curPlacements[i], seg.transitionPolicy
       )
       tentative.push({
         id: seg.id,
@@ -1731,45 +1649,25 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
       if (tr.kind !== 'move' || tr.retained.length === 0) continue
       const trSeqLo = findSeqAtTimeSec(model, tr.startSec)
       const trSeqHi = Math.max(trSeqLo, findSeqAtTimeSec(model, tr.endSec))
-      const minTrScale = Math.min(placements[i - 1].scale, placements[i].scale)
-      const transWindow = solver.visibleWorldBoundsForScale(trSeqLo, trSeqHi, minTrScale)
-
-      if (
-        bridgedSegments[i - 1].intent === 'focus' &&
-        placementNeedsTransitionRefit(model, solver, placements[i - 1], tr.retained, transWindow)
-      ) {
-        const nextWin = unionWindow(extraWindows[i - 1], transWindow)
-        const refit = solveShotWithExtraWindow(
-          i - 1,
-          i - 1 > 0 ? placements[i - 2] : undefined,
-          nextWin
-        )
-        extraWindows[i - 1] = nextWin
-        if (
-          refit.scale !== placements[i - 1].scale ||
-          refit.blocks.length !== placements[i - 1].blocks.length ||
-          refit.worldWindow[0] !== placements[i - 1].worldWindow[0] ||
-          refit.worldWindow[1] !== placements[i - 1].worldWindow[1]
-        ) {
-          placements[i - 1] = refit
-          anyChanged = true
+      const minTrScale = tr.exchange?.scale ?? Math.min(placements[i - 1].scale, placements[i].scale)
+      if (tr.exchange && minTrScale < Math.min(placements[i - 1].scale, placements[i].scale) - 1e-6) {
+        const denser = placements[i - 1].blocks.length > placements[i].blocks.length ? i - 1 : i
+        if (rawSegments[denser].intent === 'focus') {
+          scaleCaps[denser] = Math.min(scaleCaps[denser], minTrScale)
         }
       }
+      const transWindow = solver.visibleWorldBoundsForScale(trSeqLo, trSeqHi, minTrScale)
 
-      if (
-        bridgedSegments[i].intent === 'focus' &&
-        placementNeedsTransitionRefit(model, solver, placements[i], tr.retained, transWindow)
-      ) {
-        const nextWin = unionWindow(extraWindows[i], transWindow)
-        const refit = solveShotWithExtraWindow(i, placements[i - 1], nextWin)
-        extraWindows[i] = nextWin
-        if (
-          refit.scale !== placements[i].scale ||
-          refit.blocks.length !== placements[i].blocks.length ||
-          refit.worldWindow[0] !== placements[i].worldWindow[0] ||
-          refit.worldWindow[1] !== placements[i].worldWindow[1]
-        ) {
-          placements[i] = refit
+      for (const j of [i - 1, i]) {
+        const old = placements[j]
+        if (rawSegments[j].intent !== 'focus') continue
+        if (old.scale <= scaleCaps[j] &&
+            !placementNeedsTransitionRefit(model, solver, old, tr.retained, transWindow)) continue
+        extraWindows[j] = unionWindow(extraWindows[j], transWindow)
+        const refit = solveShotWithExtraWindow(j, placements[j - 1], extraWindows[j])
+        if (refit.scale !== old.scale || refit.blocks.length !== old.blocks.length ||
+            refit.worldWindow[0] !== old.worldWindow[0] || refit.worldWindow[1] !== old.worldWindow[1]) {
+          placements[j] = refit
           anyChanged = true
         }
       }
@@ -1785,7 +1683,7 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
       .filter((d) => d.code === 'DIRECTION_PRIMARY_BELOW_MIN' && d.shotId)
       .map((d) => d.shotId!)
   )
-  const shots: PlannedShot[] = convergedShots.map((shot) => {
+  const shots: PlannedShot[] = convergedShots.map((shot, i) => {
     const soundingMask = model.soundingMaskForPerfInterval(shot.perfTickStart, shot.perfTickEnd)
     const omissions = computeOmittedGapsForMask(
       shot.placement.visibleMask,
@@ -1808,7 +1706,8 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
         message: `Authored shot '${shot.id}' converged to ${shot.placement.staffPx.toFixed(1)}px (< ${DIRECTED_MIN_STAFF_PX}px) after transition-window safety refit.`,
       })
     }
-    return { ...shot, omissions }
+    const placement = fitShotBetweenExchanges(convergedShots, i, solver, model.roster.blocks, model.staffGeoms)
+    return { ...shot, placement, omissions }
   })
 
   return {
