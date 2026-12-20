@@ -367,7 +367,7 @@ async function runSvgEngravingGate(page, xml, meter) {
           const slices = inkMod.extractHairpinSlices(hp)
           if (slices.length > 0) {
             const arr = allHairpinsByStaff.get(sn) || []
-            for (const sl of slices) arr.push({ x1: sl.x, y1: sl.y, x2: sl.x + sl.width, y2: sl.y + sl.height })
+            for (const sl of slices) arr.push({ x1: sl.x0, y1: sl.top, x2: sl.x1, y2: sl.bottom })
             allHairpinsByStaff.set(sn, arr)
           }
         }
@@ -446,7 +446,8 @@ async function withTimeout(promise, ms, label, diagFn) {
       promise,
       new Promise((_, reject) => {
         timer = setTimeout(async () => {
-          const diag = diagFn ? await diagFn().catch(() => null) : null
+          const diagBound = new Promise((r) => setTimeout(() => r(null), 2_000))
+          const diag = diagFn ? await Promise.race([diagFn().catch(() => null), diagBound]) : null
           reject(new Error(`${label} timed out after ${ms}ms${diag ? ` diagnostics=${JSON.stringify(diag)}` : ''}`))
         }, ms)
       }),
@@ -605,7 +606,17 @@ async function runCaptureSurfaceGate(page, origin, sessionId, durationSec, macro
   for (let b = 0; b < burstCount; b++) {
     const t = 5.0 + b / burstFps
     const m = await measureFrameDom(t)
-    if (m.ok && prevBurst?.ok) {
+    if (!m.ok || !Number.isFinite(m.playheadWorldX)) {
+      violations.push({ kind: m.reason || 'burst_invalid_frame', t: Number(t.toFixed(3)) })
+      prevBurst = null
+      continue
+    }
+    if (m.staves.length === 0) {
+      violations.push({ kind: 'burst_zero_visible_staves', t: Number(t.toFixed(3)) })
+      prevBurst = null
+      continue
+    }
+    if (prevBurst) {
       const prevById = new Map(prevBurst.staves.map((s) => [s.n, s]))
       for (const curr of m.staves) {
         const prev = prevById.get(curr.n)

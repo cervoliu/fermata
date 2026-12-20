@@ -422,7 +422,7 @@ describe('Pure Stage & 16:9 Broadcast export purity', () => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }))
       })
       expect(actions.tapSyncCurrentMeasure).not.toHaveBeenCalled()
-      expect(actions.seekMeasure).not.toHaveBeenCalled()
+      expect(actions.seekPerfTick).not.toHaveBeenCalled()
 
       // H2: Parent rerender while interacting with a Settings slider must NOT steal focus to Close
       const slider = dialog.querySelector('input[type="range"]') as HTMLInputElement
