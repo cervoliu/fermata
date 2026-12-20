@@ -20,7 +20,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
 
 开始前与用户确认 4 项基本约束（能从上下文推断的直接给出默认建议）：
 1. **曲目与范围**：作曲家、作品号、覆盖全部乐章还是先做试点乐章（整部交响曲建议**先完整跑通 1 个代表乐章出 15s 预览**，验证无误再批量铺开其余乐章）。
-2. **呈现形态**：连续卷轴（`scroll`）还是翻页（`page`）、默认展示完整总谱还是 4–6 行 Study Score、是否包含双语导赏（`en` + `zh-CN`）及声乐歌词（`vocal-lyrics`）。
+2. **呈现形态**：连续卷轴（`scroll`）还是翻页（`paged`）、默认展示完整总谱还是 4–6 行 Study Score、是否包含双语导赏（`en` + `zh-CN`）及声乐歌词（`vocal-lyrics`）。
 3. **发布目标与版权边界**：本地研究对比，还是公开视频平台发布（影响录音授权选择与成片规格，如 `1080p`/`4K`、`60 fps`）。
 4. **作品存储根目录**：确认 `FERMATA_WORKS_DIR`（shell 环境或 `web/.env.local`）及目标 `<work-id>`（kebab-case，如 `mahler-symphony-2`）。
 
@@ -73,7 +73,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
         study.reduction-map.json   # Stage 4 生成的声部与前置裁切映射
       guide/
         form.json                  # Stage 6 曲式分段
-        motifs.json                # Stage 6 动机标注（Schema v2）
+        motifs.json                # Stage 6 音符级动机标注（Schema v3，绑定 staffRosterHash）
         commentary.json            # Stage 6 分级导赏
         direction.json             # 可选：Stage 6/7 精确导播分镜覆盖（Schema v2，绑定 staffRosterHash）
         lyrics.json                # 可选：声乐/合唱乐章歌词
@@ -87,7 +87,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
     mvt2/ ...
 ```
 
-在 `work.json` 中为每个乐章填齐 `id`、`index`、`title`、`tempoMarking`、`keySignature`、`timeSignature`、`meter`（精确含 `pickupBeats`、`totalMeasures`、拍号变化）、`enabledPlugins` 以及 `paths`（`score`、`featureScore`、`fullDisplayScore`、`reductionMap`、`form`、`motifs`、`commentary`、`alignment`，可选 `beatmap`/`lyrics`）。
+在 `work.json` 中为每个乐章填齐 `id`、`index`、`title`、`tempoMarking`、`keySignature`、`timeSignature`、`meter`（拍号、`totalMeasures`、按需填写的 `changes` 和 `irregularBars`，弱起用 `m = 0` 的实际 tick 数）、`enabledPlugins` 以及 `paths`（`score`、`featureScore`、`fullDisplayScore`、`reductionMap`、`form`、`motifs`、`commentary`、`alignment`，可选 `beatmap`/`lyrics`）。
 
 ---
 
@@ -142,18 +142,17 @@ uv --directory pipeline run --frozen python align_audio.py \
 
 ## Stage 6：编写总谱驱动的导赏包与可选分镜（逐乐章）
 
-对每个乐章调用 **`author-movement-guide`**，严格按以下闭环执行：
-1. **提取客观总谱事实**（严禁凭记忆猜小节号、声部进入点或 XML `partId`）：
+逐乐章调用 [author-movement-guide](../author-movement-guide/SKILL.md)。以下命令从仓库根目录运行，先将 `mvt_dir` 设为乐章目录的绝对路径。
+
+1. 先用 `roster` 核对完整总谱、弱起与谱表指纹。按专项技能用 `transcribe` 复核独奏、延音和接力拍位，用 `match` 检索动机再现。
    ```bash
-   uv --directory pipeline run --frozen python inspect_score_facts.py \
-     <mvt_dir>/score/full.mxl \
-     --reduction-map <mvt_dir>/score/study.reduction-map.json --json
+   uv --directory pipeline run --frozen python inspect_score_facts.py roster --movement "$mvt_dir" --json
    ```
-2. 编写规范英文 `guide/form.json`、`guide/motifs.json`（Schema v2 语义寻址）、`guide/commentary.json`（`beginner` + `advanced` 双轨）及可选 `guide/lyrics.json`。完整总谱在 **`directed`（导播聚焦）**模式下会直接把 `motifs.json` 的每件目标乐器当作一等硬需求、并自动保护实音外声部与局部无碰撞行距；若某几个关键乐段需要导演级定制构图（如锁死指定席位、强切全奏全景或反复第二遍换镜），可同步编写稀疏 `guide/direction.json`（Schema v2，精确 `StaffRef` + `staffRosterHash`）。
+2. 编写英文 `guide/form.json`、`guide/motifs.json`（v3，精确到谱表和拍位）、`guide/commentary.json`（入门、进阶）及可选歌词。常规段落交给自动导播。只有明确的导演决定才用可选的 `guide/direction.json`（v2）指定席位或反复遍次。
 3. 若 `work.json` 声明了 `"zh-CN"`，同步补齐 `<work_dir>/i18n/zh-CN.json` 与 `<mvt_dir>/i18n/zh-CN.json`（严格纯文本白名单，无结构字段、无孤立键）。
 4. **硬门禁校验（必过，退出码为 0）**：
    ```bash
-   uv --directory pipeline run --frozen python xcheck_cards.py <mvt_dir>
+   uv --directory pipeline run --frozen python xcheck_cards.py "$mvt_dir" --json
    ```
 
 ---
@@ -166,7 +165,7 @@ uv --directory pipeline run --frozen python align_audio.py \
 cd web && npm run dev
 ```
 
-1. **锁定成片视觉呈现**（导出快照会原样冻结当前 UI 状态）：
+1. **锁定录音和成片版式**。导出快照保存导赏和视觉设置，实际取景按导出视区重新计算。
    - 视图模式：`连续卷轴`（推荐配合 60 fps）或 `翻页`；
    - 谱面版本：`完整总谱` 或 `缩编谱`；
    - 辅助面板：导赏侧栏（开关、入门/进阶、宽度）、BeatMap（开关、高度、着色模式）、歌词栏、界面语言。
@@ -174,13 +173,17 @@ cd web && npm run dev
 
    | 曲目 / 谱面特征 | 推荐模式 | 核心说明 |
    | --- | --- | --- |
-   | 完整总谱（12–54 行，勃拉姆斯 / 马勒 / 浪漫派及现代交响曲），或需要突出主声部与动机聚焦 | **`directed`（导播聚焦，默认）** | 局部 2 小节滑窗无碰撞排版 + ≥24px 可读底线 + 导赏动机一等覆盖 + `⋮ +N` 省略诚实标记；有 `guide/direction.json`（v2）时严格服从导演覆盖并自动填补空白段 |
+   | 完整总谱，尤其需跟随主声部和动机接力时 | **`directed`（导播聚焦，默认）** | 动机参与选行，导赏 `focus` 提供偏好。24 px 是聚焦可读性目标，空间受限时可能缩小或省略部分谱表。有效分镜优先保留 `primary`，空白段自动规划。 |
    | 缩编谱（4–6 行）、室内乐、古典小编制，或明确需要纵览整编制原生 Verovio 排版 | **`overview`（全景总谱）** | 保留 Verovio 原生 identity 排版，支持「适应全屏」或固定焦距（`overviewStaffPx`，14–44px） |
 
-3. **先导「15 秒预览」做视觉与同步验收**：
-   - 将播放头移至**稀疏段落切入全奏高潮或独奏进入的交界处**，导出面板或 CLI（`--scope m61-m65` / `preview`）导出短片验收；
+3. **在目标录音上复核导赏听点**。
+   - 无分镜时直接打开完整总谱卷轴，开启动机着色。检查同名乐器中的指定席位、同谱内的指定声部。无需创建空分镜。缩编谱按 `target` 检查乐器或乐组的对应关系，不要求复原总谱席位。
+   - 按录音的实际反复逐遍查看弱起、同小节应答和跨小节延音。按各次出现的起止拍核对，确保在新主线起音时能找到它，原主线能跟到收音。两者可共用一个镜头，无需逢起音就切换。
+   - 可选的批量检查见[导播基准](../../../web/bench/README.md)。在 `web/` 中运行 `node bench/run.mjs --no-direction --out <新目录> <work-id>/<movement-id>`，即使作品已有分镜，也能在隔离会话中验证自动导播。先看 `guide.verified` 与 `bound`，再查看 `guide.entries` 中各目标谱表的 `shown`。核对默认录音与目标录音一致，验收成片时保留有效分镜。
+4. **导出 15 秒样片验收**
+   - 选择独奏进入或稀疏段落切入全奏的交界，预留交接前后的时间。用导出面板，或在 CLI 用 `--scope preview:60` 从第 60 秒开始预览。按实际录音替换起始秒数。
    - 实看生成的 MP4，确认：
-     - **取景构图与转场**（`move` / `fade-cut` / `cut`）自然顺滑、无文字/音符碰撞、无关键独奏或低音丢失；若个别段落想微调主角，直接在 `guide/direction.json` 补 1–2 个稀疏 shot（`fill: "auto"` 或 `"none"`）过 `xcheck_cards.py` 重验；
+     - **取景构图与转场**（`move` / `fade-cut` / `cut`）自然顺滑、无文字或音符碰撞、无关键独奏或低音丢失。若听点缺失，先查导赏事实、谱表指纹、拍位和所选录音。确需固定构图时再补稀疏分镜，重跑 `xcheck_cards.py` 并复看前后交接。
      - 导赏排版、字号、高亮配色与乐谱清晰度满足目标屏幕（桌面/手机）；
      - 音画同步严丝合缝，且成片时长与预览时长一致。
 
