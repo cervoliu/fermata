@@ -543,6 +543,7 @@ describe('server/export/outputStore', () => {
 function makeJob(overrides: Partial<ExportJob> & { id: string }): ExportJob {
   return {
     status: 'rendering',
+    targetKind: 'movement',
     resolution: '1080p',
     fps: 30,
     encoder: 'libx264',
@@ -1389,11 +1390,13 @@ describe.runIf(FFMPEG_PROBE.available)('M2.2 real FFmpeg chunk concat & 44.1 kHz
       partitionOptions,
       onStage: (stage) => stages.push(stage),
       onProgress: () => {},
-      onFrameCaptured: (idx) => capturedFrames.push(idx),
+      onFrameCaptured: (idx) => {
+        capturedFrames.push(idx)
+      },
     })
 
     expect(result.ok).toBe(true)
-    if (result.ok) {
+    if (result.ok && result.kind === 'published') {
       expect(result.artifact.filename).toBe('fastpath.mp4')
       expect(result.progress.chunks).toEqual({ total: 2, completed: 2, activeWorkers: 0 })
     }
@@ -1929,12 +1932,18 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
       startSec: 0,
       endSec: 12,
       fps: 30,
+      introFrames: 0,
+      scoreFrames: 360,
+      outroFrames: 0,
+      introFadeOutFrames: 0,
+      outroFadeInFrames: 0,
       frameCount: 360,
       viewportWidth: 1920,
       viewportHeight: 1080,
       deviceScaleFactor: 1,
       outputWidth: 1920,
       outputHeight: 1080,
+      introAudioSamples: 0,
       sourceAudioSamples: 12 * 48_000,
       outputAudioSamples: 12 * 48_000,
       outputDurationSec: 12,

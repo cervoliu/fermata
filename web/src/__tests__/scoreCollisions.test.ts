@@ -293,11 +293,13 @@ describe('staffSceneBindings — rigid group lifting for stacked topPinnedEls', 
 
     const layout: FrameLayout = {
       isIdentity: false,
-      visible: [false, true],
+      visible: new Uint8Array([0, 1]),
       opacity: new Float32Array([0, 1]),
       deltaY: new Float32Array([0, -3000]),
       worldTopY: 1000,
       worldBottomY: 3000,
+      inkWorldTopY: 1000,
+      inkWorldBottomY: 3000,
       topAnchorDeltaY: 0,
     }
 

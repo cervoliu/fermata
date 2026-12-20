@@ -58,7 +58,6 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
     const partStaffMap: PartStaffMap = {
       byInstrument: new Map([['horn', [0, 1]]]), // Horn 1 = idx 0, Horn 2 = idx 1
       byFamily: new Map([['brass', [0, 1]]]),
-      staffCount: 2,
     }
     const staffRoster = {
       rosterHash: '4aea268ee67f1d57',

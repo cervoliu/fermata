@@ -35,6 +35,31 @@ jobs:
       - run: npm test
       - run: npm run build
 
+  render-gate:
+    name: Web Render Regression Gate (Chromium + Verovio)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm ci --include=optional
+
+      - name: Install Playwright Chromium
+        run: npx playwright-core install --with-deps chromium
+
+      - name: Run real-browser rendering regression gate
+        run: npm run test:render-gate
+        timeout-minutes: 5
+
   pipeline:
     name: Pipeline (ruff, pyright, pytest)
     runs-on: ubuntu-latest

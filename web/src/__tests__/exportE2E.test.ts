@@ -15,7 +15,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { discoverBrowser, probeFfmpegCapabilities } from '../../server/export/capabilities'
 import { CheckpointStore } from '../../server/export/checkpointStore'
 import { runExportWorker } from '../../server/export/exportWorker'
-import { SessionStore, type RenderSessionRecord } from '../../server/export/sessionStore'
+import { SessionStore, type SessionRecord as RenderSessionRecord } from '../../server/export/sessionStore'
 import { ffprobeOutputMp4 } from '../../server/export/validation'
 import { resolveLoopbackOriginFromAddress } from '../../server/exportPlugin'
 import {
@@ -107,7 +107,7 @@ function buildDuoFixtureXml(): string {
   ).xml
 }
 
-function buildSixStaffCondensationFixture() {
+export function buildSixStaffCondensationFixture() {
   return buildMusicXml(
     [
       { id: 'P1', name: 'Flute', clefSign: 'G', clefLine: 2, baseOct: 5, isActive: () => true },
@@ -701,7 +701,9 @@ describe.runIf(RUN_E2E)('Phase 2F deterministic E2E export harness', () => {
       partitionOptions: fastThreeChunkOpts,
       onStage: () => {},
       onProgress: () => {},
-      onFrameCaptured: (idx) => resumedFrames.add(idx),
+      onFrameCaptured: (idx) => {
+        resumedFrames.add(idx)
+      },
     })
     expect(res2.ok, res2.ok ? '' : JSON.stringify(res2)).toBe(true)
     for (let f = 0; f < 30; f++) expect(resumedFrames.has(f)).toBe(false)

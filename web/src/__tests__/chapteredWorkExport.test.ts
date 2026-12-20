@@ -816,9 +816,9 @@ describe('chaptered full-work default export architecture', () => {
       const res = await preflightWorkExport({
         workId: 'sym3',
         movements: [
-          { id: 'm1', index: 1, title: 'I', keySignature: 'F', timeSignature: '6/4', meter: { numerator: 6, denominator: 4, totalMeasures: 10 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
-          { id: 'm2', index: 2, title: 'II', keySignature: 'C', timeSignature: '4/4', meter: { numerator: 4, denominator: 4, totalMeasures: 10 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
-          { id: 'm3', index: 3, title: 'III', keySignature: 'c', timeSignature: '3/8', meter: { numerator: 3, denominator: 8, totalMeasures: 10 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
+          { id: 'm1', index: 1, title: 'I', tempoMarking: 'Allegro', keySignature: 'F', timeSignature: '6/4', meter: { numerator: 6, denominator: 4, totalMeasures: 10 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
+          { id: 'm2', index: 2, title: 'II', tempoMarking: 'Andante', keySignature: 'C', timeSignature: '4/4', meter: { numerator: 4, denominator: 4, totalMeasures: 10 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
+          { id: 'm3', index: 3, title: 'III', tempoMarking: 'Poco allegretto', keySignature: 'c', timeSignature: '3/8', meter: { numerator: 3, denominator: 8, totalMeasures: 10 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
         ],
         activeMovementId: 'm1',
         activeRecording: {
@@ -829,7 +829,7 @@ describe('chaptered full-work default export architecture', () => {
           globalDelayMs: 0,
           isDemoClock: false,
           workAudioRef: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac' },
-          alignmentTarget: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac', baseSha256: sha },
+          alignmentTarget: { kind: 'work', ref: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac' }, baseSha256: sha },
           audioSha256: sha,
           syncState: 'synced',
         },
