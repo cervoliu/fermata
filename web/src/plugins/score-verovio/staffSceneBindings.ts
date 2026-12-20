@@ -314,6 +314,16 @@ export function indexMeasureCondenseBinding(
               pBot.y,
               staffGeoms
             )
+            // Verovio emits separate paths for staff bars and the bridges between them.
+            // A text interruption can leave multiple short paths in the same gap.
+            // Keep stroke opacity independent of the animated staff opacity.
+            const tolerance = 2 / nativeScaleY
+            const inGap = staffGeoms.some((staff, i) =>
+              i + 1 < staffCount &&
+              pTop.y >= staff.bottomY - tolerance &&
+              pBot.y <= staffGeoms[i + 1].topY + tolerance
+            )
+            if (inGap) pathEl.setAttribute('stroke-opacity', '0.3')
             barLineSegments.push({
               pathEl,
               origD,

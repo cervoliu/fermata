@@ -521,6 +521,37 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     expect(plan.shots[1].transition.kind).toBe('fade-cut')
   })
 
+  it('softens only the bridges between staves, including fragments around text', () => {
+    const staves = makeStaves(['Violin 1', 'Violin 2'], 1600)
+    const measure = document.createElementNS('http://www.w3.org/2000/svg', 'g')
+    measure.innerHTML = `<g class="barLine">
+      <path d="M2000 1000 L2000 1720"/>
+      <path d="M2000 1720 L2000 3320"/>
+      <path d="M2000 3320 L2000 4040"/>
+      <path d="M4000 1720 L4000 2100"/>
+      <path d="M4000 3000 L4000 3320"/>
+    </g>`
+    const binding = indexMeasureCondenseBinding(
+      measure, staves, new Map(), new Map(), (_, x, y) => ({ x, y }), () => null
+    )
+    const paths = Array.from(measure.querySelectorAll('path'))
+    expect(paths.map(p => p.getAttribute('stroke-opacity'))).toEqual([null, '0.3', null, '0.3', '0.3'])
+    applyCondensationToMeasure(binding, {
+      deltaY: new Float32Array([0, -200]),
+      opacity: new Float32Array([0.5, 0.5]),
+      visible: new Uint8Array([1, 1]),
+      topAnchorDeltaY: 0,
+      worldTopY: 400,
+      worldBottomY: 4240,
+      inkWorldTopY: 400,
+      inkWorldBottomY: 4240,
+      isIdentity: false,
+    }, 1)
+    expect(Number(paths[1].style.opacity)).toBe(0.5)
+    expect(paths[1].getAttribute('stroke-opacity')).toBe('0.3')
+    expect(paths[1].getAttribute('d')).toBe('M2000.0 1720.0 L2000.0 3120.0')
+  })
+
   it('Splits inter-staff vertical barline cleanly around intersecting expression text without cutting staff lines', () => {
     const svgNs = 'http://www.w3.org/2000/svg'
     const staffGeoms = makeStaves(['Violin 1', 'Violin 2'], 1600)
