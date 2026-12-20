@@ -22,15 +22,13 @@ import {
   type PlacementSolver,
 } from './placementSolver'
 import {
-  compileShotTransition,
-  fitShotBetweenExchanges,
   computeOmittedGapsForMask,
-  TRANSITION_LEAD_FINISH_SEC,
   type DirectionDiagnostic,
   type PlannedShot,
+  type PlannedTransition,
   type PresentationPlan,
-  type TransitionConstraints,
 } from './trajectorySampler'
+import { compileMotionRuns, MOTION_LEAD_SEC, MOTION_MERGE_GAP_SEC } from './staffMotion'
 
 const MIN_AUTO_SHOT_SEC = 7.0
 const MIN_AUTO_SHOT_BARS = 2
@@ -40,12 +38,7 @@ const MIN_SPLIT_HALF_BARS = 3
 const ORCHESTRATION_SHIFT_JACCARD = 0.45
 const DOUBLING_CLUSTER_THRESHOLD = 0.65
 const COMFORTABLE_STAFF_PX = 28
-const SCALE_REUSE_REL_TOL = 0.14
 const SHORT_GAP_INHERIT_SEC = 4.0
-/** Minimum useful stationary reading time for an isolated solo bracketed by returning ensemble forces. */
-const MIN_SOLO_STABLE_READ_SEC = 4.5
-/** Estimated combined entry + exit transition overhead for evaluating short-solo churn. */
-const SOLO_ROUNDTRIP_TRANSITION_SEC = 3.2
 
 export interface PlanDirectedPresentationInput {
   readonly model: OccurrencePassageModel
@@ -889,7 +882,6 @@ function planAutoGap(
         targetStaffPx: inheritFrom.staffPx,
         preferredScale: inheritFrom.scale,
         allowBelowMin: true,
-        anchorTo: leftNeighbor,
       })
       if (refit) {
         return [
@@ -921,26 +913,18 @@ function planAutoGap(
     return churn * 2.2 + driftNorm * 0.6 + (scaleRel > 0.12 ? scaleRel * 3.2 : 0) + intentSwitch
   }
 
-  // Score the actual handoff while the whole sequence is still selectable.
-  // A readable shot in isolation may require a much smaller scale next to
-  // another roster. Count only the additional loss incurred by this edge.
-  const handoffCost = (i: number, a: Placement, b: Placement) => {
+  // Price the temporary union height during a smooth handoff so the DP avoids
+  // gratuitous disjoint roster swaps when a shared ensemble reads comfortably.
+  const handoffCost = (i: number, a: Placement, b: Placement): number => {
+    if (a.isOverviewIdentity || b.isOverviewIdentity) return 0
+    const union = Array.from(new Set<number>([...a.blocks, ...b.blocks])).sort((x, y) => x - y)
+    if (union.length <= Math.max(a.blocks.length, b.blocks.length)) return 0
     const prev = spans[i - 1]
     const next = spans[i]
-    const tr = planTransition(model, solver, { ...prev, placement: a }, next, b, 'auto')
-    if (!tr.exchange) return 0
-    const { before, scale } = tr.exchange
-    const px = scale * solver.medianStaffHeight
-    let reversal = 0
-    for (const id of tr.retained) {
-      const j = model.roster.blocks[id].startStaff
-      const y = model.staffGeoms[j].topY
-      const from = (y + a.layout.deltaY[j]) * a.scale + a.offsetY
-      const to = (y + b.layout.deltaY[j]) * b.scale + b.offsetY
-      const at = before.positions[j]
-      reversal = Math.max(reversal, Math.min(from, to) - at, at - Math.max(from, to))
-    }
-    return focusCost(px) - focusCost(Math.min(a.staffPx, b.staffPx)) + reversal / px
+    const unionH = solver.measureBlocksHeight(prev.seqEnd, next.seqStart, union)
+    const unionPx = Math.min(a.staffPx, b.staffPx, (solver.availH / Math.max(1, unionH)) * solver.medianStaffHeight)
+    const share = Math.min(1, MOTION_MERGE_GAP_SEC / Math.max(1, next.endSec - prev.startSec))
+    return share * Math.max(0, focusCost(unionPx) - focusCost(Math.min(a.staffPx, b.staffPx)))
   }
 
   const dpCost: number[][] = candsPerSpan.map((cs) => new Array<number>(cs.length).fill(Number.POSITIVE_INFINITY))
@@ -1085,8 +1069,8 @@ function retainShortSolosInAutoSegments(
     const hasReturningForce = right.placement.blocks.some(
       (b) => b !== soloBlock && leftSet.has(b)
     )
-    const stableReadSec = solo.endSec - solo.startSec - SOLO_ROUNDTRIP_TRANSITION_SEC
-    if (!hasReturningForce || stableReadSec >= MIN_SOLO_STABLE_READ_SEC) {
+    const stableReadSec = solo.endSec - solo.startSec - MOTION_MERGE_GAP_SEC
+    if (!hasReturningForce || stableReadSec >= MOTION_LEAD_SEC) {
       i++
       continue
     }
@@ -1142,97 +1126,28 @@ function retainShortSolosInAutoSegments(
   return out
 }
 
-/**
- * Derive musical transition timing guards around the boundary between `prevSeg` and `curSeg`
- * using exact performed note intervals strictly clipped to each shot's `[perfTickStart, perfTickEnd)`.
- */
-function computeBoundaryTransitionConstraints(
-  model: OccurrencePassageModel,
-  prevSeg: AutoSpan,
-  prevBlocks: readonly number[],
-  curSeg: AutoSpan,
-  nextBlocks: readonly number[],
+function buildShotTransition(
+  prev: RawScheduledSegment | undefined,
+  next: RawScheduledSegment,
   boundarySec: number
-): TransitionConstraints {
-  const prevSet = new Set<number>(prevBlocks)
-  const nextSet = new Set<number>(nextBlocks)
-
-  // 1. Latest release time of any outgoing block strictly inside prevSeg's [perfTickStart, perfTickEnd)
-  const releases = new Map<number, number>()
-  const attacks = new Map<number, number>()
-  let latestOutgoingReleaseSec: number | undefined
-  for (const b of prevBlocks) {
-    if (nextSet.has(b)) continue
-    const blk = model.roster.blocks[b]
-    for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-      const offTick = model.latestReleaseInInterval(s, prevSeg.perfTickStart, prevSeg.perfTickEnd)
-      if (offTick !== null) {
-        const sec = model.secAtPerfTick(offTick)
-        releases.set(b, Math.max(releases.get(b) ?? -Infinity, sec))
-        if (latestOutgoingReleaseSec === undefined || sec > latestOutgoingReleaseSec) {
-          latestOutgoingReleaseSec = sec
-        }
-      }
+): PlannedTransition {
+  if (!prev) {
+    return {
+      kind: 'none',
+      startSec: boundarySec,
+      endSec: boundarySec,
+      outgoing: [],
+      retained: next.placement.blocks,
+      incoming: [],
     }
   }
-
-  // 2. Earliest attack time of any incoming block strictly inside curSeg's [perfTickStart, perfTickEnd)
-  let earliestIncomingAttackSec: number | undefined
-  for (const b of nextBlocks) {
-    if (prevSet.has(b)) continue
-    const blk = model.roster.blocks[b]
-    for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-      const onTick = model.earliestAttackInInterval(s, curSeg.perfTickStart, curSeg.perfTickEnd)
-      if (onTick !== null) {
-        const sec = model.secAtPerfTick(onTick)
-        attacks.set(b, Math.min(attacks.get(b) ?? Infinity, sec))
-        if (earliestIncomingAttackSec === undefined || sec < earliestIncomingAttackSec) {
-          earliestIncomingAttackSec = sec
-        }
-      }
-    }
-  }
-
-  // 3. Multi-measure silence proof across the boundary (permits soft fade-cut on disjoint shots)
-  const silentBoundary = model.hasSilenceAround(curSeg.perfTickStart, 0.35, 0.35)
-
-  return {
-    releases, attacks,
-    earliestOutgoingFadeSec: latestOutgoingReleaseSec,
-    latestIncomingReadySec:
-      earliestIncomingAttackSec !== undefined
-        ? Math.max(
-            boundarySec - TRANSITION_LEAD_FINISH_SEC,
-            earliestIncomingAttackSec - TRANSITION_LEAD_FINISH_SEC
-          )
-        : undefined,
-    silentBoundary,
-  }
-}
-
-/** Candidate scoring and playback must use the same timing and ink geometry. */
-function planTransition(
-  model: OccurrencePassageModel, solver: PlacementSolver,
-  prev: (AutoSpan & Pick<PlannedShot, 'placement'> & Partial<Pick<PlannedShot, 'transition'>>) | undefined,
-  next: AutoSpan, placement: Placement, policy: DirectionTransitionPolicy
-) {
-  const constraints = prev && computeBoundaryTransitionConstraints(
-    model, prev, prev.placement.blocks, next, placement.blocks, next.startSec
-  )
-  return compileShotTransition(
-    prev, placement, next.startSec, next.endSec, policy, constraints,
-    model.roster.blocks, model.staffGeoms,
-    (start, end) => {
-      const scale = Math.min(prev?.placement.scale ?? placement.scale, placement.scale)
-      const window = solver.visibleWorldBoundsForScale(
-        findSeqAtTimeSec(model, start), findSeqAtTimeSec(model, end), scale
-      )
-      return {
-        top: solver.topPadPx, bottom: solver.topPadPx + solver.availH,
-        stack: ids => solver.exchangeStack(ids, window),
-      }
-    }
-  )
+  const prevSet = new Set<number>(prev.placement.blocks)
+  const nextSet = new Set<number>(next.placement.blocks)
+  const retained = prev.placement.blocks.filter((b) => nextSet.has(b))
+  const outgoing = prev.placement.blocks.filter((b) => !nextSet.has(b))
+  const incoming = next.placement.blocks.filter((b) => !prevSet.has(b))
+  const kind = next.transitionPolicy === 'cut' ? 'cut' : 'move'
+  return { kind, startSec: boundarySec, endSec: boundarySec, outgoing, retained, incoming }
 }
 
 /**
@@ -1255,41 +1170,6 @@ function findSeqAtTimeSec(model: OccurrencePassageModel, timeSec: number): numbe
     }
   }
   return best
-}
-
-/**
- * Verify whether a placement satisfies hard pairwise clearance for every adjacent retained-block
- * pair over `worldWindow` AND covers `worldWindow` within its solved inspection window.
- */
-function placementNeedsTransitionRefit(
-  model: OccurrencePassageModel,
-  solver: PlacementSolver,
-  placement: Placement,
-  retainedBlocks: readonly number[],
-  transWindow: readonly [number, number]
-): boolean {
-  if (placement.isOverviewIdentity || transWindow[1] <= transWindow[0]) return false
-  const [wLeft, wRight] = transWindow
-  const [pLeft, pRight] = placement.worldWindow
-  if (wLeft < pLeft - 1 || wRight > pRight + 1) {
-    return true
-  }
-  // Check newly adjacent retained blocks (when intermediate departing/entering blocks are invisible in Phase 2)
-  for (let i = 0; i < retainedBlocks.length - 1; i++) {
-    const bA = retainedBlocks[i]
-    const bB = retainedBlocks[i + 1]
-    const blkA = model.roster.blocks[bA]
-    const blkB = model.roster.blocks[bB]
-    if (!blkA || !blkB) continue
-    const botA = model.staffGeoms[blkA.endStaff].bottomY + placement.layout.deltaY[blkA.endStaff]
-    const topB = model.staffGeoms[blkB.startStaff].topY + placement.layout.deltaY[blkB.startStaff]
-    const actualGap = topB - botA
-    const requiredGap = solver.measurePairGapForWorldWindow(bA, bB, transWindow)
-    if (actualGap + 1 < requiredGap) {
-      return true
-    }
-  }
-  return false
 }
 
 /**
@@ -1555,160 +1435,43 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
   }
   fillUntil(model.projection.totalPerfTicks)
 
-  // 3. Multi-pass convergence: accumulate neighboring transition windows per shot and resolve
-  // placements to fixed-point convergence BEFORE final transition, omission, and diagnostic emission.
+  // 3. Emit final PlannedShot list and compile tofucurd quintic-integral MotionRuns across
+  //    every consecutive non-cut shot sequence (unified across auto, authored, focus & overview).
   const N = rawSegments.length
-  const primaryMasks: Uint8Array[] = rawSegments.map((seg) => {
-    const mask = new Uint8Array(model.staffCount)
+  const shots: PlannedShot[] = rawSegments.map((seg, i) => {
+    const startSec = i === 0 ? 0 : seg.startSec
+    const endSec = i === N - 1 ? model.durationSec : seg.endSec
+    const primaryMask = new Uint8Array(model.staffCount)
     for (const b of seg.primaryBlocks) {
       const blk = model.roster.blocks[b]
-      for (let s = blk.startStaff; s <= blk.endStaff; s++) mask[s] = 1
+      for (let s = blk.startStaff; s <= blk.endStaff; s++) primaryMask[s] = 1
     }
-    return mask
-  })
-  const startSecs: number[] = rawSegments.map((seg, i) => (i === 0 ? 0 : seg.startSec))
-  const endSecs: number[] = rawSegments.map((seg, i) => (i === N - 1 ? model.durationSec : seg.endSec))
-
-  const unionWindow = (
-    a: readonly [number, number] | undefined,
-    b: readonly [number, number]
-  ): readonly [number, number] =>
-    a ? [Math.min(a[0], b[0]), Math.max(a[1], b[1])] : b
-
-  const scaleCaps = new Float64Array(N).fill(Infinity)
-  const solveShotWithExtraWindow = (
-    i: number,
-    prevPlacement: Placement | undefined,
-    extraWin: readonly [number, number] | undefined
-  ): Placement => {
-    const seg = rawSegments[i]
-    if (seg.intent !== 'focus') return seg.placement
-    let preferredScale: number | undefined
-    if (prevPlacement && !prevPlacement.isOverviewIdentity) {
-      const relDiff =
-        Math.abs(prevPlacement.scale - seg.placement.scale) /
-        Math.max(1e-6, seg.placement.scale)
-      if (relDiff <= SCALE_REUSE_REL_TOL) {
-        preferredScale = prevPlacement.scale
-      }
-    }
-    return (
-      solver.fit(seg.seqStart, seg.seqEnd, seg.placement.blocks, {
-        targetStaffPx: seg.placement.staffPx,
-        maxScale: Math.min(solver.maxFocusScale, scaleCaps[i]),
-        preferredScale,
-        allowBelowMin: true,
-        anchorTo: prevPlacement,
-        primaryMask: primaryMasks[i],
-        extraWorldWindow: extraWin,
-      }) ?? seg.placement
+    const sounding = model.soundingMaskForPerfInterval(seg.perfTickStart, seg.perfTickEnd)
+    const omissions = computeOmittedGapsForMask(seg.placement.visibleMask, sounding, model.staffGeoms)
+    const transition = buildShotTransition(
+      i > 0 ? rawSegments[i - 1] : undefined,
+      seg,
+      startSec
     )
-  }
-
-  const extraWindows: Array<readonly [number, number] | undefined> = new Array(N).fill(undefined)
-  const placements: Placement[] = new Array(N)
-  for (let i = 0; i < N; i++) {
-    placements[i] = solveShotWithExtraWindow(i, i > 0 ? placements[i - 1] : undefined, undefined)
-  }
-
-  const compileAllTransitions = (curPlacements: readonly Placement[]) => {
-    const tentative: PlannedShot[] = []
-    for (let i = 0; i < N; i++) {
-      const seg = rawSegments[i]
-      const prevShot = i > 0 ? tentative[i - 1] : undefined
-      const transition = planTransition(
-        model, solver, prevShot, { ...seg, startSec: startSecs[i], endSec: endSecs[i] },
-        curPlacements[i], seg.transitionPolicy
-      )
-      tentative.push({
-        id: seg.id,
-        intent: seg.intent,
-        source: seg.source,
-        seqStart: seg.seqStart,
-        seqEnd: seg.seqEnd,
-        perfTickStart: seg.perfTickStart,
-        perfTickEnd: seg.perfTickEnd,
-        startSec: startSecs[i],
-        endSec: endSecs[i],
-        placement: curPlacements[i],
-        primaryMask: primaryMasks[i],
-        omissions: [],
-        transition,
-      })
+    return {
+      id: seg.id,
+      intent: seg.intent,
+      source: seg.source,
+      seqStart: seg.seqStart,
+      seqEnd: seg.seqEnd,
+      perfTickStart: seg.perfTickStart,
+      perfTickEnd: seg.perfTickEnd,
+      startSec,
+      endSec,
+      placement: seg.placement,
+      primaryMask,
+      sounding,
+      omissions,
+      transition,
     }
-    return tentative
-  }
-
-  // Iterate up to 6 passes until every move transition's full viewport window & retained pairs converge
-  for (let iter = 0; iter < 6; iter++) {
-    const tentative = compileAllTransitions(placements)
-    let anyChanged = false
-
-    for (let i = 1; i < N; i++) {
-      const tr = tentative[i].transition
-      if (tr.kind !== 'move' || tr.retained.length === 0) continue
-      const trSeqLo = findSeqAtTimeSec(model, tr.startSec)
-      const trSeqHi = Math.max(trSeqLo, findSeqAtTimeSec(model, tr.endSec))
-      const minTrScale = tr.exchange?.scale ?? Math.min(placements[i - 1].scale, placements[i].scale)
-      if (tr.exchange && minTrScale < Math.min(placements[i - 1].scale, placements[i].scale) - 1e-6) {
-        const denser = placements[i - 1].blocks.length > placements[i].blocks.length ? i - 1 : i
-        if (rawSegments[denser].intent === 'focus') {
-          scaleCaps[denser] = Math.min(scaleCaps[denser], minTrScale)
-        }
-      }
-      const transWindow = solver.visibleWorldBoundsForScale(trSeqLo, trSeqHi, minTrScale)
-
-      for (const j of [i - 1, i]) {
-        const old = placements[j]
-        if (rawSegments[j].intent !== 'focus') continue
-        if (old.scale <= scaleCaps[j] &&
-            !placementNeedsTransitionRefit(model, solver, old, tr.retained, transWindow)) continue
-        extraWindows[j] = unionWindow(extraWindows[j], transWindow)
-        const refit = solveShotWithExtraWindow(j, placements[j - 1], extraWindows[j])
-        if (refit.scale !== old.scale || refit.blocks.length !== old.blocks.length ||
-            refit.worldWindow[0] !== old.worldWindow[0] || refit.worldWindow[1] !== old.worldWindow[1]) {
-          placements[j] = refit
-          anyChanged = true
-        }
-      }
-    }
-
-    if (!anyChanged) break
-  }
-
-  // Final pass: build converged PlannedShot list with exact omissions, transitions & diagnostics
-  const convergedShots = compileAllTransitions(placements)
-  const existingBelowMinShots = new Set(
-    diagnostics
-      .filter((d) => d.code === 'DIRECTION_PRIMARY_BELOW_MIN' && d.shotId)
-      .map((d) => d.shotId!)
-  )
-  const shots: PlannedShot[] = convergedShots.map((shot, i) => {
-    const soundingMask = model.soundingMaskForPerfInterval(shot.perfTickStart, shot.perfTickEnd)
-    const omissions = computeOmittedGapsForMask(
-      shot.placement.visibleMask,
-      soundingMask,
-      model.staffGeoms
-    )
-    if (
-      shot.source === 'authored' &&
-      shot.intent === 'focus' &&
-      shot.placement.staffPx < DIRECTED_MIN_STAFF_PX - 0.05 &&
-      !existingBelowMinShots.has(shot.id)
-    ) {
-      existingBelowMinShots.add(shot.id)
-      diagnostics.push({
-        code: 'DIRECTION_PRIMARY_BELOW_MIN',
-        severity: 'warning',
-        shotId: shot.id,
-        fittedStaffPx: Number(shot.placement.staffPx.toFixed(1)),
-        minimumStaffPx: DIRECTED_MIN_STAFF_PX,
-        message: `Authored shot '${shot.id}' converged to ${shot.placement.staffPx.toFixed(1)}px (< ${DIRECTED_MIN_STAFF_PX}px) after transition-window safety refit.`,
-      })
-    }
-    const placement = fitShotBetweenExchanges(convergedShots, i, solver, model.roster.blocks, model.staffGeoms)
-    return { ...shot, placement, omissions }
   })
+
+  const motion = compileMotionRuns(shots, model, solver, (sec) => findSeqAtTimeSec(model, sec))
 
   return {
     durationSec: model.durationSec,
@@ -1723,6 +1486,7 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     origWorldTopY: input.origWorldTopY,
     origWorldBottomY: input.origWorldBottomY,
     shots,
+    motion,
     diagnostics,
     authored: authoredItems.length > 0,
   }
