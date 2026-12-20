@@ -461,4 +461,143 @@ describe('Pure Stage & 16:9 Broadcast export purity', () => {
       globalThis.ResizeObserver = prevRo
     }
   })
+
+  it('supports ArrowLeft and ArrowRight timeline seeking with Shift large steps while ignoring inputs, popovers, and capture mode', () => {
+    const bundle = makeTestBundle()
+    const baseUi = makeTestUi('workbench')
+    const longSlot: RecordingSlot = {
+      ...baseUi.recordings[0],
+      durationSec: 60,
+      alignment: [
+        { tick: 0, m: 0, beat: 1, timeSec: 0 },
+        { tick: 3120, m: 4, beat: 3, timeSec: 60 },
+      ],
+    }
+    const ui: AppUIState = { ...baseUi, recordings: [longSlot], calibratorOpen: true }
+    const controller = new PlaybackController(bundle.meter, longSlot)
+    const actions: FermataActions = {
+      ...makeNoopActions(ui),
+      seekTime: vi.fn((sec: number) => controller.seekTime(sec)),
+    }
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+
+    const prevRo = globalThis.ResizeObserver
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver
+
+    const renderShell = (surface: 'interactive' | 'capture' = 'interactive') => {
+      root.render(
+        <LocaleProvider>
+          <FermataContext.Provider
+            value={{ bundle, catalog: [], controller, ui, surface, scoreBridge: null, actions }}
+          >
+            <FermataShell />
+          </FermataContext.Provider>
+        </LocaleProvider>
+      )
+    }
+
+    try {
+      act(() => renderShell('interactive'))
+
+      // ArrowRight seeks forward 5s; ArrowLeft seeks backward 5s and clamps at 0
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+      })
+      expect(actions.seekTime).toHaveBeenLastCalledWith(5)
+      expect(controller.getFrame().timeSec).toBe(5)
+
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true })
+        )
+      })
+      expect(actions.seekTime).toHaveBeenLastCalledWith(20)
+      expect(controller.getFrame().timeSec).toBe(20)
+
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true })
+        )
+      })
+      expect(actions.seekTime).toHaveBeenLastCalledWith(5)
+      expect(controller.getFrame().timeSec).toBe(5)
+
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true })
+        )
+      })
+      expect(actions.seekTime).toHaveBeenLastCalledWith(0)
+      expect(controller.getFrame().timeSec).toBe(0)
+
+      // Upper clamp at durationSec
+      controller.seekTime(57)
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+      })
+      expect(actions.seekTime).toHaveBeenLastCalledWith(60)
+      expect(controller.getFrame().timeSec).toBe(60)
+
+      // Works when focus is on a regular transport button (e.g. Play)
+      const playBtn = host.querySelector('footer button[aria-label]') as HTMLButtonElement
+      expect(playBtn).not.toBeNull()
+      act(() => {
+        playBtn.focus()
+        playBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+      })
+      expect(actions.seekTime).toHaveBeenLastCalledWith(55)
+
+      // Ignored on form controls (<select>, <input>) and with modifier chords
+      const callCountBeforeGuards = (actions.seekTime as ReturnType<typeof vi.fn>).mock.calls.length
+      const recordingSelect = host.querySelector('footer select') as HTMLSelectElement
+      const rangeInput = host.querySelector('input[type="range"]') as HTMLInputElement
+      expect(recordingSelect).not.toBeNull()
+      expect(rangeInput).not.toBeNull()
+
+      act(() => {
+        recordingSelect.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+        rangeInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowLeft', metaKey: true, bubbles: true })
+        )
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowRight', ctrlKey: true, bubbles: true })
+        )
+      })
+      expect(actions.seekTime).toHaveBeenCalledTimes(callCountBeforeGuards)
+
+      // Ignored while Settings popover is open
+      const settingsBtn = host.querySelector(
+        'button[aria-controls="fermata-settings-panel"]'
+      ) as HTMLButtonElement
+      act(() => {
+        settingsBtn.click()
+      })
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+      })
+      expect(actions.seekTime).toHaveBeenCalledTimes(callCountBeforeGuards)
+
+      // Strictly disabled on capture surface
+      act(() => renderShell('capture'))
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+      })
+      expect(actions.seekTime).toHaveBeenCalledTimes(callCountBeforeGuards)
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      controller.dispose()
+      globalThis.ResizeObserver = prevRo
+    }
+  })
 })

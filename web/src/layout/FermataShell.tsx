@@ -21,6 +21,9 @@ import { FermataMark } from './FermataMark'
 import { SettingsPanel } from './SettingsPanel'
 import { useExportJobs } from '../export/useExportJobs'
 
+const TIMELINE_ARROW_STEP_SEC = 5
+const TIMELINE_ARROW_SHIFT_STEP_SEC = 15
+
 /**
  * Quiet editorial measure readout in the masthead (Page mode only).
  * In Scroll mode, the playhead top badge owns the live measure number and the commentary/form
@@ -173,7 +176,7 @@ export const FermataShell: React.FC = () => {
     if (isCapture) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
-      const target = e.target as HTMLElement | null
+      const target = e.target instanceof HTMLElement ? e.target : null
       if (
         target &&
         (target.tagName === 'INPUT' ||
@@ -203,6 +206,22 @@ export const FermataShell: React.FC = () => {
         return
       } else if (e.key === 'b' || e.key === 'B') {
         actions.setMode(isBroadcast ? 'workbench' : 'broadcast')
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        if (
+          target &&
+          (target.getAttribute('role') === 'radio' ||
+            target.getAttribute('role') === 'slider' ||
+            target.getAttribute('role') === 'tab' ||
+            target.closest('[role="dialog"]'))
+        ) {
+          return
+        }
+        const frame = controller.getFrame()
+        const stepSec = e.shiftKey ? TIMELINE_ARROW_SHIFT_STEP_SEC : TIMELINE_ARROW_STEP_SEC
+        const deltaSec = e.key === 'ArrowRight' ? stepSec : -stepSec
+        const nextTimeSec = Math.max(0, Math.min(frame.durationSec, frame.timeSec + deltaSec))
+        e.preventDefault()
+        actions.seekTime(nextTimeSec)
       } else if (e.key === '[' || e.key === ']') {
         const projected = projectFormToPerformance(
           bundle.form,
