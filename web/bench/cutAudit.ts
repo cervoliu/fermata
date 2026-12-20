@@ -14,6 +14,7 @@ interface Pair {
   shared: number[]
   handoffPx: number | null
   reversalPx: number
+  instantRows: number | null
 }
 type Alternative = Pair & { deltaCost: number, changedSpans: number, changedRosters: number }
 export interface CutAudit {
@@ -24,6 +25,13 @@ export interface CutAudit {
   activeShared: number[]
   candidatePairs: number
   sharedPairs: number
+  // Null means this handoff lies outside an automatic DP gap.
+  instant?: {
+    selectedRows: number | null
+    minRows: number | null
+    eligiblePairs: number
+    lowerPairs: number
+  } | null
   selected: Pair | null
   bestAlt: Alternative | null
   missingCandidate: (Alternative & { forcedBlock: number }) | null
@@ -91,14 +99,31 @@ function common(a: readonly number[], b: readonly number[]) {
   return a.filter(id => b.includes(id))
 }
 
-export function readCutAudit(plan: PresentationPlan, reversalTicks: readonly number[] = []): CutAudit[] {
+// Only the two stacks present at the handoff can switch instantly. The
+// stationary rosters may also include staves that fade outside this window.
+export function instantExchangeRows(blocks: PresentationPlan['blocks'], tr: PlannedTransition) {
+  if (tr.kind === 'cut') return null
+  if (!tr.exchange) return 0
+  const left = tr.exchange.before.resolvedBlocks, right = tr.exchange.after.resolvedBlocks
+  const removed = (a: readonly number[], b: readonly number[]) =>
+    a.reduce((n, id) => b.includes(id) ? n : n + blocks[id].endStaff - blocks[id].startStaff + 1, 0)
+  return removed(left, right) + removed(right, left)
+}
+
+export function readCutAudit(
+  plan: PresentationPlan, reversalTicks: readonly number[] = [],
+  instantRows: ReadonlyMap<number, number> = new Map()
+): CutAudit[] {
   if (trial !== null) throw Error('Read the baseline before choosing alternatives')
+  alternatives.clear()
   const rows: CutAudit[] = []
   for (let k = 1; k < plan.shots.length; k++) {
     const prev = plan.shots[k - 1], next = plan.shots[k]
     const tick = next.perfTickStart
     const cut = next.transition.kind === 'cut'
-    if (!cut && !reversalTicks.includes(tick)) continue
+    const reversal = reversalTicks.includes(tick)
+    const sampled = instantRows.get(tick)
+    if (!cut && !reversal && sampled === undefined) continue
     if (!policies.has(tick)) throw Error('Missing benchmark capture at ' + tick)
     const shared = common(prev.placement.blocks, next.placement.blocks)
     const row: CutAudit = {
@@ -109,6 +134,7 @@ export function readCutAudit(plan: PresentationPlan, reversalTicks: readonly num
         active(id, prev.seqStart, prev.seqEnd) && active(id, next.seqStart, next.seqEnd)),
       candidatePairs: 0, sharedPairs: 0, selected: null, bestAlt: null, missingCandidate: null,
     }
+    if (sampled !== undefined) row.instant = null
     rows.push(row)
     const entry = gaps.get(tick)
     if (!entry) continue // authored shots and gap endpoints are outside the internal DP edges
@@ -126,6 +152,7 @@ export function readCutAudit(plan: PresentationPlan, reversalTicks: readonly num
       }
       return {
         blocks: [p.blocks, q.blocks], shared, kind: tr.kind, reversalPx,
+        instantRows: instantExchangeRows(plan.blocks, tr),
         staffPx: [p.staffPx, q.staffPx], coverage: [a.coverage(p), b.coverage(q)],
         handoffPx: tr.exchange ? tr.exchange.scale * gap.medianHeight : null,
       }
@@ -134,12 +161,24 @@ export function readCutAudit(plan: PresentationPlan, reversalTicks: readonly num
     row.selected = at(gap.path)
     const left = gap.candidates[i - 1], right = gap.candidates[i]
     row.candidatePairs = left.length * right.length
+    if (sampled !== undefined) {
+      row.instant = { selectedRows: row.selected.instantRows, minRows: null, eligiblePairs: 0, lowerPairs: 0 }
+    }
     const eligible = left.map(p => right.map(q => {
       if (!common(p.placement.blocks, q.placement.blocks).length) return false
       row.sharedPairs++
-      if (p === gap.path.chosen[i - 1] && q === gap.path.chosen[i]) return false
-      const alt = pair(p.placement, q.placement)
-      return alt.kind === 'none' || alt.kind === 'move'
+      const selected = p === gap.path.chosen[i - 1] && q === gap.path.chosen[i]
+      const tr = gap.preview(i, p.placement, q.placement)
+      if (tr.kind !== 'none' && tr.kind !== 'move') return false
+      if (row.instant && sampled !== undefined) {
+        const n = instantExchangeRows(plan.blocks, tr)!
+        row.instant.eligiblePairs++
+        row.instant.minRows = Math.min(row.instant.minRows ?? n, n)
+        if (n < sampled) row.instant.lowerPairs++
+        // Preserve the original reversal experiment on overlapping ticks.
+        if (!cut && !reversal && n >= sampled) return false
+      }
+      return !selected
     }))
     const evaluate = (trial: Trial) => {
       const alt = gap.solve(trial)
@@ -159,7 +198,7 @@ export function readCutAudit(plan: PresentationPlan, reversalTicks: readonly num
       })
       return { ...at(alt), deltaCost: alt.cost - gap.path.cost, changedSpans, changedRosters }
     }
-    if (row.sharedPairs) {
+    if (eligible.some(line => line.some(Boolean))) {
       const trial: Trial = { filter: (j, p, q) => i !== j || eligible[p][q] }
       const alt = evaluate(trial)
       if (alt) {
@@ -167,7 +206,7 @@ export function readCutAudit(plan: PresentationPlan, reversalTicks: readonly num
         row.bestAlt = alt
         alternatives.set(tick, trial)
       }
-    } else {
+    } else if (!row.sharedPairs && (cut || reversal)) {
       // Explore one mandatory active block at a time using the production
       // generator. A negative delta is possible in this expanded search.
       for (const id of common(a.active, b.active)) {
