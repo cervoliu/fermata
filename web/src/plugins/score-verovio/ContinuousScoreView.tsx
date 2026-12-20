@@ -4,6 +4,7 @@ import {
   CommentaryEntry,
   MotifDef,
   PluginProps,
+  ScoreEdition,
   RenderFrame,
 } from '../../core/types'
 import { useFermata } from '../../core/context'
@@ -56,7 +57,6 @@ import {
   measureControlVisualBBox,
   resolveDirCollisions,
 } from './verovioToolkit'
-import { sha256Text } from '../../core/alignClient'
 import {
   buildIdentityFrameLayout,
   computeCenteredOffsetY,
@@ -100,6 +100,7 @@ import {
   applyPersistentMotifPaint,
   buildNoteMotifColorMap,
   createEmptyMotifPaintedState,
+  prepareScoreRoster,
   type MeasureMotifSlice,
   type MotifPaintedState,
   type MotifPaintIndex,
@@ -109,6 +110,11 @@ import {
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
 interface EngravedScore {
+  sourceMusicXml: string
+  sourceMeterKey: string
+  verifyRoster: boolean
+  projection: ContinuousScoreProjection
+  binding: Awaited<ReturnType<typeof prepareScoreRoster>>
   svg: string
   mapping: CanonicalMeasureMapping
   timemap: TimemapTables
@@ -350,8 +356,7 @@ interface WorldScene {
   staffGeoms: StaffGeom[]
   inkTable: MeasureInkTable
   inkGeometry: SceneInkGeometry
-  rosterHash: string
-  staffRosterLookup: StaffRosterLookup
+  staffRosterLookup: StaffRosterLookup | null
   systemBinding: SystemCondenseBinding
   condenseLayout: FrameLayout
   condenseVersion: number
@@ -516,6 +521,7 @@ function parsePageMarginOffset(pageMarginEl: Element | null): { x: number; y: nu
 }
 
 export interface ContinuousScoreViewProps extends PluginProps {
+  edition?: ScoreEdition
   musicXml: string
   active: boolean
   onEngraveError?: (failedMusicXml: string, message: string) => void
@@ -525,6 +531,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   bundle,
   ui,
   musicXml,
+  edition = 'full',
   active,
   onEngraveError,
 }) => {
@@ -542,6 +549,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     ui.recordings.find(r => r.id === ui.activeRecordingId) ?? null
   const effectiveSegments = activeRecording ? activeRecording.segments : bundle.defaultAlignment.segments
   const sourceMeterKey = meterSpecKey(bundle.meter)
+  const verifyRoster = edition === 'full' && Boolean(bundle.motifStaffRosterHash || bundle.direction)
   const projectionState = useMemo(() => {
     try {
       const projection = buildContinuousScoreProjection({
@@ -576,14 +584,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const hostRef = useRef<HTMLDivElement | null>(null)
   const mountRef = useRef<HTMLDivElement | null>(null)
   const engravedRef = useRef<EngravedScore | null>(null)
-  const engravedProjectionRef = useRef<ContinuousScoreProjection | null>(null)
-  const engravedScoreRef = useRef<{
-    sourceMusicXml: string
-    sourceMeterKey: string
-    segmentsKey: string
-  } | null>(null)
   const mountedVersionRef = useRef(0)
-  const engravedRosterHashRef = useRef('')
   const sceneRef = useRef<WorldScene | null>(null)
   const playheadBadgeRef = useRef<HTMLDivElement | null>(null)
   const engraveGenRef = useRef(0)
@@ -1213,7 +1214,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           durationSec: planDurationSec,
           globalDelayMs: planGlobalDelayMs,
           meter: bundle.meter,
-          rosterHash: scene.rosterHash,
+          rosterHash: scene.staffRosterLookup?.rosterHash,
           partStaffMap: focusMeta.partStaffMap,
           motifs: focusMeta.motifs,
           motifStaffRosterHash: focusMeta.motifStaffRosterHash,
@@ -1393,13 +1394,13 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   useLayoutEffect(() => {
     if (!active || !musicXml) return
     const { projection } = projectionState
-    const prev = engravedScoreRef.current
+    const prev = engravedRef.current
     if (
       prev &&
       prev.sourceMusicXml === musicXml &&
       prev.sourceMeterKey === sourceMeterKey &&
-      prev.segmentsKey === projection?.segmentsKey &&
-      engravedRef.current
+      prev.verifyRoster === verifyRoster &&
+      prev.projection.segmentsKey === projection?.segmentsKey
     ) {
       return
     }
@@ -1412,8 +1413,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     if (playheadBadgeRef.current) playheadBadgeRef.current.style.visibility = 'hidden'
     setLoading(Boolean(projection))
     setError(projectionState.error)
-    engravedProjectionRef.current = null
-    engravedScoreRef.current = null
     engravedRef.current = null
     sceneRef.current = null
     mountedVersionRef.current = 0
@@ -1425,20 +1424,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         const result = await engraveContinuousScore(projection.musicXml, projection.meter)
 
         if (!result || cancelled || engraveGenRef.current !== gen) return
-        let rosterHash = ''
-        if (bundle.direction && typeof crypto !== 'undefined' && crypto.subtle) {
-          try {
-            const rosterCanonical = extractScoreRosterFromXml(projection.musicXml).canonicalText
-            rosterHash = (await sha256Text(rosterCanonical)).slice(0, 16)
-          } catch {
-            rosterHash = ''
-          }
-        }
+        const binding = await prepareScoreRoster(projection.musicXml, verifyRoster)
         if (cancelled || engraveGenRef.current !== gen) return
-        engravedRef.current = result
-        engravedProjectionRef.current = projection
-        engravedRosterHashRef.current = rosterHash
-        engravedScoreRef.current = { sourceMusicXml: musicXml, sourceMeterKey, segmentsKey: projection.segmentsKey }
+        engravedRef.current = { ...result, sourceMusicXml: musicXml, sourceMeterKey, verifyRoster, projection, binding }
         setLoading(false)
         setEngraveVersion((v) => v + 1)
       } catch (err) {
@@ -1456,7 +1444,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     return () => {
       cancelled = true
     }
-  }, [active, musicXml, sourceMeterKey, projectionState, clearZoomSettleTimer])
+  }, [active, musicXml, verifyRoster, sourceMeterKey, projectionState, clearZoomSettleTimer])
 
   useEffect(() => {
     if (!active) {
@@ -1470,8 +1458,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       clearZoomSettleTimer()
       sceneRef.current = null
       engravedRef.current = null
-      engravedScoreRef.current = null
-      engravedProjectionRef.current = null
       mountedVersionRef.current = 0
       if (activeRef.current) window.__fermataScoreReady = false
       mountRef.current?.replaceChildren()
@@ -1483,8 +1469,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     if (!active || engraveVersion === 0) return
     const mount = mountRef.current
     const engraved = engravedRef.current
-    const projection = engravedProjectionRef.current
-    if (!mount || !engraved || !projection) return
+    if (!mount || !engraved) return
+    const { projection, binding } = engraved
     if (mountedVersionRef.current === engraveVersion && sceneRef.current) return
 
     mount.replaceChildren()
@@ -1700,7 +1686,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const measures: MeasureCullItem[] = []
     const measureByNum = new Map<number, MeasureGeom>()
     const canonicalNums: number[] = []
-    const stageRoster = extractScoreRosterFromXml(projection.musicXml, staffGeoms)
+    // Mismatched geometry uses synthetic blocks, which have no verified StaffRefs.
+    const matchesRoster = binding.roster.staves.length === staffGeoms.length
+    const stageRoster = matchesRoster ? binding.roster : extractScoreRosterFromXml('', staffGeoms)
     const staffToBlockIdx = stageRoster.staffToBlockIdx
 
     const hasPickup = hasPickupMeasure(projection.meter)
@@ -2207,11 +2195,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
     }
 
-    const staffIndexByRef = new Map<string, number>()
-    for (const st of stageRoster.staves) {
-      staffIndexByRef.set(st.ref, st.flatIndex)
-    }
-
     sceneRef.current = {
       projection,
       sourceMusicXml: musicXml,
@@ -2228,11 +2211,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       staffGeoms,
       inkTable,
       inkGeometry,
-      rosterHash: engravedRosterHashRef.current,
-      staffRosterLookup: {
-        rosterHash: engravedRosterHashRef.current,
-        staffIndexByRef,
-      },
+      staffRosterLookup: matchesRoster ? binding.lookup : null,
       systemBinding,
       condenseLayout: initialCondenseLayout,
       condenseVersion: 0,

@@ -21,6 +21,7 @@ import {
 } from '../plugins/score-verovio/occurrencePassageModel'
 import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
 import {
+  compileShotTransition,
   samplePresentationPlan,
   TRANSITION_MOVE_MIN_SEC,
 } from '../plugins/score-verovio/trajectorySampler'
@@ -583,6 +584,186 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     expect(seg2Top).toBeGreaterThan(gapMidY + 100)
   })
 
+  describe('cross-staff slurs during legato exchanges', () => {
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 12 }
+    const names = ['Flute', 'Oboe', 'Horn', 'Violin', 'Viola', 'Cello']
+    const staffGeoms = makeStaves(names, 400)
+    const measureGeoms = makeMeasures(12)
+    const inkTable = buildDefaultMeasureInkTable(staffGeoms, 12)
+    const musicXml = buildXml(12, names.map((name, i) => ({
+      id: 'P' + (i + 1), name, barBuilder: () => note('C', 5),
+    })))
+    const rosterHash = 'eeee5555ffff6666'
+    const model = buildOccurrencePassageModel({
+      projection: buildContinuousScoreProjection({ musicXml, meter }),
+      staffGeoms, measureGeoms, inkTable, meter, rosterHash,
+      alignment: linearAlign(12, 3), durationSec: 36, globalDelayMs: 0,
+    })
+    const viewport = {
+      hostW: 1920, hostH: 390, topPadPx: 8, bottomPadPx: 12,
+      origWorldTopY: 400, origWorldBottomY: staffGeoms[5].bottomY + 800,
+    }
+    const geometry = { staffGeoms, measureGeoms, blocks: model.roster.blocks, medianStaffHeight: 720 }
+    const withSlurs = (...links: [number, number][]) => createPlacementSolver({
+      ...viewport, ...geometry, inkTable, gutterWidth: 180, openingHeaderUnits: 200,
+      inkGeometry: buildSyntheticSceneInkGeometry({
+        ...geometry, coarse: inkTable,
+        dependencies: links.map(([firstBlock, lastBlock]) => ({
+          firstBlock, lastBlock, xLeft: 0, xRight: 48000, kind: 'slur',
+        })),
+      }),
+    })
+    const solver = withSlurs([0, 1])
+    const plan = planDirectedPresentation({
+      ...viewport, model, solver, meter,
+      direction: {
+        schemaVersion: 2, staffRosterHash: rosterHash,
+        shots: [
+          { id: 'a', start: { m: 1 }, end: { m: 5 }, primary: ['P1', 'P2', 'P3'] },
+          { id: 'b', start: { m: 5 }, end: { m: 9 }, primary: ['P1', 'P2', 'P4', 'P5', 'P6'] },
+          { id: 'c', start: { m: 9 }, end: { m: 13 }, primary: ['P1', 'P2', 'P3', 'P4'] },
+        ],
+      },
+    })
+
+    function checkSlur(frame: ReturnType<typeof samplePresentationPlan>, i: number) {
+      const { layout, scale, offsetY } = frame
+      const y = (j: number) => (staffGeoms[j].topY + layout.deltaY[j]) * scale + offsetY
+      expect(layout.opacity[i]).toBe(1)
+      expect(layout.opacity[i + 1]).toBe(1)
+      expect(y(i + 1) - y(i)).toBeCloseTo((staffGeoms[i + 1].topY - staffGeoms[i].topY) * scale, 3)
+    }
+
+    it('keeps exact native spacing at 60fps across expansion and contraction', () => {
+      expect(plan.shots).toHaveLength(3)
+      for (const shot of plan.shots.slice(1)) {
+        const tr = shot.transition
+        expect(tr.kind).toBe('move')
+        expect(tr.exchangeSec).toBe(shot.startSec)
+        expect(tr.exchange?.before.rigidGapFlags[0]).toBe(true)
+        expect(tr.exchange?.after.rigidGapFlags[0]).toBe(true)
+        for (let k = -90; k <= 90; k++) checkSlur(samplePresentationPlan(plan, shot.startSec + k / 60), 0)
+      }
+    })
+
+    // Exercise the transition compiler with different dependency closures
+    // on the two sides. Both layouts are real placement-solver outputs.
+    function exchange(left: typeof solver, before: number[], right: typeof solver, after: number[]) {
+      const first = { ...plan.shots[0], placement: left.fit(0, 3, before)! }
+      const second = right.fit(4, 7, after)!
+      const outgoing = before.find(id => !after.includes(id))!
+      const transition = compileShotTransition(
+        first, second, 12, 24, 'auto', { earliestOutgoingFadeSec: 12 },
+        plan.blocks, staffGeoms, () => ({
+          top: viewport.topPadPx, bottom: viewport.hostH - viewport.bottomPadPx,
+          stack: ids => (ids.includes(outgoing) ? left : right).exchangeStack(ids, [0, 48000]),
+        })
+      )
+      return { ...plan, shots: [first, { ...plan.shots[1], placement: second, transition }] }
+    }
+
+    it.each([
+      { at: 'first', freeIds: [0, 3, 4, 5] },
+      { at: 'last', freeIds: [2, 3, 4, 5] },
+      { at: 'none', freeIds: [3, 4, 5] },
+    ])('moves a chain as a unit in both directions (shared member: $at)', ({ freeIds }) => {
+      const chain = withSlurs([0, 1], [1, 2])
+      const free = withSlurs()
+      const a = [0, 1, 2, 5]
+      const b = freeIds
+      for (const [i, p] of [exchange(chain, a, free, b), exchange(free, b, chain, a)].entries()) {
+        const tr = p.shots[1].transition
+        expect(tr.kind).toBe('move')
+        expect(tr.exchangeSec).toBe(12)
+        expect(tr.retained).toEqual(a.filter(id => b.includes(id)))
+        for (const id of tr.retained) {
+          expect(tr.exchange!.before.positions[id]).toBeCloseTo(tr.exchange!.after.positions[id], 4)
+        }
+        for (let k = 0; k <= 90; k++) {
+          const frame = samplePresentationPlan(p, i === 0 ? 12 - k / 60 - 1e-6 : 12 + k / 60)
+          checkSlur(frame, 0)
+          checkSlur(frame, 1)
+        }
+      }
+    })
+
+    it('cuts exactly at the beat when a hard gap cannot fit the opposite rigid distance', () => {
+      const free = withSlurs()
+      const gap = staffGeoms[1].topY - staffGeoms[0].bottomY
+      expect(free.measurePairGapForWorldWindow(0, 1, [0, 48000])).toBeGreaterThan(gap)
+      const p = exchange(solver, [0, 1, 2], free, [0, 1, 3])
+      const tr = p.shots[1].transition
+      expect(tr.kind).toBe('cut')
+      expect(tr.startSec).toBe(12)
+      const before = samplePresentationPlan(p, 12 - 1e-6)
+      checkSlur(before, 0)
+      expect(Array.from(before.layout.visible)).toEqual([1, 1, 1, 0, 0, 0])
+      expect(Array.from(samplePresentationPlan(p, 12).layout.visible)).toEqual([1, 1, 0, 1, 0, 0])
+    })
+  })
+
+  it.each([210, 700])('keeps sounding inner staves readable through a tight exchange at %ipx', (hostH) => {
+    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 8 }
+    const names = ['Horn', 'Flute', 'Oboe', 'Violin 1', 'Viola', 'Cello']
+    const staffGeoms = makeStaves(names)
+    const measureGeoms = makeMeasures(8)
+    const inkTable = buildDefaultMeasureInkTable(staffGeoms, 8)
+    const musicXml = buildXml(8, names.map((name, i) => ({
+      id: 'P' + (i + 1), name,
+      barBuilder: (m: number) => {
+        // Viola releases a bar early. Cello enters a bar late.
+        if ((i === 0 && m < 5) || (i === 2 && m >= 5) || (i === 4 && m >= 4) || (i === 5 && m <= 5)) return rest()
+        return note('C', 5, 16)
+      },
+    })))
+    const rosterHash = 'eeee5555ffff6666'
+    const model = buildOccurrencePassageModel({
+      projection: buildContinuousScoreProjection({ musicXml, meter }),
+      staffGeoms, measureGeoms, inkTable, meter, rosterHash,
+      alignment: linearAlign(8, 3), durationSec: 24, globalDelayMs: 0,
+    })
+    const viewport = {
+      hostW: 1920, hostH, topPadPx: 8, bottomPadPx: 12,
+      origWorldTopY: 400, origWorldBottomY: staffGeoms[5].bottomY + 800,
+    }
+    const solver = createPlacementSolver({
+      ...viewport, staffGeoms, measureGeoms, inkTable, blocks: model.roster.blocks,
+      medianStaffHeight: 720, gutterWidth: 180, openingHeaderUnits: 200,
+    })
+    const plan = planDirectedPresentation({
+      ...viewport, model, solver, meter,
+      direction: {
+        schemaVersion: 2, staffRosterHash: rosterHash,
+        shots: [
+          { id: 'oboe', start: { m: 1 }, end: { m: 5 }, primary: ['P2', 'P3', 'P4', 'P5'], fill: 'none' },
+          { id: 'horn', start: { m: 5 }, end: { m: 9 }, primary: ['P1', 'P2', 'P4', 'P6'], fill: 'none' },
+        ],
+      },
+    })
+    expect(plan.shots).toHaveLength(2)
+    const exchange = plan.shots[1].transition
+    expect(exchange.exchangeSec).toBe(12)
+    expect(exchange.exchange?.before.resolvedBlocks).toEqual([1, 2, 3])
+    expect(exchange.exchange?.after.resolvedBlocks).toEqual([0, 1, 3])
+    expect(samplePresentationPlan(plan, 11.99).layout.opacity[4]).toBe(0)
+    expect(samplePresentationPlan(plan, 12).layout.opacity[5]).toBe(0)
+    expect(samplePresentationPlan(plan, 13.5).layout.opacity[5]).toBe(1)
+    const minScale = Math.min(...plan.shots.map(s => s.placement.scale))
+    for (let k = -90; k <= 90; k++) {
+      const frame = samplePresentationPlan(plan, 12 + k / 60)
+      expect(frame.scale).toBeGreaterThanOrEqual(minScale - 1e-6)
+      expect(Array.from(frame.layout.opacity.slice(0, 4))).toEqual(k < 0 ? [0, 1, 1, 1] : [1, 1, 0, 1])
+      let bottom = 0
+      for (const j of plan.shots[k < 0 ? 0 : 1].placement.blocks) {
+        if (!frame.layout.visible[j]) continue
+        const y = (staffGeoms[j].topY + frame.layout.deltaY[j]) * frame.scale + frame.offsetY
+        expect(y).toBeGreaterThanOrEqual(bottom)
+        bottom = y + staffGeoms[j].height * frame.scale
+      }
+      expect(bottom).toBeLessThanOrEqual(hostH)
+    }
+  })
+
   it('Codex regression guards: legato mixed exchange, mid-measure beats, exact rigid native gap, cross-measure & grazing barline text, and gutter reveal/overlap', () => {
     const totalBars = 8
     const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: totalBars }
@@ -638,7 +819,6 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     expect(Math.abs(depFit!.layout.deltaY[1] - depFit!.layout.deltaY[0])).toBeLessThan(0.5)
 
     // Tight legato mixed exchange [0,2] -> [0,1] (on a clean solver without bar-1 dependency)
-    // inserts a smooth union bridge [0,1,2] so BOTH voices stay 100% smooth with ZERO early erasure!
     const solverClean3 = createPlacementSolver({
       staffGeoms: staves3,
       blocks: modelLegato.roster.blocks,
@@ -673,19 +853,48 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
         ],
       },
     })
-    // Union bridge inserted: s1 -> s2~bridge (smooth expansion before 12s) -> s2 (smooth condensation after 12s)
-    expect(legatoPlan.shots.length).toBe(3)
-    expect(legatoPlan.shots[1].id).toBe('s2~bridge')
-    expect(legatoPlan.shots[1].transition.kind).toBe('move')
-    expect(legatoPlan.shots[2].transition.kind).toBe('move')
-    // Outgoing P3 stays 100% opaque right through t = 11.98s AND incoming P2 is 100% ready at t = 11.98s!
-    const atBoundary = samplePresentationPlan(legatoPlan, 11.98)
-    expect(atBoundary.layout.opacity[0]).toBe(1)
-    expect(atBoundary.layout.opacity[1]).toBe(1)
-    expect(atBoundary.layout.opacity[2]).toBe(1)
-    // After condensation finishes, only P1 and P2 remain
-    const afterCondense = samplePresentationPlan(legatoPlan, 15)
-    expect(Array.from(afterCondense.layout.visible)).toEqual([1, 1, 0])
+    // With no gap between release and attack, switch once without exposing a larger ensemble.
+    expect(legatoPlan.shots.map(shot => shot.id)).toEqual(['s1', 's2'])
+    const exchange = legatoPlan.shots[1].transition
+    expect(exchange.kind).toBe('move')
+    expect(exchange.exchangeSec).toBe(12)
+    expect(exchange.startSec).toBeLessThan(12)
+    expect(exchange.endSec).toBeGreaterThan(12)
+    for (const t of [11, 11.98, 12, 12.02, 13]) {
+      const frame = samplePresentationPlan(legatoPlan, t)
+      const target = legatoPlan.shots[t < 12 ? 0 : 1].placement
+      expect(frame.scale).toBe(target.scale)
+      expect(frame.inTransition).toBe(Math.abs(t - 12) < 0.3)
+      expect(Array.from(frame.layout.opacity)).toEqual(t < 12 ? [1, 0, 1] : [1, 1, 0])
+    }
+
+    // Reproduce a large focus change even when the solver anchors the only shared staff.
+    const [first, second] = legatoPlan.shots
+    const destination = { ...second.placement, offsetY: second.placement.offsetY + 120 }
+    const transition = compileShotTransition(
+      first, destination, 12, 24, 'auto', { earliestOutgoingFadeSec: 12 },
+      legatoPlan.blocks, staves3, () => ({ top: 8, bottom: 688, stack: ids => solverClean3.exchangeStack(ids, first.placement.worldWindow) })
+    )
+    const shifted = {
+      ...legatoPlan,
+      shots: [first, { ...second, placement: destination, transition }],
+    }
+    const sharedY = (t: number) => {
+      const frame = samplePresentationPlan(shifted, t)
+      expect(frame.layout.opacity[0]).toBe(1)
+      return (staves3[0].topY + frame.layout.deltaY[0]) * frame.scale + frame.offsetY
+    }
+    const from = sharedY(transition.startSec)
+    const to = sharedY(transition.endSec)
+    expect(to - from).toBeGreaterThan(100)
+    let previous = from
+    for (let i = 1; i <= 60; i++) {
+      const y = sharedY(transition.startSec + (transition.endSec - transition.startSec) * i / 60)
+      expect(y).toBeGreaterThanOrEqual(previous - 0.001)
+      expect(y - previous).toBeLessThan((to - from) / 25)
+      previous = y
+    }
+    expect(previous).toBeCloseTo(to)
 
     // Mid-measure authored condensation at m=5 beat 2 (t = 12.75s): departing P2 plays ONLY on beat 4
     // (which belongs to shot 2, NOT shot 1!) -> transition must start at 12.75s, NOT delayed to 15s!

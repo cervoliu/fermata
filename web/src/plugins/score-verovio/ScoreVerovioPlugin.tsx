@@ -21,7 +21,7 @@ interface FullScoreResource {
 }
 
 export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
-  const { controller, actions } = useFermata()
+  const { controller, actions, surface } = useFermata()
   const { t } = useLocale()
   const [pageCountByEdition, setPageCountByEdition] = useState<Record<ScoreEdition, number>>({
     study: 1,
@@ -389,6 +389,9 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     return () => actions.reportScoreShellBridge(null)
   }, [actions])
 
+  // Capture puts the frozen display XML (possibly full) in the base slot.
+  // Interactive fallback always displays the study XML, even after a failed full load.
+  const baseEdition = surface === 'capture' ? ui.scoreEditionByMode[ui.scrollMode] : 'study'
   const showScrollStudy = isScrollMode && !fullLoadPending && activeDisplayedEdition === 'study'
   const showScrollFull =
     isScrollMode && !fullLoadPending && activeDisplayedEdition === 'full' && Boolean(readyFullXml)
@@ -413,6 +416,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
           <ContinuousScoreView
             bundle={bundle}
             ui={ui}
+            edition={baseEdition}
             musicXml={bundle.musicXml}
             active={showScrollStudy}
             onEngraveError={handleScrollEngraveError}
@@ -428,6 +432,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
           <ContinuousScoreView
             bundle={bundle}
             ui={ui}
+            edition="full"
             musicXml={readyFullXml}
             active={showScrollFull}
             onEngraveError={handleScrollEngraveError}
@@ -443,6 +448,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
           <PagedScoreView
             bundle={bundle}
             ui={ui}
+            edition={baseEdition}
             musicXml={bundle.musicXml}
             active={showPagedStudy}
             currentPage={currentPageByEdition.study}
@@ -461,6 +467,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
           <PagedScoreView
             bundle={bundle}
             ui={ui}
+            edition="full"
             musicXml={readyFullXml}
             active={showPagedFull}
             currentPage={currentPageByEdition.full}

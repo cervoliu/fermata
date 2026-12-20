@@ -1,0 +1,122 @@
+[
+  {
+    "filename": "Beethoven_Op.125_4.mxl",
+    "composer": "Ludwig van Beethoven",
+    "title": "Symphony No. 9, Op. 125 – IV. Presto",
+    "parts": 36,
+    "measures": 943,
+    "sha256": "42ee9e7ec4f863b84f6b3ec62c377f18e0ba80fec49affbf0edc94cc0ccd3fe7",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Beethoven,_Ludwig_van/Symphony_No.9,_Op.125/4/Beethoven_Op.125_4.mxl",
+    "gitBlob": "122e9d6b631981072b466f27f3f1accc60252804"
+  },
+  {
+    "filename": "bach_bwv232_01_kyrie.mxl",
+    "composer": "Johann Sebastian Bach",
+    "title": "Mass in B minor, BWV 232 – Kyrie eleison I",
+    "parts": 14,
+    "measures": 126,
+    "sha256": "636c663bba43c03435234d568c12828d571ed6f8a05cf70d55574d2b9a9039b0",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Bach,_Johann_Sebastian/B_Minor_Mass,_BWV.232/01/Bach_BWV.232_01.mxl",
+    "gitBlob": "43dd1b671fdae997253ddaaed8a7e588dc749df9"
+  },
+  {
+    "filename": "bach_bwv232_18_sanctus.mxl",
+    "composer": "Johann Sebastian Bach",
+    "title": "Mass in B minor, BWV 232 – Sanctus",
+    "parts": 17,
+    "measures": 168,
+    "sha256": "1c51690ffa378a3f16d88c98f2577a36077abc579288e070266f7204a9027eaf",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Bach,_Johann_Sebastian/B_Minor_Mass,_BWV.232/18/Bach_BWV.232_18.mxl",
+    "gitBlob": "85e14b949f4039bb094d928f2c31c904a0db6a19"
+  },
+  {
+    "filename": "bach_bwv232_19_osanna_8part.mxl",
+    "composer": "Johann Sebastian Bach",
+    "title": "Mass in B minor, BWV 232 – Osanna",
+    "parts": 20,
+    "measures": 149,
+    "sha256": "0f0feb7840aebe7c072745f89257e1d05f4fb74b92485c34e5f2393457d09749",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Bach,_Johann_Sebastian/B_Minor_Mass,_BWV.232/19,21/Bach_BWV.232_19,21.mxl",
+    "gitBlob": "e1b53264030d7c865450e2dc1b1989d955ceb12e"
+  },
+  {
+    "filename": "brahms_op45_01_requiem.mxl",
+    "composer": "Johannes Brahms",
+    "title": "Ein deutsches Requiem, Op. 45 – I",
+    "parts": 22,
+    "measures": 158,
+    "sha256": "d5bb531ecb6293bb65e26669559f505a49038033381caf2171bd099ee38cc208",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Brahms,_Johannes/Ein_Deutsches_Requiem,_Op.45/1/Brahms_Op.45_1.mxl",
+    "gitBlob": "e773101f6638c332e2936eff00ae4e95a727a411"
+  },
+  {
+    "filename": "mahler8_finale_78parts.mxl",
+    "composer": "Gustav Mahler",
+    "title": "Symphony No. 8 – Finale (orchestral excerpt)",
+    "parts": 78,
+    "measures": 124,
+    "sha256": "14dc34d8e5d48b2e4b653b1b991dd0fcc0733c14a8f5cb03d7eb6cb55811762b",
+    "source": "Local Mahler 8 excerpt (not distributed, verify by SHA-256)",
+    "gitBlob": "1107d420baec9f53ff18ebc78fbc1fee71e230ff"
+  },
+  {
+    "filename": "Schubert_D.485_1.mxl",
+    "composer": "Franz Schubert",
+    "title": "Symphony No. 5, D 485 – I",
+    "parts": 12,
+    "measures": 299,
+    "sha256": "2ad27c0a35c1371f9f7c33d6e79af3794c3778a74634674835cecb1fed6770a1",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Schubert,_Franz/Symphony_No.5,_D.485/1/Schubert_D.485_1.mxl",
+    "gitBlob": "7cbc9801ccaff1763984b174df8b9e385ab0670a"
+  },
+  {
+    "filename": "Bach_BWV.1049_2.mxl",
+    "composer": "Johann Sebastian Bach",
+    "title": "Brandenburg Concerto No. 4, BWV 1049 – II",
+    "parts": 9,
+    "measures": 71,
+    "sha256": "a96022ed61eb5444ad05a19145b1849abcb8e7da9a2137e507e150a67a116952",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Bach,_Johann_Sebastian/Brandenburg_Concerto_No.4,_BWV.1049/2/Bach_BWV.1049_2.mxl",
+    "gitBlob": "adb6401c0b37f0e80001bf89c0e5134c91b0e723"
+  },
+  {
+    "filename": "Beethoven_Op.21_3.mxl",
+    "composer": "Ludwig van Beethoven",
+    "title": "Symphony No. 1, Op. 21 – III. Menuetto",
+    "parts": 18,
+    "measures": 141,
+    "sha256": "e1a08bd4b568c7d087179a2ec6571c2eccdef3e12d9f2275ce5bd0e1a22f9fb7",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Beethoven,_Ludwig_van/Symphony_No.1,_Op.21/3/Beethoven_Op.21_3.mxl",
+    "gitBlob": "845bc5a8a1cb4ccb36d9bf781144f6db926707df"
+  },
+  {
+    "filename": "Bruckner_WAB.105_3b_Trio.mxl",
+    "composer": "Anton Bruckner",
+    "title": "Symphony No. 5, WAB 105 – IIIb. Trio",
+    "parts": 25,
+    "measures": 148,
+    "sha256": "6d27fe56747484d4fabddae5afc84166a907e3c1e9be2b5196bf85eac5bbc029",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Bruckner,_Anton/Symphony_No.5,_WAB.105/3b/Bruckner_WAB.105_3b_Trio.mxl",
+    "gitBlob": "3bddb416a8fa72c005aacdf1ac76f964309b9540"
+  },
+  {
+    "filename": "Haydn_104_1.mxl",
+    "composer": "Joseph Haydn",
+    "title": "Symphony No. 104 – I",
+    "parts": 18,
+    "measures": 295,
+    "sha256": "987d10452403c25de41c600c4eace6544fa54c289b5b513b8f21d234ca64bbe5",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Haydn,_Franz/Symphony_No.104/1/Haydn_104_1.mxl",
+    "gitBlob": "f401d48a6f4d25fe77b3ef966a4049f56d4e6bf7"
+  },
+  {
+    "filename": "Beach_Op.32_2.mxl",
+    "composer": "Amy Beach",
+    "title": "Gaelic Symphony, Op. 32 – II",
+    "parts": 21,
+    "measures": 214,
+    "sha256": "7b7e3c9767bf83ec822555940e400643d4749c14b6b1c72adcf3eccce9ddf976",
+    "source": "https://github.com/MarkGotham/Hauptstimme/blob/9309b15c44b8e1e8c5ebce5b88173a16f72dd243/data/Beach,_Amy/Symphony_in_E_minor_(Gaelic),_Op.32/2/Beach_Op.32_2.mxl",
+    "gitBlob": "921523a7ed31f2516ccd67d528222dc0bc6190e2"
+  }
+]

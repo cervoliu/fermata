@@ -1,10 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { PluginProps, RenderFrame } from '../../core/types'
+import { PluginProps, RenderFrame, ScoreEdition } from '../../core/types'
 import { useFermata } from '../../core/context'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { barBeatToTick, hasPickupMeasure, measureEndTick } from '../../core/tickMapper'
-import { sha256Text } from '../../core/alignClient'
 import {
   buildPartStaffMap,
   findLastIndexAtOrBefore,
@@ -15,21 +14,19 @@ import {
   clearActiveHighlights,
   createVerovioSessionKey,
   engravePagedScore,
-  extractFallbackStaffLabels,
   isValidCoord,
   renderPagedScorePage,
   resolveDirCollisions,
 } from './verovioToolkit'
-import { extractScoreRosterFromXml } from './occurrencePassageModel'
 import {
   applyPersistentMotifPaint,
   buildNoteMotifColorMap,
   clearPersistentMotifPaint,
   createEmptyMotifPaintedState,
+  prepareScoreRoster,
   type MeasureMotifSlice,
   type MotifPaintedState,
   type MotifPaintIndex,
-  type StaffRosterLookup,
 } from './motifNoteBindings'
 
 interface CachedMeasureGeom {
@@ -51,6 +48,7 @@ interface CachedPlayheadAnchor {
 }
 
 export interface PagedScoreViewProps extends PluginProps {
+  edition?: ScoreEdition
   musicXml: string
   active: boolean
   currentPage: number
@@ -70,6 +68,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   bundle,
   ui,
   musicXml,
+  edition = 'full',
   active,
   currentPage,
   onPageCountChange,
@@ -113,6 +112,8 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   const [measurePageMap, setMeasurePageMap] = useState<Map<number, number>>(new Map())
 
   const engravedScoreRef = useRef<{
+    verifyRoster: boolean
+    binding: Awaited<ReturnType<typeof prepareScoreRoster>>
     musicXml: string
     meter: PluginProps['bundle']['meter']
   } | null>(null)
@@ -146,31 +147,8 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   const pageMeasureGeomRef = useRef<Map<number, CachedMeasureGeom>>(new Map())
   const pageReadyRef = useRef<boolean>(false)
 
+  const verifyRoster = edition === 'full' && Boolean(bundle.motifStaffRosterHash)
   const partStaffMap = useMemo(() => buildPartStaffMap(musicXml), [musicXml])
-  const expectedStaffCount = useMemo(() => extractFallbackStaffLabels(musicXml).length, [musicXml])
-  const extractedRoster = useMemo(() => extractScoreRosterFromXml(musicXml), [musicXml])
-  const [staffRosterLookup, setStaffRosterLookup] = useState<StaffRosterLookup | null>(null)
-
-  useEffect(() => {
-    let cancelled = false
-    const staffIndexByRef = new Map<string, number>()
-    for (const st of extractedRoster.staves) {
-      staffIndexByRef.set(st.ref, st.flatIndex)
-    }
-    sha256Text(extractedRoster.canonicalText)
-      .then((hex) => {
-        if (cancelled) return
-        setStaffRosterLookup({ rosterHash: hex.slice(0, 16), staffIndexByRef })
-      })
-      .catch(() => {
-        if (cancelled) return
-        setStaffRosterLookup(null)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [extractedRoster])
-
   const applyFrameToDom = useCallback(
     (frame: RenderFrame, forceHighlightRefresh = false) => {
       const playhead = playheadRef.current
@@ -455,6 +433,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
     if (
       prev &&
       prev.musicXml === musicXml &&
+      prev.verifyRoster === verifyRoster &&
       prev.meter === bundle.meter &&
       pageSvgCacheRef.current.size > 0
     ) {
@@ -484,6 +463,8 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
 
         if (cancelled || engraveGenRef.current !== gen) return
 
+        const binding = await prepareScoreRoster(musicXml, verifyRoster)
+        if (cancelled || engraveGenRef.current !== gen) return
         optimizedMeiRef.current = result.optimizedMei
         // L-01: Retain the owning session key actually cached in the worker (important when deduplicated)
         sessionKeyRef.current = result.sessionKey || sessionKey
@@ -492,7 +473,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         measureIdToMRef.current = result.idToCanonicalM
         timemapTablesRef.current = result.timemap
         pageSvgCacheRef.current.set(result.targetPage, result.targetSvg)
-        engravedScoreRef.current = { musicXml, meter: bundle.meter }
+        engravedScoreRef.current = { musicXml, meter: bundle.meter, verifyRoster, binding }
 
         onPageCountChange(result.totalPages)
         setMeasurePageMap(result.map)
@@ -527,6 +508,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   }, [
     active,
     musicXml,
+    verifyRoster,
     bundle.meter,
     controller,
     onCurrentPageChange,
@@ -649,6 +631,8 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
     activeNoteIdsRef.current.clear()
     lastStateIdxRef.current = -1
 
+    const binding = engravedScoreRef.current?.binding
+    const expectedStaffCount = binding?.roster.staves.length ?? 0
     const nextNoteMap = new Map<string, SVGGElement>()
     const nextNoteToChord = new Map<string, SVGGElement>()
     const nextChordToNoteIds = new Map<SVGGElement, string[]>()
@@ -772,7 +756,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       showMotifOverlay: ui.showMotifOverlay,
       activeMotifId: ui.activeMotifId,
       partStaffMap,
-      staffRoster: staffRosterLookup,
+      staffRoster: binding?.lookup ?? null,
       noteOnsetTick,
       noteToVoice: nextNoteToVoice,
       measures: measureSlices,
@@ -809,8 +793,6 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
     bundle.motifStaffRosterHash,
     bundle.meter,
     partStaffMap,
-    staffRosterLookup,
-    expectedStaffCount,
     ui.showMotifOverlay,
     ui.activeMotifId,
     actions,
