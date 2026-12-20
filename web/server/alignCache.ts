@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { resolveWorkDir } from './workPaths'
 
-export const PIPELINE_VERSION = '2.3.0'
+export const PIPELINE_VERSION = '2.4.0'
 const SAFE_WORK_OR_MVT_ID_RE = /^[a-z0-9_-]{1,64}$/i
 
 export type RepeatMode = 'auto' | 'take' | 'skip'
