@@ -58,25 +58,25 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
   })()
 
   return (
-    <aside className="flex h-full min-h-0 flex-col justify-between bg-[var(--fm-paper)] py-5 pr-7 pl-8">
+    <aside className="font-serif-editorial flex h-full min-h-0 flex-col justify-between bg-[var(--fm-paper)] py-5 pr-7 pl-8">
       <div ref={scrollContainerRef} className="min-h-0 overflow-y-auto pr-1">
         {/* Quiet passage eyebrow */}
         <div className="mb-3">
-          <span className="font-serif-editorial text-[12.5px] tracking-[0.04em] text-[var(--fm-ink-muted)]">
+          <span className="text-[12.5px] tracking-[0.04em] text-[var(--fm-ink-muted)]">
             {activeEntry.sectionId} · m.{activeEntry.mStart}–{activeEntry.mEnd}
           </span>
         </div>
 
-        {/* Editorial serif heading & clean body */}
+        {/* Editorial serif heading & book-grade serif body */}
         <h2
-          className="font-serif-editorial mb-3.5 font-medium leading-[1.42] tracking-[0.01em] text-pretty text-[var(--fm-ink)]"
+          className="mb-4 font-semibold leading-[1.42] tracking-[0.015em] text-pretty text-[var(--fm-ink)]"
           style={{ fontSize: `${headingPx}px` }}
         >
           {content.title}
         </h2>
 
         <p
-          className="leading-[1.85] tracking-[0.01em] text-pretty text-[var(--fm-ink-secondary)]"
+          className="font-normal leading-[1.92] tracking-[0.02em] text-pretty text-[var(--fm-ink-secondary)]"
           style={{ fontSize: `${bodyPx}px` }}
         >
           {content.body}
@@ -85,7 +85,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
         {ui.commentaryLevel === 'advanced' &&
           activeEntry.advanced.refs &&
           activeEntry.advanced.refs.length > 0 && (
-            <div className="mt-4 text-[11.5px] text-[var(--fm-ink-muted)]">
+            <div className="mt-4 text-[12px] tracking-[0.02em] text-[var(--fm-ink-muted)]">
               {t('commentary.refs')}
               {activeEntry.advanced.refs.join(' · ')}
             </div>
@@ -94,7 +94,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
         {/* Active motifs in this passage (pure editorial annotation) */}
         {activeMotifs.length > 0 && (
           <div className="mt-7">
-            <div className="mb-2.5 text-[11px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
+            <div className="mb-2.5 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
               {t('commentary.activeMotifs')}
             </div>
             <div className="flex flex-col gap-3">
@@ -106,7 +106,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
                   />
                   <div>
                     <div
-                      className="font-serif-editorial flex flex-wrap items-baseline gap-x-1.5 font-medium text-[var(--fm-ink)]"
+                      className="flex flex-wrap items-baseline gap-x-1.5 font-medium text-[var(--fm-ink)]"
                       style={{ fontSize: `${Number((subPx + 1).toFixed(1))}px` }}
                     >
                       <span className="text-[var(--fm-ink-secondary)]">
@@ -118,7 +118,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
                       <span>{motif.name}</span>
                     </div>
                     <div
-                      className="mt-0.5 leading-[1.62] text-[var(--fm-ink-muted)]"
+                      className="mt-0.5 font-normal leading-[1.72] tracking-[0.015em] text-[var(--fm-ink-muted)]"
                       style={{ fontSize: `${subPx}px` }}
                     >
                       {motif.description}
@@ -133,10 +133,10 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
 
       {/* Bottom focus parts & historical note */}
       <div className="mt-6">
-        <div className="mb-2 text-[11px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
+        <div className="mb-2 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
           {t('commentary.focusParts')}
         </div>
-        <div className="flex flex-wrap gap-x-3.5 gap-y-1.5 text-[12px]">
+        <div className="flex flex-wrap gap-x-3.5 gap-y-1.5 text-[12.5px] tracking-[0.015em]">
           {focusLabels.map((item, idx) => (
             <span
               key={item.id}
@@ -154,7 +154,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
         </div>
 
         {bundle.historicalNote && showHistorical && (
-          <div className="mt-3.5 text-[11px] leading-[1.6] text-[var(--fm-ink-muted)]">
+          <div className="mt-3.5 text-[11.5px] leading-[1.72] tracking-[0.015em] text-[var(--fm-ink-muted)]">
             {bundle.historicalNote}
           </div>
         )}
