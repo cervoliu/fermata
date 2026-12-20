@@ -1,5 +1,6 @@
 import woodwindsSvg from '@assets/instruments/woodwinds.svg?raw'
 import fluteSvg from '@assets/instruments/flute.svg?raw'
+import oboeSvg from '@assets/instruments/oboe.svg?raw'
 import bassoonSvg from '@assets/instruments/bassoon.svg?raw'
 import brassSvg from '@assets/instruments/brass.svg?raw'
 import trumpetSvg from '@assets/instruments/trumpet.svg?raw'
@@ -7,6 +8,9 @@ import tromboneSvg from '@assets/instruments/trombone.svg?raw'
 import tubaSvg from '@assets/instruments/tuba.svg?raw'
 import stringsHighSvg from '@assets/instruments/strings_high.svg?raw'
 import stringsLowSvg from '@assets/instruments/strings_low.svg?raw'
+import violaSvg from '@assets/instruments/viola.svg?raw'
+import celloSvg from '@assets/instruments/cello.svg?raw'
+import contrabassSvg from '@assets/instruments/contrabass.svg?raw'
 import harpKeysSvg from '@assets/instruments/harp_keys.svg?raw'
 import pianoSvg from '@assets/instruments/piano.svg?raw'
 import organSvg from '@assets/instruments/organ.svg?raw'
@@ -22,16 +26,21 @@ import type { UIKey } from '../i18n/en'
 export type InstrumentIconId =
   | OrchestralFamilyId
   | 'flute'
+  | 'oboe'
   | 'bassoon'
   | 'trumpet'
   | 'trombone'
   | 'tuba'
+  | 'viola'
+  | 'cello'
+  | 'contrabass'
   | 'piano'
   | 'organ'
 
 export const INSTRUMENT_ICON_SVG: Record<InstrumentIconId, string> = {
   woodwinds: woodwindsSvg,
   flute: fluteSvg,
+  oboe: oboeSvg,
   bassoon: bassoonSvg,
   brass: brassSvg,
   trumpet: trumpetSvg,
@@ -39,6 +48,9 @@ export const INSTRUMENT_ICON_SVG: Record<InstrumentIconId, string> = {
   tuba: tubaSvg,
   strings_high: stringsHighSvg,
   strings_low: stringsLowSvg,
+  viola: violaSvg,
+  cello: celloSvg,
+  contrabass: contrabassSvg,
   harp_keys: harpKeysSvg,
   piano: pianoSvg,
   organ: organSvg,
@@ -50,8 +62,8 @@ export const INSTRUMENT_ICON_SVG: Record<InstrumentIconId, string> = {
 const INSTRUMENT_ICON_MAP: Record<InstrumentId, InstrumentIconId> = {
   piccolo: 'flute',
   flute: 'flute',
-  oboe: 'woodwinds',
-  english_horn: 'woodwinds',
+  oboe: 'oboe',
+  english_horn: 'oboe',
   clarinet: 'woodwinds',
   bass_clarinet: 'woodwinds',
   bassoon: 'bassoon',
@@ -68,9 +80,9 @@ const INSTRUMENT_ICON_MAP: Record<InstrumentId, InstrumentIconId> = {
   organ: 'organ',
   violin_1: 'strings_high',
   violin_2: 'strings_high',
-  viola: 'strings_low',
-  cello: 'strings_low',
-  contrabass: 'strings_low',
+  viola: 'viola',
+  cello: 'cello',
+  contrabass: 'contrabass',
   soprano: 'vocal',
   alto: 'vocal',
   tenor: 'vocal',

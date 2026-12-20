@@ -122,19 +122,15 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   const secSpan = Math.max(1, activeSection.tickEnd - activeSection.tickStart)
 
   return (
-    <div className="border-t border-[var(--fm-hairline)] bg-[var(--fm-paper)] px-6 pt-3 pb-3.5 select-none">
+    <div className="font-serif-editorial bg-[var(--fm-paper)] px-7 pt-2.5 pb-4 select-none">
       {/* Level 1: Macro Form */}
-      <div className="mb-1 flex items-baseline justify-between">
-        <span className="font-serif-editorial text-[14px] font-medium text-[var(--fm-ink)]">
+      <div className="mb-1.5 flex items-baseline justify-between gap-3">
+        <span className="text-[15px] font-medium tracking-[0.015em] text-[var(--fm-ink)]">
           {activeSection.label}
-        </span>
-        <span className="text-[11px] text-[var(--fm-ink-muted)]">
-          {activeSection.key}
-          {activeSection.tempo ? ` · ${activeSection.tempo}` : ''}
         </span>
       </div>
 
-      <div className="relative flex w-full text-[11px]">
+      <div className="relative flex w-full text-[12px] tracking-[0.01em]">
         {projectedForm.map((sec) => {
           const widthPct = ((sec.tickEnd - sec.tickStart) / safeTotalTicks) * 100
           const isActive = sec.id === activeSection.id
@@ -197,7 +193,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       </div>
 
       {/* Level 2: Active Section Sub-phrases */}
-      <div className="relative flex w-full text-[11px]">
+      <div className="relative flex w-full text-[12px] tracking-[0.01em]">
         {activeSection.subs.map((sub) => {
           const widthPct = ((sub.tickEnd - sub.tickStart) / secSpan) * 100
           const isActive = activeSub?.id === sub.id

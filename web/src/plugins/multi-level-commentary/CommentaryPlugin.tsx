@@ -58,25 +58,25 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
   })()
 
   return (
-    <aside className="flex h-full min-h-0 flex-col justify-between border-l border-[var(--fm-hairline)] bg-[var(--fm-paper)] px-6 py-5">
+    <aside className="flex h-full min-h-0 flex-col justify-between bg-[var(--fm-paper)] py-5 pr-7 pl-8">
       <div ref={scrollContainerRef} className="min-h-0 overflow-y-auto pr-1">
         {/* Quiet passage eyebrow */}
-        <div className="mb-3.5">
-          <span className="font-mono-tabular text-[11px] tracking-wider text-[var(--fm-accent)]">
+        <div className="mb-3">
+          <span className="font-serif-editorial text-[12.5px] tracking-[0.04em] text-[var(--fm-ink-muted)]">
             {activeEntry.sectionId} · m.{activeEntry.mStart}–{activeEntry.mEnd}
           </span>
         </div>
 
         {/* Editorial serif heading & clean body */}
         <h2
-          className="font-serif-editorial mb-3.5 font-medium leading-[1.42] text-[var(--fm-ink)]"
+          className="font-serif-editorial mb-3.5 font-medium leading-[1.42] tracking-[0.01em] text-pretty text-[var(--fm-ink)]"
           style={{ fontSize: `${headingPx}px` }}
         >
           {content.title}
         </h2>
 
         <p
-          className="leading-[1.85] text-[var(--fm-ink-secondary)]"
+          className="leading-[1.85] tracking-[0.01em] text-pretty text-[var(--fm-ink-secondary)]"
           style={{ fontSize: `${bodyPx}px` }}
         >
           {content.body}
@@ -93,26 +93,32 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
 
         {/* Active motifs in this passage (pure editorial annotation) */}
         {activeMotifs.length > 0 && (
-          <div className="mt-5 border-t border-[var(--fm-hairline)] pt-4">
-            <div className="mb-2 text-[11px] tracking-wide text-[var(--fm-ink-muted)]">
+          <div className="mt-7">
+            <div className="mb-2.5 text-[11px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
               {t('commentary.activeMotifs')}
             </div>
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-3">
               {activeMotifs.map((motif) => (
-                <div key={motif.id} className="flex items-start gap-2 text-left">
+                <div key={motif.id} className="flex items-start gap-2.5 text-left">
                   <span
-                    className="mt-1.5 inline-block h-[7px] w-[7px] shrink-0 rounded-full"
+                    className="mt-[7px] inline-block h-[7px] w-[7px] shrink-0 rounded-full"
                     style={{ backgroundColor: motif.color }}
                   />
                   <div>
                     <div
-                      className="font-medium text-[var(--fm-ink)]"
-                      style={{ fontSize: `${Number((subPx + 0.5).toFixed(1))}px` }}
+                      className="font-serif-editorial flex flex-wrap items-baseline gap-x-1.5 font-medium text-[var(--fm-ink)]"
+                      style={{ fontSize: `${Number((subPx + 1).toFixed(1))}px` }}
                     >
-                      {motif.code} · {motif.name}
+                      <span className="text-[var(--fm-ink-secondary)]">
+                        {motif.code}
+                      </span>
+                      <span className="text-[var(--fm-ink-muted)]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span>{motif.name}</span>
                     </div>
                     <div
-                      className="leading-[1.58] text-[var(--fm-ink-muted)]"
+                      className="mt-0.5 leading-[1.62] text-[var(--fm-ink-muted)]"
                       style={{ fontSize: `${subPx}px` }}
                     >
                       {motif.description}
@@ -126,25 +132,29 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
       </div>
 
       {/* Bottom focus parts & historical note */}
-      <div className="mt-4 border-t border-[var(--fm-hairline)] pt-3.5">
-        <div className="mb-1.5 text-[11px] text-[var(--fm-ink-muted)]">
+      <div className="mt-6">
+        <div className="mb-2 text-[11px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
           {t('commentary.focusParts')}
         </div>
-        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px]">
+        <div className="flex flex-wrap gap-x-3.5 gap-y-1.5 text-[12px]">
           {focusLabels.map((item, idx) => (
             <span
               key={item.id}
               className="inline-flex items-center gap-1.5"
               style={{ color: idx === 0 ? 'var(--fm-accent)' : 'var(--fm-motif-2)' }}
             >
-              <span className="text-[8px]">●</span>
+              <span
+                className="inline-block h-[6px] w-[6px] shrink-0 rounded-full"
+                style={{ backgroundColor: 'currentColor' }}
+                aria-hidden="true"
+              />
               {item.label}
             </span>
           ))}
         </div>
 
         {bundle.historicalNote && showHistorical && (
-          <div className="mt-3 border-t border-[var(--fm-hairline)] pt-2.5 text-[11px] leading-[1.6] text-[var(--fm-ink-muted)]">
+          <div className="mt-3.5 text-[11px] leading-[1.6] text-[var(--fm-ink-muted)]">
             {bundle.historicalNote}
           </div>
         )}

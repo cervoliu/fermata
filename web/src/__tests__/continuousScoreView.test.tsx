@@ -144,15 +144,15 @@ it('seeks the next performed motif and wraps after pass two', async () => {
   try {
     await act(async () => root.render(<ScoreVerovioPlugin bundle={bundle} ui={ui} />))
     const buttons = Array.from(host.querySelectorAll('button'))
-    expect(buttons.length).toBe(2)
-    // First button toggles motif isolation
+    expect(buttons.length).toBe(1)
+    // Single click toggles motif isolation
     buttons[0].click()
     expect(setActiveMotifId).toHaveBeenLastCalledWith('theme')
-    // Second button seeks next performed motif and wraps after pass two
-    buttons[1].click()
+    // Double click seeks next performed motif and wraps after pass two
+    buttons[0].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
     expect(seekPerfTick).toHaveBeenLastCalledWith(3840 + 480)
     perfTick = 3840 + 480
-    buttons[1].click()
+    buttons[0].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
     expect(seekPerfTick).toHaveBeenLastCalledWith(480)
   } finally {
     await act(async () => root.unmount())

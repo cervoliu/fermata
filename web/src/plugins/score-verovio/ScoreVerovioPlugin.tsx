@@ -480,7 +480,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
 
       {/* Pure motif legend (hidden completely when movement has no motifs; passive spans in Broadcast) */}
       {bundle.motifs.length > 0 && (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-[var(--fm-hairline)] px-5 py-2 text-[11px]">
+        <div className="font-serif-editorial flex flex-wrap items-center gap-x-5 gap-y-1 px-7 py-2 text-[12.5px] tracking-[0.015em]">
           {bundle.motifs.map((motif) => {
             const isSelected = ui.activeMotifId === motif.id
             const dimmed = Boolean(ui.activeMotifId && !isSelected)
@@ -514,30 +514,19 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
             }
 
             return (
-              <span key={motif.id} className="inline-flex items-center gap-1">
-                <button
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => actions.setActiveMotifId(isSelected ? null : motif.id)}
-                  title={`${motif.description}${t('score.motifTitleSuffix')}`}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 transition-opacity ${
-                    dimmed ? 'opacity-45 hover:opacity-80' : 'opacity-100 hover:opacity-80'
-                  }`}
-                >
-                  {swatch}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleMotifSeek(motif.id)}
-                  title={t('score.motifCycleHint', { count: motif.occurrences.length })}
-                  aria-label={`${motif.code} ${t('score.motifCycleHint', { count: motif.occurrences.length })}`}
-                  className={`cursor-pointer px-0.5 text-[10px] leading-none text-[var(--fm-ink-muted)] transition-colors hover:text-[var(--fm-ink)] ${
-                    dimmed ? 'opacity-40' : 'opacity-75'
-                  }`}
-                >
-                  →
-                </button>
-              </span>
+              <button
+                key={motif.id}
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() => actions.setActiveMotifId(isSelected ? null : motif.id)}
+                onDoubleClick={() => handleMotifSeek(motif.id)}
+                title={`${motif.description}${t('score.motifTitleSuffix')}`}
+                className={`inline-flex cursor-pointer items-center gap-1.5 transition-opacity ${
+                  dimmed ? 'opacity-45 hover:opacity-80' : 'opacity-100 hover:opacity-80'
+                }`}
+              >
+                {swatch}
+              </button>
             )
           })}
         </div>

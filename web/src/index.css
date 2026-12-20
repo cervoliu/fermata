@@ -19,8 +19,8 @@
   --fm-motif-4: #9a6d1f;
   --fm-motif-5: #754c78;
 
-  --fm-font-serif: "Cormorant Garamond", "Noto Serif SC", "Songti SC", Georgia, serif;
-  --fm-font-sans: "Noto Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --fm-font-serif: "Newsreader", "Noto Serif SC", "Songti SC", Georgia, serif;
+  --fm-font-sans: "Inter", "Noto Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
   --fm-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -44,6 +44,7 @@ body,
 
 .font-serif-editorial {
   font-family: var(--fm-font-serif);
+  font-optical-sizing: auto;
 }
 
 .font-mono-tabular {
@@ -93,6 +94,24 @@ body,
   overflow: hidden;
   pointer-events: none;
   z-index: 1;
+}
+
+.fm-score-clip::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 52px;
+  background: linear-gradient(
+    to left,
+    var(--fm-paper) 0%,
+    rgba(247, 245, 240, 0.85) 28%,
+    rgba(247, 245, 240, 0.34) 64%,
+    rgba(247, 245, 240, 0) 100%
+  );
+  pointer-events: none;
+  z-index: 2;
 }
 
 .fm-score-strip {
@@ -179,8 +198,14 @@ body,
 .fm-gutter-fade {
   position: absolute;
   top: 0;
-  width: 16px;
-  background: linear-gradient(to right, var(--fm-paper), transparent);
+  width: 38px;
+  background: linear-gradient(
+    to right,
+    var(--fm-paper) 0%,
+    rgba(247, 245, 240, 0.84) 30%,
+    rgba(247, 245, 240, 0.32) 66%,
+    rgba(247, 245, 240, 0) 100%
+  );
   pointer-events: none;
   z-index: 3;
 }
