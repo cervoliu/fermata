@@ -194,6 +194,7 @@ def extract_staff_sounding_intervals(
     grid: CompiledMeasureGrid,
     lead_in_bars: int = 0,
     has_pickup: bool = False,
+    pickup_trim_ql: float = 0.0,
 ) -> tuple[list[list[tuple[int, int]]], list[set[int]]]:
     """Extract merged exact 480-TPQ sounding intervals `[on, off)` and active bar sets per flat staff."""
     n_staves = len(roster.staves)
@@ -206,6 +207,7 @@ def extract_staff_sounding_intervals(
         grid,
         lead_in_bars=lead_in_bars,
         has_pickup=has_pickup,
+        pickup_trim_ql=pickup_trim_ql,
     )
     for ev in events:
         if ev.is_rest or ev.is_grace or ev.is_cue or ev.release_tick <= ev.onset_tick:

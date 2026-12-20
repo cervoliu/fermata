@@ -455,6 +455,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
     # Resolve authoritative score for ground-truth note-presence verification (prefer full featureScore)
     truth_score_path = score_path
     lead_in_bars = 0
+    pickup_trim_ql = 0.0
     has_pickup = min_m == 0
     active_meter: dict[str, Any] = score_meter
     if work_manifest_path.exists():
@@ -483,9 +484,10 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
                 rmap_rel = m_paths.get("reductionMap")
                 if rmap_rel and (mvt_dir / rmap_rel).exists():
                     rmap = json.loads((mvt_dir / rmap_rel).read_text(encoding="utf-8"))
-                    # Only apply trimmedLeadInBars when reading the untrimmed full featureScore
+                    # Apply the opening offset only to the original full score.
                     if has_separate_feature_score:
                         lead_in_bars = int(rmap.get("trimmedLeadInBars", 0))
+                        pickup_trim_ql = float(rmap.get("pickupTrimQl", 0))
                     has_pickup = bool(rmap.get("hasPickup", has_pickup))
                     rmap_meter = rmap.get("meter")
                     if isinstance(rmap_meter, dict):
@@ -531,6 +533,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
             active_grid,
             lead_in_bars=lead_in_bars,
             has_pickup=has_pickup,
+            pickup_trim_ql=pickup_trim_ql,
         )
         if active_grid is not None
         else []
@@ -871,6 +874,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
                     active_grid,
                     lead_in_bars=lead_in_bars,
                     has_pickup=has_pickup,
+                    pickup_trim_ql=pickup_trim_ql,
                 )
                 align_segs = align_doc.get("segments") if isinstance(align_doc, dict) else None
                 dir_issues, dir_warns = validate_direction_file(
