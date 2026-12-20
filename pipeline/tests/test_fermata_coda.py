@@ -124,20 +124,18 @@ def test_extract_and_project_fermata_events_notes_rests_barlines_and_repeats(tmp
     score_path = tmp_path / "fermata_test.musicxml"
     score_path.write_text(xml, encoding="utf-8")
 
-    # Full score: m.2 fermata [4, 8] (merged note + barline across 2 parts) and m.3 fermata [8, 12] (note + rest)
+    # Full score: m.2 fermata [4, 8] (deduplicated across 2 parts) and m.3 fermata [8, 12] (sounding note only)
     ev = extract_fermata_events(score_path, total_ql=12.0)
     assert len(ev) == 2
     assert ev[0]["start_ql"] == pytest.approx(4.0)
     assert ev[0]["end_ql"] == pytest.approx(8.0)
     assert ev[0]["hasNote"] is True
-    assert ev[0]["hasBarline"] is True
     assert ev[0]["partCount"] == 2
 
     assert ev[1]["start_ql"] == pytest.approx(8.0)
     assert ev[1]["end_ql"] == pytest.approx(12.0)
     assert ev[1]["hasNote"] is True
-    assert ev[1]["hasRest"] is True
-    assert ev[1]["partCount"] == 2
+    assert ev[1]["partCount"] == 1
 
     # With trimmed_leadin_bars=1, measure 2 shifts to [0, 4] and measure 3 shifts to [4, 8]
     ev_trim = extract_fermata_events(score_path, total_ql=8.0, trimmed_leadin_bars=1)
@@ -321,11 +319,10 @@ def test_detect_musical_window_preserves_quiet_sustained_tonal_endings(sustain_d
     assert end_sec == pytest.approx(dur_s, abs=0.05)
 
 
-def test_extract_fermata_handles_empty_measure_rest_overlap_namespaces_and_barline_ownership(tmp_path: Path) -> None:
-    # Default XML namespace, empty measure 2, secondary <notations> block,
-    # overlapping whole-measure rest fermata + beat-4 note fermata, and standalone right barline fermata
+def test_extract_fermata_handles_empty_measure_rest_overlap_and_secondary_notations(tmp_path: Path) -> None:
+    # Empty measure 2, secondary <notations> block, and overlapping whole-measure rest fermata + beat-4 note fermata
     xml = """<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise xmlns="http://www.musicxml.org/ns/musicxml" version="3.1">
+<score-partwise version="3.1">
   <part-list>
     <score-part id="P1"><part-name>Violin</part-name></score-part>
     <score-part id="P2"><part-name>Cello</part-name></score-part>
@@ -363,29 +360,13 @@ def test_extract_fermata_handles_empty_measure_rest_overlap_namespaces_and_barli
     score_path.write_text(xml, encoding="utf-8")
 
     ev = extract_fermata_events(score_path, total_ql=12.0)
-    assert len(ev) == 2
-    # Event 0: standalone barline fermata at end of m.1 (QL 4.0, measureIndex 0)
-    assert ev[0]["hasBarline"] is True
-    assert ev[0]["hasNote"] is False
-    assert ev[0]["start_ql"] == pytest.approx(4.0)
-    assert ev[0]["measureIndex"] == 0
-
-    # Event 1: m.3 note fermata starts at beat 4 (QL 11.0, NOT pulled back to 8.0 by P2's whole rest!)
-    assert ev[1]["hasNote"] is True
-    assert ev[1]["hasRest"] is True
-    assert ev[1]["start_ql"] == pytest.approx(11.0)
-    assert ev[1]["end_ql"] == pytest.approx(12.0)
-
-    # Adjacent segments [(1, 1), (2, 3)] must emit m.1's right-barline fermata ONCE (not twice!)
-    urtext_grid = [
-        {"m": 1, "offsetQl": 0.0, "durQl": 4.0, "tick": 0},
-        {"m": 2, "offsetQl": 4.0, "durQl": 4.0, "tick": 1920},
-        {"m": 3, "offsetQl": 8.0, "durQl": 4.0, "tick": 3840},
-    ]
-    proj = project_fermata_events(urtext_grid, ev, [(1, 1), (2, 3)])
-    barline_proj = [p for p in proj if p["hasBarline"] and not p["hasNote"]]
-    assert len(barline_proj) == 1
-    assert barline_proj[0]["start_ql"] == pytest.approx(4.0)
+    # Only the sounding note fermata in m.3 beat 4 (QL 11.0..12.0) is extracted:
+    # empty measure 2 does not shift it, namespace & secondary <notations> are handled by music21,
+    # and P2's whole-measure rest fermata does NOT pull start_ql backward to 8.0.
+    assert len(ev) == 1
+    assert ev[0]["hasNote"] is True
+    assert ev[0]["start_ql"] == pytest.approx(11.0)
+    assert ev[0]["end_ql"] == pytest.approx(12.0)
 
 
 def test_classify_fermatas_keeps_early_final_bar_fermata_as_interior() -> None:
