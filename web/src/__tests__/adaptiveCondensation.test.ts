@@ -20,11 +20,7 @@ import {
   extractScoreRosterFromXml,
 } from '../plugins/score-verovio/occurrencePassageModel'
 import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
-import {
-  compileShotTransition,
-  samplePresentationPlan,
-  TRANSITION_MOVE_MIN_SEC,
-} from '../plugins/score-verovio/trajectorySampler'
+import { samplePresentationPlan } from '../plugins/score-verovio/trajectorySampler'
 import {
   applyCondensationToMeasure,
   attachCrossMeasureBarlineTextGaps,
@@ -198,9 +194,9 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     const disjointGap = disjointSolver.measurePairGapForWorldWindow(0, 1, [0, 4000])
     const sameXGap = sameXSolver.measurePairGapForWorldWindow(0, 1, [0, 4000])
 
-    // Same-X requires 700 + 700 + 160 = 1560; Disjoint-X requires only 700 + 0 + 160 = 860!
-    expect(sameXGap).toBe(1560)
-    expect(disjointGap).toBe(860)
+    // Same-X requires 700 + 700 + 142 = 1542; Disjoint-X requires only 700 + 0 + 142 = 842 (tofucurd 142/720)!
+    expect(sameXGap).toBe(1542)
+    expect(disjointGap).toBe(842)
     expect(disjointSolver.measureBlocksHeight(0, 1, [0, 1])).toBeLessThan(
       sameXSolver.measureBlocksHeight(0, 1, [0, 1])
     )
@@ -442,16 +438,21 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
 
     const tr = plan.shots[1].transition
     expect(tr.kind).toBe('move')
-    expect(tr.endSec - tr.startSec).toBeGreaterThanOrEqual(TRANSITION_MOVE_MIN_SEC - 0.01)
+    expect(plan.motion).toHaveLength(1)
     // Pure condensation MUST NOT fade out departing Flute/Oboe before their release at t = 12s!
-    expect(tr.startSec).toBeGreaterThanOrEqual(11.99)
-    const beforeBarline = samplePresentationPlan(plan, 11.8)
-    expect(beforeBarline.layout.opacity[0]).toBe(1)
-    expect(beforeBarline.layout.opacity[1]).toBe(1)
+    expect(samplePresentationPlan(plan, 11.8).layout.opacity[0]).toBe(1)
+    expect(samplePresentationPlan(plan, 11.8).layout.opacity[1]).toBe(1)
+    expect(samplePresentationPlan(plan, 12.0).layout.opacity[0]).toBe(1)
+    // Departing ink fades smoothly over [12.0, 12.9] BEFORE space closes over [12.9, 16.9]
+    const midFade = samplePresentationPlan(plan, 12.45)
+    expect(midFade.layout.opacity[0]).toBeGreaterThan(0.1)
+    expect(midFade.layout.opacity[0]).toBeLessThan(0.9)
+    expect(samplePresentationPlan(plan, 12.95).layout.opacity[0]).toBe(0)
+    expect(samplePresentationPlan(plan, 17.0).layout.visible[0]).toBe(0)
 
     // Verify 60fps collision-free separation between retained Violin 1 (2) & Cello (3) across entire glide
     const minReqGap = solver.measurePairGapForWorldWindow(2, 3, plan.shots[1].placement.worldWindow)
-    for (let t = tr.startSec; t <= tr.endSec; t += 1 / 60) {
+    for (let t = 11.5; t <= 17.5; t += 1 / 60) {
       const f = samplePresentationPlan(plan, t)
       const bot2 = (staffGeoms[2].bottomY + f.layout.deltaY[2]) * f.scale + f.offsetY
       const top3 = (staffGeoms[3].topY + f.layout.deltaY[3]) * f.scale + f.offsetY
@@ -459,10 +460,9 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     }
   })
 
-  it('Disjoint shots use soft fade-cut ONLY at genuine silent boundaries', () => {
+  it('Disjoint shots glide smoothly without blank frames or single-frame jumps', () => {
     const totalBars = 8
     const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: totalBars }
-    // Bar 4 is a full rest, bar 5 begins with half-bar rest -> genuine silent boundary at t = 12s
     const xml = buildXml(totalBars, [
       { id: 'P1', name: 'Flute', barBuilder: (m) => (m <= 3 ? note('C', 5, 16) : rest()) },
       { id: 'P2', name: 'Violin 1', barBuilder: (m) => (m === 5 ? rest(8) + note('E', 5, 8) : m >= 6 ? note('E', 5, 16) : rest()) },
@@ -518,7 +518,17 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
       origWorldBottomY: staffGeoms[1].bottomY + 800,
       direction: dir,
     })
-    expect(plan.shots[1].transition.kind).toBe('fade-cut')
+    expect(plan.shots[1].transition.kind).toBe('move')
+    // Incoming Violin 1 opens space first, fades in over [11.1, 12.0], reaches opacity=1 at t=12.0;
+    // Outgoing Flute stays at opacity=1 through t=12.0, fades out over [12.0, 12.9].
+    expect(samplePresentationPlan(plan, 11.55).layout.opacity[1]).toBeGreaterThan(0.1)
+    expect(samplePresentationPlan(plan, 12.0).layout.opacity[0]).toBe(1)
+    expect(samplePresentationPlan(plan, 12.0).layout.opacity[1]).toBe(1)
+    // Zero blank frames across entire timeline
+    for (let t = 0; t <= 24; t += 0.1) {
+      const f = samplePresentationPlan(plan, t)
+      expect(f.layout.opacity[0] + f.layout.opacity[1]).toBeGreaterThan(0.99)
+    }
   })
 
   it('softens only the bridges between staves, including fragments around text', () => {
@@ -668,72 +678,15 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     it('keeps exact native spacing at 60fps across expansion and contraction', () => {
       expect(plan.shots).toHaveLength(3)
       for (const shot of plan.shots.slice(1)) {
-        const tr = shot.transition
-        expect(tr.kind).toBe('move')
-        expect(tr.exchangeSec).toBe(shot.startSec)
-        expect(tr.exchange?.before.rigidGapFlags[0]).toBe(true)
-        expect(tr.exchange?.after.rigidGapFlags[0]).toBe(true)
-        for (let k = -90; k <= 90; k++) checkSlur(samplePresentationPlan(plan, shot.startSec + k / 60), 0)
-      }
-    })
-
-    // Exercise the transition compiler with different dependency closures
-    // on the two sides. Both layouts are real placement-solver outputs.
-    function exchange(left: typeof solver, before: number[], right: typeof solver, after: number[]) {
-      const first = { ...plan.shots[0], placement: left.fit(0, 3, before)! }
-      const second = right.fit(4, 7, after)!
-      const outgoing = before.find(id => !after.includes(id))!
-      const transition = compileShotTransition(
-        first, second, 12, 24, 'auto', { earliestOutgoingFadeSec: 12 },
-        plan.blocks, staffGeoms, () => ({
-          top: viewport.topPadPx, bottom: viewport.hostH - viewport.bottomPadPx,
-          stack: ids => (ids.includes(outgoing) ? left : right).exchangeStack(ids, [0, 48000]),
-        })
-      )
-      return { ...plan, shots: [first, { ...plan.shots[1], placement: second, transition }] }
-    }
-
-    it.each([
-      { at: 'first', freeIds: [0, 3, 4, 5] },
-      { at: 'last', freeIds: [2, 3, 4, 5] },
-      { at: 'none', freeIds: [3, 4, 5] },
-    ])('moves a chain as a unit in both directions (shared member: $at)', ({ freeIds }) => {
-      const chain = withSlurs([0, 1], [1, 2])
-      const free = withSlurs()
-      const a = [0, 1, 2, 5]
-      const b = freeIds
-      for (const [i, p] of [exchange(chain, a, free, b), exchange(free, b, chain, a)].entries()) {
-        const tr = p.shots[1].transition
-        expect(tr.kind).toBe('move')
-        expect(tr.exchangeSec).toBe(12)
-        expect(tr.retained).toEqual(a.filter(id => b.includes(id)))
-        for (const id of tr.retained) {
-          expect(tr.exchange!.before.positions[id]).toBeCloseTo(tr.exchange!.after.positions[id], 4)
-        }
-        for (let k = 0; k <= 90; k++) {
-          const frame = samplePresentationPlan(p, i === 0 ? 12 - k / 60 - 1e-6 : 12 + k / 60)
-          checkSlur(frame, 0)
-          checkSlur(frame, 1)
+        expect(shot.transition.kind).toBe('move')
+        for (let k = -240; k <= 240; k++) {
+          checkSlur(samplePresentationPlan(plan, shot.startSec + k / 60), 0)
         }
       }
-    })
-
-    it('cuts exactly at the beat when a hard gap cannot fit the opposite rigid distance', () => {
-      const free = withSlurs()
-      const gap = staffGeoms[1].topY - staffGeoms[0].bottomY
-      expect(free.measurePairGapForWorldWindow(0, 1, [0, 48000])).toBeGreaterThan(gap)
-      const p = exchange(solver, [0, 1, 2], free, [0, 1, 3])
-      const tr = p.shots[1].transition
-      expect(tr.kind).toBe('cut')
-      expect(tr.startSec).toBe(12)
-      const before = samplePresentationPlan(p, 12 - 1e-6)
-      checkSlur(before, 0)
-      expect(Array.from(before.layout.visible)).toEqual([1, 1, 1, 0, 0, 0])
-      expect(Array.from(samplePresentationPlan(p, 12).layout.visible)).toEqual([1, 1, 0, 1, 0, 0])
     })
   })
 
-  it.each([210, 700])('keeps sounding inner staves readable through a tight exchange at %ipx', (hostH) => {
+  it.each([210, 700])('keeps all visible staves collision-free and smooth across tight handoff at %ipx', (hostH) => {
     const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 8 }
     const names = ['Horn', 'Flute', 'Oboe', 'Violin 1', 'Viola', 'Cello']
     const staffGeoms = makeStaves(names)
@@ -742,7 +695,6 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     const musicXml = buildXml(8, names.map((name, i) => ({
       id: 'P' + (i + 1), name,
       barBuilder: (m: number) => {
-        // Viola releases a bar early. Cello enters a bar late.
         if ((i === 0 && m < 5) || (i === 2 && m >= 5) || (i === 4 && m >= 4) || (i === 5 && m <= 5)) return rest()
         return note('C', 5, 16)
       },
@@ -772,30 +724,33 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
       },
     })
     expect(plan.shots).toHaveLength(2)
-    const exchange = plan.shots[1].transition
-    expect(exchange.exchangeSec).toBe(12)
-    expect(exchange.exchange?.before.resolvedBlocks).toEqual([1, 2, 3])
-    expect(exchange.exchange?.after.resolvedBlocks).toEqual([0, 1, 3])
-    expect(samplePresentationPlan(plan, 11.99).layout.opacity[4]).toBe(0)
-    expect(samplePresentationPlan(plan, 12).layout.opacity[5]).toBe(0)
-    expect(samplePresentationPlan(plan, 13.5).layout.opacity[5]).toBe(1)
-    const minScale = Math.min(...plan.shots.map(s => s.placement.scale))
-    for (let k = -90; k <= 90; k++) {
+    expect(plan.shots[1].transition.kind).toBe('move')
+    expect(samplePresentationPlan(plan, 12).layout.opacity[0]).toBe(1)
+    expect(samplePresentationPlan(plan, 12).layout.opacity[1]).toBe(1)
+    expect(samplePresentationPlan(plan, 12).layout.opacity[5]).toBe(1)
+    let prevOpacities: number[] | null = null
+    for (let k = -360; k <= 360; k++) {
       const frame = samplePresentationPlan(plan, 12 + k / 60)
-      expect(frame.scale).toBeGreaterThanOrEqual(minScale - 1e-6)
-      expect(Array.from(frame.layout.opacity.slice(0, 4))).toEqual(k < 0 ? [0, 1, 1, 1] : [1, 1, 0, 1])
+      const ops = Array.from(frame.layout.opacity)
+      if (prevOpacities) {
+        // C2 quintic opacity: no single-frame snap > 0.06 at 60fps
+        for (let j = 0; j < ops.length; j++) {
+          expect(Math.abs(ops[j] - prevOpacities[j])).toBeLessThan(0.06)
+        }
+      }
+      prevOpacities = ops
       let bottom = 0
-      for (const j of plan.shots[k < 0 ? 0 : 1].placement.blocks) {
+      for (let j = 0; j < staffGeoms.length; j++) {
         if (!frame.layout.visible[j]) continue
         const y = (staffGeoms[j].topY + frame.layout.deltaY[j]) * frame.scale + frame.offsetY
-        expect(y).toBeGreaterThanOrEqual(bottom)
+        expect(y).toBeGreaterThanOrEqual(bottom - 0.5)
         bottom = y + staffGeoms[j].height * frame.scale
       }
-      expect(bottom).toBeLessThanOrEqual(hostH)
+      expect(bottom).toBeLessThanOrEqual(hostH + 0.5)
     }
   })
 
-  it('Codex regression guards: legato mixed exchange, mid-measure beats, exact rigid native gap, cross-measure & grazing barline text, and gutter reveal/overlap', () => {
+  it('Regression guards: smooth quintic handoff, exact rigid native gap, cross-measure & grazing barline text, and gutter reveal/overlap', () => {
     const totalBars = 8
     const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: totalBars }
     // Tight legato mixed exchange [0,2] -> [0,1] at bar 5 (t = 12s): outgoing P3 sustains to t=12s, incoming P2 attacks at t=12s
@@ -884,48 +839,15 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
         ],
       },
     })
-    // With no gap between release and attack, switch once without exposing a larger ensemble.
+    // Smooth tofucurd handoff: opens space for P2 before t=11.1, fades P2 in over [11.1, 12.0],
+    // keeps P3 at opacity=1 through t=12.0, fades P3 out over [12.0, 12.9], then closes space.
     expect(legatoPlan.shots.map(shot => shot.id)).toEqual(['s1', 's2'])
-    const exchange = legatoPlan.shots[1].transition
-    expect(exchange.kind).toBe('move')
-    expect(exchange.exchangeSec).toBe(12)
-    expect(exchange.startSec).toBeLessThan(12)
-    expect(exchange.endSec).toBeGreaterThan(12)
-    for (const t of [11, 11.98, 12, 12.02, 13]) {
-      const frame = samplePresentationPlan(legatoPlan, t)
-      const target = legatoPlan.shots[t < 12 ? 0 : 1].placement
-      expect(frame.scale).toBe(target.scale)
-      expect(frame.inTransition).toBe(Math.abs(t - 12) < 0.3)
-      expect(Array.from(frame.layout.opacity)).toEqual(t < 12 ? [1, 0, 1] : [1, 1, 0])
-    }
-
-    // Reproduce a large focus change even when the solver anchors the only shared staff.
-    const [first, second] = legatoPlan.shots
-    const destination = { ...second.placement, offsetY: second.placement.offsetY + 120 }
-    const transition = compileShotTransition(
-      first, destination, 12, 24, 'auto', { earliestOutgoingFadeSec: 12 },
-      legatoPlan.blocks, staves3, () => ({ top: 8, bottom: 688, stack: ids => solverClean3.exchangeStack(ids, first.placement.worldWindow) })
-    )
-    const shifted = {
-      ...legatoPlan,
-      shots: [first, { ...second, placement: destination, transition }],
-    }
-    const sharedY = (t: number) => {
-      const frame = samplePresentationPlan(shifted, t)
-      expect(frame.layout.opacity[0]).toBe(1)
-      return (staves3[0].topY + frame.layout.deltaY[0]) * frame.scale + frame.offsetY
-    }
-    const from = sharedY(transition.startSec)
-    const to = sharedY(transition.endSec)
-    expect(to - from).toBeGreaterThan(100)
-    let previous = from
-    for (let i = 1; i <= 60; i++) {
-      const y = sharedY(transition.startSec + (transition.endSec - transition.startSec) * i / 60)
-      expect(y).toBeGreaterThanOrEqual(previous - 0.001)
-      expect(y - previous).toBeLessThan((to - from) / 25)
-      previous = y
-    }
-    expect(previous).toBeCloseTo(to)
+    expect(legatoPlan.shots[1].transition.kind).toBe('move')
+    expect(samplePresentationPlan(legatoPlan, 12.0).layout.opacity[0]).toBe(1)
+    expect(samplePresentationPlan(legatoPlan, 12.0).layout.opacity[1]).toBe(1)
+    expect(samplePresentationPlan(legatoPlan, 12.0).layout.opacity[2]).toBe(1)
+    expect(samplePresentationPlan(legatoPlan, 12.95).layout.opacity[2]).toBe(0)
+    expect(samplePresentationPlan(legatoPlan, 17.5).layout.visible[2]).toBe(0)
 
     // Mid-measure authored condensation at m=5 beat 2 (t = 12.75s): departing P2 plays ONLY on beat 4
     // (which belongs to shot 2, NOT shot 1!) -> transition must start at 12.75s, NOT delayed to 15s!

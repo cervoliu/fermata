@@ -544,7 +544,7 @@ describe('Directed Score v3 four-layer architecture', () => {
       staffRosterHash: '1111222233334444',
       shots: [
         { id: 'winds', start: { m: 1 }, end: { m: 5 }, primary: ['P1', 'P2'], fill: 'none' },
-        { id: 'strings', start: { m: 5 }, end: { m: 9 }, primary: ['P3', 'P4'], fill: 'none' },
+        { id: 'strings', start: { m: 5 }, end: { m: 9 }, primary: ['P3', 'P4'], fill: 'none', transition: 'cut' },
       ],
     }
     const plan = planDirectedPresentation({

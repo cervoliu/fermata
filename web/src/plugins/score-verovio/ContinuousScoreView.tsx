@@ -83,10 +83,20 @@ import {
 } from './occurrencePassageModel'
 import { planDirectedPresentation } from './directorPlanner'
 import {
+  auditPresentationPlan,
   OmittedStaffGap,
+  PlanAuditReport,
   PresentationPlan,
   samplePresentationPlan,
 } from './trajectorySampler'
+
+declare global {
+  interface Window {
+    __fermataAuditDirectedPlan?: (fps?: number) => (PlanAuditReport & {
+      measureAtSec: (sec: number) => string
+    }) | null
+  }
+}
 import {
   applyCondensationToMeasure,
   applyCondensationToSystem,
@@ -1268,6 +1278,19 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
       const initialSample = samplePresentationPlan(directedPlan, controller.getFrame().timeSec)
       scene.directedPlan = directedPlan
+      window.__fermataAuditDirectedPlan = (fps = 60) => {
+        const report = auditPresentationPlan(directedPlan, fps)
+        const measureAtSec = (sec: number) => {
+          const occs = passageModel.occurrences
+          let best = occs[0]
+          for (let i = 0; i < occs.length; i++) {
+            if (passageModel.secAtPerfTick(occs[i].perfTickStart) <= sec) best = occs[i]
+            else break
+          }
+          return best ? `m.${best.printedLabel}` : '?'
+        }
+        return { ...report, measureAtSec }
+      }
       scene.condenseVersion += 1
       scene.condenseLayout = initialSample.layout
       scale = initialSample.scale

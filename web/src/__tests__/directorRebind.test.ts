@@ -76,8 +76,8 @@ describe.each([[6.4, 3.2], [3.2, 6.4]])('switch recordings from %s to %s s/bar',
   it('checks the target clock and the fresh-plan control', () => {
     expect(rebound.secAtPerfTick(barTicks)).toBeCloseTo(to)
     expect(direct.silent).toBe(to === 6.4)
-    expect(direct.transition).toBe(to === 6.4 ? 'fade-cut' : 'cut')
-    if (to === 3.2) expect(direct.fluteOpacity).toBe(1)
+    expect(direct.transition).toBe('move')
+    expect(direct.fluteOpacity).toBe(1)
   })
 
   it('uses the same silence guard, transition and opacity as a fresh load', () => {
