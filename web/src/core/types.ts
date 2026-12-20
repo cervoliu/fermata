@@ -509,6 +509,10 @@ export const BEATMAP_HEIGHT_MIN = 15
 export const BEATMAP_HEIGHT_MAX = 80
 export const BEATMAP_HEIGHT_DEFAULT = 40
 
+export const COMMENTARY_AUTOHIDE_DEFAULT = true
+export const COMMENTARY_AUTOHIDE_SEC_MIN = 6
+export const COMMENTARY_AUTOHIDE_SEC_MAX = 30
+
 export interface AppUIState {
   mode: AppMode
   scrollMode: ScoreScrollMode
@@ -517,6 +521,9 @@ export interface AppUIState {
   overviewStaffPx: number | null
   scoreEditionByMode: ScoreEditionByMode
   commentaryLevel: CommentaryLevel
+  commentaryAutoHide: boolean
+  /** Auto-hide display duration in seconds, or null for automatic reading-time estimation. */
+  commentaryAutoHideSec: number | null
   activeMotifId: string | null
   showMotifOverlay: boolean
   sidebarOpen: boolean

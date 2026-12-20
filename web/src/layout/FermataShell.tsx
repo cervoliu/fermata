@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  BookOpen,
   FileMusic,
   Film,
   Pause,
@@ -11,6 +12,11 @@ import {
 import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
 import { resolvePluginsForSlot } from '../plugins/registry'
+import {
+  CommentaryInteractiveContext,
+  type CommentaryInteractiveOverride,
+  type CommentaryLiveStatus,
+} from '../plugins/multi-level-commentary/commentaryInteractive'
 import { formatTime } from '../core/tickMapper'
 import { projectFormToPerformance } from '../core/performanceTimeline'
 import { AlignProgress } from './AlignProgress'
@@ -119,7 +125,8 @@ const TransportTimeReadout: React.FC = React.memo(() => {
 })
 
 export const FermataShell: React.FC = () => {
-  const { bundle, controller, ui, surface = 'interactive', scoreBridge, actions } = useFermata()
+  const { bundle, catalog, controller, ui, surface = 'interactive', scoreBridge, actions } =
+    useFermata()
   const { t } = useLocale()
   const isCapture = surface === 'capture'
 
@@ -130,8 +137,19 @@ export const FermataShell: React.FC = () => {
   const [dragOver, setDragOver] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
+  const [commentaryOverride, setCommentaryOverride] =
+    useState<CommentaryInteractiveOverride | null>(null)
+  const [commentaryStatus, setCommentaryStatus] = useState<CommentaryLiveStatus>({
+    occKey: '',
+    visible: false,
+  })
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), [])
   const handleCloseExport = useCallback(() => setExportOpen(false), [])
+  const reportCommentaryStatus = useCallback((next: CommentaryLiveStatus) => {
+    setCommentaryStatus((prev) =>
+      prev.occKey === next.occKey && prev.visible === next.visible ? prev : next
+    )
+  }, [])
   const exportState = useExportJobs(!isCapture)
 
   const mainPlugins = useMemo(
@@ -151,23 +169,81 @@ export const FermataShell: React.FC = () => {
     [bundle.enabledPlugins]
   )
 
+  const totalCatalogMovements = useMemo(
+    () => catalog.reduce((sum, w) => sum + w.movements.length, 0),
+    [catalog]
+  )
+  const showWorkSelector =
+    totalCatalogMovements > 1 || (bundle.isExternalImport && totalCatalogMovements > 0)
+
   const isBroadcast = ui.mode === 'broadcast'
   const activeRecording = actions.getActiveRecording()
-  const showSidebar = rightPlugins.length > 0 && ui.sidebarOpen && bundle.commentary.length > 0
+  const hasCommentary = rightPlugins.length > 0 && bundle.commentary.length > 0
+  const showSidebar = hasCommentary && ui.sidebarOpen
+  const useOverlaySidebar = showSidebar && ui.commentaryAutoHide && ui.scrollMode === 'scroll'
+  const guideVisibleNow = showSidebar && (!useOverlaySidebar || commentaryStatus.visible)
   const anyPopoverOpen = settingsOpen || exportOpen
 
-  // Close transient overlays & clear drag state on Broadcast entry or work/movement change
+  const commentaryInteractiveValue = useMemo(
+    () =>
+      isBroadcast || isCapture
+        ? null
+        : {
+            override: commentaryOverride,
+            setOverride: setCommentaryOverride,
+            reportStatus: reportCommentaryStatus,
+          },
+    [isBroadcast, isCapture, commentaryOverride, reportCommentaryStatus]
+  )
+
+  const handleToggleGuide = useCallback(() => {
+    if (!ui.sidebarOpen) {
+      if (ui.commentaryAutoHide && ui.scrollMode === 'scroll') {
+        setCommentaryOverride({ occKey: '*', mode: 'show' })
+      } else {
+        setCommentaryOverride(null)
+      }
+      actions.toggleSidebar()
+      return
+    }
+    if (useOverlaySidebar && commentaryStatus.occKey) {
+      setCommentaryOverride(
+        commentaryStatus.visible
+          ? { occKey: commentaryStatus.occKey, mode: 'hide' }
+          : { occKey: commentaryStatus.occKey, mode: 'show' }
+      )
+      return
+    }
+    setCommentaryOverride(null)
+    actions.toggleSidebar()
+  }, [
+    actions,
+    commentaryStatus.occKey,
+    commentaryStatus.visible,
+    ui.commentaryAutoHide,
+    ui.scrollMode,
+    ui.sidebarOpen,
+    useOverlaySidebar,
+  ])
+
+  // Close transient overlays & clear drag/commentary override state on Broadcast entry or work/movement change
   useEffect(() => {
     if (isBroadcast) {
       setSettingsOpen(false)
       setExportOpen(false)
       setDragOver(false)
+      setCommentaryOverride(null)
     }
   }, [isBroadcast])
 
   useEffect(() => {
     setSettingsOpen(false)
+    setCommentaryOverride(null)
   }, [bundle.work.workId, bundle.movementId])
+
+  useEffect(() => {
+    setCommentaryOverride(null)
+  }, [ui.commentaryAutoHide, ui.scrollMode])
 
   // Global keyboard shortcuts (strictly disabled on capture surface; ignores modifier chords, inputs & open dialogs)
   useEffect(() => {
@@ -254,6 +330,7 @@ export const FermataShell: React.FC = () => {
 
   // Persistent component tree across Workbench <-> Broadcast (never remounts ScoreVerovioPlugin)
   return (
+    <CommentaryInteractiveContext.Provider value={commentaryInteractiveValue}>
     <div
       className={`flex h-full w-full flex-col ${
         isBroadcast && !isCapture ? 'bg-[#18191b]' : 'bg-[var(--fm-paper)]'
@@ -331,11 +408,26 @@ export const FermataShell: React.FC = () => {
           {/* Center workspace: Main Score Stage + Optional Commentary Sidebar */}
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <main className="flex min-w-0 flex-1 flex-col">
-              <div className="min-h-0 flex-1">
+              <div className="relative min-h-0 flex-1">
                 {mainPlugins.map((plugin) => {
                   const Comp = plugin.Component
                   return <Comp key={plugin.id} bundle={bundle} ui={ui} />
                 })}
+
+                {useOverlaySidebar && (
+                  <div
+                    data-commentary-overlay
+                    className="pointer-events-none absolute top-0 right-0 bottom-0 z-20 flex"
+                    style={{ width: `${ui.sidebarWidth}px`, maxWidth: '45%' }}
+                  >
+                    <div className="h-full w-full min-w-0">
+                      {rightPlugins.map((plugin) => {
+                        const Comp = plugin.Component
+                        return <Comp key={plugin.id} bundle={bundle} ui={ui} />
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {auxPlugins.map((plugin) => {
@@ -346,7 +438,7 @@ export const FermataShell: React.FC = () => {
               })}
             </main>
 
-            {showSidebar && (
+            {showSidebar && !useOverlaySidebar && (
               <div
                 className="relative flex shrink-0"
                 style={{ width: `${ui.sidebarWidth}px`, maxWidth: '45%' }}
@@ -382,6 +474,41 @@ export const FermataShell: React.FC = () => {
           <div className="flex items-center gap-3">
             <TransportPlayButton />
             <TransportTimeReadout />
+
+            {showWorkSelector && (() => {
+              const currentKey = `${bundle.work.workId}::${bundle.movementId}`
+              const inCatalog = catalog.some(
+                (w) =>
+                  w.workId === bundle.work.workId &&
+                  w.movements.some((m) => m.id === bundle.movementId)
+              )
+              return (
+                <select
+                  aria-label={t('settings.work')}
+                  value={inCatalog ? currentKey : '__external__'}
+                  onChange={(e) => {
+                    if (e.target.value === '__external__') return
+                    const [wId, mId] = e.target.value.split('::')
+                    const found = catalog.find((w) => w.workId === wId)
+                    if (found && mId) actions.selectWorkMovement(found.baseUrl, mId)
+                  }}
+                  className="max-w-[240px] cursor-pointer truncate rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2 py-1 text-[11px] text-[var(--fm-ink-secondary)]"
+                >
+                  {!inCatalog && (
+                    <option value="__external__" disabled>
+                      {bundle.work.title}
+                    </option>
+                  )}
+                  {catalog.map((w) =>
+                    w.movements.map((m) => (
+                      <option key={`${w.workId}::${m.id}`} value={`${w.workId}::${m.id}`}>
+                        {w.composer.split(' / ')[0].trim()} · {w.title} · {m.title}
+                      </option>
+                    ))
+                  )}
+                </select>
+              )
+            })()}
 
             <select
               aria-label={t('transport.recordingSelect')}
@@ -483,6 +610,22 @@ export const FermataShell: React.FC = () => {
                   {t('score.nextPage')}
                 </button>
               </div>
+            )}
+
+            {hasCommentary && (
+              <button
+                type="button"
+                data-studio-guide-toggle
+                aria-pressed={guideVisibleNow}
+                onClick={handleToggleGuide}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-[11px] transition-colors ${
+                  guideVisibleNow
+                    ? 'border-[var(--fm-accent)] bg-[var(--fm-accent-soft)] text-[var(--fm-accent)]'
+                    : 'border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] text-[var(--fm-ink-secondary)] hover:border-[var(--fm-accent)] hover:text-[var(--fm-accent)]'
+                }`}
+              >
+                <BookOpen className="h-3 w-3" /> {t('header.guide')}
+              </button>
             )}
 
             <button
@@ -597,5 +740,6 @@ export const FermataShell: React.FC = () => {
         </>
       )}
     </div>
+    </CommentaryInteractiveContext.Provider>
   )
 }

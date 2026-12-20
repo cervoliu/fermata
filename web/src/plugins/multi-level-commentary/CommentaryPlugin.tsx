@@ -1,28 +1,165 @@
-import React, { useLayoutEffect, useMemo, useRef } from 'react'
-import { PluginProps } from '../../core/types'
-import { usePlaybackSelector } from '../../core/context'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { PluginProps, RenderFrame } from '../../core/types'
+import { useFermata, usePlaybackSelector } from '../../core/context'
+import { buildPerformanceTimeline } from '../../core/performanceTimeline'
 import { useLocale } from '../../i18n/context'
 import type { UIKey } from '../../i18n/en'
+import { useCommentaryInteractive } from './commentaryInteractive'
+import {
+  buildCommentarySchedule,
+  sampleCommentaryAtFrame,
+} from './commentarySchedule'
 
 export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
+  const { controller, surface = 'interactive' } = useFermata()
   const { t } = useLocale()
+  const interactive = useCommentaryInteractive()
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
-  const { entryIdx, showHistorical } = usePlaybackSelector(
-    (f) => {
-      if (bundle.commentary.length === 0) return { entryIdx: -1, showHistorical: false }
-      const idx = bundle.commentary.findIndex((e) => f.m >= e.mStart && f.m <= e.mEnd)
-      return { entryIdx: idx >= 0 ? idx : 0, showHistorical: f.m <= 16 }
-    },
-    (a, b) => a.entryIdx === b.entryIdx && a.showHistorical === b.showHistorical
+  const sheetRef = useRef<HTMLDivElement | null>(null)
+  const hoveredRef = useRef(false)
+  const lastReportedRef = useRef<{ occKey: string; visible: boolean } | null>(null)
+
+  const isCapture = surface === 'capture'
+  const isBroadcast = ui.mode === 'broadcast'
+  const allowInteractive = !isBroadcast && !isCapture
+  const autoHideOverlayActive = ui.commentaryAutoHide && ui.scrollMode === 'scroll'
+
+  const activeRec = ui.recordings.find((r) => r.id === ui.activeRecordingId)
+  const timeline = useMemo(
+    () => buildPerformanceTimeline(bundle.meter, activeRec?.segments),
+    [bundle.meter, activeRec?.segments]
+  )
+  const schedule = useMemo(
+    () =>
+      buildCommentarySchedule({
+        entries: bundle.commentary,
+        timeline,
+        meter: bundle.meter,
+        alignment: activeRec?.alignment ?? bundle.defaultAlignment.points,
+        globalDelayMs: ui.globalDelayMs,
+        motifs: bundle.motifs,
+        level: ui.commentaryLevel,
+        fixedHoldSec: ui.commentaryAutoHideSec,
+      }),
+    [
+      bundle.commentary,
+      bundle.meter,
+      bundle.defaultAlignment.points,
+      bundle.motifs,
+      timeline,
+      activeRec?.alignment,
+      ui.globalDelayMs,
+      ui.commentaryLevel,
+      ui.commentaryAutoHideSec,
+    ]
   )
 
-  const activeEntry = entryIdx >= 0 ? bundle.commentary[entryIdx] : undefined
+  const { occIdx, isAutoHidden, showHistorical } = usePlaybackSelector(
+    (f) => {
+      if (schedule.length === 0) {
+        return { occIdx: -1, isAutoHidden: false, showHistorical: false }
+      }
+      const sample = sampleCommentaryAtFrame(schedule, f.perfTick, f.timeSec, autoHideOverlayActive)
+      if (!sample) {
+        return { occIdx: -1, isAutoHidden: false, showHistorical: false }
+      }
+      return {
+        occIdx: sample.occurrenceIndex,
+        isAutoHidden: autoHideOverlayActive && sample.phase === 'hidden',
+        showHistorical: f.m <= 16,
+      }
+    },
+    (a, b) =>
+      a.occIdx === b.occIdx &&
+      a.isAutoHidden === b.isAutoHidden &&
+      a.showHistorical === b.showHistorical
+  )
+
+  const activeOcc = occIdx >= 0 ? schedule[occIdx] : undefined
+  const activeEntry = activeOcc?.entry
+  const activeOccKey = activeOcc?.key ?? ''
+
+  const rawOverride = allowInteractive && autoHideOverlayActive ? interactive?.override ?? null : null
+  const activeOverrideMode =
+    rawOverride && (rawOverride.occKey === activeOccKey || rawOverride.occKey === '*')
+      ? rawOverride.mode
+      : null
+  const activeOverrideModeRef = useRef(activeOverrideMode)
+  activeOverrideModeRef.current = activeOverrideMode
+
+  // Bind wildcard override (`'*'`) to the mounted occurrence and expire overrides on passage switch
+  useEffect(() => {
+    if (!interactive || !allowInteractive || !autoHideOverlayActive || !activeOccKey) return
+    const ov = interactive.override
+    if (!ov) return
+    if (ov.occKey === '*') {
+      interactive.setOverride({ occKey: activeOccKey, mode: ov.mode })
+    } else if (ov.occKey !== activeOccKey) {
+      interactive.setOverride(null)
+    }
+  }, [interactive, allowInteractive, autoHideOverlayActive, activeOccKey])
 
   useLayoutEffect(() => {
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0
     }
-  }, [entryIdx])
+  }, [activeOccKey])
+
+  const reportVisibilityIfChanged = useCallback(
+    (occKey: string, visible: boolean) => {
+      if (!interactive) return
+      const prev = lastReportedRef.current
+      if (prev && prev.occKey === occKey && prev.visible === visible) return
+      lastReportedRef.current = { occKey, visible }
+      interactive.reportStatus({ occKey, visible })
+    },
+    [interactive]
+  )
+
+  const applyFrameVisibility = useCallback(
+    (frame: RenderFrame) => {
+      const el = sheetRef.current
+      if (!el) return
+      if (!autoHideOverlayActive) {
+        el.style.opacity = '1'
+        el.style.transform = ''
+        el.style.pointerEvents = 'auto'
+        el.dataset.commentaryVisibility = '1.000'
+        reportVisibilityIfChanged(activeOccKey, true)
+        return
+      }
+      const sample = sampleCommentaryAtFrame(schedule, frame.perfTick, frame.timeSec, true)
+      const overrideMode = activeOverrideModeRef.current
+      let vis: number
+      if (overrideMode === 'show') {
+        vis = 1
+      } else if (overrideMode === 'hide') {
+        vis = 0
+      } else {
+        const keepVisibleOnHover =
+          allowInteractive && hoveredRef.current && sample !== null && sample.visibility > 0.04
+        vis = keepVisibleOnHover ? 1 : (sample?.visibility ?? 0)
+      }
+      const clamped = Math.max(0, Math.min(1, vis))
+      el.style.opacity = clamped.toFixed(4)
+      el.style.transform =
+        clamped >= 0.999
+          ? 'translate3d(0, 0, 0)'
+          : `translate3d(${((1 - clamped) * 18).toFixed(2)}px, 0, 0)`
+      el.style.pointerEvents = clamped > 0.04 ? 'auto' : 'none'
+      el.dataset.commentaryVisibility = clamped.toFixed(3)
+      reportVisibilityIfChanged(sample?.occurrence.key ?? activeOccKey, clamped > 0.04)
+    },
+    [activeOccKey, allowInteractive, autoHideOverlayActive, reportVisibilityIfChanged, schedule]
+  )
+
+  useLayoutEffect(() => {
+    applyFrameVisibility(controller.getFrame())
+  }, [applyFrameVisibility, controller, activeOccKey, activeOverrideMode])
+
+  useEffect(() => {
+    return controller.subscribe(applyFrameVisibility)
+  }, [controller, applyFrameVisibility])
 
   const activeMotifs = useMemo(() => {
     if (!activeEntry) return []
@@ -57,108 +194,146 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
     })
   })()
 
+  const isVisuallyHidden =
+    autoHideOverlayActive &&
+    (activeOverrideMode === 'hide' || (activeOverrideMode !== 'show' && isAutoHidden))
+
   return (
-    <aside className="font-serif-editorial flex h-full min-h-0 flex-col justify-between bg-[var(--fm-paper)] py-5 pr-7 pl-8">
-      <div ref={scrollContainerRef} className="min-h-0 overflow-y-auto pr-1">
-        {/* Quiet passage eyebrow */}
-        <div className="mb-3">
-          <span className="text-[12.5px] tracking-[0.04em] text-[var(--fm-ink-muted)]">
-            {activeEntry.sectionId} · m.{activeEntry.mStart}–{activeEntry.mEnd}
-          </span>
-        </div>
+    <div
+      ref={sheetRef}
+      data-commentary-sheet
+      aria-hidden={isVisuallyHidden ? true : undefined}
+      onMouseEnter={
+        allowInteractive && autoHideOverlayActive
+          ? () => {
+              hoveredRef.current = true
+              applyFrameVisibility(controller.getFrame())
+            }
+          : undefined
+      }
+      onMouseLeave={
+        allowInteractive && autoHideOverlayActive
+          ? () => {
+              hoveredRef.current = false
+              applyFrameVisibility(controller.getFrame())
+            }
+          : undefined
+      }
+      className="relative h-full w-full min-w-0"
+    >
+      {autoHideOverlayActive && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 bottom-0 -left-12 w-12"
+          style={{
+            background:
+              'linear-gradient(to left, var(--fm-paper) 0%, rgba(247, 245, 240, 0.9) 34%, rgba(247, 245, 240, 0.34) 70%, rgba(247, 245, 240, 0) 100%)',
+          }}
+        />
+      )}
 
-        {/* Editorial serif heading & book-grade serif body */}
-        <h2
-          className="mb-4 font-semibold leading-[1.42] tracking-[0.015em] text-pretty text-[var(--fm-ink)]"
-          style={{ fontSize: `${headingPx}px` }}
-        >
-          {content.title}
-        </h2>
+      <aside className="font-serif-editorial flex h-full min-h-0 flex-col justify-between bg-[var(--fm-paper)] py-5 pr-7 pl-8">
+        <div ref={scrollContainerRef} className="min-h-0 overflow-y-auto pr-1">
+          {/* Quiet passage eyebrow */}
+          <div className="mb-3">
+            <span className="text-[12.5px] tracking-[0.04em] text-[var(--fm-ink-muted)]">
+              {activeEntry.sectionId} · m.{activeEntry.mStart}–{activeEntry.mEnd}
+            </span>
+          </div>
 
-        <p
-          className="font-normal leading-[1.92] tracking-[0.02em] text-pretty text-[var(--fm-ink-secondary)]"
-          style={{ fontSize: `${bodyPx}px` }}
-        >
-          {content.body}
-        </p>
+          {/* Editorial serif heading & book-grade serif body */}
+          <h2
+            className="mb-4 font-semibold leading-[1.42] tracking-[0.015em] text-pretty text-[var(--fm-ink)]"
+            style={{ fontSize: `${headingPx}px` }}
+          >
+            {content.title}
+          </h2>
 
-        {ui.commentaryLevel === 'advanced' &&
-          activeEntry.advanced.refs &&
-          activeEntry.advanced.refs.length > 0 && (
-            <div className="mt-4 text-[12px] tracking-[0.02em] text-[var(--fm-ink-muted)]">
-              {t('commentary.refs')}
-              {activeEntry.advanced.refs.join(' · ')}
-            </div>
-          )}
+          <p
+            className="font-normal leading-[1.92] tracking-[0.02em] text-pretty text-[var(--fm-ink-secondary)]"
+            style={{ fontSize: `${bodyPx}px` }}
+          >
+            {content.body}
+          </p>
 
-        {/* Active motifs in this passage (pure editorial annotation) */}
-        {activeMotifs.length > 0 && (
-          <div className="mt-7">
-            <div className="mb-2.5 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
-              {t('commentary.activeMotifs')}
-            </div>
-            <div className="flex flex-col gap-3">
-              {activeMotifs.map((motif) => (
-                <div key={motif.id} className="flex items-start gap-2.5 text-left">
-                  <span
-                    className="mt-[7px] inline-block h-[7px] w-[7px] shrink-0 rounded-full"
-                    style={{ backgroundColor: motif.color }}
-                  />
-                  <div>
-                    <div
-                      className="flex flex-wrap items-baseline gap-x-1.5 font-medium text-[var(--fm-ink)]"
-                      style={{ fontSize: `${Number((subPx + 1).toFixed(1))}px` }}
-                    >
-                      <span className="text-[var(--fm-ink-secondary)]">
-                        {motif.code}
-                      </span>
-                      <span className="text-[var(--fm-ink-muted)]" aria-hidden="true">
-                        ·
-                      </span>
-                      <span>{motif.name}</span>
-                    </div>
-                    <div
-                      className="mt-0.5 font-normal leading-[1.72] tracking-[0.015em] text-[var(--fm-ink-muted)]"
-                      style={{ fontSize: `${subPx}px` }}
-                    >
-                      {motif.description}
+          {ui.commentaryLevel === 'advanced' &&
+            activeEntry.advanced.refs &&
+            activeEntry.advanced.refs.length > 0 && (
+              <div className="mt-4 text-[12px] tracking-[0.02em] text-[var(--fm-ink-muted)]">
+                {t('commentary.refs')}
+                {activeEntry.advanced.refs.join(' · ')}
+              </div>
+            )}
+
+          {/* Active motifs in this passage (pure editorial annotation) */}
+          {activeMotifs.length > 0 && (
+            <div className="mt-7">
+              <div className="mb-2.5 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
+                {t('commentary.activeMotifs')}
+              </div>
+              <div className="flex flex-col gap-3">
+                {activeMotifs.map((motif) => (
+                  <div key={motif.id} className="flex items-start gap-2.5 text-left">
+                    <span
+                      className="mt-[7px] inline-block h-[7px] w-[7px] shrink-0 rounded-full"
+                      style={{ backgroundColor: motif.color }}
+                    />
+                    <div>
+                      <div
+                        className="flex flex-wrap items-baseline gap-x-1.5 font-medium text-[var(--fm-ink)]"
+                        style={{ fontSize: `${Number((subPx + 1).toFixed(1))}px` }}
+                      >
+                        <span className="text-[var(--fm-ink-secondary)]">
+                          {motif.code}
+                        </span>
+                        <span className="text-[var(--fm-ink-muted)]" aria-hidden="true">
+                          ·
+                        </span>
+                        <span>{motif.name}</span>
+                      </div>
+                      <div
+                        className="mt-0.5 font-normal leading-[1.72] tracking-[0.015em] text-[var(--fm-ink-muted)]"
+                        style={{ fontSize: `${subPx}px` }}
+                      >
+                        {motif.description}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
-          </div>
-        )}
-      </div>
-
-      {/* Bottom focus parts & historical note */}
-      <div className="mt-6">
-        <div className="mb-2 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
-          {t('commentary.focusParts')}
+          )}
         </div>
-        <div className="flex flex-wrap gap-x-3.5 gap-y-1.5 text-[12.5px] tracking-[0.015em]">
-          {focusLabels.map((item, idx) => (
-            <span
-              key={item.id}
-              className="inline-flex items-center gap-1.5"
-              style={{ color: idx === 0 ? 'var(--fm-accent)' : 'var(--fm-motif-2)' }}
-            >
+
+        {/* Bottom focus parts & historical note */}
+        <div className="mt-6">
+          <div className="mb-2 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
+            {t('commentary.focusParts')}
+          </div>
+          <div className="flex flex-wrap gap-x-3.5 gap-y-1.5 text-[12.5px] tracking-[0.015em]">
+            {focusLabels.map((item, idx) => (
               <span
-                className="inline-block h-[6px] w-[6px] shrink-0 rounded-full"
-                style={{ backgroundColor: 'currentColor' }}
-                aria-hidden="true"
-              />
-              {item.label}
-            </span>
-          ))}
-        </div>
-
-        {bundle.historicalNote && showHistorical && (
-          <div className="mt-3.5 text-[11.5px] leading-[1.72] tracking-[0.015em] text-[var(--fm-ink-muted)]">
-            {bundle.historicalNote}
+                key={item.id}
+                className="inline-flex items-center gap-1.5"
+                style={{ color: idx === 0 ? 'var(--fm-accent)' : 'var(--fm-motif-2)' }}
+              >
+                <span
+                  className="inline-block h-[6px] w-[6px] shrink-0 rounded-full"
+                  style={{ backgroundColor: 'currentColor' }}
+                  aria-hidden="true"
+                />
+                {item.label}
+              </span>
+            ))}
           </div>
-        )}
-      </div>
-    </aside>
+
+          {bundle.historicalNote && showHistorical && (
+            <div className="mt-3.5 text-[11.5px] leading-[1.72] tracking-[0.015em] text-[var(--fm-ink-muted)]">
+              {bundle.historicalNote}
+            </div>
+          )}
+        </div>
+      </aside>
+    </div>
   )
 })

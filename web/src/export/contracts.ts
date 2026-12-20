@@ -78,6 +78,8 @@ export type ExportVisualSettings = Pick<
   | 'lyricsOpen'
 > & {
   scrollFraming: ScrollFramingMode
+  commentaryAutoHide?: boolean
+  commentaryAutoHideSec?: number | null
 }
 
 export type FrozenMovement = Omit<
