@@ -33,12 +33,14 @@ import {
   buildCameraKnots,
   CanonicalMeasureMapping,
   createPchipScrollCamera,
-  createSmoothScrollCamera,
+  createTimeScrollCamera,
   findMeasureAtMusicalX,
+  FIXED_PLAYHEAD_MAX_DRIFT_PX,
   MeasureGeom,
   medianFinite,
   RawOnsetPoint,
   ScrollCamera,
+  TimeScrollCamera,
 } from './scrollCamera'
 import {
   createStaffGutterController,
@@ -83,20 +85,10 @@ import {
 } from './occurrencePassageModel'
 import { planDirectedPresentation } from './directorPlanner'
 import {
-  auditPresentationPlan,
   OmittedStaffGap,
-  PlanAuditReport,
   PresentationPlan,
   samplePresentationPlan,
 } from './trajectorySampler'
-
-declare global {
-  interface Window {
-    __fermataAuditDirectedPlan?: (fps?: number) => (PlanAuditReport & {
-      measureAtSec: (sec: number) => string
-    }) | null
-  }
-}
 import {
   applyCondensationToMeasure,
   applyCondensationToSystem,
@@ -388,7 +380,8 @@ interface WorldScene {
   origWorldTopY: number
   origWorldBottomY: number
   openingHeaderUnits: number
-  worldCamera: ScrollCamera
+  exactCamera: ScrollCamera
+  timeCamera: TimeScrollCamera | null
   timemap: TimemapTables
   noteIndex: MotifPaintIndex
   motifPainted: MotifPaintedState
@@ -578,7 +571,7 @@ const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.m
 
   if (!marking) return null
   return (
-    <span className="font-serif-editorial pointer-events-none absolute top-0 left-7 inline-flex h-[20px] max-w-[300px] items-center truncate text-[13px] leading-[20px] tracking-[0.02em] text-[var(--fm-ink-secondary)]">
+    <span className="font-serif-editorial pointer-events-none absolute top-0 left-7 block h-[20px] max-w-[520px] truncate text-[13px] leading-[20px] tracking-[0.02em] text-[var(--fm-ink-secondary)]">
       {marking}
     </span>
   )
@@ -617,18 +610,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       return { projection: null, error: err instanceof Error ? err.message : 'SCORE_RENDER_FAILED' }
     }
   }, [musicXml, bundle.meter, effectiveSegments])
-  const planAlignment =
-    scrollFraming === 'directed'
-      ? (activeRecording?.alignment ?? bundle.defaultAlignment.points)
-      : null
-  const planDurationSec =
-    scrollFraming === 'directed'
-      ? (activeRecording?.durationSec ?? bundle.defaultAlignment.durationSec)
-      : 0
-  const planGlobalDelayMs =
-    scrollFraming === 'directed'
-      ? (activeRecording?.globalDelayMs ?? ui.globalDelayMs ?? 0)
-      : 0
+  const effectiveAlignment = activeRecording?.alignment ?? bundle.defaultAlignment?.points ?? []
+  const effectiveDurationSec = activeRecording?.durationSec ?? bundle.defaultAlignment?.durationSec ?? 0
+  const effectiveGlobalDelayMs = activeRecording?.globalDelayMs ?? ui.globalDelayMs ?? 0
   const { t } = useLocale()
   const geometryRevisionRef = useRef(0)
   const tRef = useRef(t)
@@ -1174,9 +1158,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         }
         scene.checkedTimeline = timeline
       }
-      const worldX = scene.worldCamera.xAtTick(frame.perfTick)
+      const cameraX = scene.timeCamera
+        ? scene.timeCamera.cameraXAtTime(frame.timeSec)
+        : scene.exactCamera.xAtTick(frame.perfTick)
       renderVisualState(
-        worldX,
+        cameraX,
         frame.perfTick,
         forceHighlightRefresh,
         controller.isDeterministic(),
@@ -1234,7 +1220,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     let svgH = hostH
     let offsetY = 0
 
-    if (scrollFraming === 'directed' && planAlignment) {
+    if (scrollFraming === 'directed' && effectiveAlignment.length >= 2) {
       const focusMeta = focusMetaRef.current
       let passageModel: OccurrencePassageModel
       const cached = scene.passageModelCache
@@ -1246,23 +1232,23 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         cached.partStaffMap === focusMeta.partStaffMap
       ) {
         if (
-          cached.alignment === planAlignment &&
-          cached.durationSec === planDurationSec &&
-          cached.globalDelayMs === planGlobalDelayMs
+          cached.alignment === effectiveAlignment &&
+          cached.durationSec === effectiveDurationSec &&
+          cached.globalDelayMs === effectiveGlobalDelayMs
         ) {
           passageModel = cached.model
         } else {
           passageModel = rebindPassageModelTiming(
             cached.model,
-            planAlignment,
-            planDurationSec,
-            planGlobalDelayMs
+            effectiveAlignment,
+            effectiveDurationSec,
+            effectiveGlobalDelayMs
           )
           scene.passageModelCache = {
             ...cached,
-            alignment: planAlignment,
-            durationSec: planDurationSec,
-            globalDelayMs: planGlobalDelayMs,
+            alignment: effectiveAlignment,
+            durationSec: effectiveDurationSec,
+            globalDelayMs: effectiveGlobalDelayMs,
             model: passageModel,
           }
         }
@@ -1272,9 +1258,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           staffGeoms: scene.staffGeoms,
           measureGeoms: scene.measureGeoms,
           inkTable: scene.inkTable,
-          alignment: planAlignment,
-          durationSec: planDurationSec,
-          globalDelayMs: planGlobalDelayMs,
+          alignment: effectiveAlignment,
+          durationSec: effectiveDurationSec,
+          globalDelayMs: effectiveGlobalDelayMs,
           meter: bundle.meter,
           rosterHash: scene.staffRosterLookup?.rosterHash,
           partStaffMap: focusMeta.partStaffMap,
@@ -1289,9 +1275,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           motifStaffRosterHash: focusMeta.motifStaffRosterHash,
           commentary: focusMeta.commentary,
           partStaffMap: focusMeta.partStaffMap,
-          alignment: planAlignment,
-          durationSec: planDurationSec,
-          globalDelayMs: planGlobalDelayMs,
+          alignment: effectiveAlignment,
+          durationSec: effectiveDurationSec,
+          globalDelayMs: effectiveGlobalDelayMs,
           model: passageModel,
         }
       }
@@ -1330,19 +1316,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
       const initialSample = samplePresentationPlan(directedPlan, controller.getFrame().timeSec)
       scene.directedPlan = directedPlan
-      window.__fermataAuditDirectedPlan = (fps = 60) => {
-        const report = auditPresentationPlan(directedPlan, fps)
-        const measureAtSec = (sec: number) => {
-          const occs = passageModel.occurrences
-          let best = occs[0]
-          for (let i = 0; i < occs.length; i++) {
-            if (passageModel.secAtPerfTick(occs[i].perfTickStart) <= sec) best = occs[i]
-            else break
-          }
-          return best ? `m.${best.printedLabel}` : '?'
-        }
-        return { ...report, measureAtSec }
-      }
       scene.condenseVersion += 1
       scene.condenseLayout = initialSample.layout
       scale = initialSample.scale
@@ -1380,6 +1353,25 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       )
       scene.baseScale = scale
       scene.basePlayheadX = playheadX
+    }
+
+    // Build real-time-domain constrained smooth score camera for BOTH Directed and Overview modes
+    // while keeping the blue playhead hairline strictly pinned at layout.playheadX.
+    if (effectiveAlignment.length >= 2 && effectiveDurationSec > 0) {
+      const planForCamera = scene.directedPlan
+      const fallbackScale = scene.baseScale
+      scene.timeCamera = createTimeScrollCamera({
+        exactCamera: scene.exactCamera,
+        alignment: effectiveAlignment,
+        durationSec: effectiveDurationSec,
+        globalDelayMs: effectiveGlobalDelayMs,
+        scaleAtTimeSec: planForCamera
+          ? (tSec) => samplePresentationPlan(planForCamera, tSec).scale
+          : () => fallbackScale,
+        maxDriftPx: FIXED_PLAYHEAD_MAX_DRIFT_PX,
+      })
+    } else {
+      scene.timeCamera = null
     }
 
     // Apply current condensation layout (e.g. restoring full staves when switching Directed -> Overview)
@@ -1439,7 +1431,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     const gx = gestureControlRef.current.getVisualWorldX()
     if (gx !== null && interactionStateRef.current !== 'idle') {
-      const perfTick = scene.worldCamera.tickAtX(gx)
+      const perfTick = scene.exactCamera.tickAtX(gx)
       const occ = findOccurrenceAtPerfTick(scene.projection, perfTick)
       renderVisualState(gx, perfTick, true, false, true, occ?.urtextM, undefined, occ?.passIndex ?? 1)
     } else {
@@ -1456,11 +1448,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     captureCoordinator,
     clearZoomSettleTimer,
     controller,
+    effectiveAlignment,
+    effectiveDurationSec,
+    effectiveGlobalDelayMs,
     isCaptureSurface,
     overviewStaffPx,
-    planAlignment,
-    planDurationSec,
-    planGlobalDelayMs,
     renderVisualState,
     scrollFraming,
   ])
@@ -2195,23 +2187,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       projection.meter
     )
     const exactCamera = createPchipScrollCamera(knots)
-    const attackTicks = new Set<number>()
-    for (const o of rawOnsets) {
-      if (o.hasRealAttack && o.x !== null && Number.isFinite(o.x)) {
-        attackTicks.add(o.tick)
-      }
-    }
-    // Zero-phase 0.35-bar Gaussian smoothing constrained by real attack columns keeps scroll
-    // velocity silky across synthetic rest/barline gaps while tightly anchoring every notehead
-    // (including dense 32nd-note ornaments after long sustains) under the fixed playhead.
-    const worldCamera = createSmoothScrollCamera(
-      exactCamera,
-      0.35 * projection.nominalSmoothingBarTicks,
-      {
-        attacks: knots.filter((k) => attackTicks.has(k.tick)),
-        maxSpacingFraction: 0.15,
-      }
-    )
 
     // Compute world vertical bounds (from system ink + comfortable staff padding)
     const sysBox = systemEl ? mapBBoxToWorld(systemEl, worldEl, fallbackOffset) : null
@@ -2231,7 +2206,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     const openingHeaderUnits =
       measures.length > 0
-        ? Math.max(0, worldCamera.xAtTick(0) - measures[0].geom.left)
+        ? Math.max(0, exactCamera.xAtTick(0) - measures[0].geom.left)
         : 0
 
     // 4. Build isolated pinned left staff gutter using active edition's MusicXML signature timelines (M12)
@@ -2299,7 +2274,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       origWorldTopY,
       origWorldBottomY,
       openingHeaderUnits,
-      worldCamera,
+      exactCamera,
+      timeCamera: null,
       timemap: engraved.timemap,
       noteIndex: { noteMap, noteToChord, chordToNoteIds, noteToBeam, beamToNoteIds, noteToVoice },
       motifPainted: createEmptyMotifPaintedState(),
@@ -2478,7 +2454,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     let lastAudioSeekMs = 0
 
     const clampWorldX = (cur: WorldScene, x: number): number => {
-      const ks = cur.worldCamera.knots
+      const ks = cur.exactCamera.knots
       if (ks.length === 0) return x
       return Math.max(ks[0].x, Math.min(ks[ks.length - 1].x, x))
     }
@@ -2490,11 +2466,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (cur.layout.windowInitialized && cur.layout.scale > 0) {
         return clampWorldX(cur, (cur.layout.playheadX - cur.layout.lastTx) / cur.layout.scale)
       }
-      return cur.worldCamera.xAtTick(controller.getFrame().perfTick)
+      return cur.exactCamera.xAtTick(controller.getFrame().perfTick)
     }
 
     const commitAudioSeek = (cur: WorldScene, worldX: number, bias: 'earliest' | 'latest') => {
-      const targetPerfTick = cur.worldCamera.tickAtX(worldX, bias)
+      const targetPerfTick = cur.exactCamera.tickAtX(worldX, bias)
       gestureControlRef.current.isInternalSeek = true
       try {
         actions.seekPerfTick(targetPerfTick)
@@ -2517,7 +2493,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     ) => {
       const clamped = clampWorldX(cur, worldX)
       visualWorldX = clamped
-      const perfTick = cur.worldCamera.tickAtX(clamped, bias)
+      const perfTick = cur.exactCamera.tickAtX(clamped, bias)
       const occ = findOccurrenceAtPerfTick(cur.projection, perfTick)
       renderVisualState(clamped, perfTick, false, false, false, occ?.urtextM, undefined, occ?.passIndex ?? 1)
 

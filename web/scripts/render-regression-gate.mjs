@@ -549,6 +549,9 @@ async function runCaptureSurfaceGate(page, origin, sessionId, durationSec, macro
         ok: true,
         viewBox: stripSvg.getAttribute('viewBox') || '',
         playheadWorldX,
+        playheadScreenX,
+        viewportLeft: hostRect.left,
+        viewportRight: hostRect.right,
         viewportTop: hostRect.top,
         viewportBottom: hostRect.bottom,
         staves,
@@ -599,6 +602,36 @@ async function runCaptureSurfaceGate(page, origin, sessionId, durationSec, macro
     violations.push({ kind: 'frozen_scroll', firstWorldX: firstOk?.playheadWorldX, lastWorldX: lastOk?.playheadWorldX })
   }
 
+  // Fixed blue playhead hairline must stay strictly pinned at P0 (<= 0.5px drift) and inside viewport
+  const screenXs = macroSamples
+    .filter((s) => s.ok && Number.isFinite(s.playheadScreenX))
+    .map((s) => s.playheadScreenX)
+  if (screenXs.length > 0) {
+    const anchorScreenX = screenXs[0]
+    let maxPlayheadDriftPx = 0
+    for (const sx of screenXs) {
+      const drift = Math.abs(sx - anchorScreenX)
+      if (drift > maxPlayheadDriftPx) maxPlayheadDriftPx = drift
+    }
+    if (maxPlayheadDriftPx > 0.5) {
+      violations.push({
+        kind: 'playhead_moved_horizontally',
+        anchorScreenX: Number(anchorScreenX.toFixed(2)),
+        maxDriftPx: Number(maxPlayheadDriftPx.toFixed(2)),
+      })
+    }
+    for (const s of macroSamples) {
+      if (!s.ok || !Number.isFinite(s.playheadScreenX)) continue
+      if (s.playheadScreenX < s.viewportLeft || s.playheadScreenX > s.viewportRight) {
+        violations.push({
+          kind: 'playhead_outside_viewport',
+          frameIndex: s.frameIndex,
+          playheadScreenX: Number(s.playheadScreenX.toFixed(1)),
+        })
+      }
+    }
+  }
+
   // 2) Consecutive 30fps burst across staff-entry transition window (bars 5..8 -> t=5.0..5.6s)
   const burstFps = 30
   const burstCount = 18
@@ -639,8 +672,20 @@ async function runCaptureSurfaceGate(page, origin, sessionId, durationSec, macro
     const orig = macroSamples[probeIdx]
     if (!orig?.ok) continue
     const replay = await measureFrameDom(orig.timeSec)
-    if (!replay.ok || Math.abs(replay.playheadWorldX - orig.playheadWorldX) > 2 || replay.viewBox !== orig.viewBox) {
-      violations.push({ kind: 'nondeterministic_scroll', probeIdx, origWorldX: orig.playheadWorldX, replayWorldX: replay.playheadWorldX })
+    if (
+      !replay.ok ||
+      Math.abs(replay.playheadWorldX - orig.playheadWorldX) > 2 ||
+      Math.abs(replay.playheadScreenX - orig.playheadScreenX) > 0.5 ||
+      replay.viewBox !== orig.viewBox
+    ) {
+      violations.push({
+        kind: 'nondeterministic_scroll',
+        probeIdx,
+        origWorldX: orig.playheadWorldX,
+        replayWorldX: replay.playheadWorldX,
+        origScreenX: orig.playheadScreenX,
+        replayScreenX: replay.playheadScreenX,
+      })
       continue
     }
     const origIds = orig.staves.map((s) => s.n)

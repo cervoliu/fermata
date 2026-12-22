@@ -1,5 +1,5 @@
-import { MeterSpec } from '../../core/types'
-import { barBeatToTick, hasPickupMeasure, totalMovementTicks } from '../../core/tickMapper'
+import { AlignmentPoint, MeterSpec } from '../../core/types'
+import { barBeatToTick, hasPickupMeasure, timeToTick, totalMovementTicks } from '../../core/tickMapper'
 
 export interface MeasureHeader {
   id: string
@@ -48,16 +48,6 @@ export interface ScrollCamera {
   tickAtX(x: number, bias?: 'earliest' | 'latest'): number
 }
 
-export interface ScrollCameraConstraints {
-  /** Measured real notehead attack columns to keep tightly anchored under the playhead. */
-  readonly attacks: readonly CameraKnot[]
-  /**
-   * Maximum horizontal deviation from each interior real attack as a fraction of its tighter
-   * adjacent attack-column spacing `min(x_i - x_{i-1}, x_{i+1} - x_i)`.
-   * Defaults to `0.15` (clamped to `[0, 0.45]`).
-   */
-  readonly maxSpacingFraction?: number
-}
 
 /**
  * Single canonical sequence-to-measure mapping consistent with musicXmlParser.ts.
@@ -111,11 +101,6 @@ export function buildCameraKnots(
   meter: MeterSpec
 ): CameraKnot[] {
   if (measures.length === 0) return []
-
-  const measureByNum = new Map<number, MeasureGeom>()
-  for (const m of measures) {
-    measureByNum.set(m.mNum, m)
-  }
 
   const onsetsByMeasure = new Map<number, RawOnsetPoint[]>()
   for (const pt of rawOnsets) {
@@ -265,47 +250,10 @@ export function createPchipScrollCamera(rawKnots: readonly CameraKnot[]): Scroll
     delta[i] = h[i] > 0 ? (knots[i + 1].x - knots[i].x) / h[i] : 0
   }
 
-  const d = new Float64Array(n)
+  const d = computePchipSlopes(h, delta)
 
-  // Interior slopes: Fritsch-Butland weighted harmonic mean for non-uniform grids
-  for (let i = 1; i < n - 1; i++) {
-    if (delta[i - 1] <= 0 || delta[i] <= 0) {
-      d[i] = 0
-    } else {
-      const w1 = 2 * h[i] + h[i - 1]
-      const w2 = h[i] + 2 * h[i - 1]
-      d[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i])
-    }
-  }
-
-  // One-sided 3-point endpoint slopes clamped for monotonicity (SciPy / Fritsch-Carlson)
-  d[0] = computeEndpointSlope(h[0], h[1], delta[0], delta[1])
-  d[n - 1] = computeEndpointSlope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3])
-
-  // Explicit zero-slope enforcement on both ends of any flat plateau
-  for (let i = 0; i < n - 1; i++) {
-    if (delta[i] <= 0) {
-      d[i] = 0
-      d[i + 1] = 0
-    }
-  }
-
-  const evalSegment = (i: number, tick: number): number => {
-    const t0 = knots[i].tick
-    const x0 = knots[i].x
-    const x1 = knots[i + 1].x
-    const hi = h[i]
-    if (hi <= 0 || x1 <= x0) return x0
-    const s = Math.max(0, Math.min(1, (tick - t0) / hi))
-    const s2 = s * s
-    const s3 = s2 * s
-    const h00 = 2 * s3 - 3 * s2 + 1
-    const h10 = s3 - 2 * s2 + s
-    const h01 = -2 * s3 + 3 * s2
-    const h11 = s3 - s2
-    const val = h00 * x0 + h10 * hi * d[i] + h01 * x1 + h11 * hi * d[i + 1]
-    return Math.max(x0, Math.min(x1, val))
-  }
+  const evalSegment = (i: number, tick: number): number =>
+    evalMonotoneHermite(knots[i].x, knots[i + 1].x, h[i], d[i], d[i + 1], tick - knots[i].tick)
 
   const xAtTick = (tick: number): number => {
     if (!Number.isFinite(tick) || tick <= knots[0].tick) return knots[0].x
@@ -340,251 +288,371 @@ export function createPchipScrollCamera(rawKnots: readonly CameraKnot[]): Scroll
   return { knots, xAtTick, tickAtX }
 }
 
-/**
- * Stateless, zero-phase smooth world camera built by odd-symmetric Gaussian convolution of an
- * exact onset-level ScrollCamera, optionally constrained to stay tightly anchored to real
- * notehead attack columns, then wrapped in a monotone PCHIP spline.
- *
- * Without `constraints`, eliminates per-barline/key-signature/triplet rubber-banding (~30x–60x
- * lower RMS acceleration). With `constraints`, uses the Gaussian curve as the preferred smooth
- * trajectory while bounding horizontal drift at every real attack column to
- * `maxSpacingFraction * min(dxLeft, dxRight)` — preventing dense short-note ornaments (e.g.
- * 32nd-note grupettos with wide accidentals adjacent to long sustained notes) from drifting
- * 1–2 noteheads ahead/behind the fixed playhead while keeping synthetic rest/barline anchors
- * freely smoothed. Guarantees exact endpoints, strict monotonicity, zero phase lag, and 100%
- * deterministic random-access evaluation for `window.__renderAt(timeSec)`.
- */
-export function createSmoothScrollCamera(
-  exactCamera: ScrollCamera,
-  sigmaTicks: number,
-  constraints?: ScrollCameraConstraints
-): ScrollCamera {
-  const srcKnots = exactCamera.knots
-  if (srcKnots.length <= 2 || !Number.isFinite(sigmaTicks) || sigmaTicks <= 0) {
-    return exactCamera
-  }
-
-  const t0 = srcKnots[0].tick
-  const tMax = srcKnots[srcKnots.length - 1].tick
-  const totalSpan = tMax - t0
-  if (!Number.isFinite(totalSpan) || totalSpan <= 1) {
-    return exactCamera
-  }
-
-  const x0 = srcKnots[0].x
-  const xMax = srcKnots[srcKnots.length - 1].x
-  if (xMax <= x0) {
-    return exactCamera
-  }
-
-  // Clamp sigma so odd-symmetric single-reflection window [-3*sigma, +3*sigma] stays inside [t0, tMax]
-  const effectiveSigma = Math.min(sigmaTicks, totalSpan / 3)
-  if (effectiveSigma < 1) {
-    return exactCamera
-  }
-
-  const step = Math.max(20, Math.round(effectiveSigma / 8))
-  const sampleTicks: number[] = []
-  for (let t = t0; t < tMax; t += step) {
-    sampleTicks.push(t)
-  }
-  if (sampleTicks.length === 0 || sampleTicks[sampleTicks.length - 1] !== tMax) {
-    sampleTicks.push(tMax)
-  }
-
-  const radius = Math.max(1, Math.ceil((3 * effectiveSigma) / step))
-  const invTwoSigmaSq = 1 / (2 * effectiveSigma * effectiveSigma)
-  const kernel = new Float64Array(radius * 2 + 1)
-  let kernelSum = 0
-  for (let k = -radius; k <= radius; k++) {
-    const dt = k * step
-    const w = Math.exp(-(dt * dt) * invTwoSigmaSq)
-    kernel[k + radius] = w
-    kernelSum += w
-  }
-  for (let i = 0; i < kernel.length; i++) {
-    kernel[i] /= kernelSum
-  }
-
-  const evalReflected = (t: number): number => {
-    if (t < t0) {
-      const reflectedT = Math.min(tMax, t0 + (t0 - t))
-      return 2 * x0 - exactCamera.xAtTick(reflectedT)
-    }
-    if (t > tMax) {
-      const reflectedT = Math.max(t0, tMax - (t - tMax))
-      return 2 * xMax - exactCamera.xAtTick(reflectedT)
-    }
-    return exactCamera.xAtTick(t)
-  }
-
-  const smoothedKnots: CameraKnot[] = new Array(sampleTicks.length)
-  for (let i = 0; i < sampleTicks.length; i++) {
-    const t = sampleTicks[i]
-    let x: number
-    if (i === 0) {
-      x = x0
-    } else if (i === sampleTicks.length - 1) {
-      x = xMax
-    } else {
-      let acc = 0
-      for (let k = -radius; k <= radius; k++) {
-        acc += kernel[k + radius] * evalReflected(t + k * step)
-      }
-      x = acc
-    }
-    if (i > 0) {
-      x = Math.max(smoothedKnots[i - 1].x, Math.min(xMax, x))
-    }
-    smoothedKnots[i] = { tick: t, x, mNum: 0 }
-  }
-  smoothedKnots[0].x = x0
-  smoothedKnots[smoothedKnots.length - 1].x = xMax
-
-  const baseline = createPchipScrollCamera(smoothedKnots)
-  if (!constraints || constraints.attacks.length === 0) {
-    return baseline
-  }
-
-  const rawAlpha = constraints.maxSpacingFraction ?? 0.15
-  const alpha = Number.isFinite(rawAlpha) ? Math.max(0, Math.min(0.45, rawAlpha)) : 0.15
-
-  // Assemble exact endpoints + normalized interior real attacks within (t0, tMax)
-  const rawAnchors: CameraKnot[] = [
-    { tick: t0, x: x0, mNum: srcKnots[0].mNum },
-    { tick: tMax, x: xMax, mNum: srcKnots[srcKnots.length - 1].mNum },
-  ]
-  for (const atk of constraints.attacks) {
-    if (!Number.isFinite(atk.tick) || !Number.isFinite(atk.x)) continue
-    if (atk.tick <= t0 || atk.tick >= tMax) continue
-    rawAnchors.push({
-      tick: atk.tick,
-      x: Math.max(x0, Math.min(xMax, atk.x)),
-      mNum: atk.mNum,
-    })
-  }
-  const normalizedAnchors = normalizeKnotsForSpline(rawAnchors)
-  if (normalizedAnchors.length <= 2) {
-    return baseline
-  }
-  normalizedAnchors[0].x = x0
-  normalizedAnchors[normalizedAnchors.length - 1].x = xMax
-
-  // Guard against degenerate micro-tick barline leaps (e.g. trailing ornaments clamped near
-  // barEnd - 1) that would pin the camera dead still and then teleport across a barline in 1–3 frames,
-  // while preserving intentional rhythmic plateaus (equal-X sustains spanning normal note values).
-  const avgSpeed = (xMax - x0) / totalSpan
-  const anchors: CameraKnot[] = [normalizedAnchors[0]]
-  for (let i = 1; i < normalizedAnchors.length - 1; i++) {
-    const cur = normalizedAnchors[i]
-    const next = normalizedAnchors[i + 1]
-    const dtR = next.tick - cur.tick
-    const dxR = next.x - cur.x
-    if (dtR > 0 && dtR < 40 && dxR / dtR > 6 * avgSpeed && dxR > avgSpeed * 120) {
-      continue
-    }
-    anchors.push(cur)
-  }
-  anchors.push(normalizedAnchors[normalizedAnchors.length - 1])
-  if (anchors.length <= 2) {
-    return baseline
-  }
-
-  const m = anchors.length
-  const targets = new Float64Array(m)
-  const baseAtAnchor = new Float64Array(m)
-  targets[0] = x0
-  targets[m - 1] = xMax
-  baseAtAnchor[0] = baseline.xAtTick(anchors[0].tick)
-  baseAtAnchor[m - 1] = baseline.xAtTick(anchors[m - 1].tick)
-
-  let anyViolated = false
-  for (let i = 1; i < m - 1; i++) {
-    const xExact = anchors[i].x
-    const bVal = baseline.xAtTick(anchors[i].tick)
-    baseAtAnchor[i] = bVal
-    const dxL = xExact - anchors[i - 1].x
-    const dxR = anchors[i + 1].x - xExact
-    const delta = dxL > 0 && dxR > 0 ? alpha * Math.min(dxL, dxR) : 0
-    const lo = xExact - delta
-    const hi = xExact + delta
-    if (bVal < lo - 1e-6 || bVal > hi + 1e-6) {
-      anyViolated = true
-    }
-    const clamped = Math.max(lo, Math.min(hi, bVal))
-    targets[i] = Math.max(targets[i - 1], Math.min(xMax, clamped))
-  }
-
-  if (!anyViolated) {
-    return baseline
-  }
-
-  // Merge uniform Gaussian sample ticks and constrained attack ticks so dense ornaments
-  // (e.g. 60-tick 32nd notes) are always explicitly resolved in the final PCHIP spline.
-  const mergedTicks: number[] = []
-  let si = 0
-  let ai = 0
-  while (si < sampleTicks.length || ai < m) {
-    const st = si < sampleTicks.length ? sampleTicks[si] : Number.POSITIVE_INFINITY
-    const at = ai < m ? anchors[ai].tick : Number.POSITIVE_INFINITY
-    let nextTick: number
-    if (st < at) {
-      nextTick = st
-      si++
-    } else if (at < st) {
-      nextTick = at
-      ai++
-    } else {
-      nextTick = at
-      si++
-      ai++
-    }
-    if (mergedTicks.length === 0 || mergedTicks[mergedTicks.length - 1] !== nextTick) {
-      mergedTicks.push(nextTick)
-    }
-  }
-
-  // Redistribute motion smoothly between consecutive constrained targets along baseline's relative progress
-  const constrainedKnots: CameraKnot[] = new Array(mergedTicks.length)
-  let seg = 0
-  for (let i = 0; i < mergedTicks.length; i++) {
-    const t = mergedTicks[i]
-    while (seg + 1 < m - 1 && anchors[seg + 1].tick <= t) {
-      seg++
-    }
-    let y: number
-    if (i === 0) {
-      y = x0
-    } else if (i === mergedTicks.length - 1) {
-      y = xMax
-    } else if (t === anchors[seg].tick) {
-      y = targets[seg]
-    } else if (t === anchors[seg + 1].tick) {
-      y = targets[seg + 1]
-    } else {
-      const tA = anchors[seg].tick
-      const tB = anchors[seg + 1].tick
-      const bA = baseAtAnchor[seg]
-      const bB = baseAtAnchor[seg + 1]
-      const denom = bB - bA
-      const progress =
-        denom > 1e-9
-          ? Math.max(0, Math.min(1, (baseline.xAtTick(t) - bA) / denom))
-          : tB > tA
-            ? (t - tA) / (tB - tA)
-            : 0
-      y = targets[seg] + (targets[seg + 1] - targets[seg]) * progress
-    }
-    if (i > 0) {
-      y = Math.max(constrainedKnots[i - 1].x, Math.min(xMax, y))
-    }
-    constrainedKnots[i] = { tick: t, x: y, mNum: 0 }
-  }
-  constrainedKnots[0].x = x0
-  constrainedKnots[constrainedKnots.length - 1].x = xMax
-
-  return createPchipScrollCamera(constrainedKnots)
+export interface TimeScrollCameraInput {
+  readonly exactCamera: ScrollCamera
+  readonly alignment: readonly AlignmentPoint[]
+  readonly durationSec: number
+  readonly globalDelayMs?: number
+  readonly scaleAtTimeSec: (timeSec: number) => number
+  /** Maximum allowed screen-pixel drift between exact note attack and the fixed playhead line. Defaults to FIXED_PLAYHEAD_MAX_DRIFT_PX (9.5px). */
+  readonly maxDriftPx?: number
+  /** Time-domain smoothing horizon in seconds. Defaults to 0.85s. */
+  readonly tauSec?: number
 }
+
+export interface TimeScrollCamera {
+  readonly durationSec: number
+  readonly dt: number
+  cameraXAtTime(timeSec: number): number
+}
+
+/**
+ * Maximum allowed screen-pixel horizontal drift between exact note attacks and the strictly fixed
+ * blue playhead hairline (~half a notehead width at 1080p). Visually nailed to the fixed blue line
+ * while giving the real-time-domain smoother enough freedom to filter notation-spacing spikes,
+ * accidentals, barlines, and micro-rubato jitter.
+ */
+export const FIXED_PLAYHEAD_MAX_DRIFT_PX = 9.5
+
+/**
+ * Real-time-domain constrained smooth score camera for a strictly fixed blue playhead, built by solving:
+ *   min_c 0.5 * ||c - e||^2 + 0.5 * lambda * ||D2 c||^2
+ *   s.t.  L_i <= c_i <= U_i,  c_0 <= c_1 <= ... <= c_{N-1}
+ * on a uniform time grid via O(N) banded-Cholesky 2-split Consensus ADMM + PAVA,
+ * wrapped in an O(1)-indexed Fritsch-Carlson monotone PCHIP evaluator.
+ *
+ * Guarantees exact endpoints (`C(0) === E(0)`, `C(T) === E(T)`), strict monotonicity (`C'(t) >= 0`),
+ * strict fixed-playhead drift compliance (`|s(t) * (E(t) - C(t))| <= maxDriftPx`), and 100%
+ * stateless random-access determinism for `window.__renderAt(timeSec)`.
+ */
+export function createTimeScrollCamera(input: TimeScrollCameraInput): TimeScrollCamera {
+  const { exactCamera, alignment, scaleAtTimeSec } = input
+  const durationSec = Number.isFinite(input.durationSec) ? Math.max(0, input.durationSec) : 0
+  const globalDelaySec = Number.isFinite(input.globalDelayMs)
+    ? (input.globalDelayMs as number) / 1000
+    : 0
+  const maxDriftPx =
+    input.maxDriftPx === undefined
+      ? FIXED_PLAYHEAD_MAX_DRIFT_PX
+      : Number.isFinite(input.maxDriftPx)
+        ? input.maxDriftPx
+        : 0
+  const tauSec =
+    Number.isFinite(input.tauSec) && (input.tauSec as number) > 0 ? (input.tauSec as number) : 0.85
+  const alignmentPts = alignment as AlignmentPoint[]
+
+  if (
+    alignment.length < 2 ||
+    durationSec <= 0 ||
+    maxDriftPx <= 0 ||
+    exactCamera.knots.length <= 2
+  ) {
+    return {
+      durationSec,
+      dt: 0,
+      cameraXAtTime(timeSec: number): number {
+        const t = Number.isFinite(timeSec) ? Math.max(0, timeSec) : 0
+        const tick =
+          alignmentPts.length >= 2
+            ? timeToTick(Math.max(0, t + globalDelaySec), alignmentPts)
+            : 0
+        return exactCamera.xAtTick(tick)
+      },
+    }
+  }
+
+  // Exact uniform grid spacing avoids non-uniform or zero-width final segments under IEEE-754 rounding.
+  const targetDt = Math.max(0.02, Math.min(0.03, durationSec / 60000))
+  const steps = Math.max(1, Math.round(durationSec / targetDt))
+  const dt = durationSec / steps
+  const N = steps + 1
+
+  const e = new Float64Array(N)
+  const s = new Float64Array(N)
+  for (let i = 0; i < N; i++) {
+    const ti = i === N - 1 ? durationSec : i * dt
+    const tick = timeToTick(Math.max(0, ti + globalDelaySec), alignmentPts)
+    let ex = exactCamera.xAtTick(tick)
+    if (!Number.isFinite(ex)) ex = i > 0 ? e[i - 1] : 0
+    if (i > 0 && ex < e[i - 1]) ex = e[i - 1]
+    e[i] = ex
+    const sc = scaleAtTimeSec(ti)
+    s[i] = Number.isFinite(sc) ? Math.max(1e-4, sc) : 1e-4
+  }
+
+  if (N <= 2 || e[N - 1] <= e[0]) {
+    return buildUniformTimePchipCamera(e, durationSec, dt)
+  }
+
+  // Monotone-tightened drift bounds (0.92 safety margin + half-step inter-sample jump reserve
+  // on a 33-50 Hz grid keeps every 60 Hz frame strictly within maxDriftPx while preserving
+  // L[i] <= e[i] <= U[i] identically).
+  const safeDrift = 0.92 * maxDriftPx
+  const L = new Float64Array(N)
+  const U = new Float64Array(N)
+
+  L[0] = e[0]
+  for (let i = 1; i < N - 1; i++) {
+    const halfJumpR = 0.5 * (e[i + 1] - e[i])
+    const marginL = Math.max(0, safeDrift / s[i] - halfJumpR)
+    const rawL = e[i] - marginL
+    L[i] = rawL > L[i - 1] ? rawL : L[i - 1]
+  }
+  L[N - 1] = e[N - 1]
+
+  U[N - 1] = e[N - 1]
+  for (let i = N - 2; i >= 1; i--) {
+    const halfJumpL = 0.5 * (e[i] - e[i - 1])
+    const marginU = Math.max(0, safeDrift / s[i] - halfJumpL)
+    const rawU = e[i] + marginU
+    U[i] = rawU < U[i + 1] ? rawU : U[i + 1]
+  }
+  U[0] = e[0]
+
+  // Assemble symmetric positive-definite pentadiagonal A = (1 + 2*rho) I + lambda * D2^T D2.
+  // Optimal ADMM penalty scales with sqrt(lambda_min * lambda_max) ~ sqrt(lambda) so active box
+  // constraints converge to <0.15px in ~20-45 iterations without hard-clipping kinks.
+  const tauRatio = tauSec / dt
+  const lambda = tauRatio * tauRatio * tauRatio * tauRatio
+  const rho = Math.max(20, Math.min(4000, Math.sqrt(lambda) * 2.0))
+
+  const d0 = new Float64Array(N)
+  const d1 = new Float64Array(N)
+  const d2 = new Float64Array(N)
+  d0.fill(1 + 2 * rho)
+  for (let k = 1; k < N - 1; k++) {
+    d0[k - 1] += lambda
+    d0[k] += 4 * lambda
+    d0[k + 1] += lambda
+    d1[k - 1] -= 2 * lambda
+    d1[k] -= 2 * lambda
+    d2[k - 1] += lambda
+  }
+
+  // Banded Cholesky factorization A = L_chol * L_chol^T in O(N)
+  const l0 = new Float64Array(N)
+  const l1 = new Float64Array(N)
+  const l2 = new Float64Array(N)
+  for (let i = 0; i < N; i++) {
+    let diag = d0[i]
+    if (i >= 1) diag -= l1[i - 1] * l1[i - 1]
+    if (i >= 2) diag -= l2[i - 2] * l2[i - 2]
+    const pivot = Math.sqrt(Math.max(1e-12, diag))
+    l0[i] = pivot
+    if (i + 1 < N) {
+      let sub1 = d1[i]
+      if (i >= 1) sub1 -= l2[i - 1] * l1[i - 1]
+      l1[i] = sub1 / pivot
+    }
+    if (i + 2 < N) {
+      l2[i] = d2[i] / pivot
+    }
+  }
+
+  // 2-split Consensus ADMM with over-relaxation alpha = 1.6
+  const c = new Float64Array(N)
+  const z1 = new Float64Array(e)
+  const z2 = new Float64Array(e)
+  const u1 = new Float64Array(N)
+  const u2 = new Float64Array(N)
+  const v2 = new Float64Array(N)
+  const pavaMean = new Float64Array(N)
+  const pavaCnt = new Int32Array(N)
+
+  const alpha = 1.6
+  const oneMinusAlpha = 1 - alpha
+  const maxIters = 50
+
+  for (let iter = 0; iter < maxIters; iter++) {
+    // 1. Forward substitution L_chol * y = e + rho * (z1 - u1 + z2 - u2)
+    for (let i = 0; i < N; i++) {
+      let sum = e[i] + rho * (z1[i] - u1[i] + z2[i] - u2[i])
+      if (i >= 1) sum -= l1[i - 1] * c[i - 1]
+      if (i >= 2) sum -= l2[i - 2] * c[i - 2]
+      c[i] = sum / l0[i]
+    }
+    // 2. Backward substitution L_chol^T * c = y
+    for (let i = N - 1; i >= 0; i--) {
+      let sum = c[i]
+      if (i + 1 < N) sum -= l1[i] * c[i + 1]
+      if (i + 2 < N) sum -= l2[i] * c[i + 2]
+      c[i] = sum / l0[i]
+    }
+
+    // 3. Split 1: box projection onto [L, U] + Split 2 input assembly
+    for (let i = 0; i < N; i++) {
+      const ci = c[i]
+      const cHat1 = alpha * ci + oneMinusAlpha * z1[i]
+      const raw1 = cHat1 + u1[i]
+      const clamped1 = raw1 <= L[i] ? L[i] : raw1 >= U[i] ? U[i] : raw1
+      z1[i] = clamped1
+      u1[i] += cHat1 - clamped1
+
+      const cHat2 = alpha * ci + oneMinusAlpha * z2[i]
+      v2[i] = cHat2 + u2[i]
+    }
+
+    // 4. Split 2: O(N) isotonic non-decreasing projection via stack-based PAVA
+    pavaNonDecreasing(v2, z2, pavaMean, pavaCnt)
+
+    let maxRes1Px = 0
+    let maxRes2Px = 0
+    for (let i = 0; i < N; i++) {
+      const ci = c[i]
+      // Note: v2[i] = cHat2 + u2_old[i], so u2_new = u2_old + (cHat2 - z2) = v2[i] - z2[i]
+      u2[i] = v2[i] - z2[i]
+      const si = s[i]
+      const r1 = Math.abs(si * (ci - z1[i]))
+      const r2 = Math.abs(si * (ci - z2[i]))
+      if (r1 > maxRes1Px) maxRes1Px = r1
+      if (r2 > maxRes2Px) maxRes2Px = r2
+    }
+
+    if (maxRes1Px < 0.1 && maxRes2Px < 0.1) {
+      break
+    }
+  }
+
+  // Final hard feasibility polish: clamp(pava(c), L, U) is provably monotone, in [L, U], and exact at endpoints
+  pavaNonDecreasing(c, z2, pavaMean, pavaCnt)
+  const cFinal = new Float64Array(N)
+  for (let i = 0; i < N; i++) {
+    const v = z2[i]
+    cFinal[i] = v <= L[i] ? L[i] : v >= U[i] ? U[i] : v
+  }
+  cFinal[0] = e[0]
+  cFinal[N - 1] = e[N - 1]
+
+  return buildUniformTimePchipCamera(cFinal, durationSec, dt)
+}
+
+function pavaNonDecreasing(
+  src: Float64Array,
+  dst: Float64Array,
+  meanBuf: Float64Array,
+  cntBuf: Int32Array
+): void {
+  const n = src.length
+  let top = 0
+  for (let i = 0; i < n; i++) {
+    let mean = src[i]
+    let cnt = 1
+    while (top > 0 && meanBuf[top - 1] > mean) {
+      top--
+      const prevCnt = cntBuf[top]
+      const newCnt = prevCnt + cnt
+      mean = (meanBuf[top] * prevCnt + mean * cnt) / newCnt
+      cnt = newCnt
+    }
+    meanBuf[top] = mean
+    cntBuf[top] = cnt
+    top++
+  }
+  let pos = 0
+  for (let b = 0; b < top; b++) {
+    const m = meanBuf[b]
+    const end = pos + cntBuf[b]
+    for (; pos < end; pos++) {
+      dst[pos] = m
+    }
+  }
+}
+
+function buildUniformTimePchipCamera(
+  y: Float64Array,
+  durationSec: number,
+  dt: number
+): TimeScrollCamera {
+  const n = y.length
+  if (n === 0) {
+    return { durationSec, dt, cameraXAtTime: () => 0 }
+  }
+  if (n === 1 || y[n - 1] <= y[0]) {
+    const c0 = y[0]
+    return { durationSec, dt, cameraXAtTime: () => c0 }
+  }
+  if (n === 2) {
+    const y0 = y[0]
+    const y1 = y[1]
+    return {
+      durationSec,
+      dt,
+      cameraXAtTime(timeSec: number): number {
+        if (!Number.isFinite(timeSec) || timeSec <= 0) return y0
+        if (timeSec >= durationSec) return y1
+        return y0 + ((y1 - y0) * timeSec) / durationSec
+      },
+    }
+  }
+
+  const h = new Float64Array(n - 1)
+  const delta = new Float64Array(n - 1)
+  for (let i = 0; i < n - 1; i++) {
+    h[i] = dt
+    delta[i] = dt > 0 ? (y[i + 1] - y[i]) / dt : 0
+  }
+
+  const d = computePchipSlopes(h, delta)
+  const invDt = 1 / dt
+  const lastSeg = n - 2
+
+  return {
+    durationSec,
+    dt,
+    cameraXAtTime(timeSec: number): number {
+      if (!Number.isFinite(timeSec) || timeSec <= 0) return y[0]
+      if (timeSec >= durationSec) return y[n - 1]
+      const idx = Math.floor(timeSec * invDt)
+      const i = idx < 0 ? 0 : idx > lastSeg ? lastSeg : idx
+      return evalMonotoneHermite(y[i], y[i + 1], dt, d[i], d[i + 1], timeSec - i * dt)
+    },
+  }
+}
+
+function computePchipSlopes(h: Float64Array, delta: Float64Array): Float64Array {
+  const n = h.length + 1
+  const d = new Float64Array(n)
+  for (let i = 1; i < n - 1; i++) {
+    if (delta[i - 1] <= 0 || delta[i] <= 0) {
+      d[i] = 0
+    } else {
+      const w1 = 2 * h[i] + h[i - 1]
+      const w2 = h[i] + 2 * h[i - 1]
+      d[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i])
+    }
+  }
+  d[0] = computeEndpointSlope(h[0], h[1], delta[0], delta[1])
+  d[n - 1] = computeEndpointSlope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3])
+  for (let i = 0; i < n - 1; i++) {
+    if (delta[i] <= 0) {
+      d[i] = 0
+      d[i + 1] = 0
+    }
+  }
+  return d
+}
+
+function evalMonotoneHermite(
+  x0: number,
+  x1: number,
+  hi: number,
+  d0: number,
+  d1: number,
+  offset: number
+): number {
+  if (hi <= 0 || x1 <= x0) return x0
+  const u = offset / hi
+  const s = u <= 0 ? 0 : u >= 1 ? 1 : u
+  const s2 = s * s
+  const s3 = s2 * s
+  const val =
+    (2 * s3 - 3 * s2 + 1) * x0 +
+    (s3 - 2 * s2 + s) * hi * d0 +
+    (-2 * s3 + 3 * s2) * x1 +
+    (s3 - s2) * hi * d1
+  return val <= x0 ? x0 : val >= x1 ? x1 : val
+}
+
 
 /**
  * Resolve a world-space X coordinate to the musical measure owning that horizontal span
@@ -623,7 +691,6 @@ function computeEndpointSlope(h0: number, h1: number, d0: number, d1: number): n
   if (denom <= 0) return d0
   let slope = ((2 * h0 + h1) * d0 - h0 * d1) / denom
   if (slope <= 0) return 0
-  if (d1 <= 0 && slope > 3 * d0) return 3 * d0
   if (slope > 3 * d0) return 3 * d0
   return slope
 }

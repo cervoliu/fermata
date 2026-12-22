@@ -1,5 +1,5 @@
 import type { StaffGeom } from './staffGutter'
-import type { MeasureGeom } from './scrollCamera'
+import { FIXED_PLAYHEAD_MAX_DRIFT_PX, type MeasureGeom } from './scrollCamera'
 import { findVisibleMeasureRange } from './staffActivity'
 import {
   buildCoarseBlockProjections,
@@ -309,11 +309,14 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   const naturalMarginFloor = Math.round(safeMedianH * NATURAL_MARGIN_FLOOR_RATIO)
   const naturalMarginCap = Math.round(safeMedianH * 1.5)
 
-  // One fixed playheadX per plan (computed at maxFocusScale so opening header never collides with gutter)
+  // One fixed playheadX per plan (computed at maxFocusScale so opening header never collides with gutter).
+  // Widen visible horizontal window by the fixed-playhead camera drift slack so every measure visible
+  // under any valid camera offset C(t) in [E(t) - B/s(t), E(t) + B/s(t)] is included in ink clearance.
   const scoreAreaW = Math.max(80, hostW - gutterWidth)
   const playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, openingHeaderUnits, maxFocusScale)
-  const leftPx = Math.max(0, playheadX - gutterWidth)
-  const rightPx = Math.max(0, hostW - playheadX)
+  const playheadSlackPx = FIXED_PLAYHEAD_MAX_DRIFT_PX
+  const leftPx = Math.max(0, playheadX - gutterWidth) + playheadSlackPx
+  const rightPx = Math.max(0, hostW - playheadX) + playheadSlackPx
 
   // Reuse immutable SceneInkGeometry projections when supplied (zero work on resize);
   // otherwise compute coarse per-block projections once for this solver instance.
