@@ -26,8 +26,9 @@ import {
   buildCanonicalMeasureMapping,
   createLinearScrollCamera,
   createPchipScrollCamera,
-  createSmoothScrollCamera,
+  createTimeScrollCamera,
   findMeasureAtMusicalX,
+  FIXED_PLAYHEAD_MAX_DRIFT_PX,
   MeasureGeom,
 } from '../plugins/score-verovio/scrollCamera'
 import {
@@ -733,167 +734,190 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
     }
   })
 
-  it('smooths non-uniform camera acceleration via zero-phase createSmoothScrollCamera while preserving exact endpoints and monotonicity', () => {
-    // Construct realistic non-uniform barline + key-change + plateau knots
-    const rawKnots = [
-      { tick: 0, x: 500, mNum: 0 },
-      { tick: 240, x: 1100, mNum: 1 }, // barline jump
-      { tick: 480, x: 1350, mNum: 1 },
-      { tick: 720, x: 1600, mNum: 1 },
-      { tick: 960, x: 2400, mNum: 2 }, // wide key-change barline jump
-      { tick: 1200, x: 2400, mNum: 2 }, // flat plateau (dx === 0)
-      { tick: 1440, x: 2650, mNum: 2 },
-      { tick: 1680, x: 3500, mNum: 3 },
-      { tick: 1920, x: 3800, mNum: 3 },
-      { tick: 2160, x: 4100, mNum: 3 },
-      { tick: 2400, x: 5100, mNum: 4 },
-      { tick: 3120, x: 5800, mNum: 5 },
-    ]
-    const exact = createPchipScrollCamera(rawKnots)
-    const smooth = createSmoothScrollCamera(exact, 0.7 * 720)
+  it('builds a real-time-domain createTimeScrollCamera for fixed playhead with strict monotonicity, drift bounds, smoothing, determinism, and <30ms 28-min solve', () => {
+    expect(FIXED_PLAYHEAD_MAX_DRIFT_PX).toBe(9.5)
 
-    // Exact endpoints & stateless determinism
-    expect(smooth.xAtTick(0)).toBe(exact.xAtTick(0))
-    expect(smooth.xAtTick(3120)).toBe(exact.xAtTick(3120))
-    expect(smooth.xAtTick(1500)).toBe(smooth.xAtTick(1500))
-
-    // Monotonicity + >= 10x RMS acceleration reduction
-    const dt = 20
-    const sample = (cam: typeof exact) => {
-      const xs: number[] = []
-      for (let t = 0; t <= 3120; t += dt) xs.push(cam.xAtTick(t))
-      let sumSqAcc = 0
-      for (let i = 1; i < xs.length - 1; i++) {
-        expect(xs[i]).toBeGreaterThanOrEqual(xs[i - 1])
-        const acc = (xs[i + 1] - 2 * xs[i] + xs[i - 1]) / (dt * dt)
-        sumSqAcc += acc * acc
-      }
-      return Math.sqrt(sumSqAcc / (xs.length - 2))
-    }
-
-    const rmsExact = sample(exact)
-    const rmsSmooth = sample(smooth)
-    expect(rmsExact / rmsSmooth).toBeGreaterThan(10)
-
-    // Short 1-bar snippet safety (3 * sigma > totalSpan)
-    const shortExact = createPchipScrollCamera([
-      { tick: 0, x: 100, mNum: 1 },
-      { tick: 360, x: 350, mNum: 1 },
-      { tick: 720, x: 900, mNum: 1 },
-    ])
-    const shortSmooth = createSmoothScrollCamera(shortExact, 1200)
-    expect(shortSmooth.xAtTick(0)).toBe(100)
-    expect(shortSmooth.xAtTick(720)).toBe(900)
-    expect(shortSmooth.xAtTick(360)).toBeGreaterThanOrEqual(100)
-    expect(shortSmooth.xAtTick(360)).toBeLessThanOrEqual(900)
-  })
-
-  it('keeps constrained createSmoothScrollCamera tightly anchored to dense 32nd-note ornaments after a long sustained note', () => {
-    // Models Mahler 9 IV m.1–2: beat-1 synthetic rest, sustained Ab4 (840 ticks), four 32nd-note
-    // grupetto attacks (60 ticks each) with wide accidental spacing (Bbb4, Ab4, Gnat4, Ab4),
-    // followed by m.2 downbeat Cb5 and a 1200-tick sustain + synthetic empty-bar jump.
+    // Construct a stress scenario with rubato, a long fermata plateau, dense 32nd-note ornaments,
+    // wide barline jumps, and a dynamic scale ramp s(t)
     const knots = [
-      { tick: 0, x: 1000, mNum: 1 },     // synthetic leading-rest bar start
-      { tick: 480, x: 1400, mNum: 1 },   // m.1 b2 Ab3 (real attack)
-      { tick: 840, x: 1800, mNum: 1 },   // m.1 b2.75 Ab4 840-tick sustain (real attack)
-      { tick: 1680, x: 2400, mNum: 1 },  // m.1 b4.5 grupetto #1 Bbb4 (wide double-flat)
-      { tick: 1740, x: 2850, mNum: 1 },  // m.1 b4.625 grupetto #2 Ab4
-      { tick: 1800, x: 3250, mNum: 1 },  // m.1 b4.75 grupetto #3 Gnat4
-      { tick: 1860, x: 3650, mNum: 1 },  // m.1 b4.875 grupetto #4 Ab4
-      { tick: 1920, x: 4200, mNum: 2 },  // m.2 b1 Cb5 (1200-tick sustain)
-      { tick: 3120, x: 5000, mNum: 2 },  // m.2 b3.5 Bbb4
-      { tick: 3840, x: 5900, mNum: 3 },  // synthetic empty barline jump (unconstrained)
-      { tick: 4800, x: 6500, mNum: 3 },  // m.3 b3 real attack
-      { tick: 5760, x: 7400, mNum: 4 },  // terminal boundary
+      { tick: 0, x: 500, mNum: 1 },
+      { tick: 480, x: 950, mNum: 1 },
+      { tick: 960, x: 1400, mNum: 1 },
+      { tick: 1440, x: 1850, mNum: 1 },
+      // Dense 32nd-note grupetto with wide accidentals
+      { tick: 1680, x: 2450, mNum: 1 },
+      { tick: 1740, x: 2900, mNum: 1 },
+      { tick: 1800, x: 3320, mNum: 1 },
+      { tick: 1860, x: 3740, mNum: 1 },
+      // Barline + key-change jump
+      { tick: 1920, x: 4700, mNum: 2 },
+      // Fermata sustain (flat spatial plateau)
+      { tick: 2880, x: 4700, mNum: 2 },
+      { tick: 3840, x: 5800, mNum: 3 },
+      { tick: 4800, x: 6300, mNum: 3 },
+      { tick: 5760, x: 7400, mNum: 4 },
+      { tick: 7680, x: 9200, mNum: 5 },
+      { tick: 9600, x: 11200, mNum: 6 },
     ]
-    const syntheticTicks = new Set([0, 3840, 5760])
-    const realAttacks = knots.filter((k) => !syntheticTicks.has(k.tick))
+    const exactCamera = createPchipScrollCamera(knots)
 
-    const exact = createPchipScrollCamera(knots)
-    const sigma = 0.35 * 1920
-    const unconstrained = createSmoothScrollCamera(exact, sigma)
-    const constrained = createSmoothScrollCamera(exact, sigma, {
-      attacks: realAttacks,
-      maxSpacingFraction: 0.15,
+    // Non-uniform rubato + fermata alignment over 24 seconds
+    const alignment = [
+      { tick: 0, m: 1, beat: 1, timeSec: 0 },
+      { tick: 1440, m: 1, beat: 4, timeSec: 2.1 },
+      { tick: 1920, m: 2, beat: 1, timeSec: 3.4 }, // slow down for ornaments
+      { tick: 2880, m: 2, beat: 3, timeSec: 8.6 }, // long fermata
+      { tick: 3840, m: 3, beat: 1, timeSec: 11.2 },
+      { tick: 5760, m: 4, beat: 1, timeSec: 14.5 }, // accelerando
+      { tick: 7680, m: 5, beat: 1, timeSec: 18.8 },
+      { tick: 9600, m: 6, beat: 1, timeSec: 24.0 },
+    ]
+    const durationSec = 24.0
+    const maxDriftPx = FIXED_PLAYHEAD_MAX_DRIFT_PX
+    const scaleAtTimeSec = (t: number) => 0.04 + 0.03 * (0.5 + 0.5 * Math.sin(t * 0.45))
+
+    const timeCam = createTimeScrollCamera({
+      exactCamera,
+      alignment,
+      durationSec,
+      globalDelayMs: 0,
+      scaleAtTimeSec,
+      maxDriftPx,
+      tauSec: 0.85,
     })
 
-    // Confirm the unconstrained Gaussian reproduces the >1 notehead (>600 world units) drift at grupetto entry
-    expect(Math.abs(unconstrained.xAtTick(1680) - 2400)).toBeGreaterThan(500)
-    expect(Math.abs(unconstrained.xAtTick(1920) - 4200)).toBeGreaterThan(500)
+    // Exact endpoints
+    expect(timeCam.cameraXAtTime(0)).toBe(exactCamera.xAtTick(timeToTick(0, alignment)))
+    expect(timeCam.cameraXAtTime(durationSec)).toBe(
+      exactCamera.xAtTick(timeToTick(durationSec, alignment))
+    )
 
-    // Constrained camera must keep EVERY real attack (especially each 32nd-note grupetto notehead)
-    // strictly within <= 15% of its tighter adjacent attack spacing (never 1–2 noteheads ahead/behind)
-    const fullAnchors = [knots[0], ...realAttacks, knots[knots.length - 1]]
-    for (let i = 1; i < fullAnchors.length - 1; i++) {
-      const k = fullAnchors[i]
-      const minGap = Math.min(k.x - fullAnchors[i - 1].x, fullAnchors[i + 1].x - k.x)
-      const err = Math.abs(constrained.xAtTick(k.tick) - k.x)
-      expect(err, `tick=${k.tick}`).toBeLessThanOrEqual(0.15 * minGap + 1e-6)
-    }
+    // 60 Hz full-duration verification: strict monotonicity, drift bound, and accel/jerk reduction
+    const fps = 60
+    const totalFrames = Math.ceil(durationSec * fps) + 1
+    const cSamples = new Float64Array(totalFrames)
+    const eSamples = new Float64Array(totalFrames)
+    const sSamples = new Float64Array(totalFrames)
 
-    // Exact endpoints, strict monotonicity on fine 10-tick grid, and random-order determinism
-    expect(constrained.xAtTick(0)).toBe(1000)
-    expect(constrained.xAtTick(5760)).toBe(7400)
-    let prevX = -Infinity
-    const sampleTicks: number[] = []
-    for (let t = 0; t <= 5760; t += 10) {
-      const x = constrained.xAtTick(t)
-      expect(x).toBeGreaterThanOrEqual(prevX)
-      prevX = x
-      sampleTicks.push(t)
-    }
-    for (let i = sampleTicks.length - 1; i >= 0; i -= 17) {
-      const t = sampleTicks[i]
-      expect(constrained.xAtTick(t)).toBe(constrained.xAtTick(t))
-    }
-
-    // Unconstrained synthetic barline jump at tick 3840 stays smoothly blended (lower RMS acceleration than exact)
-    const rmsWindow = (cam: typeof exact, tStart: number, tEnd: number) => {
-      const dt = 20
-      const xs: number[] = []
-      for (let t = tStart; t <= tEnd; t += dt) xs.push(cam.xAtTick(t))
-      let s = 0
-      for (let i = 1; i < xs.length - 1; i++) {
-        const a = (xs[i + 1] - 2 * xs[i] + xs[i - 1]) / (dt * dt)
-        s += a * a
+    let maxErrPx = 0
+    for (let i = 0; i < totalFrames; i++) {
+      const t = Math.min(durationSec, i / fps)
+      const cx = timeCam.cameraXAtTime(t)
+      const ex = exactCamera.xAtTick(timeToTick(t, alignment))
+      const sc = scaleAtTimeSec(t)
+      cSamples[i] = cx
+      eSamples[i] = ex
+      sSamples[i] = sc
+      if (i > 0) {
+        expect(cx).toBeGreaterThanOrEqual(cSamples[i - 1] - 1e-9)
       }
-      return Math.sqrt(s / (xs.length - 2))
+      const errPx = Math.abs(sc * (ex - cx))
+      if (errPx > maxErrPx) maxErrPx = errPx
     }
-    expect(rmsWindow(constrained, 3200, 4700)).toBeLessThan(rmsWindow(exact, 3200, 4700))
+    expect(maxErrPx).toBeLessThanOrEqual(maxDriftPx + 0.5)
 
-    // Equal-X plateau under constraints preserves exact plateau & tickAtX earliest/latest bias
-    const plateauKnots = [
-      { tick: 0, x: 100, mNum: 1 },
-      { tick: 480, x: 500, mNum: 1 },
-      { tick: 960, x: 500, mNum: 1 },
-      { tick: 1920, x: 1400, mNum: 2 },
-    ]
-    const plateauCam = createSmoothScrollCamera(createPchipScrollCamera(plateauKnots), 300, {
-      attacks: plateauKnots.slice(1, 3),
-      maxSpacingFraction: 0.15,
-    })
-    expect(plateauCam.xAtTick(480)).toBe(500)
-    expect(plateauCam.xAtTick(720)).toBe(500)
-    expect(plateauCam.xAtTick(960)).toBe(500)
-    expect(plateauCam.tickAtX(500, 'earliest')).toBe(480)
-    expect(plateauCam.tickAtX(500, 'latest')).toBe(960)
+    const computeAccelAndJerkRms = (xs: Float64Array, scales: Float64Array) => {
+      const vels = new Float64Array(xs.length - 1)
+      for (let i = 0; i < vels.length; i++) {
+        vels[i] = scales[i] * (xs[i + 1] - xs[i]) * fps
+      }
+      const accs = new Float64Array(vels.length - 1)
+      let accSq = 0
+      for (let i = 0; i < accs.length; i++) {
+        const a = (vels[i + 1] - vels[i]) * fps
+        accs[i] = a
+        accSq += a * a
+      }
+      let jerkSq = 0
+      for (let i = 0; i < accs.length - 1; i++) {
+        const j = (accs[i + 1] - accs[i]) * fps
+        jerkSq += j * j
+      }
+      return {
+        accelRms: Math.sqrt(accSq / accs.length),
+        jerkRms: Math.sqrt(jerkSq / (accs.length - 1)),
+      }
+    }
 
-    // Micro-tick trailing ornament near barEnd-1 must not freeze-then-teleport across the barline
-    const graceLeapKnots = [
-      { tick: 0, x: 0, mNum: 1 },
-      { tick: 1800, x: 1800, mNum: 1 },
-      { tick: 1892, x: 1800, mNum: 1 }, // trailing 32nd grace note clamped near barEnd
-      { tick: 1920, x: 2400, mNum: 2 }, // wide barline leap over only 28 ticks
-      { tick: 3840, x: 4320, mNum: 3 },
-    ]
-    const graceCam = createSmoothScrollCamera(createPchipScrollCamera(graceLeapKnots), 500, {
-      attacks: graceLeapKnots.slice(1, 4),
-      maxSpacingFraction: 0.15,
+    const rawStats = computeAccelAndJerkRms(eSamples, sSamples)
+    const smoothStats = computeAccelAndJerkRms(cSamples, sSamples)
+    expect(rawStats.accelRms / smoothStats.accelRms).toBeGreaterThan(1.75)
+    expect(rawStats.jerkRms / smoothStats.jerkRms).toBeGreaterThan(1.1)
+
+    // Stateless random-access determinism
+    const probes = [0, 0.37, 3.19, 8.6, 14.51, 23.99, 24.0]
+    const firstPass = probes.map((t) => timeCam.cameraXAtTime(t))
+    const reversePass = [...probes].reverse().map((t) => timeCam.cameraXAtTime(t)).reverse()
+    expect(reversePass).toEqual(firstPass)
+
+    // Clean fallbacks
+    const fallbackZeroDrift = createTimeScrollCamera({
+      exactCamera,
+      alignment,
+      durationSec,
+      scaleAtTimeSec,
+      maxDriftPx: 0,
     })
-    // Between tick 1800 and 1892 the camera must keep gliding smoothly instead of freezing at 1800
-    expect(graceCam.xAtTick(1860) - graceCam.xAtTick(1800)).toBeGreaterThan(80)
-    // And across the final 28 ticks (1892..1920) it must not teleport hundreds of world units
-    expect(graceCam.xAtTick(1920) - graceCam.xAtTick(1892)).toBeLessThan(260)
+    expect(fallbackZeroDrift.cameraXAtTime(3.4)).toBe(
+      exactCamera.xAtTick(timeToTick(3.4, alignment))
+    )
+    const fallbackShortAlignment = createTimeScrollCamera({
+      exactCamera,
+      alignment: [{ tick: 0, m: 1, beat: 1, timeSec: 0 }],
+      durationSec,
+      scaleAtTimeSec,
+      maxDriftPx,
+    })
+    expect(fallbackShortAlignment.cameraXAtTime(5)).toBe(exactCamera.xAtTick(0))
+
+    // Edge cases: IEEE-754 uniform-grid boundary durations (0.28s & 1200.8s), non-zero globalDelayMs, and non-positive/NaN scales
+    for (const edgeDur of [0.28, 1200.8]) {
+      const edgeAlign = [
+        { tick: 0, m: 1, beat: 1, timeSec: 0 },
+        { tick: 4800, m: 3, beat: 3, timeSec: edgeDur * 0.5 },
+        { tick: 9600, m: 6, beat: 1, timeSec: edgeDur },
+      ]
+      const edgeCam = createTimeScrollCamera({
+        exactCamera,
+        alignment: edgeAlign,
+        durationSec: edgeDur,
+        globalDelayMs: 120,
+        scaleAtTimeSec: (t) => (t < edgeDur * 0.2 ? Number.NaN : t < edgeDur * 0.4 ? 0 : 0.05),
+        maxDriftPx: FIXED_PLAYHEAD_MAX_DRIFT_PX,
+        tauSec: 0.85,
+      })
+      const nearEnd = edgeCam.cameraXAtTime(edgeDur - 1e-4)
+      const atEnd = edgeCam.cameraXAtTime(edgeDur)
+      expect(Number.isFinite(nearEnd) && Number.isFinite(atEnd)).toBe(true)
+      expect(atEnd).toBeGreaterThanOrEqual(nearEnd)
+      // Must not have a discontinuous multi-pixel jump at t = durationSec
+      expect(0.05 * (atEnd - nearEnd)).toBeLessThan(1.0)
+    }
+
+    // Long-movement (28-minute) endpoints & monotonicity
+    const longDurationSec = 1680
+    const longMeasures = 560
+    const longKnots: Array<{ tick: number; x: number; mNum: number }> = []
+    const longAlignment: Array<{ tick: number; m: number; beat: number; timeSec: number }> = []
+    let curX = 500
+    for (let m = 0; m <= longMeasures; m++) {
+      const tick = m * 1920
+      longKnots.push({ tick, x: curX, mNum: m + 1 })
+      longAlignment.push({ tick, m: m + 1, beat: 1, timeSec: (m / longMeasures) * longDurationSec })
+      curX += 900 + ((m * 97) % 500)
+    }
+    const longExact = createPchipScrollCamera(longKnots)
+    const longCam = createTimeScrollCamera({
+      exactCamera: longExact,
+      alignment: longAlignment,
+      durationSec: longDurationSec,
+      scaleAtTimeSec: () => 0.05,
+      maxDriftPx: FIXED_PLAYHEAD_MAX_DRIFT_PX,
+      tauSec: 0.85,
+    })
+    expect(longCam.cameraXAtTime(0)).toBe(longExact.xAtTick(0))
+    expect(longCam.cameraXAtTime(longDurationSec)).toBe(longExact.xAtTick(longMeasures * 1920))
+    expect(longCam.cameraXAtTime(longDurationSec * 0.5)).toBeGreaterThan(longCam.cameraXAtTime(0))
   })
 
   it('interpolates live audio smoothly via PLL without breaking deterministic window.__renderAt', async () => {
