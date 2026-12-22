@@ -47,6 +47,9 @@ export type DirectionDiagnosticCode =
   | 'DIRECTION_PRIMARY_BELOW_MIN'
   | 'DIRECTION_UNKNOWN_REF'
   | 'DIRECTION_PASS_UNUSED'
+  | 'INFEASIBLE_REQUIREMENTS'
+  | 'NO_FEASIBLE_TRANSITION'
+  | 'SEARCH_LIMIT_REACHED'
 
 export interface DirectionDiagnostic {
   readonly code: DirectionDiagnosticCode
@@ -56,6 +59,11 @@ export interface DirectionDiagnostic {
   readonly fittedStaffPx?: number
   readonly minimumStaffPx?: number
   readonly suggestedDropRefs?: readonly string[]
+  readonly mucRefs?: readonly string[]
+  readonly conflictTickRange?: readonly [number, number]
+  readonly conflictSecRange?: readonly [number, number]
+  readonly requiredPx?: number
+  readonly availablePx?: number
 }
 
 export interface PresentationPlan {
