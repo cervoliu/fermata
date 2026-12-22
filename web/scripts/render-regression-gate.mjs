@@ -778,6 +778,7 @@ async function main() {
       logLevel: 'silent',
       resolve: { alias: { '@assets': path.resolve(REPO_ROOT, 'assets') } },
       optimizeDeps: { exclude: ['verovio'] },
+      worker: { format: 'es' },
       plugins: [react(), tailwindcss(), gatePlugin],
       server: { host: '127.0.0.1', port: freePort, strictPort: true },
     })
