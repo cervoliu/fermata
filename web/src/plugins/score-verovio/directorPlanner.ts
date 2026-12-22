@@ -1,44 +1,75 @@
+/**
+ * Layer 3 Score Director: Unified Semi-Markov Configuration-Graph Longest-Path Planner (ADR-3..6).
+ *
+ * Replaces heuristic phrase segmentation, Jaccard cuts, unscaled fPeak, static chair weights,
+ * and post-hoc short-solo/coalescing patches with ONE cohesive DAG optimization over complete,
+ * physically certified fixed-scale display configurations `q = (R, h, P)` connected by exact
+ * three-phase `Certificate === Sampler` transitions.
+ */
 import type {
   DirectionFile,
   DirectionFocusShotSpec,
   DirectionShotIntent,
   DirectionShotSpec,
-  DirectionTransitionPolicy,
   FormSection,
   MeterSpec,
 } from '../../core/types'
-import { findOccurrenceAtPerfTick } from './continuousScoreProjection'
 import { barBeatToTick, totalMovementTicks } from '../../core/tickMapper'
 import {
-  computeStaffDoublingSimilarity,
   projectScoreSpanToOccurrences,
   type OccurrencePassageModel,
 } from './occurrencePassageModel'
 import {
-  DIRECTED_MAX_STAFF_PX,
   DIRECTED_MIN_STAFF_PX,
-  DIRECTED_TARGET_STAFF_PX,
+  DIRECTED_TIER_STAFF_PX,
   type Placement,
   type PlacementSolver,
 } from './placementSolver'
+import type { CameraKnot } from './scrollCamera'
 import {
   computeOmittedGapsForMask,
+  smootherstep,
   type DirectionDiagnostic,
   type PlannedShot,
   type PlannedTransition,
   type PresentationPlan,
 } from './trajectorySampler'
-import { compileMotionRuns, MOTION_LEAD_SEC, MOTION_MERGE_GAP_SEC } from './staffMotion'
-
-const MIN_AUTO_SHOT_SEC = 7.0
-const MIN_AUTO_SHOT_BARS = 2
-const MAX_UNSPLIT_SHOT_SEC = 28.0
-const MIN_SPLIT_HALF_SEC = 8.0
-const MIN_SPLIT_HALF_BARS = 3
-const ORCHESTRATION_SHIFT_JACCARD = 0.45
-const DOUBLING_CLUSTER_THRESHOLD = 0.65
-const COMFORTABLE_STAFF_PX = 28
-const SHORT_GAP_INHERIT_SEC = 4.0
+import {
+  MOTION_FADE_SEC,
+  MOTION_MAX_VEL_PX_SEC,
+  certifyThreePhaseTransition,
+  compileMotionRuns,
+  computePlacementPosKey,
+  computePlacementScreenY,
+  verifyPlacementSubsetStrict,
+  type ThreePhaseCertification,
+} from './staffMotion'
+import {
+  DEFAULT_DIRECTOR_PARAMS,
+  blocksToMask,
+  buildGapEvidenceAndKnots,
+  buildWorldXAtSec,
+  collectKnotRangeClauses,
+  evalAtomRateContinuous,
+  evalAtomsReward,
+  evalKnotMergedReward,
+  generateTopMSubsetsExactOrGuided,
+  maskAnd,
+  maskEq,
+  maskHas,
+  maskKey,
+  maskPopcnt,
+  maskSymDiffPopcnt,
+  maskToBlocks,
+  packedConfigKey,
+  readabilityAtPx,
+  satisfiesClauses,
+  solveMandatoryCoresBnB,
+  type DirectorParams,
+  type HardClause,
+  type KnotTimeline,
+  type Mask,
+} from './directorEvidence'
 
 export interface PlanDirectedPresentationInput {
   readonly model: OccurrencePassageModel
@@ -52,1209 +83,1185 @@ export interface PlanDirectedPresentationInput {
   readonly origWorldBottomY: number
   readonly form?: readonly FormSection[]
   readonly direction?: DirectionFile
+  readonly cameraKnots?: readonly CameraKnot[]
+  readonly params?: Partial<DirectorParams>
 }
 
-interface CandidateBoundary {
-  readonly tick: number
-  readonly seq: number
-  readonly timeSec: number
-  readonly priority: number // 3 = form, 2.5 = motif, 1 = orchestration shift
+interface CertifiedConfig {
+  readonly id: number
+  readonly mask: Mask
+  readonly tierPx: number
+  readonly scale: number
+  readonly placement: Placement
+  readonly screenY: Float64Array
+  readonly posKey: string
 }
 
-interface AutoSpan {
+interface DagEdge {
+  readonly i: number
+  readonly j: number
+  readonly t0: number
+  readonly t1: number
+  readonly fromConfig: CertifiedConfig | null
+  readonly toConfig: CertifiedConfig
+  readonly cert: ThreePhaseCertification
+  readonly edgeWeight: number
+}
+
+interface SharedDpCaches {
+  readonly knotRewCache: Map<bigint, number>
+  readonly shotCfgCache: Map<bigint, CertifiedConfig | null>
+  readonly transCache: Map<bigint, { valid: boolean; cert: ThreePhaseCertification; edgeRew: number }>
+  dynId: number
+}
+
+const clamp = (v: number, lo: number, hi: number): number => (v <= lo ? lo : v >= hi ? hi : v)
+const SCRATCH_ALPHA = new Float32Array(64)
+const GL3_NODES = [0.5 - Math.sqrt(0.6) * 0.5, 0.5, 0.5 + Math.sqrt(0.6) * 0.5]
+const GL3_WEIGHTS = [5 / 18, 8 / 18, 5 / 18]
+
+function createSharedDpCaches(): SharedDpCaches {
+  return { knotRewCache: new Map(), shotCfgCache: new Map(), transCache: new Map(), dynId: 1 }
+}
+
+function knotRewBigKey(k: number, tierPx: number, m: Mask): bigint {
+  // Disjoint bitfields: mask [0..63], tierPx [64..71], knot k [72..]
+  return (BigInt(k) << 72n) | packedConfigKey(tierPx, m)
+}
+
+function shotCfgBigKey(i: number, j: number, tierPx: number, m: Mask): bigint {
+  // Disjoint bitfields: mask [0..63], tierPx [64..71], j [72..87], i [88..]
+  return (BigInt(i) << 88n) | (BigInt(j) << 72n) | packedConfigKey(tierPx, m)
+}
+
+/**
+ * Evaluate exact 3-phase transition certification + hard-clause visibility + bounded numerical
+ * transition-phase reward integration (3-pt Gauss-Legendre split at 21/28 px blank-tier crossings)
+ * + exact analytical quintic retained-motion disturbance `(10/7) * sum(d^2) / (T_g * v_max^2)`.
+ */
+function evaluateDagTransitionEdge(
+  fromCfg: CertifiedConfig,
+  toCfg: CertifiedConfig,
+  tStart: number,
+  tEnd: number,
+  tl: KnotTimeline,
+  aStart: number,
+  aEnd: number,
+  solver: PlacementSolver,
+  model: OccurrencePassageModel,
+  worldXAtSec: (sec: number) => number,
+  params: DirectorParams
+): { valid: boolean; cert: ThreePhaseCertification; transReward: number; cost: number; transEndAtomIdx: number } {
+  const cert = certifyThreePhaseTransition(
+    fromCfg.placement,
+    toCfg.placement,
+    tStart,
+    tEnd,
+    solver,
+    model.staffGeoms,
+    model.roster.blocks,
+    worldXAtSec,
+    { fromScreenY: fromCfg.screenY, toScreenY: toCfg.screenY }
+  )
+  if (!cert.valid) {
+    return { valid: false, cert, transReward: 0, cost: 1e9, transEndAtomIdx: aStart }
+  }
+  if (cert.mode === 'hold') {
+    return { valid: true, cert, transReward: 0, cost: 0, transEndAtomIdx: aStart }
+  }
+
+  const { t0, t1, t2, t3 } = cert
+  const totalTrans = t3 - t0
+  const retainedMask = maskAnd(fromCfg.mask, toCfg.mask)
+  const retainedBlocks = maskToBlocks(retainedMask, tl.B)
+
+  // Unified exact direct-overlap hard-clause check (`ov > 1e-12 s`):
+  // Any block NOT in `retainedMask` has `alpha < 1` during `(t0, t3)`.
+  if (totalTrans > 1e-12) {
+    for (let a = aStart; a < aEnd; a++) {
+      const at = tl.atoms[a]
+      if (at.sSec >= t3) break
+      const ov = Math.min(at.eSec, t3) - Math.max(at.sSec, t0)
+      if (ov <= 1e-12) continue
+      if (at.clauses.length > 0 && !satisfiesClauses(retainedMask, at.clauses)) {
+        return { valid: false, cert, transReward: 0, cost: 1e9, transEndAtomIdx: aStart }
+      }
+    }
+  }
+
+  const tFadeOut = t1 - t0
+  const tGlide = t2 - t1
+  const tFadeIn = t3 - t2
+  const sameTier = fromCfg.tierPx === toCfg.tierPx
+
+  const findZoomCross = (targetPx: number): number | null => {
+    if (sameTier || tGlide <= 1e-12) return null
+    const p0 = fromCfg.scale * solver.medianStaffHeight
+    const p1 = toCfg.scale * solver.medianStaffHeight
+    if ((targetPx <= p0 && targetPx <= p1) || (targetPx >= p0 && targetPx >= p1)) return null
+    const targetU = (targetPx - p0) / (p1 - p0)
+    let loS = 0, hiS = 1
+    for (let it = 0; it < 24; it++) {
+      const midS = 0.5 * (loS + hiS)
+      if (smootherstep(midS) < targetU) loS = midS
+      else hiS = midS
+    }
+    return t1 + 0.5 * (loS + hiS) * tGlide
+  }
+  const cross21 = findZoomCross(21)
+  const cross28 = findZoomCross(28)
+
+  let transReward = 0
+  let afterAtomIdx = aStart
+  if (totalTrans > 1e-12) {
+    const fromBlocks = fromCfg.placement.blocks
+    const toBlocks = toCfg.placement.blocks
+    const alphaBuf = tl.B <= 64 ? SCRATCH_ALPHA : new Float32Array(tl.B)
+    for (let a = aStart; a < aEnd; a++) {
+      const at = tl.atoms[a]
+      if (at.sSec >= t3) { afterAtomIdx = a; break }
+      afterAtomIdx = a + 1
+      const phases: Array<[number, number, number]> = [
+        [t0, t1, 0], [t1, t2, 1], [t2, t3, 2], [t3, at.eSec, 3],
+      ]
+      for (let p = 0; p < 4; p++) {
+        const lo0 = Math.max(at.sSec, phases[p][0])
+        const hi0 = Math.min(at.eSec, phases[p][1])
+        if (hi0 - lo0 <= 1e-12) continue
+        const kind = phases[p][2]
+        if (kind === 3) {
+          transReward += evalAtomRateContinuous(at, toBlocks, null, toCfg.tierPx, params) * (hi0 - lo0)
+        } else if (kind === 1 && sameTier) {
+          transReward += evalAtomRateContinuous(at, retainedBlocks, null, fromCfg.tierPx, params) * (hi0 - lo0)
+        } else {
+          const cuts: number[] = [lo0]
+          if (kind === 1) {
+            if (cross21 !== null && cross21 > lo0 + 1e-9 && cross21 < hi0 - 1e-9) cuts.push(cross21)
+            if (cross28 !== null && cross28 > lo0 + 1e-9 && cross28 < hi0 - 1e-9) cuts.push(cross28)
+            if (cuts.length > 2) cuts.sort((x, y) => x - y)
+          }
+          cuts.push(hi0)
+          for (let ci = 0; ci + 1 < cuts.length; ci++) {
+            const lo = cuts[ci], hi = cuts[ci + 1], ov = hi - lo
+            let acc = 0
+            for (let q = 0; q < 3; q++) {
+              const tq = lo + ov * GL3_NODES[q]
+              let rate: number
+              if (kind === 0) {
+                const fade = 1 - smootherstep((tq - t0) / Math.max(1e-12, tFadeOut))
+                for (let bi = 0; bi < fromBlocks.length; bi++) {
+                  const b = fromBlocks[bi]
+                  alphaBuf[b] = maskHas(retainedMask, b) ? 1 : fade
+                }
+                rate = evalAtomRateContinuous(at, fromBlocks, alphaBuf, fromCfg.tierPx, params)
+              } else if (kind === 1) {
+                const u = smootherstep((tq - t1) / Math.max(1e-12, tGlide))
+                const px = (fromCfg.scale * (1 - u) + toCfg.scale * u) * solver.medianStaffHeight
+                rate = evalAtomRateContinuous(at, retainedBlocks, null, px, params)
+              } else {
+                const fade = smootherstep((tq - t2) / Math.max(1e-12, tFadeIn))
+                for (let bi = 0; bi < toBlocks.length; bi++) {
+                  const b = toBlocks[bi]
+                  alphaBuf[b] = maskHas(retainedMask, b) ? 1 : fade
+                }
+                rate = evalAtomRateContinuous(at, toBlocks, alphaBuf, toCfg.tierPx, params)
+              }
+              acc += GL3_WEIGHTS[q] * rate
+            }
+            transReward += acc * ov
+          }
+        }
+      }
+    }
+  }
+
+  const motionIntegral =
+    tGlide > 1e-12
+      ? ((10 / 7) * cert.sumSqRetainedDispPx) / (tGlide * MOTION_MAX_VEL_PX_SEC * MOTION_MAX_VEL_PX_SEC)
+      : 0
+  const swapCnt = maskSymDiffPopcnt(fromCfg.mask, toCfg.mask)
+  const zoomNorm = Math.abs(Math.log(toCfg.tierPx / fromCfg.tierPx)) / Math.log(32 / 18)
+  const cost =
+    params.tauEvent +
+    params.tauSwap * swapCnt +
+    params.tauZoom * zoomNorm +
+    params.lambdaMotion * motionIntegral
+
+  return { valid: true, cert, transReward, cost, transEndAtomIdx: afterAtomIdx }
+}
+
+/**
+ * Single-pass topological Semi-Markov DAG DP over candidate `(mask, tierPx)` states.
+ * Enforces full-edge `depClose` BEFORE clause validation, scoring, dominance, hold reuse, and pruning.
+ */
+function runSemiMarkovDagDp(
+  candByKnot: Array<Array<{ mask: Mask; tierPx: number }>>,
+  model: OccurrencePassageModel,
+  tl: KnotTimeline,
+  solver: PlacementSolver,
+  worldXAtSec: (sec: number) => number,
+  params: DirectorParams,
+  maxLookbackKnots: number,
+  shared: SharedDpCaches,
+  maxPosPerMask = 1
+): { ok: boolean; totalObjective: number; edges: DagEdge[]; firstBlockedKnot: number } {
+  const K = tl.K
+  const B = tl.B
+  const { knotRewCache, shotCfgCache, transCache } = shared
+
+  const getKnotRew = (k: number, mask: Mask, tierPx: number): number => {
+    const key = knotRewBigKey(k, tierPx, mask)
+    let v = knotRewCache.get(key)
+    if (v !== undefined) return v
+    v = evalKnotMergedReward(tl, k, mask, tierPx, params)
+    knotRewCache.set(key, v)
+    return v
+  }
+
+  const getShotCfg = (i: number, j: number, mask: Mask, tierPx: number): CertifiedConfig | null => {
+    const key = shotCfgBigKey(i, j, tierPx, mask)
+    const cached = shotCfgCache.get(key)
+    if (cached !== undefined) return cached
+
+    const scale = solver.scaleForTier(tierPx)
+    const a0 = tl.knotAtomIdx[i], a1 = tl.knotAtomIdx[j]
+    const spanW = solver.worldWindowForXSpan(tl.atoms[a0].x0, tl.atoms[a1 - 1].x1, scale)
+    const rawBlocks = maskToBlocks(mask, B)
+    const closedBlocks = solver.hasDependencies ? solver.depClose(rawBlocks, spanW).blocks : rawBlocks
+    const closedMask = solver.hasDependencies ? blocksToMask(closedBlocks) : mask
+
+    for (let k = i; k < j; k++) {
+      if (tl.knotClauses[k].length > 0 && !satisfiesClauses(closedMask, tl.knotClauses[k])) {
+        shotCfgCache.set(key, null)
+        return null
+      }
+    }
+    if (!solver.fitsFixed(closedBlocks, scale, spanW)) {
+      shotCfgCache.set(key, null)
+      return null
+    }
+    const P = solver.placeFixed(closedBlocks, scale, spanW)
+    if (!P) {
+      shotCfgCache.set(key, null)
+      return null
+    }
+    const sy = computePlacementScreenY(P, model.staffGeoms)
+    const cfg: CertifiedConfig = {
+      id: shared.dynId++,
+      mask: blocksToMask(P.blocks),
+      tierPx,
+      scale: P.scale,
+      placement: P,
+      screenY: sy,
+      posKey: computePlacementPosKey(P, model.roster.blocks, sy),
+    }
+    shotCfgCache.set(key, cfg)
+    return cfg
+  }
+
+  interface DpState {
+    cfg: CertifiedConfig
+    score: number
+    prevKnot: number
+    prevStateKey: string
+    edge: DagEdge
+  }
+  const statesByKnot: Array<Map<string, DpState>> = Array.from({ length: K + 1 }, () => new Map())
+  const bestPosScore: Array<Map<string, number>> = Array.from({ length: K + 1 }, () => new Map())
+
+  const stateFullKey = (mBig: bigint, posKey: string): string => `${mBig.toString(36)}:${posKey}`
+
+  const relaxState = (j: number, cfg: CertifiedConfig, sc: number, prevKnot: number, prevKey: string, edge: DagEdge) => {
+    const mBig = packedConfigKey(cfg.tierPx, cfg.mask)
+    // Always preserve distinct vertical placement geometries so dominance never merges states with different future feasibility!
+    const fullKey = stateFullKey(mBig, cfg.posKey)
+    const map = statesByKnot[j]
+    const existing = map.get(fullKey)
+    if (existing) {
+      if (sc > existing.score + 1e-9) {
+        existing.cfg = cfg
+        existing.score = sc
+        existing.prevKnot = prevKnot
+        existing.prevStateKey = prevKey
+        existing.edge = edge
+      }
+    } else {
+      map.set(fullKey, { cfg, score: sc, prevKnot, prevStateKey: prevKey, edge })
+    }
+    const curBest = bestPosScore[j].get(fullKey) ?? -1e18
+    if (sc > curBest) bestPosScore[j].set(fullKey, sc)
+  }
+
+  const finalizeFrontier = (i: number): Array<[string, DpState]> => {
+    const map = statesByKnot[i]
+    if (map.size === 0) return []
+    const byMask = new Map<bigint, Array<[string, DpState]>>()
+    for (const e of map.entries()) {
+      const mBig = packedConfigKey(e[1].cfg.tierPx, e[1].cfg.mask)
+      const list = byMask.get(mBig) ?? []
+      list.push(e)
+      byMask.set(mBig, list)
+    }
+    const kept: Array<[string, DpState]> = []
+    for (const list of byMask.values()) {
+      list.sort((a, b) => b[1].score - a[1].score)
+      const lim = maxPosPerMask > 0 ? Math.min(maxPosPerMask, list.length) : list.length
+      for (let k = 0; k < lim; k++) kept.push(list[k])
+    }
+    kept.sort((a, b) => b[1].score - a[1].score)
+    return kept
+  }
+
+  // Opening shots 0 -> j
+  for (let j = 1; j <= Math.min(K, maxLookbackKnots); j++) {
+    if (tl.knotSec[j] - tl.knotSec[0] > params.maxLookbackSec && j > 1) break
+    const cands = candByKnot[j]
+    for (let c = 0; c < cands.length; c++) {
+      const shotCfg = getShotCfg(0, j, cands[c].mask, cands[c].tierPx)
+      if (!shotCfg) continue
+      let rew = 0
+      for (let k = 0; k < j; k++) rew += getKnotRew(k, shotCfg.mask, shotCfg.tierPx)
+      const holdCert: ThreePhaseCertification = {
+        valid: true, mode: 'hold', t0: tl.knotSec[0], t1: tl.knotSec[0], t2: tl.knotSec[0], t3: tl.knotSec[0],
+        maxRetainedDispPx: 0, sumSqRetainedDispPx: 0, minGapMarginPx: 999, maxInkDeficitPx: 0,
+      }
+      relaxState(j, shotCfg, rew, 0, '', {
+        i: 0, j, t0: tl.knotSec[0], t1: tl.knotSec[j],
+        fromConfig: null, toConfig: shotCfg, cert: holdCert, edgeWeight: rew,
+      })
+    }
+  }
+
+  // Exact provably admissible fade-out upper bound over [t_i, t_i + MOTION_FADE_SEC]
+  const exactMaxFadeOutMusic = new Float64Array(K)
+  const r32 = readabilityAtPx(32, params)
+  const eta = params.eta
+  for (let i = 0; i < K; i++) {
+    const t0 = tl.knotSec[i], a0 = tl.knotAtomIdx[i]
+    let hi = 0
+    for (let a = a0; a < tl.atoms.length && tl.atoms[a].sSec < t0 + MOTION_FADE_SEC + 1e-6; a++) {
+      const at = tl.atoms[a]
+      const ov = Math.min(at.eSec, t0 + MOTION_FADE_SEC) - Math.max(at.sSec, t0)
+      if (ov <= 0 || at.numClusters <= 0) continue
+      const nc = at.numClusters
+      const cMax = nc <= 64 ? SCRATCH_CL_MAX_DP : new Float64Array(nc)
+      const cSum = nc <= 64 ? SCRATCH_CL_SUM_DP : new Float64Array(nc)
+      for (let c = 0; c < nc; c++) { cMax[c] = 0; cSum[c] = 0 }
+      for (let b = 0; b < B; b++) {
+        const cid = at.clusterId[b]
+        if (cid >= 0) {
+          const vb = at.v[b]
+          if (vb > cMax[cid]) cMax[cid] = vb
+          cSum[cid] += vb
+        }
+      }
+      let uAll = 0
+      for (let c = 0; c < nc; c++) uAll += (1 - eta) * cMax[c] + eta * cSum[c]
+      hi += r32 * uAll * ov
+    }
+    exactMaxFadeOutMusic[i] = hi
+  }
+
+  const exactToBlank = (aStart: number, aEnd: number, m: Mask, tierPx: number): number => {
+    const vpPref = tierPx <= 18 ? tl.prefVpBlank18 : tierPx <= 24 ? tl.prefVpBlank24 : tl.prefVpBlank32
+    let blkSec = 0
+    for (let b = 0; b < B; b++) if (maskHas(m, b)) blkSec += vpPref[aEnd * B + b] - vpPref[aStart * B + b]
+    return params.lambdaBlank * blkSec
+  }
+
+  const fadeOutOkCache = new Map<bigint, boolean>()
+  const checkFadeOutCached = (i: number, fromCfg: CertifiedConfig): boolean => {
+    const k = (BigInt(i) << 30n) | BigInt(fromCfg.id)
+    const cached = fadeOutOkCache.get(k)
+    if (cached !== undefined) return cached
+    const t0 = tl.knotSec[i]
+    const x0 = worldXAtSec(t0)
+    const x1 = Math.max(x0, worldXAtSec(Math.min(tl.knotSec[K], t0 + MOTION_FADE_SEC)))
+    const fW = solver.worldWindowForXSpan(x0, x1, fromCfg.scale)
+    const ok = verifyPlacementSubsetStrict(
+      fromCfg.placement, fromCfg.placement.blocks, fW, solver, model.staffGeoms, model.roster.blocks, fromCfg.screenY
+    ).ok
+    fadeOutOkCache.set(k, ok)
+    return ok
+  }
+
+  const runningRew = new Map<bigint, { lastJ: number; rew: number }>()
+  const runningClauseFail = new Set<bigint>()
+
+  for (let i = 1; i < K; i++) {
+    const frontier = finalizeFrontier(i)
+    if (frontier.length === 0) continue
+    const tStart = tl.knotSec[i]
+    const aStart = tl.knotAtomIdx[i]
+    const fadeMusicSlack = exactMaxFadeOutMusic[i]
+    runningRew.clear()
+    runningClauseFail.clear()
+
+    for (let j = i + 1; j <= Math.min(K, i + maxLookbackKnots); j++) {
+      const tEnd = tl.knotSec[j]
+      const dur = tEnd - tStart
+      if (dur > params.maxLookbackSec && j > i + 1) break
+      const aEnd = tl.knotAtomIdx[j]
+      const x0 = tl.atoms[aStart].x0
+      const x1 = tl.atoms[aEnd - 1].x1
+      const cands = candByKnot[j]
+
+      for (let c = 0; c < cands.length; c++) {
+        const rawCm = cands[c].mask
+        const ct = cands[c].tierPx
+        const cm = solver.hasDependencies
+          ? blocksToMask(solver.depClose(maskToBlocks(rawCm, B), solver.worldWindowForXSpan(x0, x1, solver.scaleForTier(ct))).blocks)
+          : rawCm
+        const mBig = packedConfigKey(ct, cm)
+
+        if (runningClauseFail.has(mBig)) continue
+
+        const entry = runningRew.get(mBig)
+        const startK = entry ? entry.lastJ : i
+        let segRew = entry ? entry.rew : 0
+        let ok = true
+        for (let k = startK; k < j; k++) {
+          if (tl.knotClauses[k].length > 0 && !satisfiesClauses(cm, tl.knotClauses[k])) { ok = false; break }
+          segRew += getKnotRew(k, cm, ct)
+        }
+        if (!ok) { runningClauseFail.add(mBig); continue }
+        runningRew.set(mBig, { lastJ: j, rew: segRew })
+
+        const toBlank = exactToBlank(aStart, aEnd, cm, ct)
+        const segMusicNonNeg = Math.max(0, segRew + toBlank)
+        const rTo = readabilityAtPx(ct, params)
+        const maxZoomBoost = ct < 32 ? ((r32 - rTo) / rTo) * segMusicNonNeg : 0
+        const maxPossibleSlack = fadeMusicSlack + toBlank + maxZoomBoost
+
+        let lazyShotCfg: CertifiedConfig | null | undefined = undefined
+        let lazyShotBest = -1e18
+
+        for (let fp = 0; fp < frontier.length; fp++) {
+          const [prevKey, prevSt] = frontier[fp]
+          const fromCfg = prevSt.cfg
+          const sameR = maskEq(fromCfg.mask, cm)
+          const sameT = fromCfg.tierPx === ct
+
+          // Exact O(1) placement-aware early skip for non-hold transitions sharing `(i, j, cm, ct)` placement `lazyShotCfg`!
+          if ((!sameR || !sameT) && lazyShotCfg !== undefined) {
+            if (!lazyShotCfg) continue
+            if (prevSt.score + segRew + maxPossibleSlack <= lazyShotBest + 1e-9) continue
+          }
+
+          if (!sameR || !sameT) {
+            const retM = maskAnd(fromCfg.mask, cm)
+            const hasOut = !maskEq(retM, fromCfg.mask)
+            const hasIn = !maskEq(retM, cm)
+            const minDur =
+              (hasOut ? MOTION_FADE_SEC : 0) +
+              (hasIn ? MOTION_FADE_SEC : 0) +
+              (!sameT && maskPopcnt(retM) > 0 ? MOTION_FADE_SEC : 0)
+            if (minDur > dur + 1e-9) continue
+            if (hasOut && !checkFadeOutCached(i, fromCfg)) continue
+          }
+
+          const lbCost =
+            sameR && sameT
+              ? 0
+              : params.tauEvent +
+                params.tauSwap * maskSymDiffPopcnt(fromCfg.mask, cm) +
+                params.tauZoom * (Math.abs(Math.log(ct / fromCfg.tierPx)) / Math.log(32 / 18))
+
+          // Zero-motion hold fast-path (already verified `fromCfg.mask === closedMask`!)
+          let effectiveToCfg: CertifiedConfig | null = null
+          if (sameR && sameT) {
+            const spanW = solver.worldWindowForXSpan(x0, x1, fromCfg.scale)
+            const holdOk = verifyPlacementSubsetStrict(
+              fromCfg.placement, fromCfg.placement.blocks, spanW, solver, model.staffGeoms, model.roster.blocks, fromCfg.screenY
+            ).ok
+            if (holdOk) effectiveToCfg = fromCfg
+          }
+          if (!effectiveToCfg) {
+            if (lazyShotCfg === undefined) {
+              lazyShotCfg = getShotCfg(i, j, cm, ct)
+              if (lazyShotCfg) {
+                lazyShotBest = bestPosScore[j].get(stateFullKey(mBig, lazyShotCfg.posKey)) ?? -1e18
+              }
+            }
+            if (!lazyShotCfg) continue
+            effectiveToCfg = lazyShotCfg
+          }
+
+          // Exact placement-aware admissible pruning: ONLY compare against best score of the
+          // IDENTICAL `(tierPx, mask, posKey)` state (guaranteed identical future feasibility!).
+          const destFullKey = stateFullKey(mBig, effectiveToCfg.posKey)
+          const existingPosBest =
+            effectiveToCfg === lazyShotCfg ? lazyShotBest : (bestPosScore[j].get(destFullKey) ?? -1e18)
+          const pairZoomBoost =
+            fromCfg.tierPx > ct ? ((readabilityAtPx(fromCfg.tierPx, params) - rTo) / rTo) * segMusicNonNeg : 0
+          const pairSlack = sameR && sameT ? 0 : fadeMusicSlack + toBlank + pairZoomBoost
+          if (prevSt.score + segRew + pairSlack - lbCost <= existingPosBest + 1e-9) continue
+
+          const tKey = (BigInt(i) << 64n) | (BigInt(j) << 52n) | (BigInt(fromCfg.id) << 26n) | BigInt(effectiveToCfg.id)
+          let tc = transCache.get(tKey)
+          if (!tc) {
+            const ev = evaluateDagTransitionEdge(
+              fromCfg, effectiveToCfg, tStart, tEnd, tl, aStart, aEnd, solver, model, worldXAtSec, params
+            )
+            let edgeRew = -1e18
+            if (ev.valid) {
+              if (ev.cert.mode === 'hold') {
+                edgeRew = segRew
+              } else {
+                const headSettled =
+                  ev.transEndAtomIdx > aStart
+                    ? evalAtomsReward(tl, aStart, ev.transEndAtomIdx, effectiveToCfg.mask, effectiveToCfg.tierPx, params)
+                    : 0
+                edgeRew = ev.transReward + (segRew - headSettled) - ev.cost
+              }
+            }
+            tc = { valid: ev.valid, cert: ev.cert, edgeRew }
+            transCache.set(tKey, tc)
+          }
+          if (!tc.valid) continue
+
+          const candSc = prevSt.score + tc.edgeRew
+          relaxState(j, effectiveToCfg, candSc, i, prevKey, {
+            i, j, t0: tStart, t1: tEnd,
+            fromConfig: fromCfg, toConfig: effectiveToCfg, cert: tc.cert, edgeWeight: tc.edgeRew,
+          })
+          if (effectiveToCfg === lazyShotCfg && candSc > lazyShotBest) lazyShotBest = candSc
+        }
+      }
+    }
+  }
+
+  let bestKey = ''
+  let bestSt: DpState | null = null
+  for (const [k, st] of statesByKnot[K].entries()) {
+    if (!bestSt || st.score > bestSt.score) { bestSt = st; bestKey = k }
+  }
+  if (!bestSt) {
+    let firstBlocked = -1
+    for (let k = 1; k <= K; k++) if (statesByKnot[k].size === 0) { firstBlocked = k; break }
+    return { ok: false, totalObjective: -1e18, edges: [], firstBlockedKnot: firstBlocked }
+  }
+
+  const edges: DagEdge[] = []
+  let curK = K, curKey = bestKey
+  while (curK > 0) {
+    const st = statesByKnot[curK].get(curKey)!
+    edges.push(st.edge)
+    curK = st.prevKnot
+    curKey = st.prevStateKey
+  }
+  edges.reverse()
+  return { ok: true, totalObjective: bestSt.score, edges, firstBlockedKnot: -1 }
+}
+
+const SCRATCH_CL_MAX_DP = new Float64Array(64)
+const SCRATCH_CL_SUM_DP = new Float64Array(64)
+
+interface TickSpan {
+  readonly seqStart: number
+  readonly seqEnd: number
+  readonly perfTickStart: number
+  readonly perfTickEnd: number
+}
+
+interface RawScheduledShot {
   readonly id: string
+  readonly source: 'authored' | 'auto'
+  readonly intent: DirectionShotIntent
   readonly seqStart: number
   readonly seqEnd: number
   readonly perfTickStart: number
   readonly perfTickEnd: number
   readonly startSec: number
   readonly endSec: number
-}
-
-interface PlacementCandidate {
-  readonly intent: DirectionShotIntent
   readonly placement: Placement
   readonly primaryBlocks: readonly number[]
-  readonly nodeCost: number
+  readonly explicitCut: boolean
+  readonly preCertified?: ThreePhaseCertification
 }
 
-const clamp = (v: number, lo: number, hi: number): number => (v <= lo ? lo : v >= hi ? hi : v)
+function seqAtTimeSec(model: OccurrencePassageModel, timeSec: number): number {
+  const occs = model.occurrences
+  if (occs.length === 0) return 0
+  let lo = 0, hi = occs.length - 1, best = 0
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    if (model.secAtPerfTick(occs[mid].perfTickStart) <= timeSec + 1e-6) { best = mid; lo = mid + 1 }
+    else hi = mid - 1
+  }
+  return best
+}
 
-function blockActiveInRange(
-  model: OccurrencePassageModel,
-  bId: number,
-  seqStart: number,
-  seqEnd: number
-): boolean {
+function perfTickAtTimeSec(model: OccurrencePassageModel, timeSec: number): number {
+  return model.perfTickAtSec(timeSec)
+}
+
+function barRangeActiveBlocks(model: OccurrencePassageModel, seqStart: number, seqEnd: number): number[] {
+  const B = model.blockCount
+  const S = model.staffCount
+  const out: number[] = []
+  for (let b = 0; b < B; b++) {
+    const blk = model.roster.blocks[b]
+    let active = false
+    for (let seq = seqStart; seq <= seqEnd && !active; seq++) {
+      const base = seq * S
+      for (let s = blk.startStaff; s <= blk.endStaff; s++) {
+        if (model.soundingFlag[base + s]) { active = true; break }
+      }
+    }
+    if (active) out.push(b)
+  }
+  return out
+}
+
+function blockSoundsInTickSpan(model: OccurrencePassageModel, bId: number, span: TickSpan): boolean {
   const blk = model.roster.blocks[bId]
   const S = model.staffCount
-  for (let seq = seqStart; seq <= seqEnd; seq++) {
+  for (let seq = span.seqStart; seq <= span.seqEnd; seq++) {
     const base = seq * S
     for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-      if (model.soundingFlag[base + s]) return true
+      const ivs = model.soundingIntervals[base + s]
+      for (let k = 0; k < ivs.length; k++) {
+        if (ivs[k][1] > span.perfTickStart && ivs[k][0] < span.perfTickEnd) return true
+      }
     }
   }
   return false
 }
 
-function blockMelodicInSeq(model: OccurrencePassageModel, bId: number, seq: number): number {
-  const blk = model.roster.blocks[bId]
-  const base = seq * model.staffCount
-  let best = 0
-  for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-    const v = model.melodicScore[base + s]
-    if (v > best) best = v
-  }
-  return best
-}
-
-function blockDoublingSimilarity(
-  model: OccurrencePassageModel,
-  seq: number,
-  bA: number,
-  bB: number
-): number {
-  if (bA === bB) return 1
-  const blkA = model.roster.blocks[bA]
-  const blkB = model.roster.blocks[bB]
-  let best = 0
-  for (let sA = blkA.startStaff; sA <= blkA.endStaff; sA++) {
-    for (let sB = blkB.startStaff; sB <= blkB.endStaff; sB++) {
-      const sim = computeStaffDoublingSimilarity(model, seq, sA, sB)
-      if (sim > best) best = sim
-    }
-  }
-  return best
-}
-
-function blockMeanPitchInRange(
-  model: OccurrencePassageModel,
-  bId: number,
-  seqStart: number,
-  seqEnd: number
-): number {
-  const blk = model.roster.blocks[bId]
-  const S = model.staffCount
-  let sum = 0
-  let cnt = 0
-  for (let seq = seqStart; seq <= seqEnd; seq++) {
-    const base = seq * S
-    for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-      const p = model.meanConcertMidi[base + s]
-      if (Number.isFinite(p)) {
-        sum += p
-        cnt++
-      }
-    }
-  }
-  return cnt > 0 ? sum / cnt : -1000
-}
-
-// Duration inside the exact cue/shot intersection, including notes held
-// across a boundary. For a grand staff rank the most active hand.
-function soundingTicks(model: OccurrencePassageModel, id: number, span: TickSpan): number {
-  const block = model.roster.blocks[id]
-  let best = 0
-  for (let s = block.startStaff; s <= block.endStaff; s++) {
-    let ticks = 0
-    for (let seq = span.seqStart; seq <= span.seqEnd; seq++) {
-      for (const [on, off] of model.soundingIntervals[seq * model.staffCount + s]) {
-        ticks += Math.max(0, Math.min(off, span.perfTickEnd) - Math.max(on, span.perfTickStart))
-      }
-    }
-    best = Math.max(best, ticks)
-  }
-  return best
-}
-
-function jaccardBlocks(a: readonly number[], b: readonly number[]): number {
-  if (a.length === 0 && b.length === 0) return 0
-  const setA = new Set<number>(a)
-  let inter = 0
-  for (const x of b) {
-    if (setA.has(x)) inter++
-  }
-  const union = setA.size + b.length - inter
-  return union > 0 ? 1 - inter / union : 0
-}
-
-function barRangeActiveBlocks(
-  model: OccurrencePassageModel,
-  seqA: number,
-  seqB: number
-): number[] {
-  const lo = clamp(seqA, 0, model.measureCount - 1)
-  const hi = clamp(seqB, lo, model.measureCount - 1)
-  const out: number[] = []
-  for (let b = 0; b < model.blockCount; b++) {
-    if (blockActiveInRange(model, b, lo, hi)) out.push(b)
-  }
-  return out
-}
-
-type TickSpan = Pick<AutoSpan, 'perfTickStart' | 'perfTickEnd' | 'seqStart' | 'seqEnd'>
-
-// Geometry includes every touched measure. Adjacent shots may share a
-// measure, but their half-open performance intervals must never overlap.
-function tickSpan(model: OccurrencePassageModel, start: number, end: number): TickSpan {
-  const first = findOccurrenceAtPerfTick(model.projection, start)
-  const last = findOccurrenceAtPerfTick(model.projection, end - 1)
-  if (!first || !last || start >= end) throw new Error('Invalid performance interval')
-  return { perfTickStart: start, perfTickEnd: end, seqStart: first.seq, seqEnd: last.seq }
-}
-
 /**
- * Segment an uncovered performance occurrence range `[gapSeqStart, gapSeqEnd]` into musically
- * coherent phrases using form sections, motif entrances, and sharp orchestration shifts.
+ * Solve one automatic gap `[span.startSec, span.endSec]` via Phase A (nested monotone candidate portfolio +
+ * Semi-Markov DAG DP) + Phase B (boundary micro-shift + neighbor-priced B&B refinement).
  */
-function segmentGapIntoSpans(
+function solveAutoGapConfigGraph(
   model: OccurrencePassageModel,
-  meter: MeterSpec,
-  gap: TickSpan,
-  form?: readonly FormSection[]
-): AutoSpan[] {
-  const occs = model.occurrences
-  const { seqStart: gapSeqStart, seqEnd: gapSeqEnd, perfTickStart, perfTickEnd } = gap
-  const byTick = new Map<number, CandidateBoundary>()
-  const addBoundary = (seq: number, priority: number, tick = occs[seq].perfTickStart) => {
-    if (tick <= perfTickStart || tick >= perfTickEnd) return
-    if ((byTick.get(tick)?.priority ?? -Infinity) >= priority) return
-    byTick.set(tick, { tick, seq, timeSec: model.secAtPerfTick(tick), priority })
-  }
-
-  // 1. Form section & subsection starts projected onto every performed occurrence
-  const maxScoreTick = totalMovementTicks(meter)
-  if (form) {
-    for (const sec of form) {
-      const sTick = clamp(barBeatToTick(sec.mStart, 1, meter), 0, maxScoreTick)
-      for (const proj of projectScoreSpanToOccurrences(sTick, Math.min(maxScoreTick, sTick + 1), occs)) {
-        addBoundary(proj.seqStart, 3)
-      }
-      for (const sub of sec.subs ?? []) {
-        const subTick = clamp(barBeatToTick(sub.mStart, 1, meter), 0, maxScoreTick)
-        for (const proj of projectScoreSpanToOccurrences(
-          subTick,
-          Math.min(maxScoreTick, subTick + 1),
-          occs
-        )) {
-          addBoundary(proj.seqStart, 3)
-        }
-      }
-    }
-  }
-
-  // 2. Active motif entrances (already projected onto performance occurrences!)
-  for (const cue of model.cues) {
-    if (cue.kind === 'motif') {
-      // A pickup may introduce the next formal section before its barline.
-      // Give that entrance the same priority so the earlier beat wins.
-      const bar = occs[cue.seqStart]
-      const pickup = cue.perfTickStart > bar.perfTickStart && cue.perfTickEnd > bar.perfTickEnd &&
-        byTick.get(bar.perfTickEnd)?.priority === 3
-      addBoundary(cue.seqStart, pickup ? 3 : cue.weight >= 1 ? 2.6 : 2.2, cue.perfTickStart)
-    }
-  }
-
-  // 3. Sharp orchestration texture shifts & repeat-segment splices
-  for (let seq = gapSeqStart + 2; seq <= gapSeqEnd - 1; seq++) {
-    if (occs[seq].segmentIndex !== occs[seq - 1].segmentIndex) {
-      addBoundary(seq, 2.8)
-    }
-    const before = barRangeActiveBlocks(model, seq - 2, seq - 1)
-    const after = barRangeActiveBlocks(model, seq, Math.min(gapSeqEnd, seq + 1))
-    const dist = jaccardBlocks(before, after)
-    if (dist >= ORCHESTRATION_SHIFT_JACCARD) {
-      addBoundary(seq, 1 + dist * 0.5)
-    }
-  }
-
-  const sortedByPrio = Array.from(byTick.values()).sort((a, b) =>
-    b.priority !== a.priority ? b.priority - a.priority : a.timeSec - b.timeSec
-  )
-  const chosen: CandidateBoundary[] = [
-    { tick: perfTickStart, seq: gapSeqStart, timeSec: model.secAtPerfTick(perfTickStart), priority: 10 },
-    { tick: perfTickEnd, seq: gapSeqEnd + 1, timeSec: model.secAtPerfTick(perfTickEnd), priority: 10 },
-  ]
-
-  for (const cand of sortedByPrio) {
-    let tooClose = false
-    for (const ex of chosen) {
-      if (
-        Math.abs(cand.timeSec - ex.timeSec) < MIN_AUTO_SHOT_SEC ||
-        Math.abs(cand.seq - ex.seq) < MIN_AUTO_SHOT_BARS
-      ) {
-        tooClose = true
-        break
-      }
-    }
-    if (!tooClose) chosen.push(cand)
-  }
-  chosen.sort((a, b) => a.tick - b.tick)
-
-  // Split overly long spans (>28s) only at genuine internal orchestration shifts
-  const refined: CandidateBoundary[] = [chosen[0]]
-  for (let i = 0; i < chosen.length - 1; i++) {
-    const a = chosen[i]
-    const b = chosen[i + 1]
-    if (
-      b.timeSec - a.timeSec > MAX_UNSPLIT_SHOT_SEC &&
-      b.seq - a.seq >= MIN_SPLIT_HALF_BARS * 2
-    ) {
-      let bestSeq = -1
-      let bestDist = 0.38
-      for (let seq = a.seq + MIN_SPLIT_HALF_BARS; seq <= b.seq - MIN_SPLIT_HALF_BARS; seq++) {
-        const t = model.secAtPerfTick(occs[seq].perfTickStart)
-        if (t - a.timeSec < MIN_SPLIT_HALF_SEC || b.timeSec - t < MIN_SPLIT_HALF_SEC) continue
-        const left = barRangeActiveBlocks(model, a.seq, seq - 1)
-        const right = barRangeActiveBlocks(model, seq, b.seq - 1)
-        const dist = jaccardBlocks(left, right)
-        if (dist > bestDist) {
-          bestDist = dist
-          bestSeq = seq
-        }
-      }
-      if (bestSeq !== -1) {
-        refined.push({
-          tick: occs[bestSeq].perfTickStart,
-          seq: bestSeq,
-          timeSec: model.secAtPerfTick(occs[bestSeq].perfTickStart),
-          priority: 1,
-        })
-      }
-    }
-    refined.push(b)
-  }
-
-  const spans: AutoSpan[] = []
-  for (let i = 0; i < refined.length - 1; i++) {
-    const span = tickSpan(model, refined[i].tick, refined[i + 1].tick)
-    spans.push({
-      id: `auto-s${span.seqStart}-${span.seqEnd}-t${span.perfTickStart}`,
-      ...span,
-      startSec: refined[i].timeSec,
-      endSec: refined[i + 1].timeSec,
-    })
-  }
-  return spans
-}
-
-/**
- * Local complete-link doubling clustering of active blocks inside occurrence `seq`.
- * Avoids Facility-Location shadow-chair medoid bias and prevents transitive chaining.
- */
-function buildCompleteLinkClusters(
-  model: OccurrencePassageModel,
-  seq: number,
-  activeBlocks: readonly number[]
-): number[][] {
-  const clusters: number[][] = []
-  // Order by descending melodic score, then descending concert pitch, then earlier score order (Chair 1 first)
-  const ordered = [...activeBlocks].sort((a, b) => {
-    const qa = blockMelodicInSeq(model, a, seq)
-    const qb = blockMelodicInSeq(model, b, seq)
-    if (Math.abs(qb - qa) > 1e-4) return qb - qa
-    const pa = blockMeanPitchInRange(model, a, seq, seq)
-    const pb = blockMeanPitchInRange(model, b, seq, seq)
-    if (Math.abs(pb - pa) > 0.5) return pb - pa
-    return a - b
-  })
-
-  for (const b of ordered) {
-    let placed = false
-    for (const cl of clusters) {
-      let fitsAll = true
-      for (const member of cl) {
-        if (blockDoublingSimilarity(model, seq, b, member) < DOUBLING_CLUSTER_THRESHOLD) {
-          fitsAll = false
-          break
-        }
-      }
-      if (fitsAll) {
-        cl.push(b)
-        placed = true
-        break
-      }
-    }
-    if (!placed) clusters.push([b])
-  }
-  return clusters
-}
-
-// One performed occurrence may need multiple instruments. Each instrument
-// resolves to a single verified block or a list of semantic alternatives.
-type MotifEntrance = readonly (readonly number[])[]
-
-interface PassageScoringContext {
-  readonly seqStart: number
-  readonly seqEnd: number
-  readonly activeBlocks: readonly number[]
-  readonly entrances: readonly MotifEntrance[]
-  readonly commentaryPreferredBlocks: ReadonlySet<number>
-  readonly lowerContourBestBlock: number
-  readonly upperContourBestBlock: number
-  /** Per-bar complete-link clusters across [seqStart..seqEnd]. */
-  readonly barClusters: readonly (readonly (readonly number[])[])[]
-  /** Per-block peak melodic score across active subwindow, normalized. */
-  readonly blockPeakScore: Float64Array
-  readonly blockMeanPitch: Float64Array
-  /** Upper bound F(activeBlocks) for normalized coverage regret. */
-  readonly maxObjective: number
-}
-
-function buildPassageScoringContext(
-  model: OccurrencePassageModel,
-  span: TickSpan
-): PassageScoringContext {
-  const { seqStart, seqEnd, perfTickStart, perfTickEnd } = span
+  solver: PlacementSolver,
+  worldXAtSec: (sec: number) => number,
+  gapId: string,
+  span: TickSpan & { startSec: number; endSec: number },
+  formBoundarySecs: readonly number[],
+  params: DirectorParams,
+  diagnostics: DirectionDiagnostic[]
+): RawScheduledShot[] {
   const B = model.blockCount
-  const activeBlocks = model.roster.blocks
-    .filter(block => soundingTicks(model, block.id, span) > 0)
-    .map(block => block.id)
-  const blockPeakScore = new Float64Array(B)
-  const blockMeanPitch = new Float64Array(B)
+  const tStart = span.startSec
+  const tEnd = span.endSec
+  if (tEnd <= tStart + 1e-4) return []
 
-  const lowerSum = new Float64Array(B)
-  const upperSum = new Float64Array(B)
-  const S = model.staffCount
+  const tl = buildGapEvidenceAndKnots(model, solver, tStart, tEnd, worldXAtSec, params, formBoundarySecs)
+  const K = tl.K
+  if (K === 0 || tl.atoms.length === 0) {
+    const p = solver.fitOverview(span.seqStart, span.seqEnd)
+    return [{
+      id: `${gapId}:0`, source: 'auto', intent: 'overview',
+      ...span, placement: p, primaryBlocks: [], explicitCut: false,
+    }]
+  }
 
-  for (const b of activeBlocks) {
-    blockMeanPitch[b] = blockMeanPitchInRange(model, b, seqStart, seqEnd)
-    const blk = model.roster.blocks[b]
-    let peak = 0
-    for (let seq = seqStart; seq <= seqEnd; seq++) {
-      const q = blockMelodicInSeq(model, b, seq)
-      if (q > peak) peak = q
-      const base = seq * S
-      for (let s = blk.startStaff; s <= blk.endStaff; s++) {
-        lowerSum[b] += model.lowerContourFrac[base + s]
-        upperSum[b] += model.upperContourFrac[base + s]
+  const maxLbKnots = 16
+  const shared = createSharedDpCaches()
+  const getKnotRewFast = (kIdx: number, m: Mask, tierPx: number): number => {
+    const key = knotRewBigKey(kIdx, tierPx, m)
+    let v = shared.knotRewCache.get(key)
+    if (v !== undefined) return v
+    v = evalKnotMergedReward(tl, kIdx, m, tierPx, params)
+    shared.knotRewCache.set(key, v)
+    return v
+  }
+  const evalKnotSpanCached = (kLo: number, kHi: number, m: Mask, tierPx: number): number => {
+    let s = 0
+    for (let kk = kLo; kk < kHi; kk++) s += getKnotRewFast(kk, m, tierPx)
+    return s
+  }
+
+  const rankedByKnot: Array<Array<{ mask: Mask; tierPx: number }>> = Array.from({ length: K + 1 }, () => [])
+  const minKeepByKnot = new Int32Array(K + 1)
+  const candByKnot: Array<Array<{ mask: Mask; tierPx: number }>> = Array.from({ length: K + 1 }, () => [])
+  const globalSpanClauses = tEnd - tStart <= params.maxLookbackSec + 1e-3 ? collectKnotRangeClauses(tl, 0, K) : null
+  const isSmallEnsemble = B <= 10
+
+  // Small-ensemble / Study Score global static hold check: if ALL active blocks fit comfortably across `[tStart, tEnd]`
+  // at 24px or 32px, seed it as a protected candidate at every knot so small scores stay effortlessly calm!
+  const allActiveBlocks = barRangeActiveBlocks(model, span.seqStart, span.seqEnd)
+  const allActiveMask = blocksToMask(allActiveBlocks.length > 0 ? allActiveBlocks : Array.from({ length: B }, (_, i) => i))
+
+  let hadHardInfeasible = false
+  for (let k = 1; k <= K; k++) {
+    const a0 = tl.knotAtomIdx[k - 1]
+    const a1 = tl.knotAtomIdx[k]
+    const clauses = tl.knotClauses[k - 1]
+    const x0 = tl.atoms[a0].x0
+    const x1 = tl.atoms[a1 - 1].x1
+
+    // Backward horizons ENDING at t_k
+    let kBack12 = k - 1
+    while (kBack12 > 0 && tl.knotSec[k] - tl.knotSec[kBack12 - 1] <= 14.0 && k - kBack12 < maxLbKnots) kBack12--
+    let kBack32 = kBack12
+    while (kBack32 > 0 && tl.knotSec[k] - tl.knotSec[kBack32 - 1] <= 34.0 && k - kBack32 < maxLbKnots) kBack32--
+    let kBack55 = kBack32
+    while (kBack55 > 0 && tl.knotSec[k] - tl.knotSec[kBack55 - 1] <= 55.0 && k - kBack55 < maxLbKnots) kBack55--
+    let kFwd12 = k
+    while (kFwd12 < K && tl.knotSec[kFwd12 + 1] - tl.knotSec[k - 1] <= 14.0) kFwd12++
+
+    const aBack12 = tl.knotAtomIdx[kBack12]
+    const aBack32 = tl.knotAtomIdx[kBack32]
+    const aBack55 = tl.knotAtomIdx[kBack55]
+    const aFwd12 = tl.knotAtomIdx[kFwd12]
+    const spanUnionClauses = kBack12 < k - 1 ? collectKnotRangeClauses(tl, kBack12, k) : null
+    const nextClauses = k < K ? tl.knotClauses[k] : []
+
+    const protectedList: Array<{ mask: Mask; tierPx: number }> = []
+    const scoredList: Array<{ mask: Mask; tierPx: number; score: number }> = []
+    const seen = new Set<bigint>()
+
+    const addProt = (m: Mask, tierPx: number, scale: number, win: readonly [number, number]) => {
+      if (maskPopcnt(m) === 0) return
+      const closed = solver.depClose(maskToBlocks(m, B), win).blocks
+      if (!solver.fitsFixed(closed, scale, win)) return
+      const cm = blocksToMask(closed)
+      if (!satisfiesClauses(cm, clauses)) return
+      const dk = packedConfigKey(tierPx, cm)
+      if (seen.has(dk)) return
+      seen.add(dk)
+      protectedList.push({ mask: cm, tierPx })
+    }
+
+    const addScored = (m: Mask, tierPx: number, scale: number, win: readonly [number, number]) => {
+      if (maskPopcnt(m) === 0) return
+      const closed = solver.depClose(maskToBlocks(m, B), win).blocks
+      if (!solver.fitsFixed(closed, scale, win)) return
+      const cm = blocksToMask(closed)
+      if (!satisfiesClauses(cm, clauses)) return
+      const dk = packedConfigKey(tierPx, cm)
+      if (seen.has(dk)) return
+      seen.add(dk)
+      scoredList.push({ mask: cm, tierPx, score: evalKnotSpanCached(kBack12, k, cm, tierPx) })
+    }
+
+    let anyTierOk = false
+    let anyTierSearchLimit = false
+    let minTierMuc: readonly HardClause[] | undefined
+    let minTierWin: readonly [number, number] | null = null
+    let minTierScale = solver.scaleForTier(DIRECTED_MIN_STAFF_PX)
+
+    for (const tierPx of params.tiersPx) {
+      const scale = solver.scaleForTier(tierPx)
+      const win = solver.worldWindowForXSpan(x0, x1, scale)
+
+      // Seed all-active static view when small enough to fit cleanly
+      if (isSmallEnsemble || allActiveBlocks.length <= 8) {
+        addProt(allActiveMask, tierPx, scale, win)
       }
-    }
-    blockPeakScore[b] = peak
-  }
 
-  let lowerContourBestBlock = -1
-  let bestLower = 0.05
-  let upperContourBestBlock = -1
-  let bestUpper = 0.05
-  for (const b of activeBlocks) {
-    if (lowerSum[b] > bestLower) {
-      bestLower = lowerSum[b]
-      lowerContourBestBlock = b
-    }
-    if (upperSum[b] > bestUpper) {
-      bestUpper = upperSum[b]
-      upperContourBestBlock = b
-    }
-  }
-
-  // Keep simultaneous and successive entrances distinct, including within a single bar.
-  const entrances: MotifEntrance[] = []
-  const commentaryPreferredBlocks = new Set<number>()
-  const activeSet = new Set<number>(activeBlocks)
-
-  for (const cue of model.cues) {
-    const start = Math.max(perfTickStart, cue.perfTickStart)
-    const end = Math.min(perfTickEnd, cue.perfTickEnd)
-    if (start >= end) continue
-    if (cue.kind === 'motif') {
-      const overlap = tickSpan(model, start, end)
-      const requirements: number[][] = []
-      const reqLists =
-        cue.requirementBlockSets.length > 0
-          ? cue.requirementBlockSets
-          : cue.familyBlockIds.length > 0
-            ? [cue.familyBlockIds]
-            : []
-      for (const req of reqLists) {
-        const sounding = new Map(req.map(b => [b, soundingTicks(model, b, overlap)]))
-        const eligible = req
-          .filter(b => sounding.get(b)! > 0)
-          .sort((a, b) => {
-            const diff = sounding.get(b)! - sounding.get(a)!
-            if (diff !== 0) return diff
-            const qDiff = blockPeakScore[b] - blockPeakScore[a]
-            if (Math.abs(qDiff) > 0.05) return qDiff
-            const pDiff = blockMeanPitch[b] - blockMeanPitch[a]
-            if (Math.abs(pDiff) > 1.0) return pDiff
-            return a - b
-          })
-        // Distinct occurrences are independent listening tasks, even when
-        // a single steady shot can cover all of their entrances.
-        if (eligible.length) requirements.push(eligible)
-      }
-      if (requirements.length) entrances.push(requirements)
-    } else {
-      for (const req of cue.requirementBlockSets) {
-        for (const b of req) if (activeSet.has(b)) commentaryPreferredBlocks.add(b)
-      }
-      for (const b of cue.familyBlockIds) {
-        if (activeSet.has(b)) commentaryPreferredBlocks.add(b)
-      }
-    }
-  }
-
-  // Per-bar complete-link doubling clusters
-  const barClusters: number[][][] = []
-  for (let seq = seqStart; seq <= seqEnd; seq++) {
-    const bar = { ...span, seqStart: seq, seqEnd: seq }
-    const barActive = activeBlocks.filter(b => soundingTicks(model, b, bar) > 0)
-    barClusters.push(buildCompleteLinkClusters(model, seq, barActive))
-  }
-
-  const ctx: PassageScoringContext = {
-    seqStart,
-    seqEnd,
-    activeBlocks,
-    entrances,
-    commentaryPreferredBlocks,
-    lowerContourBestBlock,
-    upperContourBestBlock,
-    barClusters,
-    blockPeakScore,
-    blockMeanPitch,
-    maxObjective: 1,
-  }
-  const maxObjective = Math.max(1e-6, evaluateMusicalCoverage(model, ctx, activeBlocks))
-  return { ...ctx, maxObjective }
-}
-
-/**
- * Concave temporal coverage over complete-link doubling clusters + deduplicated peak active salience
- * + commentary preference + explicit outer-contour retention.
- */
-function evaluateMusicalCoverage(
-  model: OccurrencePassageModel,
-  ctx: PassageScoringContext,
-  selectedBlocks: readonly number[]
-): number {
-  if (selectedBlocks.length === 0) return 0
-  const selected = new Set<number>(selectedBlocks)
-  const barCount = Math.max(1, ctx.seqEnd - ctx.seqStart + 1)
-
-  let covSum = 0
-  for (let bi = 0; bi < ctx.barClusters.length; bi++) {
-    const seq = ctx.seqStart + bi
-    const clusters = ctx.barClusters[bi]
-    let barWeightSum = 0
-    for (let ci = 0; ci < clusters.length; ci++) {
-      const cl = clusters[ci]
-      let bestQ = 0
-      for (let k = 0; k < cl.length; k++) {
-        const b = cl[k]
-        if (!selected.has(b)) continue
-        const q = blockMelodicInSeq(model, b, seq) + (ctx.commentaryPreferredBlocks.has(b) ? 0.18 : 0)
-        if (q > bestQ) bestQ = q
-      }
-      barWeightSum += bestQ
-    }
-    covSum += Math.log(1 + 2.5 * barWeightSum)
-  }
-  const fCov = covSum / barCount
-
-  // Peak active salience (protects short iconic solos from passage-mean dilution)
-  let peakSum = 0
-  for (const b of selectedBlocks) {
-    peakSum += ctx.blockPeakScore[b]
-  }
-  const fPeak = ctx.activeBlocks.length > 0 ? peakSum / Math.max(1, Math.min(ctx.activeBlocks.length, 8)) : 0
-
-  // Explicit motif requirement & outer-contour satisfaction bonuses
-  // A tutti statement must not outweigh a solo response simply because
-  // it is doubled on more staves.
-  let motifFrac = 0
-  for (const entrance of ctx.entrances) {
-    const hits = entrance.filter(req => req.some(b => selected.has(b))).length
-    motifFrac += hits / entrance.length
-  }
-  if (ctx.entrances.length) motifFrac /= ctx.entrances.length
-
-  const outerBonus =
-    (ctx.lowerContourBestBlock >= 0 && selected.has(ctx.lowerContourBestBlock) ? 0.35 : 0) +
-    (ctx.upperContourBestBlock >= 0 && selected.has(ctx.upperContourBestBlock) ? 0.25 : 0)
-
-  return 0.7 * fCov + 0.3 * fPeak + 0.8 * motifFrac + outerBonus
-}
-
-/**
- * Lexicographic block selector under an exact local height ceiling `maxWorldH` on `[visStart, visEnd]`:
- *   1. Mandatory authored blocks (always retained)
- *   2. Active per-instrument motif requirements (`R1`, `R2`, ...)
- *   3. Concert-pitch outer-voice frame (lowest bass foundation + highest upper contour)
- *   4. Greedy concave cluster coverage (relative to incremental placement height) + 1-pass exchange
- */
-function selectBlocksLexicographically(
-  model: OccurrencePassageModel,
-  solver: PlacementSolver,
-  ctx: PassageScoringContext,
-  visStart: number,
-  visEnd: number,
-  maxWorldH: number,
-  mandatoryBlocks: readonly number[] = []
-): number[] {
-  const picked: number[] = []
-  const pickedSet = new Set<number>()
-  const mandatorySet = new Set<number>(mandatoryBlocks)
-
-  const fitsWith = (candidateBlocks: readonly number[]): boolean =>
-    solver.measureBlocksHeight(visStart, visEnd, candidateBlocks) <= maxWorldH + 0.5
-
-  const addBlock = (b: number, force = false): boolean => {
-    if (b < 0 || b >= model.blockCount || pickedSet.has(b)) return false
-    const trial = [...picked, b]
-    if (force || picked.length === 0 || fitsWith(trial)) {
-      picked.push(b)
-      pickedSet.add(b)
-      return true
-    }
-    return false
-  }
-
-  // Step 1: Mandatory authored blocks
-  for (const b of mandatoryBlocks) addBlock(b, true)
-
-  // Step 2: Give each entrance a representative before filling doublings.
-  // This also covers overlapping cues too close for separate shots.
-  const represented = (entry: MotifEntrance, except?: number) =>
-    entry.some(req => req.some(b => b !== except && pickedSet.has(b)))
-  for (const entry of ctx.entrances) {
-    if (!represented(entry)) entry.some(req => req.some(b => addBlock(b)))
-  }
-  for (const entry of ctx.entrances) {
-    for (const req of entry) {
-      if (!req.some(b => pickedSet.has(b))) req.some(b => addBlock(b))
-    }
-  }
-
-  // Step 3: Reserve concert-pitch lower & upper structural contours (independent of doubling)
-  if (ctx.lowerContourBestBlock >= 0 && !pickedSet.has(ctx.lowerContourBestBlock)) {
-    addBlock(ctx.lowerContourBestBlock, false)
-  }
-  if (ctx.upperContourBestBlock >= 0 && !pickedSet.has(ctx.upperContourBestBlock)) {
-    addBlock(ctx.upperContourBestBlock, false)
-  }
-
-  // Step 4: Greedy marginal gain per incremental placement height cost
-  let curScore = evaluateMusicalCoverage(model, ctx, picked)
-  let curHeight = picked.length > 0 ? solver.measureBlocksHeight(visStart, visEnd, picked) : 0
-
-  while (picked.length < ctx.activeBlocks.length) {
-    let bestB = -1
-    let bestRatio = 1e-4
-    let bestNewScore = curScore
-    let bestNewHeight = curHeight
-
-    for (const b of ctx.activeBlocks) {
-      if (pickedSet.has(b)) continue
-      const trial = [...picked, b]
-      const nextH = solver.measureBlocksHeight(visStart, visEnd, trial)
-      if (picked.length > 0 && nextH > maxWorldH + 0.5) continue
-      const nextScore = evaluateMusicalCoverage(model, ctx, trial)
-      const gain = nextScore - curScore
-      if (gain <= 1e-4) continue
-      const deltaH = Math.max(solver.medianStaffHeight * 0.5, nextH - curHeight)
-      const costFactor = Math.sqrt(deltaH / solver.medianStaffHeight)
-      // Deterministic Chair-1 / higher-register tie-breaker (no instrument-name regex)
-      const tieBonus = (ctx.blockMeanPitch[b] > -500 ? ctx.blockMeanPitch[b] * 1e-5 : 0) - b * 1e-4
-      const ratio = gain / costFactor + tieBonus
-      if (ratio > bestRatio) {
-        bestRatio = ratio
-        bestB = b
-        bestNewScore = nextScore
-        bestNewHeight = nextH
-      }
-    }
-    if (bestB === -1) break
-    picked.push(bestB)
-    pickedSet.add(bestB)
-    curScore = bestNewScore
-    curHeight = bestNewHeight
-  }
-
-  // Step 5: Single 1-for-1 exchange pass over non-mandatory blocks to polish greedy choice
-  const nonMandatory = picked.filter((b) => !mandatorySet.has(b))
-  const unpicked = ctx.activeBlocks.filter((b) => !pickedSet.has(b))
-  if (nonMandatory.length > 0 && unpicked.length > 0) {
-    let improved = true
-    let passes = 0
-    while (improved && passes < 2) {
-      improved = false
-      passes++
-      for (let i = 0; i < picked.length; i++) {
-        const outB = picked[i]
-        if (mandatorySet.has(outB)) continue
-        // An exchange may replace a doubling, but not the only visible
-        // representative of an entrance with unrelated accompaniment.
-        const dependent = ctx.entrances.filter(entry =>
-          represented(entry) && !represented(entry, outB)
-        )
-        let bestIn = -1
-        let bestScore = curScore + 0.015
-        for (const inB of ctx.activeBlocks) {
-          if (pickedSet.has(inB) || dependent.some(entry => !entry.some(req => req.includes(inB)))) continue
-          const trial = [...picked]
-          trial[i] = inB
-          if (!fitsWith(trial)) continue
-          const sc = evaluateMusicalCoverage(model, ctx, trial)
-          if (sc > bestScore) {
-            bestScore = sc
-            bestIn = inB
-          }
+      const coreRes = solveMandatoryCoresBnB(clauses, scale, win, solver, B, 6, params.maxBnBNodes)
+      if (coreRes.status !== 'ok') {
+        if (coreRes.status === 'search_limit') anyTierSearchLimit = true
+        if (tierPx === DIRECTED_MIN_STAFF_PX) {
+          minTierMuc = coreRes.muc
+          minTierWin = win
+          minTierScale = scale
         }
-        if (bestIn !== -1) {
-          pickedSet.delete(outB)
-          pickedSet.add(bestIn)
-          picked[i] = bestIn
-          curScore = bestScore
-          improved = true
-        }
-      }
-    }
-  }
-
-  return picked.sort((a, b) => a - b)
-}
-
-function measurePlacementScreenDrift(
-  model: OccurrencePassageModel,
-  prev: Placement,
-  next: Placement
-): number {
-  let driftSum = 0
-  let shared = 0
-  for (let s = 0; s < model.staffCount; s++) {
-    if (!prev.visibleMask[s] || !next.visibleMask[s]) continue
-    const yA = (model.staffGeoms[s].centerY + prev.layout.deltaY[s]) * prev.scale + prev.offsetY
-    const yB = (model.staffGeoms[s].centerY + next.layout.deltaY[s]) * next.scale + next.offsetY
-    driftSum += Math.abs(yB - yA)
-    shared++
-  }
-  return shared > 0 ? driftSum / shared : 120
-}
-
-// Keep this continuous at the readability threshold. A quantized 23.999px
-// staff must not score better than a 27px one.
-function focusCost(px: number): number {
-  return Math.max(0, COMFORTABLE_STAFF_PX - px) * 0.12 + Math.max(0, DIRECTED_MIN_STAFF_PX - px) * 1.4
-}
-
-function buildAutoCandidatesForSpan(
-  model: OccurrencePassageModel,
-  solver: PlacementSolver,
-  span: AutoSpan
-): PlacementCandidate[] {
-  const ctx = buildPassageScoringContext(model, span)
-  if (ctx.activeBlocks.length === 0) {
-    return [
-      {
-        intent: 'overview',
-        placement: solver.fitOverview(span.seqStart, span.seqEnd),
-        primaryBlocks: [],
-        nodeCost: 0,
-      },
-    ]
-  }
-
-  const [visStart, visEnd] = solver.visibleSeqRangeForScale(
-    span.seqStart,
-    span.seqEnd,
-    solver.minFocusScale
-  )
-  const candidates: PlacementCandidate[] = []
-  const seenKeys = new Set<string>()
-
-  const pushCandidate = (
-    blocks: readonly number[],
-    targetPx: number,
-    intent: DirectionShotIntent,
-    overridePlacement?: Placement
-  ) => {
-    const key = `${intent}:${blocks.join(',')}:${Math.round(targetPx)}`
-    if (seenKeys.has(key)) return
-    const placement =
-      overridePlacement ??
-      solver.fit(span.seqStart, span.seqEnd, blocks, {
-        targetStaffPx: targetPx,
-        allowBelowMin: intent === 'overview',
-      })
-    if (!placement) return
-    seenKeys.add(key)
-
-    const cov = evaluateMusicalCoverage(model, ctx, placement.blocks)
-    const regret = clamp((ctx.maxObjective - cov) / ctx.maxObjective, 0, 1)
-
-    const legibilityCost = intent === 'focus'
-      ? focusCost(placement.staffPx)
-      : placement.staffPx < 20 ? 6.0 : 1.2
-
-    candidates.push({
-      intent,
-      placement,
-      primaryBlocks: placement.blocks,
-      nodeCost: regret * 10.0 + legibilityCost,
-    })
-  }
-
-  // Candidate 1: All active blocks in this phrase whenever they stay >= 24px (e.g. Mozart / chamber)
-  const allActiveHeight = solver.measureBlocksHeight(visStart, visEnd, ctx.activeBlocks)
-  const allActivePx = (solver.availH / allActiveHeight) * solver.medianStaffHeight
-  if (allActivePx >= DIRECTED_MIN_STAFF_PX - 0.5) {
-    pushCandidate(
-      ctx.activeBlocks,
-      clamp(allActivePx, DIRECTED_MIN_STAFF_PX, DIRECTED_MAX_STAFF_PX),
-      'focus'
-    )
-  }
-
-  // Evaluate the knee of the readability cost as well as both extremes.
-  // All three use the same musical priorities and screen-height budget.
-  let denseBlocks: number[] = []
-  for (const px of [COMFORTABLE_STAFF_PX, DIRECTED_TARGET_STAFF_PX, DIRECTED_MIN_STAFF_PX]) {
-    const budget = solver.availH * solver.medianStaffHeight / px
-    const ids = selectBlocksLexicographically(model, solver, ctx, visStart, visEnd, budget)
-    if (ids.length) pushCandidate(ids, px, 'focus')
-    if (px === DIRECTED_MIN_STAFF_PX) denseBlocks = ids
-  }
-
-  // Deliberate overview ONLY when the full orchestra remains >= 20px (never microscopic tutti)
-  if (ctx.activeBlocks.length / Math.max(1, model.blockCount) >= 0.72) {
-    const ovw = solver.fitOverview(span.seqStart, span.seqEnd)
-    if (ovw.staffPx >= 20) {
-      pushCandidate(ovw.blocks, ovw.staffPx, 'overview', ovw)
-    }
-  }
-
-  if (candidates.length === 0) {
-    // Emergency fallback: fit the single top block even if below 24px on tiny mobile viewports
-    const fallbackBlocks = denseBlocks.length > 0 ? denseBlocks.slice(0, 1) : [ctx.activeBlocks[0]]
-    const p = solver.fit(span.seqStart, span.seqEnd, fallbackBlocks, {
-      targetStaffPx: DIRECTED_MIN_STAFF_PX,
-      allowBelowMin: true,
-    })
-    if (p) {
-      candidates.push({ intent: 'focus', placement: p, primaryBlocks: p.blocks, nodeCost: 10 })
-    } else {
-      candidates.push({
-        intent: 'overview',
-        placement: solver.fitOverview(span.seqStart, span.seqEnd),
-        primaryBlocks: [],
-        nodeCost: 10,
-      })
-    }
-  }
-
-  return candidates
-}
-
-interface RawScheduledSegment extends AutoSpan {
-  readonly source: 'authored' | 'auto'
-  readonly intent: DirectionShotIntent
-  readonly placement: Placement
-  readonly primaryBlocks: readonly number[]
-  readonly transitionPolicy: DirectionTransitionPolicy
-}
-
-/**
- * Plan an uncovered gap `[gapSeqStart, gapSeqEnd]` using neighboring authored placements
- * as continuity constraints for Viterbi DP, and merging adjacent identical block sets.
- */
-function planAutoGap(
-  model: OccurrencePassageModel,
-  solver: PlacementSolver,
-  meter: MeterSpec,
-  gap: TickSpan,
-  leftNeighbor: Placement | undefined,
-  rightNeighbor: Placement | undefined,
-  form?: readonly FormSection[]
-): RawScheduledSegment[] {
-  const { seqStart: gapSeqStart, seqEnd: gapSeqEnd, perfTickStart, perfTickEnd } = gap
-  const gapStartSec = model.secAtPerfTick(perfTickStart)
-  const gapEndSec = model.secAtPerfTick(perfTickEnd)
-  const gapDur = Math.max(0, gapEndSec - gapStartSec)
-
-  // Very short uncovered gap adjacent to an authored focus placement: inherit compatible neighbor
-  if (gapDur < SHORT_GAP_INHERIT_SEC && (leftNeighbor || rightNeighbor)) {
-    const inheritFrom = leftNeighbor ?? rightNeighbor!
-    const compatible = !inheritFrom.isOverviewIdentity && buildPassageScoringContext(model, gap)
-      .entrances.every(entry => entry.every(req => req.some(b => inheritFrom.blocks.includes(b))))
-    if (compatible) {
-      const refit = solver.fit(gapSeqStart, gapSeqEnd, inheritFrom.blocks, {
-        targetStaffPx: inheritFrom.staffPx,
-        preferredScale: inheritFrom.scale,
-        allowBelowMin: true,
-      })
-      if (refit) {
-        return [
-          {
-            id: `auto-bridge-s${gapSeqStart}-${gapSeqEnd}-t${perfTickStart}`,
-            source: 'auto',
-            intent: 'focus',
-            ...gap,
-            startSec: gapStartSec,
-            endSec: gapEndSec,
-            placement: refit,
-            primaryBlocks: refit.blocks,
-            transitionPolicy: 'auto',
-          },
-        ]
-      }
-    }
-  }
-
-  const spans = segmentGapIntoSpans(model, meter, gap, form)
-  const candsPerSpan = spans.map((sp) => buildAutoCandidatesForSpan(model, solver, sp))
-  const P = spans.length
-
-  const edgeTransitionCost = (prevP: Placement, nextP: Placement, prevInt: DirectionShotIntent, nextInt: DirectionShotIntent): number => {
-    const churn = jaccardBlocks(prevP.blocks, nextP.blocks)
-    const scaleRel = Math.abs(nextP.scale - prevP.scale) / Math.max(1e-6, prevP.scale)
-    const driftNorm = Math.min(1, measurePlacementScreenDrift(model, prevP, nextP) / 140)
-    const intentSwitch = prevInt !== nextInt ? 0.9 : 0
-    return churn * 2.2 + driftNorm * 0.6 + (scaleRel > 0.12 ? scaleRel * 3.2 : 0) + intentSwitch
-  }
-
-  // Price the temporary union height during a smooth handoff so the DP avoids
-  // gratuitous disjoint roster swaps when a shared ensemble reads comfortably.
-  const handoffCost = (i: number, a: Placement, b: Placement): number => {
-    if (a.isOverviewIdentity || b.isOverviewIdentity) return 0
-    const union = Array.from(new Set<number>([...a.blocks, ...b.blocks])).sort((x, y) => x - y)
-    if (union.length <= Math.max(a.blocks.length, b.blocks.length)) return 0
-    const prev = spans[i - 1]
-    const next = spans[i]
-    const unionH = solver.measureBlocksHeight(prev.seqEnd, next.seqStart, union)
-    const unionPx = Math.min(a.staffPx, b.staffPx, (solver.availH / Math.max(1, unionH)) * solver.medianStaffHeight)
-    const share = Math.min(1, MOTION_MERGE_GAP_SEC / Math.max(1, next.endSec - prev.startSec))
-    return share * Math.max(0, focusCost(unionPx) - focusCost(Math.min(a.staffPx, b.staffPx)))
-  }
-
-  const dpCost: number[][] = candsPerSpan.map((cs) => new Array<number>(cs.length).fill(Number.POSITIVE_INFINITY))
-  const dpPrev: number[][] = candsPerSpan.map((cs) => new Array<number>(cs.length).fill(-1))
-
-  for (let c = 0; c < candsPerSpan[0].length; c++) {
-    const cand = candsPerSpan[0][c]
-    const leftEdge = leftNeighbor
-      ? edgeTransitionCost(leftNeighbor, cand.placement, leftNeighbor.isOverviewIdentity ? 'overview' : 'focus', cand.intent)
-      : 0
-    dpCost[0][c] = cand.nodeCost + leftEdge
-  }
-
-  for (let i = 1; i < P; i++) {
-    const prevCs = candsPerSpan[i - 1]
-    const curCs = candsPerSpan[i]
-    for (let c = 0; c < curCs.length; c++) {
-      const cur = curCs[c]
-      for (let p = 0; p < prevCs.length; p++) {
-        const prev = prevCs[p]
-        const total =
-          dpCost[i - 1][p] +
-          edgeTransitionCost(prev.placement, cur.placement, prev.intent, cur.intent) +
-          handoffCost(i, prev.placement, cur.placement) +
-          cur.nodeCost
-        if (total < dpCost[i][c]) {
-          dpCost[i][c] = total
-          dpPrev[i][c] = p
-        }
-      }
-    }
-  }
-
-  // Factor rightNeighbor continuity into final span selection
-  let bestLast = 0
-  let bestLastCost = Number.POSITIVE_INFINITY
-  for (let c = 0; c < candsPerSpan[P - 1].length; c++) {
-    const cand = candsPerSpan[P - 1][c]
-    const rightEdge = rightNeighbor
-      ? edgeTransitionCost(cand.placement, rightNeighbor, cand.intent, rightNeighbor.isOverviewIdentity ? 'overview' : 'focus')
-      : 0
-    const tot = dpCost[P - 1][c] + rightEdge
-    if (tot < bestLastCost) {
-      bestLastCost = tot
-      bestLast = c
-    }
-  }
-
-  const chosen: PlacementCandidate[] = new Array(P)
-  let curIdx = bestLast
-  for (let i = P - 1; i >= 0; i--) {
-    chosen[i] = candsPerSpan[i][curIdx]
-    curIdx = dpPrev[i][curIdx]
-  }
-
-  // Merge adjacent spans with identical block sets & intent, re-solving placement over merged span
-  const merged: RawScheduledSegment[] = []
-  for (let i = 0; i < P; i++) {
-    const sp = spans[i]
-    const ch = chosen[i]
-    const prev = merged[merged.length - 1]
-    const sameBlocks =
-      prev &&
-      prev.intent === ch.intent &&
-      prev.placement.blocks.length === ch.placement.blocks.length &&
-      prev.placement.blocks.every((b, idx) => b === ch.placement.blocks[idx])
-
-    if (prev && sameBlocks) {
-      const mergedPlacement =
-        ch.intent === 'overview'
-          ? solver.fitOverview(prev.seqStart, sp.seqEnd)
-          : solver.fit(prev.seqStart, sp.seqEnd, prev.placement.blocks, {
-              targetStaffPx: Math.min(prev.placement.staffPx, ch.placement.staffPx),
-              allowBelowMin: true,
-            }) ?? ch.placement
-      merged[merged.length - 1] = {
-        ...prev,
-        id: `auto-s${prev.seqStart}-${sp.seqEnd}`,
-        seqEnd: sp.seqEnd,
-        perfTickEnd: sp.perfTickEnd,
-        endSec: sp.endSec,
-        placement: mergedPlacement,
-      }
-    } else {
-      merged.push({
-        id: sp.id,
-        source: 'auto',
-        intent: ch.intent,
-        seqStart: sp.seqStart,
-        seqEnd: sp.seqEnd,
-        perfTickStart: sp.perfTickStart,
-        perfTickEnd: sp.perfTickEnd,
-        startSec: sp.startSec,
-        endSec: sp.endSec,
-        placement: ch.placement,
-        primaryBlocks: ch.primaryBlocks,
-        transitionPolicy: 'auto',
-      })
-    }
-  }
-  return retainShortSolosInAutoSegments(solver, merged)
-}
-
-/**
- * Short-solo retention (inspired by tofucurd `retain_short_solos`):
- * When a brief solo (`<= 1` block) is bracketed by two larger auto focus ensembles sharing
- * returning non-solo forces, and subtracting entry/exit transitions leaves less than
- * `MIN_SOLO_STABLE_READ_SEC` of stationary reading time, keep the solo inside the surrounding
- * ensemble layout instead of zooming in and immediately collapsing back out.
- */
-function retainShortSolosInAutoSegments(
-  solver: PlacementSolver,
-  segments: readonly RawScheduledSegment[]
-): RawScheduledSegment[] {
-  if (segments.length < 3) return [...segments]
-  const out = [...segments]
-  let i = 1
-  while (i < out.length - 1) {
-    const solo = out[i]
-    if (
-      solo.source !== 'auto' ||
-      solo.intent !== 'focus' ||
-      solo.placement.blocks.length !== 1
-    ) {
-      i++
-      continue
-    }
-    const left = out[i - 1]
-    const right = out[i + 1]
-    if (
-      left.intent !== 'focus' ||
-      right.intent !== 'focus' ||
-      left.placement.blocks.length <= 1 ||
-      right.placement.blocks.length <= 1
-    ) {
-      i++
-      continue
-    }
-
-    const soloBlock = solo.placement.blocks[0]
-    const leftSet = new Set<number>(left.placement.blocks)
-    const hasReturningForce = right.placement.blocks.some(
-      (b) => b !== soloBlock && leftSet.has(b)
-    )
-    const stableReadSec = solo.endSec - solo.startSec - MOTION_MERGE_GAP_SEC
-    if (!hasReturningForce || stableReadSec >= MOTION_LEAD_SEC) {
-      i++
-      continue
-    }
-
-    const sameSurroundings =
-      left.placement.blocks.length === right.placement.blocks.length &&
-      left.placement.blocks.every((b, idx) => b === right.placement.blocks[idx])
-    const unionBlocks = Array.from(
-      new Set<number>([...left.placement.blocks, soloBlock, ...right.placement.blocks])
-    ).sort((a, b) => a - b)
-
-    if (sameSurroundings) {
-      const mergedPlacement = solver.fit(left.seqStart, right.seqEnd, unionBlocks, {
-        targetStaffPx: Math.min(left.placement.staffPx, right.placement.staffPx),
-        allowBelowMin: false,
-      })
-      if (mergedPlacement) {
-        out.splice(i - 1, 3, {
-          ...left,
-          id: `auto-s${left.seqStart}-${right.seqEnd}`,
-          seqEnd: right.seqEnd,
-          perfTickEnd: right.perfTickEnd,
-          endSec: right.endSec,
-          placement: mergedPlacement,
-          primaryBlocks: mergedPlacement.blocks,
-        })
         continue
       }
-    }
+      anyTierOk = true
 
-    // If left & right ensembles differ, keep the solo inside the returning intersection + solo
-    const returningUnion = Array.from(
-      new Set<number>([
-        soloBlock,
-        ...right.placement.blocks.filter((b) => leftSet.has(b)),
-      ])
-    ).sort((a, b) => a - b)
-    if (returningUnion.length > 1) {
-      const retainedPlacement = solver.fit(solo.seqStart, solo.seqEnd, returningUnion, {
-        targetStaffPx: Math.min(left.placement.staffPx, right.placement.staffPx),
-        allowBelowMin: false,
-      })
-      if (retainedPlacement) {
-        out[i] = {
-          ...solo,
-          placement: retainedPlacement,
-          primaryBlocks: retainedPlacement.blocks,
+      addProt(coreRes.cores[0], tierPx, scale, win)
+
+      if (spanUnionClauses && spanUnionClauses.length > clauses.length) {
+        const uWin = solver.worldWindowForXSpan(tl.atoms[aBack12].x0, x1, scale)
+        const uRes = solveMandatoryCoresBnB(spanUnionClauses, scale, uWin, solver, B, 2, 400)
+        if (uRes.status === 'ok') {
+          addProt(uRes.cores[0], tierPx, scale, win)
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aBack12, a1, tierPx, uWin, uRes.cores[0], params, 2)) {
+            addScored(m, tierPx, scale, win)
+          }
+        }
+      }
+
+      if (globalSpanClauses && k === K) {
+        const gWin = solver.worldWindowForXSpan(tl.atoms[0].x0, tl.atoms[tl.atoms.length - 1].x1, scale)
+        const gRes = solveMandatoryCoresBnB(globalSpanClauses, scale, gWin, solver, B, 2, 400)
+        if (gRes.status === 'ok') {
+          addProt(gRes.cores[0], tierPx, scale, win)
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, 0, tl.atoms.length, tierPx, gWin, gRes.cores[0], params, 2)) {
+            addProt(m, tierPx, scale, win)
+          }
+        }
+      }
+
+      if (nextClauses.length > 0) {
+        const brRes = solveMandatoryCoresBnB([...clauses, ...nextClauses], scale, win, solver, B, 2, 400)
+        if (brRes.status === 'ok') {
+          addProt(brRes.cores[0], tierPx, scale, win)
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, aFwd12, tierPx, win, brRes.cores[0], params, 2)) {
+            addScored(m, tierPx, scale, win)
+          }
+        }
+      }
+
+      const nCoreUse = Math.min(2, coreRes.cores.length)
+      const topMMain = isSmallEnsemble ? 4 : 2
+      const topMSec = isSmallEnsemble ? 3 : 1
+      for (let ci = 0; ci < nCoreUse; ci++) {
+        const core = coreRes.cores[ci]
+        if (isSmallEnsemble || k === 1 || clauses.length > 0 || aBack12 === a0) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, a1, tierPx, win, core, params, topMSec)) {
+            addScored(m, tierPx, scale, win)
+          }
+        }
+        if (aBack12 < a0) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aBack12, a1, tierPx, win, core, params, topMMain)) {
+            addScored(m, tierPx, scale, win)
+          }
+        }
+        if (aBack32 < aBack12) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aBack32, a1, tierPx, win, core, params, isSmallEnsemble ? topMMain : 1)) {
+            addScored(m, tierPx, scale, win)
+          }
+        }
+        if (isSmallEnsemble && aBack55 < aBack32) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aBack55, a1, tierPx, win, core, params, topMSec)) {
+            addScored(m, tierPx, scale, win)
+          }
+        }
+        if (isSmallEnsemble && aFwd12 > a1) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, aFwd12, tierPx, win, core, params, topMSec)) {
+            addScored(m, tierPx, scale, win)
+          }
         }
       }
     }
-    i++
-  }
-  return out
-}
 
-function buildShotTransition(
-  prev: RawScheduledSegment | undefined,
-  next: RawScheduledSegment,
-  boundarySec: number
-): PlannedTransition {
-  if (!prev) {
-    return {
-      kind: 'none',
-      startSec: boundarySec,
-      endSec: boundarySec,
-      outgoing: [],
-      retained: next.placement.blocks,
-      incoming: [],
+    // ADR-6 sound all-tier diagnostic: emit INFEASIBLE_REQUIREMENTS ONLY when ALL tiers are proven infeasible!
+    if (!anyTierOk) {
+      const tK0 = tl.knotSec[k - 1]
+      const tK1 = tl.knotSec[k]
+      const tickRange: readonly [number, number] = [model.perfTickAtSec(tK0), model.perfTickAtSec(tK1)]
+      if (anyTierSearchLimit) {
+        diagnostics.push({
+          code: 'SEARCH_LIMIT_REACHED',
+          severity: 'warning',
+          message: `Auto gap '${gapId}' core search hit node budget at ${tK0.toFixed(2)}s.`,
+          conflictSecRange: [tK0, tK1],
+          conflictTickRange: tickRange,
+          availablePx: Number(solver.availH.toFixed(1)),
+        })
+      } else {
+        hadHardInfeasible = true
+        const mucClauses = minTierMuc ?? clauses
+        // Compute minimum closed representative height (picking the lowest-height representative per OR clause, never naive union!)
+        const repSet = new Set<number>()
+        const winForReq = minTierWin ?? solver.worldWindowForXSpan(x0, x1, minTierScale)
+        for (const cl of mucClauses) {
+          if (cl.blocks.length === 1) {
+            repSet.add(cl.blocks[0])
+          } else if (cl.blocks.length > 1) {
+            let bestB = cl.blocks[0]
+            let bestH = Infinity
+            for (const b of cl.blocks) {
+              const bh = solver.hardHeightForWindow(solver.depClose([b], winForReq).blocks, winForReq)
+              if (bh < bestH) { bestH = bh; bestB = b }
+            }
+            repSet.add(bestB)
+          }
+        }
+        const repClosed = solver.depClose(Array.from(repSet).sort((a, b) => a - b), winForReq).blocks
+        const reqPx =
+          repClosed.length > 0 ? Number((solver.hardHeightForWindow(repClosed, winForReq) * minTierScale).toFixed(1)) : undefined
+        const mucBlocks = Array.from(new Set(mucClauses.flatMap((c) => c.blocks))).sort((a, b) => a - b)
+        diagnostics.push({
+          code: 'INFEASIBLE_REQUIREMENTS',
+          severity: 'warning',
+          message: `Auto gap '${gapId}' has physically infeasible simultaneous hard requirements across all tiers at ${tK0.toFixed(2)}s (${reqPx ?? '?'}px > ${solver.availH.toFixed(0)}px at ${DIRECTED_MIN_STAFF_PX}px).`,
+          conflictSecRange: [tK0, tK1],
+          conflictTickRange: tickRange,
+          mucRefs: mucBlocks.map((b) => model.roster.blocks[b]?.canonicalRef ?? `B${b}`),
+          requiredPx: reqPx,
+          availablePx: Number(solver.availH.toFixed(1)),
+        })
+      }
+    }
+
+    // Strictly nested global-score ranking (with 1 reserved slot per feasible tier)
+    const bestPerTier = new Map<number, { mask: Mask; tierPx: number; score: number }>()
+    for (const it of scoredList) {
+      const cur = bestPerTier.get(it.tierPx)
+      if (!cur || it.score > cur.score + 1e-7 || (Math.abs(it.score - cur.score) <= 1e-7 && maskKey(it.mask) < maskKey(cur.mask))) {
+        bestPerTier.set(it.tierPx, it)
+      }
+    }
+    scoredList.sort((u, v) =>
+      Math.abs(v.score - u.score) > 1e-7
+        ? v.score - u.score
+        : u.tierPx !== v.tierPx
+          ? u.tierPx - v.tierPx
+          : maskKey(u.mask) < maskKey(v.mask) ? -1 : 1
+    )
+    const ranked: Array<{ mask: Mask; tierPx: number }> = [...protectedList]
+    const rankedSeen = new Set<bigint>(protectedList.map((x) => packedConfigKey(x.tierPx, x.mask)))
+    for (const t of params.tiersPx) {
+      const bt = bestPerTier.get(t)
+      if (bt) {
+        const dk = packedConfigKey(bt.tierPx, bt.mask)
+        if (!rankedSeen.has(dk)) { rankedSeen.add(dk); ranked.push({ mask: bt.mask, tierPx: bt.tierPx }) }
+      }
+    }
+    for (const it of scoredList) {
+      const dk = packedConfigKey(it.tierPx, it.mask)
+      if (!rankedSeen.has(dk)) { rankedSeen.add(dk); ranked.push({ mask: it.mask, tierPx: it.tierPx }) }
+    }
+    rankedByKnot[k] = ranked
+    minKeepByKnot[k] = protectedList.length + bestPerTier.size
+    candByKnot[k] = ranked.slice(0, Math.max(minKeepByKnot[k], params.beamWidth))
+  }
+
+  // Phase A: Placement-aware Semi-Markov DAG DP (`maxPosPerMask = 2` default, with bounded progressive beam widening on exhaustion!)
+  let activeMaxPos = 2
+  let dp = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params, maxLbKnots, shared, activeMaxPos)
+  if (!dp.ok && !hadHardInfeasible) {
+    const retryPlan: ReadonlyArray<readonly [number, number]> = [
+      [Math.max(16, params.beamWidth), 3],
+      [Math.max(24, params.beamWidth), 4],
+    ]
+    for (const [bw, mPos] of retryPlan) {
+      let widened = false
+      for (let k = 1; k <= K; k++) {
+        const targetLen = Math.max(minKeepByKnot[k], bw)
+        const nextSlice = rankedByKnot[k].slice(0, targetLen)
+        if (nextSlice.length > candByKnot[k].length) {
+          candByKnot[k] = nextSlice
+          widened = true
+        }
+      }
+      if (!widened && mPos <= activeMaxPos) continue
+      activeMaxPos = mPos
+      dp = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params, maxLbKnots, shared, activeMaxPos)
+      if (dp.ok) break
     }
   }
-  const prevSet = new Set<number>(prev.placement.blocks)
-  const nextSet = new Set<number>(next.placement.blocks)
-  const retained = prev.placement.blocks.filter((b) => nextSet.has(b))
-  const outgoing = prev.placement.blocks.filter((b) => !nextSet.has(b))
-  const incoming = next.placement.blocks.filter((b) => !prevSet.has(b))
-  const kind = next.transitionPolicy === 'cut' ? 'cut' : 'move'
-  return { kind, startSec: boundarySec, endSec: boundarySec, outgoing, retained, incoming }
+
+  // Phase B: Boundary micro-shift (dependency-closed BEFORE clause check!) + neighbor-priced B&B augmentation.
+  // Round 0 seeds from BOTH the winning `activeMaxPos` path and the complementary 1-pos backbone (warm cache)
+  // so Phase B never loses a stronger refinement trajectory when Phase A's 2-pos tie-break shifts one boundary.
+  if (dp.ok) {
+    const pricedIntervalKeys = new Set<string>()
+    const maxRounds = 2
+    for (let round = 0; round < maxRounds; round++) {
+      let added = 0
+      const seedPaths: Array<readonly DagEdge[]> = [dp.edges]
+      if (round === 0 && activeMaxPos > 1) {
+        const dpComp = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params, maxLbKnots, shared, 1)
+        if (dpComp.ok && dpComp.edges.length > 0) seedPaths.push(dpComp.edges)
+      }
+      const intervals: Array<{ i: number; j: number; prevMask: Mask | null; nextMask: Mask | null }> = []
+      for (const edges of seedPaths) {
+        for (let ei = 0; ei < edges.length; ei++) {
+          const e = edges[ei]
+          const m = e.toConfig.mask
+          const t = e.toConfig.tierPx
+          const scale = solver.scaleForTier(t)
+          for (const dk of [-2, -1, 1, 2]) {
+            const kj = e.j + dk
+            if (kj < 1 || kj > K) continue
+            const kjA0 = tl.knotAtomIdx[kj - 1]
+            const kjA1 = tl.knotAtomIdx[kj]
+            const kjWin = solver.worldWindowForXSpan(tl.atoms[kjA0].x0, tl.atoms[kjA1 - 1].x1, scale)
+            const closed = solver.depClose(maskToBlocks(m, B), kjWin).blocks
+            const cm = blocksToMask(closed)
+            if (!satisfiesClauses(cm, tl.knotClauses[kj - 1])) continue
+            if (!solver.fitsFixed(closed, scale, kjWin)) continue
+            if (!candByKnot[kj].some((x) => x.tierPx === t && maskEq(x.mask, cm))) {
+              candByKnot[kj].push({ mask: cm, tierPx: t })
+              added++
+            }
+          }
+          const pushIv = (iK: number, jK: number, prevM: Mask | null, nextM: Mask | null) => {
+            const ivKey = `${iK}:${jK}:${prevM ? maskKey(prevM) : '-'}:${nextM ? maskKey(nextM) : '-'}`
+            if (pricedIntervalKeys.has(ivKey)) return
+            pricedIntervalKeys.add(ivKey)
+            intervals.push({ i: iK, j: jK, prevMask: prevM, nextMask: nextM })
+          }
+          pushIv(
+            edges[ei].i,
+            edges[ei].j,
+            ei > 0 ? edges[ei - 1].toConfig.mask : null,
+            ei + 1 < edges.length ? edges[ei + 1].toConfig.mask : null
+          )
+          if (ei + 1 < edges.length && edges[ei + 1].t1 - edges[ei].t0 <= params.maxLookbackSec) {
+            pushIv(
+              edges[ei].i,
+              edges[ei + 1].j,
+              ei > 0 ? edges[ei - 1].toConfig.mask : null,
+              ei + 2 < edges.length ? edges[ei + 2].toConfig.mask : null
+            )
+          }
+        }
+      }
+      for (const iv of intervals) {
+        const a0 = tl.knotAtomIdx[iv.i], a1 = tl.knotAtomIdx[iv.j]
+        const clauses = collectKnotRangeClauses(tl, iv.i, iv.j)
+        const bonus = new Float64Array(B)
+        for (let b = 0; b < B; b++) {
+          let bon = 0
+          if (iv.prevMask) bon += maskHas(iv.prevMask, b) ? params.tauSwap : -params.tauSwap
+          if (iv.nextMask) bon += maskHas(iv.nextMask, b) ? params.tauSwap : -params.tauSwap
+          bonus[b] = bon
+        }
+        const x0 = tl.atoms[a0].x0, x1 = tl.atoms[a1 - 1].x1
+        for (const tierPx of params.tiersPx) {
+          const scale = solver.scaleForTier(tierPx)
+          const win = solver.worldWindowForXSpan(x0, x1, scale)
+          const coreRes = solveMandatoryCoresBnB(clauses, scale, win, solver, B, 3, 500)
+          if (coreRes.status !== 'ok') continue
+          for (const core of coreRes.cores) {
+            for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, a1, tierPx, win, core, params, 2, bonus)) {
+              const closed = solver.depClose(maskToBlocks(m, B), win).blocks
+              if (!solver.fitsFixed(closed, scale, win)) continue
+              const cm = blocksToMask(closed)
+              if (!candByKnot[iv.j].some((x) => x.tierPx === tierPx && maskEq(x.mask, cm))) {
+                candByKnot[iv.j].push({ mask: cm, tierPx })
+                added++
+              }
+            }
+          }
+        }
+      }
+      if (added === 0) break
+      const dpNext = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params, maxLbKnots, shared, activeMaxPos)
+      if (dpNext.ok && dpNext.totalObjective > dp.totalObjective + 1e-6) dp = dpNext
+      else break
+    }
+  }
+
+  // Honest ADR-6 diagnostic if no path was found, followed by clean safe fallback layout
+  if (!dp.ok || dp.edges.length === 0) {
+    if (!hadHardInfeasible) {
+      const kBlk = Math.max(0, Math.min(K, dp.firstBlockedKnot))
+      const tBlk0 = tl.knotSec[Math.max(0, kBlk - 1)]
+      const tBlk1 = tl.knotSec[kBlk]
+      diagnostics.push({
+        code: 'SEARCH_LIMIT_REACHED',
+        severity: 'warning',
+        conflictSecRange: [tBlk0, tBlk1],
+        conflictTickRange: [model.perfTickAtSec(tBlk0), model.perfTickAtSec(tBlk1)],
+        message: `Auto gap '${gapId}' candidate graph found no certified path past ${tBlk1.toFixed(2)}s; falling back to safe layout.`,
+      })
+    }
+    // Prefer a readable >=18px fit of top active blocks before allowing below-min overview
+    const fallbackP =
+      (allActiveBlocks.length > 0
+        ? solver.fit(span.seqStart, span.seqEnd, allActiveBlocks, { targetStaffPx: DIRECTED_TIER_STAFF_PX[1], allowBelowMin: false })
+        : null) ??
+      (allActiveBlocks.length > 0
+        ? solver.fit(span.seqStart, span.seqEnd, allActiveBlocks, { targetStaffPx: DIRECTED_TIER_STAFF_PX[1], allowBelowMin: true })
+        : null) ??
+      solver.fitOverview(span.seqStart, span.seqEnd)
+    return [{
+      id: `${gapId}:fallback`, source: 'auto',
+      intent: fallbackP.isOverviewIdentity ? 'overview' : 'focus',
+      ...span, placement: fallbackP, primaryBlocks: [], explicitCut: false,
+    }]
+  }
+
+  // Coalesce consecutive zero-motion hold edges carrying the exact same Placement reference into one PlannedShot
+  const shots: RawScheduledShot[] = []
+  for (let ei = 0; ei < dp.edges.length; ei++) {
+    const e = dp.edges[ei]
+    const prev = shots.length > 0 ? shots[shots.length - 1] : null
+    if (prev && e.cert.mode === 'hold' && prev.placement === e.toConfig.placement) {
+      shots[shots.length - 1] = {
+        ...prev,
+        endSec: e.t1,
+        seqEnd: ei === dp.edges.length - 1 ? span.seqEnd : seqAtTimeSec(model, Math.max(e.t0, e.t1 - 1e-4)),
+        perfTickEnd: ei === dp.edges.length - 1 ? span.perfTickEnd : perfTickAtTimeSec(model, e.t1),
+      }
+      continue
+    }
+    const sStart = ei === 0 ? span.seqStart : seqAtTimeSec(model, e.t0)
+    const sEnd = ei === dp.edges.length - 1 ? span.seqEnd : Math.max(sStart, seqAtTimeSec(model, Math.max(e.t0, e.t1 - 1e-4)))
+    const pTick0 = ei === 0 ? span.perfTickStart : perfTickAtTimeSec(model, e.t0)
+    const pTick1 = ei === dp.edges.length - 1 ? span.perfTickEnd : Math.max(pTick0 + 1, perfTickAtTimeSec(model, e.t1))
+    shots.push({
+      id: `${gapId}:${shots.length}`,
+      source: 'auto',
+      intent: 'focus',
+      seqStart: sStart,
+      seqEnd: sEnd,
+      perfTickStart: pTick0,
+      perfTickEnd: pTick1,
+      startSec: e.t0,
+      endSec: e.t1,
+      placement: e.toConfig.placement,
+      primaryBlocks: e.toConfig.placement.blocks,
+      explicitCut: false,
+      preCertified: e.fromConfig ? e.cert : undefined,
+    })
+  }
+  return shots
 }
 
 /**
- * Find the performed occurrence index covering audio time `timeSec`.
- */
-function findSeqAtTimeSec(model: OccurrencePassageModel, timeSec: number): number {
-  const M = model.measureCount
-  if (M <= 1) return 0
-  let lo = 0
-  let hi = M - 1
-  let best = 0
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1
-    const midStart = model.secAtPerfTick(model.occurrences[mid].perfTickStart)
-    if (midStart <= timeSec) {
-      best = mid
-      lo = mid + 1
-    } else {
-      hi = mid - 1
-    }
-  }
-  return best
-}
-
-/**
- * Solve one authored v2 DirectionShot over `[seqStart, seqEnd]`:
- *   - `overview`: exact native Verovio identity placement
- *   - `focus`: required `primary` (never silently dropped; emits diagnostic if <24px)
- *     -> priority-ordered `context` -> optional `fill: 'auto'` completion
+ * Solve one authored v2 DirectionShot over `[seqStart, seqEnd]`.
+ * ADR-6 fail-fast: ANY invalid/unknown `primary` StaffRef emits `DIRECTION_UNKNOWN_REF` and returns `null`
+ * so the caller explicitly falls back to automatic DAG planning (zero silent 6-block stuffing!).
  */
 function solveAuthoredShotPlacement(
   model: OccurrencePassageModel,
   solver: PlacementSolver,
+  worldXAtSec: (sec: number) => number,
   spec: DirectionShotSpec,
   shotId: string,
   span: TickSpan,
+  params: DirectorParams,
   diagnostics: DirectionDiagnostic[]
-): { placement: Placement; primaryBlocks: number[]; intent: DirectionShotIntent } {
+): { placement: Placement; primaryBlocks: number[]; intent: DirectionShotIntent } | null {
   const { seqStart, seqEnd } = span
   if (spec.intent === 'overview') {
-    return {
-      placement: solver.fitOverview(seqStart, seqEnd),
-      primaryBlocks: [],
-      intent: 'overview',
-    }
+    return { placement: solver.fitOverview(seqStart, seqEnd), primaryBlocks: [], intent: 'overview' }
   }
 
   const focusSpec = spec as DirectionFocusShotSpec
   const primaryBlocks: number[] = []
   const seen = new Set<number>()
+  let hasInvalidPrimary = false
 
   for (const ref of focusSpec.primary) {
     const resolved = model.resolveStaffRefToBlocks(ref)
     if (!resolved) {
+      hasInvalidPrimary = true
       diagnostics.push({
         code: 'DIRECTION_UNKNOWN_REF',
         severity: 'warning',
         shotId,
-        message: `Authored shot '${shotId}' references unknown/invalid StaffRef '${ref}'.`,
+        message: `Authored shot '${shotId}' references unknown/invalid primary StaffRef '${ref}'; rejecting shot and falling back to automatic planning.`,
       })
       continue
     }
     for (const b of resolved) {
-      if (!seen.has(b)) {
-        seen.add(b)
-        primaryBlocks.push(b)
-      }
+      if (!seen.has(b)) { seen.add(b); primaryBlocks.push(b) }
     }
   }
 
-  // Fallback if all refs were invalid: pick active staves cleanly
-  if (primaryBlocks.length === 0) {
-    const active = barRangeActiveBlocks(model, seqStart, seqEnd)
-    for (const b of active.slice(0, 6)) {
-      seen.add(b)
-      primaryBlocks.push(b)
-    }
-    if (primaryBlocks.length === 0) {
-      return {
-        placement: solver.fitOverview(seqStart, seqEnd),
-        primaryBlocks: [],
-        intent: 'overview',
-      }
-    }
-  }
+  // ADR-6 fail-fast: reject invalid authored shot instead of silently injecting arbitrary active blocks
+  if (hasInvalidPrimary || primaryBlocks.length === 0) return null
 
-  // Check if primary alone meets the 24px readability floor
-  const [visStart, visEnd] = solver.visibleSeqRangeForScale(seqStart, seqEnd, solver.minFocusScale)
-  const minMaxH = solver.availH / solver.minFocusScale
-  const primaryFit = solver.fit(seqStart, seqEnd, primaryBlocks, {
-    targetStaffPx: DIRECTED_TARGET_STAFF_PX,
-    allowBelowMin: false,
-  })
+  const sStart = model.secAtPerfTick(span.perfTickStart)
+  const sEnd = Math.max(sStart + 0.05, model.secAtPerfTick(span.perfTickEnd))
+  const x0 = worldXAtSec(sStart)
+  const x1 = Math.max(x0, worldXAtSec(sEnd))
 
-  if (!primaryFit) {
-    // Never silently drop authored primary: render all primary at safe fit scale & emit diagnostic
+  // Check if primary fits at >= 18px floor
+  const s18 = solver.scaleForTier(DIRECTED_MIN_STAFF_PX)
+  const w18 = solver.worldWindowForXSpan(x0, x1, s18)
+  const primaryFit18 = solver.placeFixed(primaryBlocks, s18, w18, [seqStart, seqEnd])
+  if (!primaryFit18) {
     const degraded =
-      solver.fit(seqStart, seqEnd, primaryBlocks, {
-        targetStaffPx: DIRECTED_MIN_STAFF_PX,
-        allowBelowMin: true,
-      }) ?? solver.fitOverview(seqStart, seqEnd)
-
-    // Suggest concrete single-block removals that bring the shot back above 24px
+      solver.fit(seqStart, seqEnd, primaryBlocks, { targetStaffPx: DIRECTED_MIN_STAFF_PX, allowBelowMin: true }) ??
+      solver.fitOverview(seqStart, seqEnd)
     const dropSuggestions: string[] = []
     for (const b of primaryBlocks) {
       const reduced = primaryBlocks.filter((x) => x !== b)
-      if (reduced.length > 0 && solver.measureBlocksHeight(visStart, visEnd, reduced) <= minMaxH + 0.5) {
+      if (reduced.length > 0 && solver.fitsFixed(reduced, s18, w18)) {
         dropSuggestions.push(model.roster.blocks[b].canonicalRef)
       }
     }
@@ -1270,8 +1277,7 @@ function solveAuthoredShotPlacement(
     return { placement: degraded, primaryBlocks, intent: 'focus' }
   }
 
-  // Admit priority-ordered context refs while staying >= 24px (skip silent multi-staff divisi members;
-  // oversized candidate does not block smaller subsequent candidates)
+  // Admit priority-ordered context refs while staying >= 18px
   const admitted = [...primaryBlocks]
   if (focusSpec.context && focusSpec.context.length > 0) {
     for (const ref of focusSpec.context) {
@@ -1288,46 +1294,90 @@ function solveAuthoredShotPlacement(
       const isMultiDivisi = resolved.length > 1
       for (const b of resolved) {
         if (seen.has(b)) continue
-        if (isMultiDivisi && !soundingTicks(model, b, span)) continue
-        const trial = [...admitted, b]
-        if (solver.measureBlocksHeight(visStart, visEnd, trial) <= minMaxH + 0.5) {
-          admitted.push(b)
-          seen.add(b)
-        }
+        if (isMultiDivisi && !blockSoundsInTickSpan(model, b, span)) continue
+        const trial = [...admitted, b].sort((u, v) => u - v)
+        if (solver.fitsFixed(trial, s18, w18)) { admitted.push(b); seen.add(b) }
       }
     }
   }
 
-  // Optional fill === 'auto': let the lexicographic planner complete remaining musical coverage >= 24px
-  let finalBlocks = admitted
+  // Optional fill === 'auto': satisfy active motif hard clauses first (preserving independent entrances before doublings),
+  // then complete remaining headroom with our order-invariant Top-M objective filler.
+  let finalBlocks = admitted.sort((u, v) => u - v)
   if (focusSpec.fill === 'auto') {
-    const ctx = buildPassageScoringContext(model, span)
-    finalBlocks = selectBlocksLexicographically(
-      model,
-      solver,
-      ctx,
-      visStart,
-      visEnd,
-      minMaxH,
-      admitted
-    )
+    const tlShot = buildGapEvidenceAndKnots(model, solver, sStart, sEnd, worldXAtSec, params)
+    if (tlShot.atoms.length > 0) {
+      let fillCore = blocksToMask(finalBlocks)
+      // Give strong linear priority to any block that hits an unhit motif clause in this authored shot
+      // (while respecting sounding activity inside each cue's exact tick interval).
+      const bonus = new Float64Array(model.blockCount)
+      const shotClauses = collectKnotRangeClauses(tlShot, 0, tlShot.K)
+      // First try exact B&B core hitting primary + all active motif clauses simultaneously
+      const coreWithPrimary = [
+        ...finalBlocks.map((b) => ({ id: `pri:${b}`, source: 'prominence' as const, blocks: [b] })),
+        ...shotClauses.filter((c) => c.source === 'motif'),
+      ]
+      const hitRes = solveMandatoryCoresBnB(coreWithPrimary, s18, w18, solver, model.blockCount, 8, 500)
+      if (hitRes.status === 'ok' && hitRes.cores.length > 0) {
+        // Pick the highest-scoring minimal core so sounding chairs naturally win explicit OR clauses
+        let bestCore = hitRes.cores[0]
+        let bestCoreSc = evalAtomsReward(tlShot, 0, tlShot.atoms.length, bestCore, DIRECTED_MIN_STAFF_PX, params)
+        for (let ci = 1; ci < hitRes.cores.length; ci++) {
+          const sc = evalAtomsReward(tlShot, 0, tlShot.atoms.length, hitRes.cores[ci], DIRECTED_MIN_STAFF_PX, params)
+          if (sc > bestCoreSc + 1e-7) { bestCoreSc = sc; bestCore = hitRes.cores[ci] }
+        }
+        fillCore = bestCore
+      } else {
+        // Under tight capacity where not every motif singleton fits, ensure every distinct motif cue
+        // gets a strong first-representative bonus (independent entrances beat doubling copies!).
+        for (const c of model.cues) {
+          if (c.kind !== 'motif' || c.perfTickEnd <= span.perfTickStart || c.perfTickStart >= span.perfTickEnd) continue
+          const cueSpan: TickSpan = {
+            seqStart: Math.max(span.seqStart, c.seqStart),
+            seqEnd: Math.min(span.seqEnd, c.seqEnd),
+            perfTickStart: Math.max(span.perfTickStart, c.perfTickStart),
+            perfTickEnd: Math.min(span.perfTickEnd, c.perfTickEnd),
+          }
+          const cueSounding: number[] = []
+          for (const rs of c.requirementBlockSets) {
+            for (const b of rs) {
+              if (!cueSounding.includes(b) && blockSoundsInTickSpan(model, b, cueSpan)) cueSounding.push(b)
+            }
+          }
+          if (cueSounding.length === 1) {
+            bonus[cueSounding[0]] += 50.0
+          } else if (cueSounding.length > 1) {
+            // Boost canonical first sounding representative of this cue strongly; secondary copy slightly
+            cueSounding.sort((a, b) => a - b)
+            bonus[cueSounding[0]] += 40.0
+            for (let i = 1; i < cueSounding.length; i++) bonus[cueSounding[i]] += 2.0
+          }
+        }
+      }
+      const filled = generateTopMSubsetsExactOrGuided(
+        model, tlShot, solver, 0, tlShot.atoms.length, DIRECTED_MIN_STAFF_PX, w18, fillCore, params, 1, bonus
+      )
+      if (filled.length > 0) finalBlocks = maskToBlocks(filled[0], model.blockCount)
+    }
   }
 
-  const finalPlacement =
-    solver.fit(seqStart, seqEnd, finalBlocks, {
-      targetStaffPx: DIRECTED_TARGET_STAFF_PX,
-      allowBelowMin: true,
-    }) ?? primaryFit
-
-  return { placement: finalPlacement, primaryBlocks, intent: 'focus' }
+  // Pick the highest locked tier in {32, 24, 18} that fits `finalBlocks` cleanly
+  for (const tierPx of [32, 24, 18] as const) {
+    const s = solver.scaleForTier(tierPx)
+    const w = solver.worldWindowForXSpan(x0, x1, s)
+    const p = solver.placeFixed(finalBlocks, s, w, [seqStart, seqEnd])
+    if (p) return { placement: p, primaryBlocks, intent: 'focus' }
+  }
+  return { placement: primaryFit18, primaryBlocks, intent: 'focus' }
 }
 
 /**
  * Layer 3 entry point: compiles one unified `PresentationPlan` from `OccurrencePassageModel` +
- * `PlacementSolver` + optional v2 `DirectionFile` (sparse editorial overrides or full curation).
+ * `PlacementSolver` + optional v2 `DirectionFile`.
  */
 export function planDirectedPresentation(input: PlanDirectedPresentationInput): PresentationPlan {
   const { model, solver, meter, form } = input
+  const params: DirectorParams = { ...DEFAULT_DIRECTOR_PARAMS, ...(input.params ?? {}) }
   const diagnostics: DirectionDiagnostic[] = []
   const occs = model.occurrences
   const M = occs.length
@@ -1351,12 +1401,10 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     }
   }
 
-  // Validate optional v2 direction file roster binding
+  const worldXAtSec = buildWorldXAtSec(model, input.cameraKnots)
+
   let activeDirection: DirectionFile | undefined = input.direction
-  if (
-    activeDirection &&
-    (!model.rosterHash || activeDirection.staffRosterHash !== model.rosterHash)
-  ) {
+  if (activeDirection && (!model.rosterHash || activeDirection.staffRosterHash !== model.rosterHash)) {
     diagnostics.push({
       code: 'DIRECTION_ROSTER_HASH_MISMATCH',
       severity: 'warning',
@@ -1365,17 +1413,26 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     activeDirection = undefined
   }
 
-  // 1. Project authored shots onto performance occurrences
-  const authoredItems: RawScheduledSegment[] = []
+  // Collect form section boundaries (mandatory decision knots in automatic gaps)
   const maxScoreTick = totalMovementTicks(meter)
+  const formBoundarySecs: number[] = []
+  if (form && form.length > 0) {
+    for (const sec of form) {
+      const st = clamp(barBeatToTick(sec.mStart, 1, meter), 0, maxScoreTick)
+      const en = clamp(barBeatToTick(sec.mEnd + 1, 1, meter), st, maxScoreTick)
+      for (const sp of projectScoreSpanToOccurrences(st, en, occs)) {
+        formBoundarySecs.push(model.secAtPerfTick(sp.perfTickStart))
+      }
+    }
+  }
 
+  // 1. Project & solve valid authored shots (rejecting invalid primary refs cleanly per ADR-6)
+  const authoredItems: RawScheduledShot[] = []
   if (activeDirection && activeDirection.shots.length > 0) {
     for (const spec of activeDirection.shots) {
       const rawStart = clamp(barBeatToTick(spec.start.m, spec.start.beat ?? 1, meter), 0, maxScoreTick)
       const rawEnd = clamp(
-        spec.end.m === meter.totalMeasures + 1
-          ? maxScoreTick
-          : barBeatToTick(spec.end.m, spec.end.beat ?? 1, meter),
+        spec.end.m === meter.totalMeasures + 1 ? maxScoreTick : barBeatToTick(spec.end.m, spec.end.beat ?? 1, meter),
         rawStart,
         maxScoreTick
       )
@@ -1393,66 +1450,113 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
       for (let k = 0; k < projected.length; k++) {
         const span = projected[k]
         const shotId = projected.length > 1 ? `${spec.id}#p${span.passIndex}` : spec.id
-        const solved = solveAuthoredShotPlacement(
-          model,
-          solver,
-          spec,
-          shotId,
-          span,
-          diagnostics
-        )
+        const solved = solveAuthoredShotPlacement(model, solver, worldXAtSec, spec, shotId, span, params, diagnostics)
+        if (!solved) continue // Rejected invalid shot -> gap will be planned automatically!
+        const startSec = model.secAtPerfTick(span.perfTickStart)
+        const endSec = Math.max(startSec + 0.05, model.secAtPerfTick(span.perfTickEnd))
         authoredItems.push({
           id: shotId,
           source: 'authored',
-          transitionPolicy: spec.transition ?? 'auto',
+          intent: solved.intent,
           seqStart: span.seqStart,
           seqEnd: span.seqEnd,
           perfTickStart: span.perfTickStart,
           perfTickEnd: span.perfTickEnd,
-          startSec: model.secAtPerfTick(span.perfTickStart),
-          endSec: model.secAtPerfTick(span.perfTickEnd),
+          startSec,
+          endSec,
           placement: solved.placement,
           primaryBlocks: solved.primaryBlocks,
-          intent: solved.intent,
+          explicitCut: spec.transition === 'cut',
         })
       }
     }
-    authoredItems.sort((a, b) => a.perfTickStart - b.perfTickStart)
   }
+  authoredItems.sort((a, b) => a.perfTickStart - b.perfTickStart || a.perfTickEnd - b.perfTickEnd)
 
-  // 2. Partition timeline into interleaved authored segments and auto-planned uncovered gaps
-  const rawSegments: RawScheduledSegment[] = []
-  let cursor = 0
-  const fillUntil = (end: number, right?: Placement) => {
-    if (end <= cursor) return
-    const left = rawSegments[rawSegments.length - 1]?.placement
-    rawSegments.push(...planAutoGap(model, solver, meter, tickSpan(model, cursor, end), left, right, form))
-  }
+  // 2. Fill every non-authored gap across `[0, durationSec]` using our unified Semi-Markov DAG solver
+  const totalPerfTicks = occs[M - 1].perfTickEnd
+  const rawTimeline: RawScheduledShot[] = []
+  let cursorTick = 0
+  let cursorSec = 0
+  let gapIdx = 0
+
   for (const item of authoredItems) {
-    fillUntil(item.perfTickStart, item.placement)
-    rawSegments.push(item)
-    cursor = item.perfTickEnd
+    if (item.perfTickStart > cursorTick + 1 && item.startSec > cursorSec + 0.05) {
+      const gapSeq0 = seqAtTimeSec(model, cursorSec)
+      const gapSeq1 = Math.max(gapSeq0, seqAtTimeSec(model, Math.max(cursorSec, item.startSec - 1e-4)))
+      const gapShots = solveAutoGapConfigGraph(
+        model, solver, worldXAtSec, `auto:g${gapIdx++}`,
+        { seqStart: gapSeq0, seqEnd: gapSeq1, perfTickStart: cursorTick, perfTickEnd: item.perfTickStart, startSec: cursorSec, endSec: item.startSec },
+        formBoundarySecs, params, diagnostics
+      )
+      rawTimeline.push(...gapShots)
+    }
+    rawTimeline.push(item)
+    cursorTick = Math.max(cursorTick, item.perfTickEnd)
+    cursorSec = Math.max(cursorSec, item.endSec)
   }
-  fillUntil(model.projection.totalPerfTicks)
 
-  // 3. Emit final PlannedShot list and compile tofucurd quintic-integral MotionRuns across
-  //    every consecutive non-cut shot sequence (unified across auto, authored, focus & overview).
-  const N = rawSegments.length
-  const shots: PlannedShot[] = rawSegments.map((seg, i) => {
-    const startSec = i === 0 ? 0 : seg.startSec
-    const endSec = i === N - 1 ? model.durationSec : seg.endSec
+  if (cursorSec < model.durationSec - 0.05) {
+    const gapSeq0 = seqAtTimeSec(model, cursorSec)
+    const gapShots = solveAutoGapConfigGraph(
+      model, solver, worldXAtSec, `auto:g${gapIdx++}`,
+      { seqStart: gapSeq0, seqEnd: M - 1, perfTickStart: cursorTick, perfTickEnd: totalPerfTicks, startSec: cursorSec, endSec: model.durationSec },
+      formBoundarySecs, params, diagnostics
+    )
+    rawTimeline.push(...gapShots)
+  }
+
+  if (rawTimeline.length === 0) {
+    const fallbackP = solver.fitOverview(0, M - 1)
+    rawTimeline.push({
+      id: 'auto:overview', source: 'auto', intent: 'overview',
+      seqStart: 0, seqEnd: M - 1, perfTickStart: 0, perfTickEnd: totalPerfTicks,
+      startSec: 0, endSec: model.durationSec, placement: fallbackP, primaryBlocks: [], explicitCut: false,
+    })
+  }
+
+  // Ensure exact continuous coverage [0, durationSec]
+  rawTimeline[0] = { ...rawTimeline[0], startSec: 0, perfTickStart: 0, seqStart: 0 }
+  rawTimeline[rawTimeline.length - 1] = {
+    ...rawTimeline[rawTimeline.length - 1],
+    endSec: model.durationSec,
+    perfTickEnd: totalPerfTicks,
+    seqEnd: M - 1,
+  }
+
+  // 3. Build `PlannedShot[]` + `preCertified` transition map and compile `MotionRun[]`
+  const preCertified = new Map<number, ThreePhaseCertification>()
+  const shots: PlannedShot[] = rawTimeline.map((seg, idx) => {
     const primaryMask = new Uint8Array(model.staffCount)
     for (const b of seg.primaryBlocks) {
       const blk = model.roster.blocks[b]
+      if (!blk) continue
       for (let s = blk.startStaff; s <= blk.endStaff; s++) primaryMask[s] = 1
     }
     const sounding = model.soundingMaskForPerfInterval(seg.perfTickStart, seg.perfTickEnd)
     const omissions = computeOmittedGapsForMask(seg.placement.visibleMask, sounding, model.staffGeoms)
-    const transition = buildShotTransition(
-      i > 0 ? rawSegments[i - 1] : undefined,
-      seg,
-      startSec
-    )
+
+    let transition: PlannedTransition
+    if (idx === 0) {
+      transition = { kind: 'none', startSec: seg.startSec, endSec: seg.startSec, outgoing: [], retained: [...seg.placement.blocks], incoming: [] }
+    } else {
+      const prevBlocks = rawTimeline[idx - 1].placement.blocks
+      const curBlocks = seg.placement.blocks
+      const prevSet = new Set<number>(prevBlocks)
+      const curSet = new Set<number>(curBlocks)
+      const outgoing = prevBlocks.filter((b) => !curSet.has(b))
+      const retained = prevBlocks.filter((b) => curSet.has(b))
+      const incoming = curBlocks.filter((b) => !prevSet.has(b))
+      if (seg.explicitCut) {
+        transition = { kind: 'cut', startSec: seg.startSec, endSec: seg.startSec, outgoing, retained, incoming }
+      } else {
+        if (seg.preCertified) preCertified.set(idx, seg.preCertified)
+        const t0 = seg.preCertified ? seg.preCertified.t0 : seg.startSec
+        const t3 = seg.preCertified ? seg.preCertified.t3 : seg.startSec
+        transition = { kind: 'move', startSec: t0, endSec: t3, outgoing, retained, incoming }
+      }
+    }
+
     return {
       id: seg.id,
       intent: seg.intent,
@@ -1461,8 +1565,8 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
       seqEnd: seg.seqEnd,
       perfTickStart: seg.perfTickStart,
       perfTickEnd: seg.perfTickEnd,
-      startSec,
-      endSec,
+      startSec: seg.startSec,
+      endSec: seg.endSec,
       placement: seg.placement,
       primaryMask,
       sounding,
@@ -1471,7 +1575,28 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     }
   })
 
-  const motion = compileMotionRuns(shots, model, solver, (sec) => findSeqAtTimeSec(model, sec))
+  const compiled = compileMotionRuns(shots, model.staffGeoms, model.roster.blocks, solver, worldXAtSec, preCertified)
+  for (const cutIdx of compiled.promotedCutShotIndices) {
+    const prevShot = cutIdx > 0 ? shots[cutIdx - 1] : null
+    const curShot = shots[cutIdx]
+    if (!curShot) continue
+    diagnostics.push({
+      code: 'NO_FEASIBLE_TRANSITION',
+      severity: 'warning',
+      shotId: curShot.id,
+      conflictSecRange: [prevShot ? prevShot.startSec : curShot.startSec, curShot.endSec],
+      conflictTickRange: [prevShot ? prevShot.perfTickStart : curShot.perfTickStart, curShot.perfTickEnd],
+      message: `No physically certifiable 3-phase transition into shot '${curShot.id}' at ${curShot.startSec.toFixed(2)}s; promoted to clean cut.`,
+    })
+  }
+  const finalShots =
+    compiled.promotedCutShotIndices.length === 0
+      ? shots
+      : shots.map((sh, idx) =>
+          compiled.promotedCutShotIndices.includes(idx)
+            ? { ...sh, transition: { ...sh.transition, kind: 'cut' as const, startSec: sh.startSec, endSec: sh.startSec } }
+            : sh
+        )
 
   return {
     durationSec: model.durationSec,
@@ -1485,10 +1610,9 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     blocks: model.roster.blocks,
     origWorldTopY: input.origWorldTopY,
     origWorldBottomY: input.origWorldBottomY,
-    shots,
-    motion,
+    shots: finalShots,
+    motion: compiled.runs,
     diagnostics,
     authored: authoredItems.length > 0,
   }
 }
-

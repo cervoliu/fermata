@@ -8,8 +8,12 @@ import type {
   SemanticTarget,
   StaffRef,
 } from '../../core/types'
-import { barBeatToTick, tickToTime, ticksPerBeat, totalMovementTicks } from '../../core/tickMapper'
-import { findOccurrenceAtPerfTick, type ContinuousScoreProjection, type ScoreOccurrence } from './continuousScoreProjection'
+import { barBeatToTick, tickToTime, timeToTick, totalMovementTicks } from '../../core/tickMapper'
+import {
+  findOccurrenceAtPerfTick,
+  type ContinuousScoreProjection,
+  type ScoreOccurrence,
+} from './continuousScoreProjection'
 import type { StaffGeom } from './staffGutter'
 import type { MeasureGeom } from './scrollCamera'
 import type { PartStaffMap, SoundingStateEntry } from './timemapIndex'
@@ -21,8 +25,12 @@ export const GRAND_STAFF_MIDI_PROGRAMS = new Set<number>([
   1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 18, 19, 20, 21, 22, 23, 24, 47,
 ])
 
-const GRAND_STAFF_NAME_RE =
-  /\b(harp|harfe|arpa|piano|pianoforte|klavier|organ|orgel|celest[ae]|harpsichord|cembalo|marimba|vibraphone|accordion)\b/i
+const GRAND_STAFF_SOUND_EXACT = new Set<string>([
+  'pluck.harp',
+  'pitched-percussion.marimba',
+  'pitched-percussion.vibraphone',
+  'pitched-percussion.celesta',
+])
 
 const STAFF_REF_RE = /^([^#\s]+)(?:#([1-9][0-9]*))?$/
 
@@ -35,6 +43,26 @@ const STEP_TO_SEMITONE: Record<string, number> = {
   A: 9,
   B: 11,
 }
+
+const DYN_LEVELS: Record<string, number> = {
+  pppp: 0.5, ppp: 1, pp: 2, p: 3, mp: 4, mf: 5,
+  f: 6, ff: 7, fff: 8, ffff: 8.5,
+  fp: 6, sf: 6.5, sfz: 7, sffz: 7.5, fz: 6.5, rf: 6.5, rfz: 6.5,
+}
+const PROM_RE = /\b(hervortretend|hauptstimme|schalltrichter\s+auf|mit\s+aufgehobenem|marcato\s+assai|en\s+dehors|in\s+rilievo)\b/i
+const EXPR_RE = /\b(espress|espr\.?|dolce|cantabile|mit\s+ausdruck|ausdrucksvoll|con\s+espressione|molto\s+espr|sehr\s+gesangvoll)\b/i
+const SOLO_RE = /\b(solo|soli)\b/i
+const PIZZ_RE = /\b(pizz\.?|pizzicato)\b/i
+const ARCO_RE = /\b(arco)\b/i
+
+export const NOTE_FLAG_UNPITCHED = 1
+export const NOTE_FLAG_TIE_STOP = 2
+export const NOTE_FLAG_SLUR = 4
+export const NOTE_FLAG_TREMOLO = 8
+export const NOTE_FLAG_PIZZ = 16
+export const NOTE_FLAG_PROMINENCE = 32
+export const NOTE_FLAG_EXPRESSIVE = 64
+export const NOTE_FLAG_SOLO = 128
 
 export interface PartRosterInfo {
   readonly partId: string
@@ -76,19 +104,59 @@ export interface ProjectedCue {
   readonly perfTickEnd: number
   readonly weight: number
   /**
-   * Independent per-instrument alternative sets of block IDs (`R1`, `R2`, ...).
-   * A motif targeting `["horn", "cello"]` yields two separate sets so satisfying cello never satisfies horn.
+   * Conjunction (`AND`) of alternative block-ID `OR`-sets (`R1`, `R2`, ...).
+   * Preserves all authored multi-block `OR`-sets verbatim; applies explicit ADR-2 tutti-cluster
+   * relaxation only to multi-singleton `occ.staves` entries within the same motif occurrence.
    */
   readonly requirementBlockSets: readonly (readonly number[])[]
-  /** Fallback family-level block IDs when no specific instrument target matched. */
   readonly familyBlockIds: readonly number[]
 }
 
-export interface NoteEventSummary {
-  readonly onsetTick: number // 480-TPQ perfTick
-  readonly durTicks: number
-  readonly concertMidi: number | null // null for unpitched percussion
-  readonly isUnpitched: boolean
+/** Compact, structured-cloneable Struct-of-Arrays table of ALL exact 480-TPQ note events across all occurrences. */
+export interface SerializableNoteTable {
+  readonly count: number
+  readonly blockIdx: Uint16Array
+  readonly seq: Uint32Array
+  readonly onsetTick: Int32Array
+  readonly offTick: Int32Array
+  readonly concertMidi: Int16Array // -1 for unpitched
+  readonly dynamicLevel: Float32Array // -1 when absent
+  readonly flags: Uint8Array
+}
+
+/** Pure data payload transferable across Web Workers with zero DOM nodes and zero closures. */
+export interface SerializablePassageModelData {
+  readonly projection: ContinuousScoreProjection // musicXml stripped to '' when sent to Worker
+  readonly occurrences: readonly ScoreOccurrence[]
+  readonly measureGeoms: readonly MeasureGeom[]
+  readonly staffGeoms: readonly StaffGeom[]
+  readonly inkTable: MeasureInkTable
+  readonly roster: Omit<ExtractedScoreRoster, 'partById'>
+  readonly rosterHash: string
+  readonly staffCount: number
+  readonly blockCount: number
+  readonly measureCount: number
+  readonly noteTable: SerializableNoteTable
+  readonly barEntropy: Float32Array // [seq * blockCount + b]
+  readonly barPitchVar: Uint16Array // [seq * blockCount + b]
+  readonly barProm: Uint8Array // [seq * blockCount + b]
+  readonly barExpr: Uint8Array // [seq * blockCount + b]
+  readonly barSolo: Uint8Array // [seq * blockCount + b]
+  readonly soundingFrac: Float32Array // [seq * staffCount + s]
+  readonly soundingFlag: Uint8Array // [seq * staffCount + s]
+  readonly melodicScore: Float32Array // [seq * staffCount + s] objective label-free score
+  readonly lowerContourFrac: Float32Array // [seq * staffCount + s]
+  readonly upperContourFrac: Float32Array // [seq * staffCount + s]
+  readonly meanConcertMidi: Float32Array // [seq * staffCount + s]
+  readonly unpitchedFlag: Uint8Array // [seq * staffCount + s]
+  readonly firstOnsetTick: Int32Array // [seq * staffCount + s]
+  readonly lastOffTick: Int32Array // [seq * staffCount + s]
+  readonly soundingIntervals: readonly (readonly (readonly [number, number])[])[]
+  readonly concertOnsetPcs: readonly (readonly number[])[]
+  readonly cues: readonly ProjectedCue[]
+  /** Optional timemap-derived sounding staff masks for `soundingMaskForPerfInterval`. */
+  readonly soundingStateTicks?: Int32Array
+  readonly soundingStateMasks?: Uint8Array // [idx * staffCount + s]
 }
 
 export interface OccurrencePassageModel {
@@ -103,55 +171,31 @@ export interface OccurrencePassageModel {
   readonly blockCount: number
   readonly measureCount: number
   readonly durationSec: number
-  /** Flat `[seq * staffCount + s]` fraction of measure duration sounding in [0, 1]. */
+  readonly noteTable: SerializableNoteTable
+  readonly barEntropy: Float32Array
+  readonly barPitchVar: Uint16Array
+  readonly barProm: Uint8Array
+  readonly barExpr: Uint8Array
+  readonly barSolo: Uint8Array
   readonly soundingFrac: Float32Array
-  /** Flat `[seq * staffCount + s]` binary real-note sounding flag (0 | 1). */
   readonly soundingFlag: Uint8Array
-  /** Flat `[seq * staffCount + s]` score-only melodic distinctiveness `q(seq, s)` in [0, 1]. */
   readonly melodicScore: Float32Array
-  /** Flat `[seq * staffCount + s]` fraction of bar's sounding time spent as lowest concert pitch `L(t)`. */
   readonly lowerContourFrac: Float32Array
-  /** Flat `[seq * staffCount + s]` fraction of bar's sounding time spent as highest concert pitch `H(t)`. */
   readonly upperContourFrac: Float32Array
-  /** Flat `[seq * staffCount + s]` mean concert MIDI pitch (NaN if silent or unpitched). */
   readonly meanConcertMidi: Float32Array
-  /** Flat `[seq * staffCount + s]` binary unpitched flag (1 if only unpitched percussion notes in bar). */
   readonly unpitchedFlag: Uint8Array
-  /** Flat `[seq * staffCount + s]` earliest performed onset tick in bar (`-1` if silent). */
   readonly firstOnsetTick: Int32Array
-  /** Flat `[seq * staffCount + s]` latest performed release tick in bar (`-1` if silent). */
   readonly lastOffTick: Int32Array
-  /** Flat `[seq * staffCount + s]` merged sorted sounding intervals `[onsetTick, offTick]` per bar/staff. */
   readonly soundingIntervals: readonly (readonly (readonly [number, number])[])[]
-  /** Exact latest release tick of `staffIdx` for any note sounding inside `[startPerfTick, endPerfTick)`. */
-  readonly latestReleaseInInterval: (
-    staffIdx: number,
-    startPerfTick: number,
-    endPerfTick: number
-  ) => number | null
-  /** Exact earliest onset tick of `staffIdx` for any note sounding inside `[startPerfTick, endPerfTick)`. */
-  readonly earliestAttackInInterval: (
-    staffIdx: number,
-    startPerfTick: number,
-    endPerfTick: number
-  ) => number | null
-  /** True iff no staff sounds within `[boundarySec - beforeSec, boundarySec + afterSec]`. */
-  readonly hasSilenceAround: (
-    boundaryPerfTick: number,
-    beforeSec: number,
-    afterSec: number
-  ) => boolean
-  /** Per `(seq, staff)` onset-aligned concert pitch-class keys (`qOnset * 16 + pc`) for doubling Dice. */
   readonly concertOnsetPcs: readonly (readonly number[])[]
-  /** Per `(seq, staff)` signed melodic interval contour keys (`qOnset * 64 + clampedDelta`) for doubling fallback. */
-  readonly intervalContours: readonly (readonly number[])[]
-  /** Projected motif & commentary cues over performance occurrences. */
   readonly cues: readonly ProjectedCue[]
-  /** Exact performance-tick to audio-seconds mapping (with globalDelayMs applied). */
+  readonly serializableData: SerializablePassageModelData
+  readonly latestReleaseInInterval: (staffIdx: number, startPerfTick: number, endPerfTick: number) => number | null
+  readonly earliestAttackInInterval: (staffIdx: number, startPerfTick: number, endPerfTick: number) => number | null
+  readonly hasSilenceAround: (boundaryPerfTick: number, beforeSec: number, afterSec: number) => boolean
   readonly secAtPerfTick: (perfTick: number) => number
-  /** Exact sounding mask over a half-open performance tick interval `[startPerfTick, endPerfTick)`. */
+  readonly perfTickAtSec: (sec: number) => number
   readonly soundingMaskForPerfInterval: (startPerfTick: number, endPerfTick: number) => Uint8Array
-  /** Resolve a v2 canonical StaffRef (`P12` or `P12#k`) to block IDs, or null if invalid. */
   readonly resolveStaffRefToBlocks: (ref: StaffRef) => readonly number[] | null
 }
 
@@ -164,7 +208,6 @@ export interface BuildOccurrencePassageModelInput {
   readonly durationSec: number
   readonly globalDelayMs: number
   readonly meter: MeterSpec
-  /** Precomputed 16-hex SHA-256 of `roster.canonicalText` (matches Python `score_roster.py`). */
   readonly rosterHash?: string
   readonly partStaffMap?: PartStaffMap
   readonly motifs?: readonly MotifDef[]
@@ -172,42 +215,33 @@ export interface BuildOccurrencePassageModelInput {
   readonly commentary?: readonly CommentaryEntry[]
   readonly soundingStates?: readonly SoundingStateEntry[]
   readonly noteToStaffIdx?: ReadonlyMap<string, number>
-  /** Optional synthetic activity fallback when `projection.musicXml` is empty in unit tests. */
   readonly fallbackMeasureActivity?: readonly Uint8Array[]
 }
 
 const clamp = (v: number, lo: number, hi: number): number => (v <= lo ? lo : v >= hi ? hi : v)
 const normalizeWs = (s: string): string => s.trim().replace(/\s+/g, ' ')
 
-function childText(parent: Element | null, tagName: string): string {
-  if (!parent) return ''
-  for (let i = 0; i < parent.children.length; i++) {
-    const ch = parent.children[i]
-    if (ch.localName === tagName) return ch.textContent ?? ''
-  }
-  return ''
-}
-
-function findDirectChild(parent: Element | null, tagName: string): Element | null {
-  if (!parent) return null
-  for (let i = 0; i < parent.children.length; i++) {
-    const ch = parent.children[i]
-    if (ch.localName === tagName) return ch
+function findChild(el: Element, localName: string): Element | null {
+  for (let i = 0; i < el.children.length; i++) {
+    if (el.children[i].localName === localName) return el.children[i]
   }
   return null
+}
+
+function childText(el: Element, localName: string): string {
+  const c = findChild(el, localName)
+  return c ? (c.textContent ?? '') : ''
 }
 
 function parseScorePartwiseDoc(musicXml: string): Document | null {
   if (!musicXml || typeof DOMParser === 'undefined') return null
   try {
-    const parsed = new DOMParser().parseFromString(musicXml, 'application/xml')
-    if (!parsed.querySelector('parsererror') && parsed.documentElement?.localName === 'score-partwise') {
-      return parsed
-    }
+    const doc = new DOMParser().parseFromString(musicXml, 'application/xml')
+    if (!doc.documentElement || doc.documentElement.localName !== 'score-partwise') return null
+    return doc
   } catch {
     return null
   }
-  return null
 }
 
 function extractScoreRosterFromDoc(
@@ -221,48 +255,58 @@ function extractScoreRosterFromDoc(
   const partById = new Map<string, PartRosterInfo>()
   const canonicalLines: string[] = []
 
-  if (doc) {
-    const partElsById = new Map<string, Element>()
+  if (doc && doc.documentElement) {
     const root = doc.documentElement
+    const partElsById = new Map<string, Element>()
+    let partListEl: Element | null = null
     for (let i = 0; i < root.children.length; i++) {
-      const el = root.children[i]
-      if (el.localName === 'part') {
-        const pid = (el.getAttribute('id') ?? '').trim()
-        if (pid) partElsById.set(pid, el)
+      const ch = root.children[i]
+      if (ch.localName === 'part-list') {
+        partListEl = ch
+      } else if (ch.localName === 'part') {
+        const pid = (ch.getAttribute('id') ?? '').trim()
+        if (pid) partElsById.set(pid, ch)
       }
     }
 
-    const partList = findDirectChild(root, 'part-list')
-    let flatIdx = 0
-    if (partList) {
-      for (let i = 0; i < partList.children.length; i++) {
-        const sp = partList.children[i]
+    if (partListEl) {
+      let flatIdx = 0
+      for (let i = 0; i < partListEl.children.length; i++) {
+        const sp = partListEl.children[i]
         if (sp.localName !== 'score-part') continue
         const pid = (sp.getAttribute('id') ?? '').trim()
         if (!pid) continue
 
-        const label = normalizeWs(childText(sp, 'part-name'))
-        const scoreInst = findDirectChild(sp, 'score-instrument')
-        const instName = normalizeWs(childText(scoreInst, 'instrument-name'))
-        const instSound = normalizeWs(childText(scoreInst, 'instrument-sound')).toLowerCase()
+        const firstChildPathText = (parent: Element, midTag: string, leafTag: string): string => {
+          for (let k = 0; k < parent.children.length; k++) {
+            const mid = parent.children[k]
+            if (mid.localName !== midTag) continue
+            const leaf = findChild(mid, leafTag)
+            if (leaf) return leaf.textContent ?? ''
+          }
+          return ''
+        }
 
-        // Collect all <score-instrument>/<instrument-sound> family prefixes for this part.
-        // Only assign an automatic family when every declaration agrees (no guessing from labels).
+        const label = normalizeWs(childText(sp, 'part-name'))
+        const instName = normalizeWs(firstChildPathText(sp, 'score-instrument', 'instrument-name'))
+        const instSound = normalizeWs(firstChildPathText(sp, 'score-instrument', 'instrument-sound')).toLowerCase()
         const soundFamilies = new Set<string>()
-        for (let si = 0; si < sp.children.length; si++) {
-          const ch = sp.children[si]
+        for (let k = 0; k < sp.children.length; k++) {
+          const ch = sp.children[k]
           if (ch.localName !== 'score-instrument') continue
-          const rawSound = normalizeWs(childText(ch, 'instrument-sound')).toLowerCase()
-          const prefix = rawSound.split('.')[0]?.trim()
+          const snd = normalizeWs(childText(ch, 'instrument-sound')).toLowerCase()
+          if (!snd) continue
+          const prefix = snd.split('.', 1)[0]
           if (prefix) soundFamilies.add(prefix)
         }
         const partFamily = soundFamilies.size === 1 ? Array.from(soundFamilies)[0] : null
 
-        const midiInst = findDirectChild(sp, 'midi-instrument')
-        const mpRaw = Number.parseInt(childText(midiInst, 'midi-program').trim(), 10)
+        const mpTxt = firstChildPathText(sp, 'midi-instrument', 'midi-program').trim()
+        const mpRaw = mpTxt ? Number.parseInt(mpTxt, 10) : 0
         const midiProgram = Number.isFinite(mpRaw) && mpRaw > 0 ? mpRaw : 0
 
         let staffCount = 1
+        const clefSigns = new Map<number, string>()
         const pEl = partElsById.get(pid)
         if (pEl) {
           for (let m = 0; m < pEl.children.length; m++) {
@@ -273,14 +317,32 @@ function extractScoreRosterFromDoc(
               if (aEl.localName !== 'attributes') continue
               const stVal = Number.parseInt(childText(aEl, 'staves').trim(), 10)
               if (Number.isFinite(stVal) && stVal > staffCount) staffCount = stVal
+              if (clefSigns.size < 2) {
+                for (let k = 0; k < aEl.children.length; k++) {
+                  const clEl = aEl.children[k]
+                  if (clEl.localName !== 'clef') continue
+                  const num = Number.parseInt(clEl.getAttribute('number') ?? '1', 10)
+                  const sign = childText(clEl, 'sign').trim().toUpperCase()
+                  if (Number.isFinite(num) && sign && !clefSigns.has(num)) clefSigns.set(num, sign)
+                }
+              }
             }
           }
         }
 
+        // ADR-1 strict label-independent topology (ZERO regex matching on display names):
+        const hasMixedGfClefs =
+          staffCount > 1 &&
+          midiProgram === 0 &&
+          !instSound &&
+          clefSigns.get(1) === 'G' &&
+          clefSigns.get(2) === 'F'
         const isGrand =
           staffCount > 1 &&
           (GRAND_STAFF_MIDI_PROGRAMS.has(midiProgram) ||
-            GRAND_STAFF_NAME_RE.test(`${label} ${instName} ${instSound}`))
+            instSound.startsWith('keyboard.') ||
+            GRAND_STAFF_SOUND_EXACT.has(instSound) ||
+            hasMixedGfClefs)
         const topology: StaffTopology = isGrand ? 'grand' : staffCount > 1 ? 'divisi' : 'single'
 
         const pInfo: PartRosterInfo = {
@@ -335,7 +397,8 @@ function extractScoreRosterFromDoc(
               canonicalRef: ref,
             })
             familyByBlock.push(partFamily)
-            const sgLabel = staffGeoms[flatIdx]?.label ?? (staffCount === 1 ? label : `${label} (${k})`)
+            const sgLabel =
+              staffGeoms[flatIdx]?.label ?? (staffCount === 1 ? label : `${label} (${k})`)
             staves.push({
               flatIndex: flatIdx,
               partId: pid,
@@ -352,20 +415,21 @@ function extractScoreRosterFromDoc(
     }
   }
 
-  // Fallback when MusicXML is absent or staffGeoms count differs (synthetic tests)
-  if (staffGeoms.length > 0 && staves.length !== staffGeoms.length) {
+  // Synthetic fallback when MusicXML is absent or staff count differs from DOM staves (unit tests)
+  if (staves.length === 0 || (staffGeoms.length > 0 && staves.length !== staffGeoms.length)) {
+    const count = staffGeoms.length > 0 ? staffGeoms.length : staves.length
     parts.length = 0
     staves.length = 0
     blocks.length = 0
     familyByBlock.length = 0
     partById.clear()
     canonicalLines.length = 0
-    for (let s = 0; s < staffGeoms.length; s++) {
+    for (let s = 0; s < count; s++) {
       const pid = `P${s + 1}`
-      const label = staffGeoms[s].label
+      const lbl = staffGeoms[s]?.label ?? pid
       const pInfo: PartRosterInfo = {
         partId: pid,
-        label,
+        label: lbl,
         staffCount: 1,
         topology: 'single',
         midiProgram: 0,
@@ -388,23 +452,17 @@ function extractScoreRosterFromDoc(
         partId: pid,
         staffInPart: 1,
         ref: pid,
-        label,
+        label: lbl,
         topology: 'single',
         blockId: s,
       })
-      canonicalLines.push(`${pid}:1:single:0:${label.toLowerCase()}`)
+      canonicalLines.push(`${pid}:1:single:0:${lbl.toLowerCase()}`)
     }
   }
 
-  // Only emit distinct families when >= 2 families are declared across the ensemble
-  const distinctFamilies = new Set(familyByBlock.filter((f): f is string => f !== null))
-  if (distinctFamilies.size < 2) {
-    familyByBlock.fill(null)
-  }
-
   const staffToBlockIdx = new Int32Array(staves.length)
-  for (let s = 0; s < staves.length; s++) {
-    staffToBlockIdx[s] = staves[s].blockId
+  for (let i = 0; i < staves.length; i++) {
+    staffToBlockIdx[i] = staves[i].blockId
   }
 
   return {
@@ -418,10 +476,6 @@ function extractScoreRosterFromDoc(
   }
 }
 
-/**
- * Extract ordered parts, flat staff identities, rigid grand-staff blocks, and canonical hash input
- * from MusicXML, matching `pipeline/score_roster.py` identically.
- */
 export function extractScoreRosterFromXml(
   musicXml: string,
   staffGeoms: readonly StaffGeom[] = []
@@ -429,86 +483,42 @@ export function extractScoreRosterFromXml(
   return extractScoreRosterFromDoc(parseScorePartwiseDoc(musicXml), staffGeoms)
 }
 
-/**
- * Resolve a v2 canonical StaffRef (`P12` or `P12#k`) against an extracted roster.
- */
 export function resolveStaffRefToBlockIds(
   ref: StaffRef,
   roster: ExtractedScoreRoster
 ): readonly number[] | null {
-  const m = STAFF_REF_RE.exec(ref)
+  const m = STAFF_REF_RE.exec(ref.trim())
   if (!m) return null
-  const partId = m[1]
-  const staffStr = m[2]
-  const pInfo = roster.partById.get(partId)
+  const pid = m[1]
+  const staffNum = m[2] ? Number.parseInt(m[2], 10) : null
+  const pInfo = roster.partById.get(pid)
   if (!pInfo) return null
 
-  if (pInfo.topology === 'grand') {
-    if (staffStr !== undefined) return null
-    return [roster.staffToBlockIdx[pInfo.firstStaffIndex]]
+  if (staffNum !== null) {
+    if (staffNum < 1 || staffNum > pInfo.staffCount) return null
+    const flatIdx = pInfo.firstStaffIndex + (staffNum - 1)
+    if (flatIdx < 0 || flatIdx >= roster.staffToBlockIdx.length) return null
+    return [roster.staffToBlockIdx[flatIdx]]
   }
-  if (pInfo.staffCount === 1) {
-    if (staffStr !== undefined) return null
-    return [roster.staffToBlockIdx[pInfo.firstStaffIndex]]
-  }
-  if (staffStr === undefined) {
-    const out: number[] = []
-    for (let k = 0; k < pInfo.staffCount; k++) {
-      out.push(roster.staffToBlockIdx[pInfo.firstStaffIndex + k])
+
+  const ids = new Set<number>()
+  for (let k = 0; k < pInfo.staffCount; k++) {
+    const flatIdx = pInfo.firstStaffIndex + k
+    if (flatIdx >= 0 && flatIdx < roster.staffToBlockIdx.length) {
+      ids.add(roster.staffToBlockIdx[flatIdx])
     }
-    return out
   }
-  const stNum = Number.parseInt(staffStr, 10)
-  if (!Number.isFinite(stNum) || stNum < 1 || stNum > pInfo.staffCount) return null
-  return [roster.staffToBlockIdx[pInfo.firstStaffIndex + (stNum - 1)]]
+  return ids.size > 0 ? Array.from(ids).sort((a, b) => a - b) : null
 }
 
-interface RawBarNote {
-  readonly onsetTick: number // perfTick
-  readonly offTick: number // perfTick
-  readonly tiedDurTicks: number // full tied note duration across barlines
-  readonly concertMidi: number | null
-  readonly isUnpitched: boolean
-  readonly isTieStopOnly: boolean // true when tied from previous note (not a fresh attack)
-}
-
-function medianOf(values: readonly number[]): number {
-  if (values.length === 0) return 0
-  const sorted = [...values].sort((a, b) => a - b)
-  const mid = sorted.length >>> 1
-  return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid])
-}
-
-/**
- * Repetition index R in [0, 1] over successive `(Δpitch, Δonset)` tokens for periods k = 1..8.
- * Requires >= 2 complete repetitions (at least 2*k transitions) so sparse passages stay neutral (R = 0).
- */
-function computeRepetitionRatio(tokens: readonly string[]): number {
-  const n = tokens.length
-  if (n < 4) return 0
-  let best = 0
-  const maxK = Math.min(8, Math.floor(n / 2))
-  for (let k = 1; k <= maxK; k++) {
-    const pairs = n - k
-    if (pairs < k) continue // need at least 2 full periods of length k
-    let matches = 0
-    for (let i = k; i < n; i++) {
-      if (tokens[i] === tokens[i - k]) matches++
-    }
-    const r = matches / pairs
-    if (r > best) best = r
-  }
-  return best
-}
-
-function diceOverlapSorted(a: readonly number[], b: readonly number[]): number {
+function sortedArrayDice(a: readonly number[], b: readonly number[]): number {
   if (a.length === 0 || b.length === 0) return 0
   let i = 0
   let j = 0
-  let inter = 0
+  let shared = 0
   while (i < a.length && j < b.length) {
     if (a[i] === b[j]) {
-      inter++
+      shared++
       i++
       j++
     } else if (a[i] < b[j]) {
@@ -517,12 +527,11 @@ function diceOverlapSorted(a: readonly number[], b: readonly number[]): number {
       j++
     }
   }
-  return (2 * inter) / (a.length + b.length)
+  return (2 * shared) / (a.length + b.length)
 }
 
 /**
- * Pairwise doubling similarity between two staves in occurrence `seq`:
- * Concert-pitch onset-PC Dice primary, discounted signed melodic interval contour fallback (0.8x).
+ * Unison/octave doubling similarity between two staves in measure `seq` (includes tie-continuations).
  */
 export function computeStaffDoublingSimilarity(
   model: OccurrencePassageModel,
@@ -533,192 +542,445 @@ export function computeStaffDoublingSimilarity(
   if (sA === sB) return 1
   const idxA = seq * model.staffCount + sA
   const idxB = seq * model.staffCount + sB
-  const pcSim = diceOverlapSorted(model.concertOnsetPcs[idxA], model.concertOnsetPcs[idxB])
-  const cA = model.intervalContours[idxA]
-  const cB = model.intervalContours[idxB]
-  const contourSim =
-    cA.length >= 2 && cB.length >= 2 ? 0.8 * diceOverlapSorted(cA, cB) : 0
-  return pcSim >= contourSim ? pcSim : contourSim
+  if (!model.soundingFlag[idxA] || !model.soundingFlag[idxB]) return 0
+  if (model.unpitchedFlag[idxA] || model.unpitchedFlag[idxB]) return 0
+  return sortedArrayDice(model.concertOnsetPcs[idxA] ?? [], model.concertOnsetPcs[idxB] ?? [])
+}
+
+function mergeTickIntervals(raw: Array<[number, number]>): Array<[number, number]> {
+  if (raw.length === 0) return []
+  raw.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  const out: Array<[number, number]> = [[raw[0][0], raw[0][1]]]
+  for (let i = 1; i < raw.length; i++) {
+    const prev = out[out.length - 1]
+    if (raw[i][0] <= prev[1]) {
+      if (raw[i][1] > prev[1]) prev[1] = raw[i][1]
+    } else {
+      out.push([raw[i][0], raw[i][1]])
+    }
+  }
+  return out
+}
+
+interface ExtractedEvidence {
+  readonly noteTable: SerializableNoteTable
+  readonly barEntropy: Float32Array
+  readonly barPitchVar: Uint16Array
+  readonly barProm: Uint8Array
+  readonly barExpr: Uint8Array
+  readonly barSolo: Uint8Array
+  readonly soundingFrac: Float32Array
+  readonly soundingFlag: Uint8Array
+  readonly melodicScore: Float32Array
+  readonly lowerContourFrac: Float32Array
+  readonly upperContourFrac: Float32Array
+  readonly meanConcertMidi: Float32Array
+  readonly unpitchedFlag: Uint8Array
+  readonly firstOnsetTick: Int32Array
+  readonly lastOffTick: Int32Array
+  readonly soundingIntervals: Array<Array<[number, number]>>
+  readonly concertOnsetPcs: Array<number[]>
 }
 
 /**
- * Extract per-`(seq, staff)` exact concert-pitch note events directly from an already-parsed
- * unfolded normalized MusicXML Document (avoids redundant DOMParser passes).
+ * Single-pass MusicXML DOM extraction of exact ALL-measure 480-TPQ note events, dynamics, slurs,
+ * explicit prominence/expression markings, pizz/tremolo, 2-bar interval entropy, outer contours,
+ * and doubling pitch-class sets (ADR-1 & ADR-2). Zero static instrument weights or label regexes.
  */
-function extractNotesFromUnfoldedDoc(
+function extractObjectiveEvidenceFromDoc(
   doc: Document | null,
   occurrences: readonly ScoreOccurrence[],
-  roster: ExtractedScoreRoster
-): RawBarNote[][] | null {
+  roster: ExtractedScoreRoster,
+  fallbackMeasureActivity?: readonly Uint8Array[]
+): ExtractedEvidence {
   const M = occurrences.length
   const S = roster.staves.length
-  if (!doc || M === 0 || S === 0) return null
+  const B = roster.blocks.length
+  const staffToBlock = roster.staffToBlockIdx
 
-  const root = doc.documentElement
-  const partElsById = new Map<string, Element>()
-  for (let i = 0; i < root.children.length; i++) {
-    const el = root.children[i]
-    if (el.localName === 'part') {
-      const pid = (el.getAttribute('id') ?? '').trim()
-      if (pid) partElsById.set(pid, el)
+  const evBlock: number[] = []
+  const evSeq: number[] = []
+  const evOn: number[] = []
+  const evOff: number[] = []
+  const evMidi: number[] = []
+  const evDyn: number[] = []
+  const evFlags: number[] = []
+
+  const barMidiSeq: number[][] = Array.from({ length: M * B }, () => [])
+  const barEntropy = new Float32Array(M * B)
+  const barPitchVar = new Uint16Array(M * B)
+  const barProm = new Uint8Array(M * B)
+  const barExpr = new Uint8Array(M * B)
+  const barSolo = new Uint8Array(M * B)
+
+  const cellRawIntervals: Array<Array<[number, number]>> = Array.from({ length: M * S }, () => [])
+  const cellPitchSum = new Float64Array(M * S)
+  const cellPitchCnt = new Int32Array(M * S)
+  const cellAnyPitched = new Uint8Array(M * S)
+  const cellAnyUnpitched = new Uint8Array(M * S)
+  const cellPcSets: Array<Set<number>> = Array.from({ length: M * S }, () => new Set<number>())
+  // Per-measure note slices for exact concert-pitch H(t) / L(t) outer-contour sweep
+  const barPitchSpans: Array<Array<{ s: number; on: number; off: number; midi: number }>> = Array.from(
+    { length: M },
+    () => []
+  )
+
+  if (doc && doc.documentElement && M > 0 && S > 0) {
+    const partEls = new Map<string, Element>()
+    const root = doc.documentElement
+    for (let i = 0; i < root.children.length; i++) {
+      const ch = root.children[i]
+      if (ch.localName === 'part') {
+        const pid = (ch.getAttribute('id') ?? '').trim()
+        if (pid) partEls.set(pid, ch)
+      }
+    }
+
+    for (const pInfo of roster.parts) {
+      const pEl = partEls.get(pInfo.partId)
+      if (!pEl) continue
+      let divisions = 1
+      let transposeSemi = 0
+      const curDyn = new Float32Array(pInfo.staffCount).fill(-1)
+      const curPizz = new Uint8Array(pInfo.staffCount)
+      const promCarry = new Int32Array(pInfo.staffCount).fill(-99)
+      const exprCarry = new Int32Array(pInfo.staffCount).fill(-99)
+      const soloCarry = new Int32Array(pInfo.staffCount).fill(-99)
+      const inSlur = new Int32Array(pInfo.staffCount)
+      let seq = 0
+
+      for (let mi = 0; mi < pEl.children.length && seq < M; mi++) {
+        const mEl = pEl.children[mi]
+        if (mEl.localName !== 'measure') continue
+        const occ = occurrences[seq]
+        const mStart = occ.perfTickStart
+        const mEnd = occ.perfTickEnd
+        let cursorDiv = 0
+        let lastOnsetDiv = 0
+
+        for (let ci = 0; ci < mEl.children.length; ci++) {
+          const ch = mEl.children[ci]
+          const tag = ch.localName
+          if (tag === 'attributes') {
+            const dv = Number.parseFloat(childText(ch, 'divisions'))
+            if (Number.isFinite(dv) && dv > 0) divisions = dv
+            const tr = findChild(ch, 'transpose')
+            if (tr) {
+              const c = Number.parseInt(childText(tr, 'chromatic').trim(), 10)
+              const o = Number.parseInt(childText(tr, 'octave-change').trim(), 10)
+              transposeSemi = (Number.isFinite(c) ? c : 0) + 12 * (Number.isFinite(o) ? o : 0)
+            }
+          } else if (tag === 'backup') {
+            const dv = Number.parseFloat(childText(ch, 'duration'))
+            if (Number.isFinite(dv) && dv > 0) cursorDiv = Math.max(0, cursorDiv - dv)
+            lastOnsetDiv = cursorDiv
+          } else if (tag === 'forward') {
+            const dv = Number.parseFloat(childText(ch, 'duration'))
+            if (Number.isFinite(dv) && dv > 0) cursorDiv += dv
+            lastOnsetDiv = cursorDiv
+          } else if (tag === 'direction') {
+            const stRaw = Number.parseInt(childText(ch, 'staff').trim(), 10)
+            const sLo = Number.isFinite(stRaw) ? clamp(stRaw, 1, pInfo.staffCount) : 1
+            const sHi = Number.isFinite(stRaw) ? sLo : pInfo.staffCount
+            for (let di = 0; di < ch.children.length; di++) {
+              const dt = ch.children[di]
+              if (dt.localName !== 'direction-type') continue
+              for (let k = 0; k < dt.children.length; k++) {
+                const inner = dt.children[k]
+                if (inner.localName === 'dynamics') {
+                  for (let j = 0; j < inner.children.length; j++) {
+                    const lvl = DYN_LEVELS[inner.children[j].localName]
+                    if (lvl !== undefined) {
+                      for (let s = sLo; s <= sHi; s++) curDyn[s - 1] = lvl
+                    }
+                  }
+                } else if (inner.localName === 'words') {
+                  const txt = (inner.textContent ?? '').trim()
+                  if (!txt) continue
+                  for (let s = sLo; s <= sHi; s++) {
+                    const bId = staffToBlock[pInfo.firstStaffIndex + (s - 1)]
+                    if (PROM_RE.test(txt)) { barProm[seq * B + bId] = 1; promCarry[s - 1] = seq + 3 }
+                    if (EXPR_RE.test(txt)) { barExpr[seq * B + bId] = 1; exprCarry[s - 1] = seq + 3 }
+                    if (SOLO_RE.test(txt) && !/^\s*1\s+solo\b/i.test(txt)) {
+                      barSolo[seq * B + bId] = 1; soloCarry[s - 1] = seq + 3
+                    }
+                    if (PIZZ_RE.test(txt)) curPizz[s - 1] = 1
+                    if (ARCO_RE.test(txt)) curPizz[s - 1] = 0
+                  }
+                }
+              }
+            }
+          } else if (tag === 'note') {
+            const isGrace = findChild(ch, 'grace') !== null
+            const isChord = findChild(ch, 'chord') !== null
+            const isRest = findChild(ch, 'rest') !== null
+            const isCue = findChild(ch, 'cue') !== null
+            const dv = isGrace ? 0 : Number.parseFloat(childText(ch, 'duration'))
+            const durDiv = Number.isFinite(dv) && dv > 0 ? dv : 0
+            const onsetDiv = isChord ? lastOnsetDiv : cursorDiv
+            if (!isChord) {
+              lastOnsetDiv = cursorDiv
+              if (!isGrace) cursorDiv += durDiv
+            }
+            if (isRest || isCue || isGrace || durDiv <= 0) continue
+
+            const stRaw = Number.parseInt(childText(ch, 'staff').trim(), 10)
+            const stIdx = (Number.isFinite(stRaw) ? clamp(stRaw, 1, pInfo.staffCount) : 1) - 1
+            const flatS = pInfo.firstStaffIndex + stIdx
+            if (flatS < 0 || flatS >= S) continue
+            const bId = staffToBlock[flatS]
+
+            let isTieStop = false
+            for (let ti = 0; ti < ch.children.length; ti++) {
+              if (ch.children[ti].localName === 'tie' && ch.children[ti].getAttribute('type') === 'stop') {
+                isTieStop = true
+              }
+            }
+
+            const pitchEl = findChild(ch, 'pitch')
+            let midi = -1
+            if (pitchEl) {
+              const step = childText(pitchEl, 'step').trim().toUpperCase()
+              const oct = Number.parseInt(childText(pitchEl, 'octave').trim(), 10)
+              const alt = Number.parseFloat(childText(pitchEl, 'alter').trim())
+              if (STEP_TO_SEMITONE[step] !== undefined && Number.isFinite(oct)) {
+                midi = Math.round((oct + 1) * 12 + STEP_TO_SEMITONE[step] + (Number.isFinite(alt) ? alt : 0) + transposeSemi)
+              }
+            }
+            const isUnpitched = midi < 0 || findChild(ch, 'unpitched') !== null
+
+            let hasSlur = inSlur[stIdx] > 0
+            let isTrem = false
+            const notEl = findChild(ch, 'notations')
+            if (notEl) {
+              for (let ni = 0; ni < notEl.children.length; ni++) {
+                const nch = notEl.children[ni]
+                if (nch.localName === 'slur') {
+                  const tp = nch.getAttribute('type')
+                  if (tp === 'start') { inSlur[stIdx]++; hasSlur = true }
+                  else if (tp === 'stop') { hasSlur = true; inSlur[stIdx] = Math.max(0, inSlur[stIdx] - 1) }
+                } else if (nch.localName === 'ornaments' && findChild(nch, 'tremolo')) {
+                  isTrem = true
+                }
+              }
+            }
+
+            const onTick = clamp(mStart + Math.round((onsetDiv / divisions) * 480), mStart, mEnd)
+            const offTick = clamp(mStart + Math.round(((onsetDiv + durDiv) / divisions) * 480), onTick + 1, mEnd)
+            const isProm = promCarry[stIdx] >= seq
+            const isExpr = exprCarry[stIdx] >= seq
+            const isSolo = soloCarry[stIdx] >= seq
+            if (isProm) barProm[seq * B + bId] = 1
+            if (isExpr) barExpr[seq * B + bId] = 1
+            if (isSolo) barSolo[seq * B + bId] = 1
+
+            const flags =
+              (isUnpitched ? NOTE_FLAG_UNPITCHED : 0) |
+              (isTieStop ? NOTE_FLAG_TIE_STOP : 0) |
+              (hasSlur ? NOTE_FLAG_SLUR : 0) |
+              (isTrem ? NOTE_FLAG_TREMOLO : 0) |
+              (curPizz[stIdx] ? NOTE_FLAG_PIZZ : 0) |
+              (isProm ? NOTE_FLAG_PROMINENCE : 0) |
+              (isExpr ? NOTE_FLAG_EXPRESSIVE : 0) |
+              (isSolo ? NOTE_FLAG_SOLO : 0)
+
+            evBlock.push(bId)
+            evSeq.push(seq)
+            evOn.push(onTick)
+            evOff.push(offTick)
+            evMidi.push(isUnpitched ? -1 : midi)
+            evDyn.push(curDyn[stIdx])
+            evFlags.push(flags)
+
+            const cell = seq * S + flatS
+            cellRawIntervals[cell].push([onTick, offTick])
+            if (!isUnpitched && midi >= 0) {
+              cellAnyPitched[cell] = 1
+              cellPitchSum[cell] += midi
+              cellPitchCnt[cell]++
+              const qOn = Math.round((onTick - mStart) / 60)
+              const pc = ((midi % 12) + 12) % 12
+              cellPcSets[cell].add(qOn * 16 + pc)
+              barPitchSpans[seq].push({ s: flatS, on: onTick, off: offTick, midi })
+              if (!isTieStop && !isChord) barMidiSeq[seq * B + bId].push(midi)
+            } else {
+              cellAnyUnpitched[cell] = 1
+            }
+          }
+        }
+        seq++
+      }
+    }
+  } else if (fallbackMeasureActivity && M > 0 && S > 0) {
+    // Synthetic XML-less fallback for unit tests supplying `fallbackMeasureActivity`
+    for (let seq = 0; seq < M; seq++) {
+      const occ = occurrences[seq]
+      const act = fallbackMeasureActivity[seq]
+      if (!act) continue
+      for (let s = 0; s < S; s++) {
+        if (!act[s]) continue
+        const bId = staffToBlock[s]
+        const midi = 72 - Math.min(36, s * 2)
+        evBlock.push(bId)
+        evSeq.push(seq)
+        evOn.push(occ.perfTickStart)
+        evOff.push(occ.perfTickEnd)
+        evMidi.push(midi)
+        evDyn.push(-1)
+        evFlags.push(0)
+        const cell = seq * S + s
+        cellRawIntervals[cell].push([occ.perfTickStart, occ.perfTickEnd])
+        cellAnyPitched[cell] = 1
+        cellPitchSum[cell] += midi
+        cellPitchCnt[cell]++
+        barPitchSpans[seq].push({ s, on: occ.perfTickStart, off: occ.perfTickEnd, midi })
+        barMidiSeq[seq * B + bId].push(midi)
+      }
     }
   }
 
-  // Mutable intermediate records so ties across barlines can accumulate total tied duration
-  interface MutableNote {
-    seq: number
-    onsetTick: number
-    offTick: number
-    tiedDurTicks: number
-    concertMidi: number | null
-    isUnpitched: boolean
-    isTieStopOnly: boolean
-    tieRoot: MutableNote | null
+  // 2-bar sliding window interval Shannon entropy & pitch variety per (seq, block)
+  for (let seq = 0; seq < M; seq++) {
+    for (let b = 0; b < B; b++) {
+      const idx = seq * B + b
+      const notes = seq > 0 ? [...barMidiSeq[(seq - 1) * B + b], ...barMidiSeq[idx]] : barMidiSeq[idx]
+      barPitchVar[idx] = new Set(notes).size
+      if (notes.length >= 2) {
+        const counts = new Map<number, number>()
+        for (let k = 1; k < notes.length; k++) {
+          const d = clamp(notes[k] - notes[k - 1], -24, 24)
+          counts.set(d, (counts.get(d) ?? 0) + 1)
+        }
+        let ent = 0
+        const tot = notes.length - 1
+        for (const c of counts.values()) {
+          const p = c / tot
+          ent -= p * Math.log2(p)
+        }
+        barEntropy[idx] = ent
+      }
+    }
   }
 
-  const cells: MutableNote[][] = Array.from({ length: M * S }, () => [])
+  // Per-(seq, staff) merged sounding intervals, outer contours H(t)/L(t), & objective bar melodicScore
+  const soundingFrac = new Float32Array(M * S)
+  const soundingFlag = new Uint8Array(M * S)
+  const melodicScore = new Float32Array(M * S)
+  const lowerContourFrac = new Float32Array(M * S)
+  const upperContourFrac = new Float32Array(M * S)
+  const meanConcertMidi = new Float32Array(M * S).fill(Number.NaN)
+  const unpitchedFlag = new Uint8Array(M * S)
+  const firstOnsetTick = new Int32Array(M * S).fill(-1)
+  const lastOffTick = new Int32Array(M * S).fill(-1)
+  const soundingIntervals: Array<Array<[number, number]>> = new Array(M * S)
+  const concertOnsetPcs: Array<number[]> = new Array(M * S)
 
-  for (const pInfo of roster.parts) {
-    const pEl = partElsById.get(pInfo.partId)
-    if (!pEl) continue
-
-    let divisions = 1
-    let transposeSemi = 0
-    // Track open tied notes by `${staffInPart}:${concertMidi}`
-    const openTies = new Map<string, MutableNote>()
-
-    let seq = 0
-    for (let mi = 0; mi < pEl.children.length && seq < M; mi++) {
-      const mEl = pEl.children[mi]
-      if (mEl.localName !== 'measure') continue
-      const occ = occurrences[seq]
-      const mStart = occ.perfTickStart
-      const mEnd = occ.perfTickEnd
-
-      let cursorDiv = 0
-      let lastOnsetDiv = 0
-
-      for (let ci = 0; ci < mEl.children.length; ci++) {
-        const ch = mEl.children[ci]
-        const tag = ch.localName
-        if (tag === 'attributes') {
-          const dVal = Number.parseFloat(childText(ch, 'divisions'))
-          if (Number.isFinite(dVal) && dVal > 0) divisions = dVal
-          const trEl = findDirectChild(ch, 'transpose')
-          if (trEl) {
-            const chrom = Number.parseInt(childText(trEl, 'chromatic').trim(), 10)
-            const octChg = Number.parseInt(childText(trEl, 'octave-change').trim(), 10)
-            transposeSemi =
-              (Number.isFinite(chrom) ? chrom : 0) + 12 * (Number.isFinite(octChg) ? octChg : 0)
-          }
-        } else if (tag === 'backup') {
-          const dVal = Number.parseFloat(childText(ch, 'duration'))
-          if (Number.isFinite(dVal) && dVal > 0) cursorDiv = Math.max(0, cursorDiv - dVal)
-          lastOnsetDiv = cursorDiv
-        } else if (tag === 'forward') {
-          const dVal = Number.parseFloat(childText(ch, 'duration'))
-          if (Number.isFinite(dVal) && dVal > 0) cursorDiv += dVal
-          lastOnsetDiv = cursorDiv
-        } else if (tag === 'note') {
-          const isGrace = findDirectChild(ch, 'grace') !== null
-          const isChord = findDirectChild(ch, 'chord') !== null
-          const isRest = findDirectChild(ch, 'rest') !== null
-          const dVal = isGrace ? 0 : Number.parseFloat(childText(ch, 'duration'))
-          const durDiv = Number.isFinite(dVal) && dVal > 0 ? dVal : 0
-
-          const onsetDiv = isChord ? lastOnsetDiv : cursorDiv
-          if (!isChord && !isGrace) {
-            lastOnsetDiv = cursorDiv
-            cursorDiv += durDiv
-          }
-          if (isRest || isGrace || durDiv <= 0) continue
-
-          const stRaw = Number.parseInt(childText(ch, 'staff').trim(), 10)
-          const stNum = Number.isFinite(stRaw) ? clamp(stRaw, 1, pInfo.staffCount) : 1
-          const flatS = pInfo.firstStaffIndex + (stNum - 1)
-
-          const pitchEl = findDirectChild(ch, 'pitch')
-          const isUnpitched = pitchEl === null || findDirectChild(ch, 'unpitched') !== null
-          let concertMidi: number | null = null
-          if (!isUnpitched && pitchEl) {
-            const step = childText(pitchEl, 'step').trim().toUpperCase()
-            const oct = Number.parseInt(childText(pitchEl, 'octave').trim(), 10)
-            const alter = Number.parseFloat(childText(pitchEl, 'alter').trim())
-            const baseSemi = STEP_TO_SEMITONE[step]
-            if (baseSemi !== undefined && Number.isFinite(oct)) {
-              concertMidi =
-                (oct + 1) * 12 + baseSemi + (Number.isFinite(alter) ? alter : 0) + transposeSemi
-            }
-          }
-
-          let hasTieStart = false
-          let hasTieStop = false
-          for (let ti = 0; ti < ch.children.length; ti++) {
-            const tEl = ch.children[ti]
-            if (tEl.localName === 'tie') {
-              const typ = tEl.getAttribute('type')
-              if (typ === 'start') hasTieStart = true
-              else if (typ === 'stop') hasTieStop = true
-            }
-          }
-
-          const onTick = clamp(
-            mStart + Math.round((onsetDiv / divisions) * 480),
-            mStart,
-            mEnd
-          )
-          const offTick = clamp(
-            mStart + Math.round(((onsetDiv + durDiv) / divisions) * 480),
-            onTick,
-            mEnd
-          )
-          if (offTick <= onTick) continue
-          const durTicks = offTick - onTick
-
-          const tieKey = `${stNum}:${concertMidi ?? 'u'}`
-          let tieRoot: MutableNote | null = null
-          let isTieStopOnly = false
-          if (hasTieStop) {
-            const prev = openTies.get(tieKey)
-            if (prev) {
-              tieRoot = prev.tieRoot ?? prev
-              tieRoot.tiedDurTicks += durTicks
-              isTieStopOnly = true
-            }
-            if (!hasTieStart) openTies.delete(tieKey)
-          }
-
-          const rec: MutableNote = {
-            seq,
-            onsetTick: onTick,
-            offTick,
-            tiedDurTicks: tieRoot ? tieRoot.tiedDurTicks : durTicks,
-            concertMidi,
-            isUnpitched,
-            isTieStopOnly,
-            tieRoot,
-          }
-          if (hasTieStart) {
-            openTies.set(tieKey, rec)
-          }
-          cells[seq * S + flatS].push(rec)
+  for (let seq = 0; seq < M; seq++) {
+    const occ = occurrences[seq]
+    const mDur = Math.max(1, occ.perfTickEnd - occ.perfTickStart)
+    const staffSoundTicks = new Float64Array(S)
+    for (let s = 0; s < S; s++) {
+      const cell = seq * S + s
+      const merged = mergeTickIntervals(cellRawIntervals[cell])
+      soundingIntervals[cell] = merged
+      concertOnsetPcs[cell] = Array.from(cellPcSets[cell]).sort((a, b) => a - b)
+      if (merged.length > 0) {
+        let sumT = 0
+        for (const [a, b] of merged) sumT += Math.max(0, b - a)
+        staffSoundTicks[s] = sumT
+        soundingFlag[cell] = 1
+        soundingFrac[cell] = clamp(sumT / mDur, 0, 1)
+        firstOnsetTick[cell] = merged[0][0]
+        lastOffTick[cell] = merged[merged.length - 1][1]
+        if (cellAnyPitched[cell] && cellPitchCnt[cell] > 0) {
+          meanConcertMidi[cell] = cellPitchSum[cell] / cellPitchCnt[cell]
+        } else if (cellAnyUnpitched[cell]) {
+          unpitchedFlag[cell] = 1
         }
       }
-      seq++
+    }
+
+    // Exact concert-pitch H(t) / L(t) outer-contour sweep across simultaneous note events in measure seq
+    const spans = barPitchSpans[seq]
+    if (spans.length > 0) {
+      const ptSet = new Set<number>()
+      for (const sp of spans) { ptSet.add(sp.on); ptSet.add(sp.off) }
+      const pts = Array.from(ptSet).sort((a, b) => a - b)
+      const hiTicks = new Float64Array(S)
+      const loTicks = new Float64Array(S)
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const a = pts[i], b = pts[i + 1], dt = b - a
+        if (dt <= 0) continue
+        let mx = -Infinity, mn = Infinity
+        for (const sp of spans) {
+          if (sp.on <= a && sp.off >= b) {
+            if (sp.midi > mx) mx = sp.midi
+            if (sp.midi < mn) mn = sp.midi
+          }
+        }
+        if (!Number.isFinite(mx)) continue
+        const hitHi = new Uint8Array(S)
+        const hitLo = new Uint8Array(S)
+        for (const sp of spans) {
+          if (sp.on <= a && sp.off >= b) {
+            if (sp.midi >= mx - 0.5) hitHi[sp.s] = 1
+            if (sp.midi <= mn + 0.5) hitLo[sp.s] = 1
+          }
+        }
+        for (let s = 0; s < S; s++) {
+          if (hitHi[s]) hiTicks[s] += dt
+          if (hitLo[s]) loTicks[s] += dt
+        }
+      }
+      for (let s = 0; s < S; s++) {
+        const st = staffSoundTicks[s]
+        if (st > 0) {
+          upperContourFrac[seq * S + s] = clamp(hiTicks[s] / st, 0, 1)
+          lowerContourFrac[seq * S + s] = clamp(loTicks[s] / st, 0, 1)
+        }
+      }
+    }
+
+    // Objective label-free bar summary `melodicScore` (purely for diagnostics & unit tests)
+    for (let s = 0; s < S; s++) {
+      const cell = seq * S + s
+      if (!soundingFlag[cell]) continue
+      const bId = staffToBlock[s]
+      const ent = barEntropy[seq * B + bId]
+      const pvar = barPitchVar[seq * B + bId]
+      const up = upperContourFrac[cell]
+      const lo = lowerContourFrac[cell]
+      const prom = barProm[seq * B + bId] ? 0.25 : 0
+      const expr = barExpr[seq * B + bId] || barSolo[seq * B + bId] ? 0.12 : 0
+      const raw =
+        0.30 * Math.min(1, ent / 3.0) +
+        0.25 * Math.min(1, pvar / 8.0) +
+        0.25 * up +
+        0.08 * lo +
+        prom +
+        expr
+      melodicScore[cell] = unpitchedFlag[cell] ? clamp(0.20 + 0.20 * raw, 0.05, 0.50) : clamp(0.25 + 0.75 * raw, 0.05, 1.0)
     }
   }
 
-  // Finalize tied durations back onto continuation segments so every bar sees the true tied duration
-  return cells.map((list) =>
-    list.map((r) => ({
-      onsetTick: r.onsetTick,
-      offTick: r.offTick,
-      tiedDurTicks: r.tieRoot ? r.tieRoot.tiedDurTicks : r.tiedDurTicks,
-      concertMidi: r.concertMidi,
-      isUnpitched: r.isUnpitched,
-      isTieStopOnly: r.isTieStopOnly,
-    }))
-  )
+  const count = evBlock.length
+  const noteTable: SerializableNoteTable = {
+    count,
+    blockIdx: Uint16Array.from(evBlock),
+    seq: Uint32Array.from(evSeq),
+    onsetTick: Int32Array.from(evOn),
+    offTick: Int32Array.from(evOff),
+    concertMidi: Int16Array.from(evMidi),
+    dynamicLevel: Float32Array.from(evDyn),
+    flags: Uint8Array.from(evFlags),
+  }
+
+  return {
+    noteTable, barEntropy, barPitchVar, barProm, barExpr, barSolo,
+    soundingFrac, soundingFlag, melodicScore, lowerContourFrac, upperContourFrac,
+    meanConcertMidi, unpitchedFlag, firstOnsetTick, lastOffTick,
+    soundingIntervals, concertOnsetPcs,
+  }
 }
 
 function resolveSemanticRequirementBlockSets(
@@ -730,53 +992,38 @@ function resolveSemanticRequirementBlockSets(
   const familyBlocks = new Set<number>()
   if (!partStaffMap) return { requirementBlockSets, familyBlockIds: [] }
 
-  // Each explicit instrument in `target.instruments` becomes an independent requirement set R_k
   if (target.instruments && target.instruments.length > 0) {
     for (const inst of target.instruments as readonly InstrumentId[]) {
       const staffIdxs = partStaffMap.byInstrument.get(inst) ?? []
       if (staffIdxs.length === 0) continue
       const blockSet = new Set<number>()
       for (const s of staffIdxs) {
-        if (s >= 0 && s < roster.staffToBlockIdx.length) {
-          blockSet.add(roster.staffToBlockIdx[s])
-        }
+        if (s >= 0 && s < roster.staffToBlockIdx.length) blockSet.add(roster.staffToBlockIdx[s])
       }
-      if (blockSet.size > 0) {
-        requirementBlockSets.push(Array.from(blockSet).sort((a, b) => a - b))
-      }
+      if (blockSet.size > 0) requirementBlockSets.push(Array.from(blockSet).sort((a, b) => a - b))
     }
   }
 
-  // Family targets (excluding 'ensemble') provide lower-priority coverage preferences
   for (const fam of target.families as readonly OrchestralFamilyId[]) {
     if (fam === 'ensemble') continue
     const staffIdxs = partStaffMap.byFamily.get(fam) ?? []
     for (const s of staffIdxs) {
-      if (s >= 0 && s < roster.staffToBlockIdx.length) {
-        familyBlocks.add(roster.staffToBlockIdx[s])
-      }
+      if (s >= 0 && s < roster.staffToBlockIdx.length) familyBlocks.add(roster.staffToBlockIdx[s])
     }
   }
 
-  // Fallback to resolveTargetStaffIndices when custom target maps exist
   if (requirementBlockSets.length === 0 && familyBlocks.size === 0) {
     const idxs = resolveTargetStaffIndices(target, partStaffMap)
     for (const s of idxs) {
-      if (s >= 0 && s < roster.staffToBlockIdx.length) {
-        familyBlocks.add(roster.staffToBlockIdx[s])
-      }
+      if (s >= 0 && s < roster.staffToBlockIdx.length) familyBlocks.add(roster.staffToBlockIdx[s])
     }
   }
 
-  return {
-    requirementBlockSets,
-    familyBlockIds: Array.from(familyBlocks).sort((a, b) => a - b),
-  }
+  return { requirementBlockSets, familyBlockIds: Array.from(familyBlocks).sort((a, b) => a - b) }
 }
 
 /**
- * Project Urtext score intervals `[scoreStart, scoreEnd)` onto contiguous runs of `occurrences`
- * (covering every performed repeat pass cleanly without reconstructing segment math).
+ * Project Urtext score intervals `[scoreStart, scoreEnd)` onto contiguous runs of `occurrences`.
  */
 export function projectScoreSpanToOccurrences(
   scoreStart: number,
@@ -801,22 +1048,13 @@ export function projectScoreSpanToOccurrences(
   }> = []
   if (scoreEnd <= scoreStart || occurrences.length === 0) return out
 
-  let runStart = -1
-  let runEnd = -1
-  let runPerfStart = 0
-  let runPerfEnd = 0
-  let runSeg = -1
-  let runPass = 1
-
+  let runStart = -1, runEnd = -1, runPerfStart = 0, runPerfEnd = 0, runSeg = -1, runPass = 1
   const flush = () => {
     if (runStart >= 0 && runPerfEnd > runPerfStart) {
       out.push({
-        seqStart: runStart,
-        seqEnd: runEnd,
-        perfTickStart: runPerfStart,
-        perfTickEnd: runPerfEnd,
-        passIndex: runPass,
-        segmentIndex: runSeg,
+        seqStart: runStart, seqEnd: runEnd,
+        perfTickStart: runPerfStart, perfTickEnd: runPerfEnd,
+        passIndex: runPass, segmentIndex: runSeg,
       })
     }
     runStart = -1
@@ -824,16 +1062,10 @@ export function projectScoreSpanToOccurrences(
 
   for (let i = 0; i < occurrences.length; i++) {
     const occ = occurrences[i]
-    if (passFilter !== undefined && occ.passIndex !== passFilter) {
-      flush()
-      continue
-    }
+    if (passFilter !== undefined && occ.passIndex !== passFilter) { flush(); continue }
     const lo = Math.max(scoreStart, occ.scoreTickStart)
     const hi = Math.min(scoreEnd, occ.scoreTickEnd)
-    if (hi <= lo) {
-      flush()
-      continue
-    }
+    if (hi <= lo) { flush(); continue }
     const offset = occ.perfTickStart - occ.scoreTickStart
     const pLo = lo + offset
     const pHi = hi + offset
@@ -842,12 +1074,8 @@ export function projectScoreSpanToOccurrences(
       runPerfEnd = pHi
     } else {
       flush()
-      runStart = i
-      runEnd = i
-      runPerfStart = pLo
-      runPerfEnd = pHi
-      runSeg = occ.segmentIndex
-      runPass = occ.passIndex
+      runStart = i; runEnd = i; runPerfStart = pLo; runPerfEnd = pHi
+      runSeg = occ.segmentIndex; runPass = occ.passIndex
     }
   }
   flush()
@@ -855,9 +1083,107 @@ export function projectScoreSpanToOccurrences(
 }
 
 /**
- * Build the Layer 1 `OccurrencePassageModel` — single source of truth for roster identity,
- * concert-pitch outer voices, non-busyness melodic distinctiveness, doubling fingerprints,
- * and projected motif/commentary cues across every performed occurrence.
+ * Hydrate a pure `SerializablePassageModelData` payload (e.g., inside `director.worker.ts`)
+ * with zero DOM / `DOMParser` access, attaching timing & interval query methods cleanly.
+ */
+export function hydratePassageModel(
+  data: SerializablePassageModelData,
+  alignment: readonly AlignmentPoint[],
+  durationSec: number,
+  globalDelayMs: number
+): OccurrencePassageModel {
+  const partById = new Map<string, PartRosterInfo>()
+  for (const p of data.roster.parts) partById.set(p.partId, p)
+  const roster: ExtractedScoreRoster = { ...data.roster, partById }
+
+  const { projection, occurrences, measureCount: M, staffCount: S, soundingIntervals } = data
+  const findFirstSeqIntersectingTick = (tick: number) =>
+    findOccurrenceAtPerfTick(projection, Math.max(0, tick))?.seq ?? M
+
+  const soundingMaskForPerfInterval = (startPerfTick: number, endPerfTick: number): Uint8Array => {
+    const mask = new Uint8Array(S)
+    if (endPerfTick <= startPerfTick) return mask
+    const stTicks = data.soundingStateTicks
+    const stMasks = data.soundingStateMasks
+    if (stTicks && stMasks && stTicks.length > 0) {
+      let lo = 0, hi = stTicks.length - 1, idx = -1
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1
+        if (stTicks[mid] <= startPerfTick) { idx = mid; lo = mid + 1 }
+        else hi = mid - 1
+      }
+      const orRow = (rowIdx: number) => {
+        const base = rowIdx * S
+        for (let s = 0; s < S; s++) if (stMasks[base + s]) mask[s] = 1
+      }
+      if (idx >= 0) orRow(idx)
+      for (let i = idx + 1; i < stTicks.length && stTicks[i] < endPerfTick; i++) orRow(i)
+      return mask
+    }
+    for (let seq = 0; seq < M; seq++) {
+      const occ = occurrences[seq]
+      if (occ.perfTickEnd <= startPerfTick) continue
+      if (occ.perfTickStart >= endPerfTick) break
+      const base = seq * S
+      for (let s = 0; s < S; s++) {
+        if (soundingIntervals[base + s].some(([a, b]) => a < endPerfTick && b > startPerfTick)) mask[s] = 1
+      }
+    }
+    return mask
+  }
+
+  const latestReleaseInInterval = (staffIdx: number, startPerfTick: number, endPerfTick: number): number | null => {
+    if (staffIdx < 0 || staffIdx >= S || endPerfTick <= startPerfTick || M === 0) return null
+    let best: number | null = null
+    const startSeq = findFirstSeqIntersectingTick(startPerfTick)
+    for (let seq = startSeq; seq < M; seq++) {
+      const occ = occurrences[seq]
+      if (occ.perfTickStart >= endPerfTick) break
+      const ivs = soundingIntervals[seq * S + staffIdx]
+      for (let k = 0; k < ivs.length; k++) {
+        const [a, b] = ivs[k]
+        if (b <= startPerfTick || a >= endPerfTick) continue
+        const clippedOff = Math.min(b, endPerfTick)
+        if (best === null || clippedOff > best) best = clippedOff
+      }
+    }
+    return best
+  }
+
+  const earliestAttackInInterval = (staffIdx: number, startPerfTick: number, endPerfTick: number): number | null => {
+    if (staffIdx < 0 || staffIdx >= S || endPerfTick <= startPerfTick || M === 0) return null
+    const startSeq = findFirstSeqIntersectingTick(startPerfTick)
+    for (let seq = startSeq; seq < M; seq++) {
+      const occ = occurrences[seq]
+      if (occ.perfTickStart >= endPerfTick) break
+      const ivs = soundingIntervals[seq * S + staffIdx]
+      for (let k = 0; k < ivs.length; k++) {
+        const [a, b] = ivs[k]
+        if (b <= startPerfTick || a >= endPerfTick) continue
+        return Math.max(a, startPerfTick)
+      }
+    }
+    return null
+  }
+
+  return rebindPassageModelTiming(
+    {
+      ...data,
+      roster,
+      serializableData: data,
+      soundingMaskForPerfInterval,
+      latestReleaseInInterval,
+      earliestAttackInInterval,
+      resolveStaffRefToBlocks: (ref: StaffRef) => resolveStaffRefToBlockIds(ref, roster),
+    },
+    alignment,
+    durationSec,
+    globalDelayMs
+  )
+}
+
+/**
+ * Build Layer 1 `OccurrencePassageModel` (main thread, where `DOMParser` is available).
  */
 export function buildOccurrencePassageModel(
   input: BuildOccurrencePassageModelInput
@@ -870,319 +1196,59 @@ export function buildOccurrencePassageModel(
   const xmlDoc = parseScorePartwiseDoc(projection.musicXml)
   const roster = extractScoreRosterFromDoc(xmlDoc, staffGeoms)
   const rosterHash = input.rosterHash ?? ''
+  const ev = extractObjectiveEvidenceFromDoc(xmlDoc, occurrences, roster, input.fallbackMeasureActivity)
 
-  const soundingFrac = new Float32Array(M * S)
-  const soundingFlag = new Uint8Array(M * S)
-  const melodicScore = new Float32Array(M * S)
-  const lowerContourFrac = new Float32Array(M * S)
-  const upperContourFrac = new Float32Array(M * S)
-  const meanConcertMidi = new Float32Array(M * S).fill(Number.NaN)
-  const unpitchedFlag = new Uint8Array(M * S)
-  const firstOnsetTick = new Int32Array(M * S).fill(-1)
-  const lastOffTick = new Int32Array(M * S).fill(-1)
-  const soundingIntervals: Array<Array<readonly [number, number]>> = Array.from(
-    { length: M * S },
-    () => []
-  )
-  const concertOnsetPcs: number[][] = Array.from({ length: M * S }, () => [])
-  const intervalContours: number[][] = Array.from({ length: M * S }, () => [])
-
-  const xmlNotes = extractNotesFromUnfoldedDoc(xmlDoc, occurrences, roster)
-
-  if (xmlNotes) {
-    // 1. Per-bar soundingFrac, concert pitch, onset PC sets, interval contours, and outer-voice L(t)/H(t)
-    const lastTopMidiByStaff = new Float64Array(S).fill(Number.NaN)
-    const lastOnsetTickByStaff = new Float64Array(S).fill(Number.NaN)
-    const barTokens: string[][][] = Array.from({ length: M }, () =>
-      Array.from({ length: S }, () => [])
-    )
-    const barTiedDurs: number[][][] = Array.from({ length: M }, () =>
-      Array.from({ length: S }, () => [])
-    )
-
-    for (let seq = 0; seq < M; seq++) {
-      const occ = occurrences[seq]
-      const barStart = occ.perfTickStart
-      const barEnd = occ.perfTickEnd
-      const barDur = Math.max(1, barEnd - barStart)
-
-      // Collect event breakpoints across all staves in this bar for exact concert-pitch L(t) / H(t)
-      const timePts = new Set<number>([barStart, barEnd])
-      const staffPitchedNotes: Array<Array<{ on: number; off: number; midi: number }>> = Array.from(
-        { length: S },
-        () => []
-      )
-
-      for (let s = 0; s < S; s++) {
-        const list = xmlNotes[seq * S + s]
-        if (!list || list.length === 0) continue
-
-        // Merge sounding intervals for exact soundingFrac and mid-measure boundary timing guards
-        const ivs = list
-          .map((n) => [n.onsetTick, n.offTick] as const)
-          .sort((a, b) => a[0] - b[0])
-        const mergedIvs: Array<readonly [number, number]> = []
-        let soundTicks = 0
-        let curA = ivs[0][0]
-        let curB = ivs[0][1]
-        for (let k = 1; k < ivs.length; k++) {
-          if (ivs[k][0] <= curB) {
-            if (ivs[k][1] > curB) curB = ivs[k][1]
-          } else {
-            mergedIvs.push([curA, curB])
-            soundTicks += curB - curA
-            curA = ivs[k][0]
-            curB = ivs[k][1]
-          }
-        }
-        mergedIvs.push([curA, curB])
-        soundTicks += curB - curA
-
-        const cellIdx = seq * S + s
-        soundingFrac[cellIdx] = clamp(soundTicks / barDur, 0, 1)
-        soundingFlag[cellIdx] = soundTicks > 0 ? 1 : 0
-        if (soundTicks > 0) {
-          firstOnsetTick[cellIdx] = mergedIvs[0][0]
-          lastOffTick[cellIdx] = mergedIvs[mergedIvs.length - 1][1]
-          soundingIntervals[cellIdx] = mergedIvs
-        }
-
-        // Group simultaneous chord onsets by quantized tick (60-tick = 32nd-note grid)
-        let pitchedCount = 0
-        let midiSum = 0
-        let sawUnpitched = false
-        const pcKeySet = new Set<number>()
-        const contourKeySet = new Set<number>()
-        const byOnset = new Map<number, { topMidi: number | null; dur: number }>()
-
-        for (const n of list) {
-          if (n.isUnpitched || n.concertMidi === null) {
-            sawUnpitched = true
-          } else {
-            pitchedCount++
-            midiSum += n.concertMidi
-            timePts.add(n.onsetTick)
-            timePts.add(n.offTick)
-            staffPitchedNotes[s].push({ on: n.onsetTick, off: n.offTick, midi: n.concertMidi })
-          }
-          if (!n.isTieStopOnly) {
-            barTiedDurs[seq][s].push(n.tiedDurTicks)
-            const qOnset = Math.round((n.onsetTick - barStart) / 60)
-            if (n.concertMidi !== null) {
-              const pc = ((Math.round(n.concertMidi) % 12) + 12) % 12
-              pcKeySet.add(qOnset * 16 + pc)
-            }
-            const prev = byOnset.get(n.onsetTick)
-            if (!prev) {
-              byOnset.set(n.onsetTick, { topMidi: n.concertMidi, dur: n.tiedDurTicks })
-            } else if (
-              n.concertMidi !== null &&
-              (prev.topMidi === null || n.concertMidi > prev.topMidi)
-            ) {
-              prev.topMidi = n.concertMidi
-            }
-          }
-        }
-
-        if (pitchedCount > 0) {
-          meanConcertMidi[cellIdx] = midiSum / pitchedCount
-          unpitchedFlag[cellIdx] = 0
-        } else if (sawUnpitched) {
-          unpitchedFlag[cellIdx] = 1
-        }
-
-        // Build chronological onset transition tokens `(Δpitch, Δonset)` for repetition & signed contour
-        const sortedOnsets = Array.from(byOnset.entries()).sort((a, b) => a[0] - b[0])
-        for (const [onTick, info] of sortedOnsets) {
-          if (info.topMidi !== null) {
-            const prevMidi = lastTopMidiByStaff[s]
-            const prevOn = lastOnsetTickByStaff[s]
-            if (Number.isFinite(prevMidi)) {
-              const dp = Math.round(info.topMidi - prevMidi)
-              const qOnset = Math.round((onTick - barStart) / 60)
-              const clampedDp = clamp(dp, -24, 24) + 24
-              contourKeySet.add(qOnset * 64 + clampedDp)
-              const dtQ = Number.isFinite(prevOn) ? Math.round((onTick - prevOn) / 60) : 0
-              barTokens[seq][s].push(`${dp}:${dtQ}`)
-            }
-            lastTopMidiByStaff[s] = info.topMidi
-            lastOnsetTickByStaff[s] = onTick
-          }
-        }
-
-        concertOnsetPcs[cellIdx] = Array.from(pcKeySet).sort((a, b) => a - b)
-        intervalContours[cellIdx] = Array.from(contourKeySet).sort((a, b) => a - b)
-      }
-
-      // Compute exact duration-weighted lower L(t) and upper H(t) concert-pitch contour occupancy
-      const pts = Array.from(timePts).sort((a, b) => a - b)
-      let totalPitchedTicks = 0
-      const lowTicks = new Float64Array(S)
-      const highTicks = new Float64Array(S)
-
-      for (let pi = 0; pi < pts.length - 1; pi++) {
-        const a = pts[pi]
-        const b = pts[pi + 1]
-        const dt = b - a
-        if (dt <= 0) continue
-        const mid = a + dt * 0.5
-
-        let minMidi = Number.POSITIVE_INFINITY
-        let maxMidi = Number.NEGATIVE_INFINITY
-        for (let s = 0; s < S; s++) {
-          const arr = staffPitchedNotes[s]
-          for (let k = 0; k < arr.length; k++) {
-            if (arr[k].on <= mid && arr[k].off >= mid) {
-              if (arr[k].midi < minMidi) minMidi = arr[k].midi
-              if (arr[k].midi > maxMidi) maxMidi = arr[k].midi
-            }
-          }
-        }
-        if (!Number.isFinite(minMidi)) continue
-        totalPitchedTicks += dt
-        for (let s = 0; s < S; s++) {
-          const arr = staffPitchedNotes[s]
-          let hasLow = false
-          let hasHigh = false
-          for (let k = 0; k < arr.length; k++) {
-            if (arr[k].on <= mid && arr[k].off >= mid) {
-              if (arr[k].midi <= minMidi + 0.5) hasLow = true
-              if (arr[k].midi >= maxMidi - 0.5) hasHigh = true
-            }
-          }
-          if (hasLow) lowTicks[s] += dt
-          if (hasHigh) highTicks[s] += dt
-        }
-      }
-
-      if (totalPitchedTicks > 0) {
-        for (let s = 0; s < S; s++) {
-          lowerContourFrac[seq * S + s] = lowTicks[s] / totalPitchedTicks
-          upperContourFrac[seq * S + s] = highTicks[s] / totalPitchedTicks
-        }
-      }
-    }
-
-    // 2. Score-only melodic distinctiveness q(seq, s) over a 2-bar local rolling window
-    for (let seq = 0; seq < M; seq++) {
-      const occ = occurrences[seq]
-      const beatTicks = Math.max(120, ticksPerBeat(meter, occ.urtextM))
-      for (let s = 0; s < S; s++) {
-        const cellIdx = seq * S + s
-        if (!soundingFlag[cellIdx]) {
-          melodicScore[cellIdx] = 0
-          continue
-        }
-        const wasSilentPrev2 =
-          seq >= 2
-            ? !soundingFlag[(seq - 1) * S + s] && !soundingFlag[(seq - 2) * S + s]
-            : seq === 1
-              ? !soundingFlag[s]
-              : false
-        const E = wasSilentPrev2 ? 1 : 0
-
-        if (unpitchedFlag[cellIdx]) {
-          melodicScore[cellIdx] = 0.15 + 0.1 * E
-          continue
-        }
-
-        // Gather tied durations & transition tokens across [max(0, seq-1) .. seq] (~2-bar local window)
-        const durs: number[] = []
-        const toks: string[] = []
-        for (let w = Math.max(0, seq - 1); w <= seq; w++) {
-          for (const d of barTiedDurs[w][s]) durs.push(d)
-          for (const t of barTokens[w][s]) toks.push(t)
-        }
-        // Sustained tie-continuation bar with no fresh onset: treat full bar duration as sustained
-        const medDur = durs.length > 0 ? medianOf(durs) : Math.max(beatTicks, occ.perfTickEnd - occ.perfTickStart)
-        const D = Math.min(1, Math.sqrt(Math.max(0, medDur) / beatTicks))
-        const R = computeRepetitionRatio(toks)
-        const V = 1 - R
-        melodicScore[cellIdx] = 0.25 + 0.35 * D + 0.3 * V + 0.1 * E
-      }
-    }
-  } else if (input.fallbackMeasureActivity) {
-    // Synthetic test fallback without full MusicXML
-    const rows = input.fallbackMeasureActivity
-    for (let seq = 0; seq < M; seq++) {
-      const row = rows[Math.min(seq, rows.length - 1)]
-      if (!row) continue
-      let topS = -1
-      let botS = -1
-      for (let s = 0; s < S; s++) {
-        if (row[s]) {
-          if (topS === -1) topS = s
-          botS = s
-          const idx = seq * S + s
-          soundingFrac[idx] = 1
-          soundingFlag[idx] = 1
-          melodicScore[idx] = 0.65
-          firstOnsetTick[idx] = occurrences[seq].perfTickStart
-          lastOffTick[idx] = occurrences[seq].perfTickEnd
-          soundingIntervals[idx] = [[occurrences[seq].perfTickStart, occurrences[seq].perfTickEnd]]
-        }
-      }
-      if (topS >= 0) upperContourFrac[seq * S + topS] = 1
-      if (botS >= 0) lowerContourFrac[seq * S + botS] = 1
-    }
-  }
-
-  // 3. Project motifs & commentary onto performance occurrences
+  // Project motif & commentary cues across performance occurrences with ADR-2 explicit tutti relaxation
   const cues: ProjectedCue[] = []
   const maxScoreTick = totalMovementTicks(meter)
+  const staffIndexByRef = new Map<string, number>()
+  for (const st of roster.staves) staffIndexByRef.set(st.ref, st.flatIndex)
+  const canUseExactStaves = Boolean(
+    rosterHash && input.motifStaffRosterHash && rosterHash === input.motifStaffRosterHash
+  )
 
   if (input.motifs && input.motifs.length > 0) {
-    const canUseExactStaves =
-      Boolean(rosterHash && input.motifStaffRosterHash && rosterHash === input.motifStaffRosterHash)
-    const staffIndexByRef = new Map<string, number>()
-    if (canUseExactStaves) {
-      for (const st of roster.staves) {
-        staffIndexByRef.set(st.ref, st.flatIndex)
-      }
-    }
-
     for (const motif of input.motifs) {
       for (const occ of motif.occurrences) {
         const rawStart = clamp(
-          Number.isFinite(occ.tickStart)
-            ? occ.tickStart
-            : barBeatToTick(occ.start.m, occ.start.beat ?? 1, meter),
+          Number.isFinite(occ.tickStart) ? occ.tickStart : barBeatToTick(occ.start.m, occ.start.beat ?? 1, meter),
           0,
-          maxScoreTick
+          Math.max(0, maxScoreTick - 1)
         )
         const rawEnd = clamp(
-          Number.isFinite(occ.tickEnd)
-            ? occ.tickEnd
-            : barBeatToTick(occ.end.m, occ.end.beat ?? 1, meter),
+          Number.isFinite(occ.tickEnd) ? occ.tickEnd : barBeatToTick(occ.end.m, occ.end.beat ?? 1, meter),
           rawStart + 1,
           maxScoreTick
         )
 
-        let requirementBlockSets: number[][] = []
-        let familyBlockIds: number[] = []
+        const exactBlocks: number[] = []
         if (canUseExactStaves && occ.staves && occ.staves.length > 0) {
-          const seenBlocks = new Set<number>()
+          const seen = new Set<number>()
           for (const sref of occ.staves) {
             const sIdx = staffIndexByRef.get(sref)
             if (sIdx === undefined || sIdx < 0 || sIdx >= roster.staffToBlockIdx.length) continue
             const bId = roster.staffToBlockIdx[sIdx]
-            if (!seenBlocks.has(bId)) {
-              seenBlocks.add(bId)
-              requirementBlockSets.push([bId])
-            }
+            if (!seen.has(bId)) { seen.add(bId); exactBlocks.push(bId) }
           }
         }
-        if (requirementBlockSets.length === 0 && familyBlockIds.length === 0) {
-          const sem = resolveSemanticRequirementBlockSets(occ.target, input.partStaffMap, roster)
-          requirementBlockSets = sem.requirementBlockSets
-          familyBlockIds = sem.familyBlockIds
+        const sem =
+          exactBlocks.length === 0
+            ? resolveSemanticRequirementBlockSets(occ.target, input.partStaffMap, roster)
+            : { requirementBlockSets: [] as number[][], familyBlockIds: [] as number[] }
+
+        if (exactBlocks.length === 0 && sem.requirementBlockSets.length === 0 && sem.familyBlockIds.length === 0) {
+          continue
         }
-        if (requirementBlockSets.length === 0 && familyBlockIds.length === 0) continue
         const weight =
-          occ.role === 'exposition' || occ.role === 'climax' || occ.role === 'reminiscence'
-            ? 1.0
-            : 0.75
+          occ.role === 'exposition' || occ.role === 'climax' || occ.role === 'reminiscence' ? 1.0 : 0.75
+
         for (const span of projectScoreSpanToOccurrences(rawStart, rawEnd, occurrences)) {
+          // Preserve raw exact-staves singletons here so `directorEvidence.ts` applies ADR-2
+          // instantaneous per-atom `explicit_tutti_cluster_or` without losing temporal independence.
+          const reqSets =
+            exactBlocks.length > 0
+              ? exactBlocks.map((b) => [b])
+              : sem.requirementBlockSets
           cues.push({
             id: `${motif.id}:${occ.id}:p${span.passIndex}`,
             kind: 'motif',
@@ -1191,8 +1257,8 @@ export function buildOccurrencePassageModel(
             perfTickStart: span.perfTickStart,
             perfTickEnd: span.perfTickEnd,
             weight,
-            requirementBlockSets,
-            familyBlockIds,
+            requirementBlockSets: reqSets,
+            familyBlockIds: sem.familyBlockIds,
           })
         }
       }
@@ -1225,159 +1291,91 @@ export function buildOccurrencePassageModel(
     }
   }
 
-  // One performed timeline, independent of guide grouping and repeat order.
-  cues.sort((a, b) => a.perfTickStart - b.perfTickStart || b.weight - a.weight ||
-    a.perfTickEnd - b.perfTickEnd || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  cues.sort(
+    (a, b) =>
+      a.perfTickStart - b.perfTickStart ||
+      b.weight - a.weight ||
+      a.perfTickEnd - b.perfTickEnd ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  )
 
-  const soundingMaskForPerfInterval = (startPerfTick: number, endPerfTick: number): Uint8Array => {
-    const mask = new Uint8Array(S)
-    if (endPerfTick <= startPerfTick) return mask
-    const states = input.soundingStates
-    const noteMap = input.noteToStaffIdx
-    if (states && states.length > 0 && noteMap) {
-      // Binary search for latest state with tick <= startPerfTick
-      let lo = 0
-      let hi = states.length - 1
-      let idx = -1
-      while (lo <= hi) {
-        const mid = (lo + hi) >>> 1
-        if (states[mid].tick <= startPerfTick) {
-          idx = mid
-          lo = mid + 1
-        } else {
-          hi = mid - 1
-        }
-      }
-      const markIds = (ids: readonly string[]) => {
-        for (let k = 0; k < ids.length; k++) {
-          const s = noteMap.get(ids[k])
-          if (s !== undefined && s >= 0 && s < S) mask[s] = 1
-        }
-      }
-      if (idx >= 0) markIds(states[idx].notesOn)
-      for (let i = idx + 1; i < states.length && states[i].tick < endPerfTick; i++) {
-        markIds(states[i].notesOn)
-      }
-      return mask
-    }
-    // The first and last measures may only partly belong to this shot.
-    for (let seq = 0; seq < M; seq++) {
-      const occ = occurrences[seq]
-      if (occ.perfTickEnd <= startPerfTick) continue
-      if (occ.perfTickStart >= endPerfTick) break
-      const base = seq * S
-      for (let s = 0; s < S; s++) {
-        if (soundingIntervals[base + s].some(([a, b]) => a < endPerfTick && b > startPerfTick)) mask[s] = 1
+  // Pack optional timemap sounding states into compact TypedArrays for Worker transfer
+  let soundingStateTicks: Int32Array | undefined
+  let soundingStateMasks: Uint8Array | undefined
+  if (input.soundingStates && input.soundingStates.length > 0 && input.noteToStaffIdx && S > 0) {
+    const nSt = input.soundingStates.length
+    soundingStateTicks = new Int32Array(nSt)
+    soundingStateMasks = new Uint8Array(nSt * S)
+    for (let i = 0; i < nSt; i++) {
+      const st = input.soundingStates[i]
+      soundingStateTicks[i] = st.tick
+      const base = i * S
+      for (let k = 0; k < st.notesOn.length; k++) {
+        const s = input.noteToStaffIdx.get(st.notesOn[k])
+        if (s !== undefined && s >= 0 && s < S) soundingStateMasks[base + s] = 1
       }
     }
-    return mask
   }
 
-  const findFirstSeqIntersectingTick = (tick: number) =>
-    findOccurrenceAtPerfTick(projection, Math.max(0, tick))?.seq ?? M
+  const { partById: _omitMap, ...serializableRoster } = roster
+  void _omitMap
+  // Strip megabyte musicXml from serializable worker payload
+  const strippedProjection: ContinuousScoreProjection = { ...projection, musicXml: '' }
 
-  const latestReleaseInInterval = (
-    staffIdx: number,
-    startPerfTick: number,
-    endPerfTick: number
-  ): number | null => {
-    if (staffIdx < 0 || staffIdx >= S || endPerfTick <= startPerfTick || M === 0) return null
-    let best: number | null = null
-    const startSeq = findFirstSeqIntersectingTick(startPerfTick)
-    for (let seq = startSeq; seq < M; seq++) {
-      const occ = occurrences[seq]
-      if (occ.perfTickStart >= endPerfTick) break
-      const ivs = soundingIntervals[seq * S + staffIdx]
-      for (let k = 0; k < ivs.length; k++) {
-        const [a, b] = ivs[k]
-        if (b <= startPerfTick || a >= endPerfTick) continue
-        const clippedOff = Math.min(b, endPerfTick)
-        if (best === null || clippedOff > best) best = clippedOff
-      }
-    }
-    return best
-  }
-
-  const earliestAttackInInterval = (
-    staffIdx: number,
-    startPerfTick: number,
-    endPerfTick: number
-  ): number | null => {
-    if (staffIdx < 0 || staffIdx >= S || endPerfTick <= startPerfTick || M === 0) return null
-    const startSeq = findFirstSeqIntersectingTick(startPerfTick)
-    for (let seq = startSeq; seq < M; seq++) {
-      const occ = occurrences[seq]
-      if (occ.perfTickStart >= endPerfTick) break
-      const ivs = soundingIntervals[seq * S + staffIdx]
-      for (let k = 0; k < ivs.length; k++) {
-        const [a, b] = ivs[k]
-        if (b <= startPerfTick || a >= endPerfTick) continue
-        return Math.max(a, startPerfTick)
-      }
-    }
-    return null
-  }
-
-  return rebindPassageModelTiming({
-    projection,
+  const data: SerializablePassageModelData = {
+    projection: strippedProjection,
     occurrences,
     measureGeoms,
     staffGeoms,
     inkTable,
-    roster,
+    roster: serializableRoster,
     rosterHash,
     staffCount: S,
     blockCount: roster.blocks.length,
     measureCount: M,
-    soundingFrac,
-    soundingFlag,
-    melodicScore,
-    lowerContourFrac,
-    upperContourFrac,
-    meanConcertMidi,
-    unpitchedFlag,
-    firstOnsetTick,
-    lastOffTick,
-    soundingIntervals,
-    concertOnsetPcs,
-    intervalContours,
+    ...ev,
     cues,
-    soundingMaskForPerfInterval,
-    latestReleaseInInterval,
-    earliestAttackInInterval,
-    resolveStaffRefToBlocks: (ref: StaffRef) => resolveStaffRefToBlockIds(ref, roster),
-  }, alignment, input.durationSec, input.globalDelayMs)
+    soundingStateTicks,
+    soundingStateMasks,
+  }
+
+  // Keep full original projection on main-thread model while exposing stripped `serializableData` for Worker transfer
+  const hydrated = hydratePassageModel(data, alignment, input.durationSec, input.globalDelayMs)
+  return { ...hydrated, projection }
 }
 
 /**
  * O(1) timing rebind for a cached `OccurrencePassageModel` when switching recordings or nudging
- * `globalDelayMs` without re-parsing MusicXML or recomputing per-bar musical analysis.
+ * `globalDelayMs` without re-parsing MusicXML or recomputing note/contour extraction.
  */
 export function rebindPassageModelTiming(
-  model: Omit<OccurrencePassageModel, 'durationSec' | 'secAtPerfTick' | 'hasSilenceAround'>,
+  model: Omit<OccurrencePassageModel, 'durationSec' | 'secAtPerfTick' | 'perfTickAtSec' | 'hasSilenceAround'>,
   alignment: readonly AlignmentPoint[],
   durationSec: number,
   globalDelayMs: number
 ): OccurrencePassageModel {
   const safeDuration = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0)
   const delaySec = (Number.isFinite(globalDelayMs) ? globalDelayMs : 0) / 1000
+  const maxPerfTick =
+    model.occurrences.length > 0
+      ? model.occurrences[model.occurrences.length - 1].perfTickEnd
+      : alignment.length > 0
+        ? alignment[alignment.length - 1].tick
+        : 0
   const secAtPerfTick = (perfTick: number) =>
     clamp(tickToTime(perfTick, alignment as AlignmentPoint[]) - delaySec, 0, safeDuration)
+  const perfTickAtSec = (sec: number) => {
+    if (alignment.length === 0) return 0
+    return clamp(Math.round(timeToTick(sec + delaySec, alignment as AlignmentPoint[])), 0, Math.max(0, maxPerfTick))
+  }
 
-  // Bind every seconds-based query together, including the guard for
-  // silent transitions. A cached score can be played at a different tempo.
   const { projection, measureCount: M, staffCount: S, occurrences, soundingIntervals } = model
   const firstSeqAt = (tick: number) => findOccurrenceAtPerfTick(projection, tick)?.seq ?? M
-  const hasSilenceAround = (
-    boundaryPerfTick: number,
-    beforeSec: number,
-    afterSec: number
-  ): boolean => {
+  const hasSilenceAround = (boundaryPerfTick: number, beforeSec: number, afterSec: number): boolean => {
     if (M === 0 || S === 0) return true
     const bSec = secAtPerfTick(boundaryPerfTick)
     const startSeq = Math.min(M - 1, firstSeqAt(boundaryPerfTick))
 
-    // Walk backward across as many measures as needed until proving `beforeSec` of true silence
     for (let seq = startSeq; seq >= 0; seq--) {
       const occ = occurrences[seq]
       if (occ.perfTickStart >= boundaryPerfTick) continue
@@ -1397,7 +1395,6 @@ export function rebindPassageModelTiming(
       if (bSec - secAtPerfTick(occ.perfTickStart) >= beforeSec) break
     }
 
-    // Walk forward across as many measures as needed until proving `afterSec` of true silence
     for (let seq = startSeq; seq < M; seq++) {
       const occ = occurrences[seq]
       if (occ.perfTickEnd <= boundaryPerfTick) continue
@@ -1416,10 +1413,8 @@ export function rebindPassageModelTiming(
       }
       if (secAtPerfTick(occ.perfTickEnd) - bSec >= afterSec) break
     }
-
     return true
   }
 
-  return { ...model, durationSec: safeDuration, secAtPerfTick, hasSilenceAround }
+  return { ...model, durationSec: safeDuration, secAtPerfTick, perfTickAtSec, hasSilenceAround }
 }
-

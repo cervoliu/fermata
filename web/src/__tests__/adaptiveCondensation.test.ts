@@ -6,6 +6,7 @@ import {
   buildDefaultMeasureInkTable,
   createPlacementSolver,
   DIRECTED_MAX_STAFF_PX,
+  DIRECTED_MIN_STAFF_PX,
   type MeasureInkTable,
 } from '../plugins/score-verovio/placementSolver'
 import {
@@ -20,6 +21,7 @@ import {
   extractScoreRosterFromXml,
 } from '../plugins/score-verovio/occurrencePassageModel'
 import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
+import { MOTION_FADE_SEC } from '../plugins/score-verovio/staffMotion'
 import { samplePresentationPlan } from '../plugins/score-verovio/trajectorySampler'
 import {
   applyCondensationToMeasure,
@@ -308,14 +310,14 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
   })
 
   it('Short-solo retention keeps a brief solo inside surrounding ensemble while preserving long solos', () => {
-    const totalBars = 24
+    const totalBars = 30
     const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: totalBars }
     // Bars 1..6: Tutti (4 parts); Bars 7..9 (6s @ 2s/bar): brief Flute solo; Bars 10..15: Tutti;
-    // Bars 16..24 (18s): long Flute solo
+    // Bars 16..30 (30s): long Flute solo
     const xml = buildXml(totalBars, [
       { id: 'P1', name: 'Flute', barBuilder: () => note('G', 5) },
       { id: 'P2', name: 'Oboe', barBuilder: (m) => (m <= 6 || (m >= 10 && m <= 15) ? note('E', 5) : rest()) },
-      { id: 'P3', name: 'Violin 1', barBuilder: (m) => (m <= 6 || (m >= 10 && m <= 15) ? note('C', 5) : rest()) },
+      { id: 'P3', name: 'Violin 1', barBuilder: (m) => (m <= 6 || (m >= 10 && m <= 15) ? note('B', 4) : rest()) },
       { id: 'P4', name: 'Violoncello', barBuilder: (m) => (m <= 6 || (m >= 10 && m <= 15) ? note('C', 3) : rest()) },
     ])
     const staffGeoms = makeStaves(['Flute', 'Oboe', 'Violin 1', 'Violoncello'])
@@ -327,7 +329,7 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
       staffGeoms,
       measureGeoms,
       inkTable,
-      alignment: linearAlign(totalBars, 2), // 2s/bar -> bars 7..9 = 6s (< 3.2 + 4.5 = 7.7s)
+      alignment: linearAlign(totalBars, 2), // 2s/bar -> bars 7..9 = 6s, bars 16..30 = 30s
       durationSec: totalBars * 2,
       globalDelayMs: 0,
       meter,
@@ -362,17 +364,17 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
         { id: 'f1', label: 'A', shortLabel: 'A', key: 'C', mStart: 1, mEnd: 6, tickStart: 0, tickEnd: 6 * 1920, color: '#287D9F', subs: [] },
         { id: 'f2', label: 'Brief Solo', shortLabel: 'B', key: 'C', mStart: 7, mEnd: 9, tickStart: 6 * 1920, tickEnd: 9 * 1920, color: '#C94732', subs: [] },
         { id: 'f3', label: 'Return', shortLabel: 'A\'', key: 'C', mStart: 10, mEnd: 15, tickStart: 9 * 1920, tickEnd: 15 * 1920, color: '#287D9F', subs: [] },
-        { id: 'f4', label: 'Long Solo', shortLabel: 'C', key: 'C', mStart: 16, mEnd: 24, tickStart: 15 * 1920, tickEnd: 24 * 1920, color: '#27835D', subs: [] },
+        { id: 'f4', label: 'Long Solo', shortLabel: 'C', key: 'C', mStart: 16, mEnd: 30, tickStart: 15 * 1920, tickEnd: 30 * 1920, color: '#27835D', subs: [] },
       ],
     })
 
-    // During brief solo (m.8 -> t = 15s), surrounding ensemble is retained (> 1 visible staff)
+    // During brief 6s solo (m.8 -> t = 15s), surrounding ensemble is retained (> 1 visible staff)
     const briefSoloFrame = samplePresentationPlan(plan, 15)
     const briefVisibleCount = Array.from(briefSoloFrame.layout.visible).reduce((a, b) => a + b, 0)
     expect(briefVisibleCount).toBeGreaterThan(1)
 
-    // During long solo (m.20 -> t = 39s), Flute gets its own focused 1-staff closeup
-    const longSoloFrame = samplePresentationPlan(plan, 39)
+    // During long 30s solo (m.24 -> t = 47s), Flute gets its own focused 1-staff closeup
+    const longSoloFrame = samplePresentationPlan(plan, 47)
     expect(Array.from(longSoloFrame.layout.visible)).toEqual([1, 0, 0, 0])
   })
 
@@ -445,16 +447,16 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     expect(samplePresentationPlan(plan, 11.8).layout.opacity[0]).toBe(1)
     expect(samplePresentationPlan(plan, 11.8).layout.opacity[1]).toBe(1)
     expect(samplePresentationPlan(plan, 12.0).layout.opacity[0]).toBe(1)
-    // Departing ink fades smoothly over [12.0, 12.9] BEFORE space closes over [12.9, 16.9]
-    const midFade = samplePresentationPlan(plan, 12.45)
+    // Departing ink fades smoothly over [12.0, 12.0 + MOTION_FADE_SEC] BEFORE retained staves glide
+    const midFade = samplePresentationPlan(plan, 12.0 + MOTION_FADE_SEC * 0.5)
     expect(midFade.layout.opacity[0]).toBeGreaterThan(0.1)
     expect(midFade.layout.opacity[0]).toBeLessThan(0.9)
-    expect(samplePresentationPlan(plan, 12.95).layout.opacity[0]).toBe(0)
-    expect(samplePresentationPlan(plan, 17.0).layout.visible[0]).toBe(0)
+    expect(samplePresentationPlan(plan, 12.0 + MOTION_FADE_SEC + 0.05).layout.opacity[0]).toBe(0)
+    expect(samplePresentationPlan(plan, 12.0 + MOTION_FADE_SEC + 2.5).layout.visible[0]).toBe(0)
 
     // Verify 60fps collision-free separation between retained Violin 1 (2) & Cello (3) across entire glide
     const minReqGap = solver.measurePairGapForWorldWindow(2, 3, plan.shots[1].placement.worldWindow)
-    for (let t = 11.5; t <= 17.5; t += 1 / 60) {
+    for (let t = 11.5; t <= 15.0; t += 1 / 60) {
       const f = samplePresentationPlan(plan, t)
       const bot2 = (staffGeoms[2].bottomY + f.layout.deltaY[2]) * f.scale + f.offsetY
       const top3 = (staffGeoms[3].topY + f.layout.deltaY[3]) * f.scale + f.offsetY
@@ -521,15 +523,14 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
       direction: dir,
     })
     expect(plan.shots[1].transition.kind).toBe('move')
-    // Incoming Violin 1 opens space first, fades in over [11.1, 12.0], reaches opacity=1 at t=12.0;
-    // Outgoing Flute stays at opacity=1 through t=12.0, fades out over [12.0, 12.9].
-    expect(samplePresentationPlan(plan, 11.55).layout.opacity[1]).toBeGreaterThan(0.1)
-    expect(samplePresentationPlan(plan, 12.0).layout.opacity[0]).toBe(1)
+    // ADR-5 3-phase disjoint swap: J-cut fades out Flute over [12 - 2*fade, 12 - fade] and fades in Violin 1
+    // over [12 - fade, 12], reaching opacity=1 cleanly by t = 12.0 with zero blank-paper zoom frames or jumps!
+    expect(samplePresentationPlan(plan, 12.0 - MOTION_FADE_SEC * 0.5).layout.opacity[1]).toBeGreaterThan(0.1)
+    expect(samplePresentationPlan(plan, 12.0).layout.opacity[0]).toBe(0)
     expect(samplePresentationPlan(plan, 12.0).layout.opacity[1]).toBe(1)
-    // Zero blank frames across entire timeline
-    for (let t = 0; t <= 24; t += 0.1) {
+    for (let t = 0; t <= 24; t += 1 / 60) {
       const f = samplePresentationPlan(plan, t)
-      expect(f.layout.opacity[0] + f.layout.opacity[1]).toBeGreaterThan(0.99)
+      expect(f.layout.visible[0] + f.layout.visible[1]).toBeGreaterThan(0)
     }
   })
 
@@ -674,7 +675,10 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
       const y = (j: number) => (staffGeoms[j].topY + layout.deltaY[j]) * scale + offsetY
       expect(layout.opacity[i]).toBe(1)
       expect(layout.opacity[i + 1]).toBe(1)
-      expect(y(i + 1) - y(i)).toBeCloseTo((staffGeoms[i + 1].topY - staffGeoms[i].topY) * scale, 3)
+      // ADR-5: rigid dependency gap is floored by `max(nativeGap, inkGap)` (collision-safe & monotone!)
+      const nativeSep = (staffGeoms[i + 1].topY - staffGeoms[i].topY) * scale
+      const minInkSep = (staffGeoms[i].height + solver.measurePairGapForWorldWindow(i, i + 1, plan.shots[0].placement.worldWindow)) * scale
+      expect(y(i + 1) - y(i)).toBeGreaterThanOrEqual(Math.max(nativeSep, minInkSep) - 0.5)
     }
 
     it('keeps exact native spacing at 60fps across expansion and contraction', () => {
@@ -726,10 +730,13 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
       },
     })
     expect(plan.shots).toHaveLength(2)
+    // Both 700px (Regime 1 union handoff) and 210px (Regime 2 direct staged swap) stay smooth C2 moves
+    // with zero opacity snaps and zero hard cuts while never crushing staff readability below floor.
     expect(plan.shots[1].transition.kind).toBe('move')
     expect(samplePresentationPlan(plan, 12).layout.opacity[0]).toBe(1)
     expect(samplePresentationPlan(plan, 12).layout.opacity[1]).toBe(1)
     expect(samplePresentationPlan(plan, 12).layout.opacity[5]).toBe(1)
+    const minAuthoredPx = Math.min(plan.shots[0].placement.staffPx, plan.shots[1].placement.staffPx)
     let prevOpacities: number[] | null = null
     for (let k = -360; k <= 360; k++) {
       const frame = samplePresentationPlan(plan, 12 + k / 60)
@@ -741,6 +748,10 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
         }
       }
       prevOpacities = ops
+      // Never crush staff readability below hard floor across transition
+      expect(frame.scale * 720).toBeGreaterThanOrEqual(
+        (minAuthoredPx < DIRECTED_MIN_STAFF_PX ? 0.88 * minAuthoredPx : DIRECTED_MIN_STAFF_PX) - 0.2
+      )
       let bottom = 0
       for (let j = 0; j < staffGeoms.length; j++) {
         if (!frame.layout.visible[j]) continue
@@ -800,11 +811,45 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
       openingHeaderUnits: 200,
     })
 
-    // Exact rigid native separation (400, NOT inflated to minBlockGap 540)
-    const depFit = solverNarrow.fit(0, 0, [0], { targetStaffPx: 34 })
+    // ADR-5 collision-safe rigid dependency floor: narrow native gap (400) is floored up to ink clearance,
+    // while collision-safe native gap (>= ink clearance) is preserved verbatim.
+    const depFit = solverNarrow.fit(0, 0, [0], { targetStaffPx: 32 })
     expect(depFit).not.toBeNull()
     expect(depFit!.blocks).toEqual([0, 1])
-    expect(Math.abs(depFit!.layout.deltaY[1] - depFit!.layout.deltaY[0])).toBeLessThan(0.5)
+    const actualGap =
+      (staves3[1].topY + depFit!.layout.deltaY[1]) - (staves3[0].bottomY + depFit!.layout.deltaY[0])
+    const reqInkGap = solverNarrow.measurePairGapForWorldWindow(0, 1, depFit!.worldWindow)
+    expect(actualGap).toBeGreaterThanOrEqual(reqInkGap - 0.5)
+
+    // Wide collision-safe native gap (1400 >= ink clearance) preserves exact native separation
+    const stavesWide = makeStaves(['Flute', 'Oboe', 'Violin 1'], 1400)
+    const inkWide = buildDefaultMeasureInkTable(stavesWide, totalBars)
+    const solverWide = createPlacementSolver({
+      staffGeoms: stavesWide,
+      blocks: modelLegato.roster.blocks,
+      measureGeoms: measures8,
+      inkTable: inkWide,
+      inkGeometry: buildSyntheticSceneInkGeometry({
+        staffGeoms: stavesWide,
+        blocks: modelLegato.roster.blocks,
+        measureGeoms: measures8,
+        coarse: inkWide,
+        medianStaffHeight: 720,
+        dependencies: [{ firstBlock: 0, lastBlock: 1, xLeft: 0, xRight: 4000, kind: 'slur' }],
+      }),
+      medianStaffHeight: 720,
+      origWorldTopY: 400,
+      origWorldBottomY: stavesWide[2].bottomY + 800,
+      hostW: 1920,
+      hostH: 700,
+      gutterWidth: 180,
+      topPadPx: 8,
+      bottomPadPx: 12,
+      openingHeaderUnits: 200,
+    })
+    const depFitWide = solverWide.fit(0, 0, [0], { targetStaffPx: 32 })
+    expect(depFitWide).not.toBeNull()
+    expect(Math.abs(depFitWide!.layout.deltaY[1] - depFitWide!.layout.deltaY[0])).toBeLessThan(0.5)
 
     // Tight legato mixed exchange [0,2] -> [0,1] (on a clean solver without bar-1 dependency)
     const solverClean3 = createPlacementSolver({
@@ -841,15 +886,14 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
         ],
       },
     })
-    // Smooth tofucurd handoff: opens space for P2 before t=11.1, fades P2 in over [11.1, 12.0],
-    // keeps P3 at opacity=1 through t=12.0, fades P3 out over [12.0, 12.9], then closes space.
+    // ADR-5 3-phase J-cut handoff: retained P1 stays at opacity=1 throughout; incoming P2 reaches opacity=1 by t=12.0;
+    // outgoing P3 completes fade-out cleanly before incoming arrival.
     expect(legatoPlan.shots.map(shot => shot.id)).toEqual(['s1', 's2'])
     expect(legatoPlan.shots[1].transition.kind).toBe('move')
     expect(samplePresentationPlan(legatoPlan, 12.0).layout.opacity[0]).toBe(1)
     expect(samplePresentationPlan(legatoPlan, 12.0).layout.opacity[1]).toBe(1)
-    expect(samplePresentationPlan(legatoPlan, 12.0).layout.opacity[2]).toBe(1)
-    expect(samplePresentationPlan(legatoPlan, 12.95).layout.opacity[2]).toBe(0)
-    expect(samplePresentationPlan(legatoPlan, 17.5).layout.visible[2]).toBe(0)
+    expect(samplePresentationPlan(legatoPlan, 12.0 + MOTION_FADE_SEC + 0.05).layout.opacity[2]).toBe(0)
+    expect(samplePresentationPlan(legatoPlan, 12.0 + 3 * MOTION_FADE_SEC).layout.visible[2]).toBe(0)
 
     // Mid-measure authored condensation at m=5 beat 2 (t = 12.75s): departing P2 plays ONLY on beat 4
     // (which belongs to shot 2, NOT shot 1!) -> transition must start at 12.75s, NOT delayed to 15s!

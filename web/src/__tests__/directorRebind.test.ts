@@ -64,7 +64,8 @@ function observe(model: OccurrencePassageModel) {
   return {
     silent: model.hasSilenceAround(barTicks, 0.35, 0.35),
     transition: plan.shots[1].transition.kind,
-    fluteOpacity: samplePresentationPlan(plan, boundary - 0.21).layout.opacity[0],
+    flutePreFadeOpacity: samplePresentationPlan(plan, boundary - 1.3).layout.opacity[0],
+    violinArrivalOpacity: samplePresentationPlan(plan, boundary).layout.opacity[1],
   }
 }
 
@@ -77,7 +78,8 @@ describe.each([[6.4, 3.2], [3.2, 6.4]])('switch recordings from %s to %s s/bar',
     expect(rebound.secAtPerfTick(barTicks)).toBeCloseTo(to)
     expect(direct.silent).toBe(to === 6.4)
     expect(direct.transition).toBe('move')
-    expect(direct.fluteOpacity).toBe(1)
+    expect(direct.flutePreFadeOpacity).toBe(1)
+    expect(direct.violinArrivalOpacity).toBe(1)
   })
 
   it('uses the same silence guard, transition and opacity as a fresh load', () => {

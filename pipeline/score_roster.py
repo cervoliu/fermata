@@ -24,10 +24,12 @@ from score_events import extract_score_events, resolve_score_anchor
 # 1-based General MIDI programs for true grand-staff instruments (Piano, Harpsichord, Celesta,
 # Organs, Accordions, Orchestral Harp). Matches TS GRAND_STAFF_MIDI_PROGRAMS exactly.
 GRAND_STAFF_MIDI_PROGRAMS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 18, 19, 20, 21, 22, 23, 24, 47})
-GRAND_STAFF_NAME_RE = re.compile(
-    r"\b(harp|harfe|arpa|piano|pianoforte|klavier|organ|orgel|celest[ae]|harpsichord|cembalo|marimba|vibraphone|accordion)\b",
-    re.I,
-)
+GRAND_STAFF_SOUND_EXACT = frozenset({
+    "pluck.harp",
+    "pitched-percussion.marimba",
+    "pitched-percussion.vibraphone",
+    "pitched-percussion.celesta",
+})
 STAFF_REF_RE = re.compile(r"^([^#\s]+)(?:#([1-9][0-9]*))?$")
 
 
@@ -114,9 +116,27 @@ def extract_score_roster(
                     except ValueError:
                         pass
 
+        has_mixed_gf_clefs = False
+        if staff_count > 1 and midi_prog == 0 and not inst_sound and p_el is not None:
+            clef_signs: dict[int, str] = {}
+            for attr_el in p_el.findall("./measure/attributes"):
+                for cl_el in attr_el.findall("clef"):
+                    try:
+                        c_num = int(cl_el.attrib.get("number", "1"))
+                    except ValueError:
+                        c_num = 1
+                    sign = (cl_el.findtext("sign") or "").strip().upper()
+                    if c_num not in clef_signs and sign:
+                        clef_signs[c_num] = sign
+                if len(clef_signs) >= 2:
+                    break
+            has_mixed_gf_clefs = clef_signs.get(1) == "G" and clef_signs.get(2) == "F"
+
         is_grand = staff_count > 1 and (
             midi_prog in GRAND_STAFF_MIDI_PROGRAMS
-            or bool(GRAND_STAFF_NAME_RE.search(f"{label} {inst_name} {inst_sound}"))
+            or inst_sound.startswith("keyboard.")
+            or inst_sound in GRAND_STAFF_SOUND_EXACT
+            or has_mixed_gf_clefs
         )
         topology = "grand" if is_grand else ("divisi" if staff_count > 1 else "single")
         inst, fam = classify_fn(label or inst_name)

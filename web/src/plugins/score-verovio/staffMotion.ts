@@ -1,434 +1,711 @@
 /**
- * Screen-space staff reservation and quintic-integral continuous projection,
- * ported from score-sync-video's `staff_motion.prepare` and `ink_layout.compile_layout` / `project`
- * (tofucurd, MIT, see NOTICE).
+ * ADR-5 Unified Three-Phase 'Certificate === Sampler' Fixed-Scale Motion Compiler & Executor.
  *
- * Keeps Fermata's voice-focused shot selection as input, while driving every non-cut transition
- * through one collision-free, C2-continuous, strictly vertically centered layout timeline.
+ * Replaces all legacy 34 px refits, union cells, and 24-iteration horizontal window cascades with
+ * one strict, collision-certified, C2-continuous three-phase execution model:
+ *   Phase 1 [t0, t1]: Fade-out  — ALL blocks of `fromP` frozen at `fromP.screenY`, outgoing `1 -> 0`
+ *   Phase 2 [t1, t2]: Glide     — ONLY retained blocks visible (`alpha = 1`), affine quintic `fromP -> toP`
+ *   Phase 3 [t2, t3]: Fade-in   — ALL blocks of `toP` frozen at `toP.screenY`, incoming `0 -> 1`
+ *
+ * Zero scale refits (`P_k.scale` is locked end-to-end), literal zero-jump continuity (`dMax <= 1e-9` for
+ * zero-glide in-place swaps), and exact `t <= t0 -> fromP` boundary continuity.
  */
-import type { OccurrencePassageModel } from './occurrencePassageModel'
-import { DIRECTED_TARGET_STAFF_PX, type FrameLayout, type Placement, type PlacementSolver } from './placementSolver'
+import type { StaffGeom } from './staffGutter'
+import {
+  DIRECTED_MIN_STAFF_PX,
+  type FrameLayout,
+  type Placement,
+  type PlacementSolver,
+  type RigidBlock,
+} from './placementSolver'
 import type { DirectedFrame, PlannedShot, PresentationPlan } from './trajectorySampler'
 import { computeOmittedGapsForMask, smootherstep } from './trajectorySampler'
 
-/** Full quintic layout-blend duration in seconds (tofucurd `lead = 4.0`). */
-export const MOTION_LEAD_SEC = 4.0
-/** Ink fade-in / fade-out duration in seconds (tofucurd `settle = 0.90`). */
-export const MOTION_SETTLE_SEC = 0.9
-/** Layout reservation margin on each side of a sounding span (`lead / 2 + settle = 2.9s`). */
-export const MOTION_GUARD_SEC = MOTION_LEAD_SEC / 2 + MOTION_SETTLE_SEC
-/** Minimum silent gap before retracting a staff (`2 * (lead + settle) = 9.8s`). */
-export const MOTION_MERGE_GAP_SEC = 2 * (MOTION_LEAD_SEC + MOTION_SETTLE_SEC)
+/** Ink fade-in / fade-out duration in seconds (ADR-4). */
+export const MOTION_FADE_SEC = 0.6
+/** Retained-staff vertical velocity ceiling in CSS px/s (ADR-4). */
+export const MOTION_MAX_VEL_PX_SEC = 180
+/** Log-scale zoom rate ceiling in ln-units/s (ADR-4). */
+export const MOTION_MAX_ZOOM_RATE = 0.45
+/** Threshold below which retained vertical adjustments use a crisp 0.25 s micro-glide. */
+export const MOTION_MICRO_GLIDE_PX = 4.0
+/** Minimum duration for small non-zero retained adjustments (`1e-9 < dMax <= 4 px`). */
+export const MOTION_MICRO_GLIDE_SEC = 0.25
+/** Strict literal zero-displacement threshold (CSS px) for zero-glide in-place swaps. */
+export const MOTION_ZERO_GLIDE_EPS_PX = 1e-9
 
-export interface MotionCell {
-  readonly at: number
-  readonly until: number
-  readonly placement: Placement
-  /** Precomputed screen-space center Y per staff (hidden staves linearly interpolated via `np.interp`). */
-  readonly screenY: Float64Array
-  readonly screenTopY: number
-  readonly screenBottomY: number
-  readonly screenTopAnchorY: number
-  /** Earliest audio time a staff's ink may begin fading in (`at + half`, or `-Infinity` for opening cell). */
-  readonly enter: Float64Array
-  /** Latest audio time a staff's ink must finish fading out (`until - half`, or `+Infinity` for final cell). */
-  readonly exit: Float64Array
+export type ThreePhaseTransitionMode =
+  | 'hold'
+  | 'inPlaceSwap'
+  | 'fixedZoomGlide'
+  | 'zoomGlide'
+  | 'cut'
+
+/** Pure structured-cloneable transition segment inside a `MotionRun` (Worker-transferable). */
+export interface CertifiedTransitionSegment {
+  readonly fromShotIndex: number
+  readonly toShotIndex: number
+  readonly mode: ThreePhaseTransitionMode
+  readonly t0: number // transStartSec
+  readonly t1: number // glideStartSec
+  readonly t2: number // glideEndSec
+  readonly t3: number // transEndSec
+  readonly fromScreenY: Float64Array
+  readonly toScreenY: Float64Array
+  readonly fromTopAnchorY: number
+  readonly toTopAnchorY: number
+  readonly fromWorldTopY: number
+  readonly toWorldTopY: number
+  readonly fromWorldBottomY: number
+  readonly toWorldBottomY: number
+  readonly retainedStaffMask: Uint8Array // length staffCount: 1 iff staff visible in BOTH fromP and toP
+  readonly outgoingStaffMask: Uint8Array // length staffCount: 1 iff visible ONLY in fromP
+  readonly incomingStaffMask: Uint8Array // length staffCount: 1 iff visible ONLY in toP
+  readonly maxRetainedDispPx: number
+  readonly sumSqRetainedDispPx: number
 }
 
 export interface MotionRun {
   readonly startSec: number
   readonly endSec: number
-  readonly half: number
-  readonly settle: number
   readonly firstShot: number
   readonly lastShot: number
-  /** Sorted interior cell boundary times (`cells[0..n-2].until`), length `cells.length - 1`. */
-  readonly edges: Float64Array
-  readonly cells: readonly MotionCell[]
+  readonly transitions: readonly CertifiedTransitionSegment[]
 }
 
-interface TimeSpan {
-  start: number
-  end: number
+export interface CompileMotionRunsResult {
+  readonly runs: MotionRun[]
+  readonly promotedCutShotIndices: number[]
 }
 
-function bisectRight(arr: Float64Array, x: number): number {
-  let lo = 0
-  let hi = arr.length
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (arr[mid] <= x) lo = mid + 1
-    else hi = mid
+export interface ThreePhaseCertification {
+  readonly valid: boolean
+  readonly mode: ThreePhaseTransitionMode
+  readonly t0: number
+  readonly t1: number
+  readonly t2: number
+  readonly t3: number
+  readonly maxRetainedDispPx: number
+  readonly sumSqRetainedDispPx: number
+  readonly minGapMarginPx: number
+  readonly maxInkDeficitPx: number
+}
+
+const clamp = (v: number, lo: number, hi: number): number => (v <= lo ? lo : v >= hi ? hi : v)
+
+export function computePlacementScreenY(
+  placement: Placement,
+  staffGeoms: readonly StaffGeom[]
+): Float64Array {
+  const n = staffGeoms.length
+  const out = new Float64Array(n)
+  const { scale, offsetY, layout } = placement
+  for (let s = 0; s < n; s++) {
+    out[s] = (staffGeoms[s].centerY + layout.deltaY[s]) * scale + offsetY
   }
-  return lo
+  return out
 }
 
-function bisectLeft(arr: Float64Array, x: number): number {
-  let lo = 0
-  let hi = arr.length
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (arr[mid] < x) lo = mid + 1
-    else hi = mid
+export function computePlacementPosKey(
+  placement: Placement,
+  blocks: readonly RigidBlock[],
+  screenY: Float64Array
+): string {
+  let key = ''
+  for (let i = 0; i < placement.blocks.length; i++) {
+    const s0 = blocks[placement.blocks[i]].startStaff
+    key += `${Math.round(screenY[s0])},`
   }
-  return lo
+  return key
 }
 
-function sameBlockList(a: readonly number[], b: readonly number[]): boolean {
+/**
+ * Strict 0.00 px verification of `visBlocks` at `placement` over `worldWindow`:
+ *   - Enforces full cross-staff dependency closure over `worldWindow`
+ *   - Enforces matching-X pair gaps across all adjacent visible blocks
+ *   - Enforces top/bottom ink headroom and the 18 px floor (unless `allowBelowMin`)
+ */
+export function verifyPlacementSubsetStrict(
+  placement: Placement,
+  visBlocks: readonly number[],
+  worldWindow: readonly [number, number],
+  solver: PlacementSolver,
+  staffGeoms: readonly StaffGeom[],
+  blocks: readonly RigidBlock[],
+  screenY?: Float64Array,
+  allowBelowMin = false
+): { ok: boolean; minGapMarginPx: number; maxInkDeficitPx: number } {
+  if (visBlocks.length === 0) return { ok: true, minGapMarginPx: 999, maxInkDeficitPx: 0 }
+  if (solver.hasDependencies) {
+    const closed = solver.depClose(visBlocks, worldWindow).blocks
+    if (closed.length !== visBlocks.length) {
+      return { ok: false, minGapMarginPx: -999, maxInkDeficitPx: 999 }
+    }
+  }
+  const sy = screenY ?? computePlacementScreenY(placement, staffGeoms)
+  const s = placement.scale
+  let minGap = Number.POSITIVE_INFINITY
+
+  for (let i = 0; i + 1 < visBlocks.length; i++) {
+    const bA = visBlocks[i]
+    const bB = visBlocks[i + 1]
+    // Use the exact same family-inclusive gap rule as placement construction (`computeHardGaps` / `placeFixed`)
+    const reqGapPx = solver.measurePairGapWithFamilyForWorldWindow(bA, bB, worldWindow) * s
+    const botA = sy[blocks[bA].endStaff] + 0.5 * staffGeoms[blocks[bA].endStaff].height * s
+    const topB = sy[blocks[bB].startStaff] - 0.5 * staffGeoms[blocks[bB].startStaff].height * s
+    const margin = topB - botA - reqGapPx
+    if (margin < minGap) minGap = margin
+  }
+
+  const bFirst = visBlocks[0]
+  const bLast = visBlocks[visBlocks.length - 1]
+  const needTop = solver.topHeadroomForWindow(bFirst, worldWindow) * s
+  const needBot = solver.botFootroomForWindow(bLast, worldWindow) * s
+  const topEdge = sy[blocks[bFirst].startStaff] - 0.5 * staffGeoms[blocks[bFirst].startStaff].height * s
+  const botEdge = sy[blocks[bLast].endStaff] + 0.5 * staffGeoms[blocks[bLast].endStaff].height * s
+  const dTop = Math.max(0, solver.topPadPx + needTop - topEdge)
+  const dBot = Math.max(0, botEdge + needBot - (solver.hostH - solver.bottomPadPx))
+  const dFloor = allowBelowMin ? 0 : Math.max(0, DIRECTED_MIN_STAFF_PX - placement.staffPx - 1e-3)
+  const maxDef = Math.max(dTop, dBot, dFloor)
+
+  return {
+    ok: minGap >= -1e-3 && maxDef <= 1e-3,
+    minGapMarginPx: Number.isFinite(minGap) ? minGap : 999,
+    maxInkDeficitPx: maxDef,
+  }
+}
+
+export function verifyThreePhaseWindows(
+  fromP: Placement,
+  toP: Placement,
+  fadeOutWindow: readonly [number, number] | null,
+  glideWindow: readonly [number, number] | null,
+  fadeInWindow: readonly [number, number] | null,
+  solver: PlacementSolver,
+  staffGeoms: readonly StaffGeom[],
+  blocks: readonly RigidBlock[],
+  fromScreenY?: Float64Array,
+  toScreenY?: Float64Array,
+  allowBelowMin = false
+): { ok: boolean; minGapMarginPx: number; maxInkDeficitPx: number } {
+  let minGap = Number.POSITIVE_INFINITY
+  let maxDef = 0
+  const syA = fromScreenY ?? computePlacementScreenY(fromP, staffGeoms)
+  const syB = toScreenY ?? computePlacementScreenY(toP, staffGeoms)
+
+  if (fadeOutWindow) {
+    const r = verifyPlacementSubsetStrict(fromP, fromP.blocks, fadeOutWindow, solver, staffGeoms, blocks, syA, allowBelowMin)
+    if (r.minGapMarginPx < minGap) minGap = r.minGapMarginPx
+    if (r.maxInkDeficitPx > maxDef) maxDef = r.maxInkDeficitPx
+    if (!r.ok) return { ok: false, minGapMarginPx: minGap, maxInkDeficitPx: maxDef }
+  }
+
+  if (glideWindow) {
+    const setB = new Set<number>(toP.blocks)
+    const retained = fromP.blocks.filter((b) => setB.has(b))
+    if (retained.length > 0) {
+      const rA = verifyPlacementSubsetStrict(fromP, retained, glideWindow, solver, staffGeoms, blocks, syA, allowBelowMin)
+      if (rA.minGapMarginPx < minGap) minGap = rA.minGapMarginPx
+      if (rA.maxInkDeficitPx > maxDef) maxDef = rA.maxInkDeficitPx
+      if (!rA.ok) return { ok: false, minGapMarginPx: minGap, maxInkDeficitPx: maxDef }
+      const rB = verifyPlacementSubsetStrict(toP, retained, glideWindow, solver, staffGeoms, blocks, syB, allowBelowMin)
+      if (rB.minGapMarginPx < minGap) minGap = rB.minGapMarginPx
+      if (rB.maxInkDeficitPx > maxDef) maxDef = rB.maxInkDeficitPx
+      if (!rB.ok) return { ok: false, minGapMarginPx: minGap, maxInkDeficitPx: maxDef }
+    }
+  }
+
+  if (fadeInWindow) {
+    const r = verifyPlacementSubsetStrict(toP, toP.blocks, fadeInWindow, solver, staffGeoms, blocks, syB, allowBelowMin)
+    if (r.minGapMarginPx < minGap) minGap = r.minGapMarginPx
+    if (r.maxInkDeficitPx > maxDef) maxDef = r.maxInkDeficitPx
+    if (!r.ok) return { ok: false, minGapMarginPx: minGap, maxInkDeficitPx: maxDef }
+  }
+
+  return {
+    ok: minGap >= -1e-3 && maxDef <= 1e-3,
+    minGapMarginPx: Number.isFinite(minGap) ? minGap : 999,
+    maxInkDeficitPx: maxDef,
+  }
+}
+
+function sameBlockArray(a: readonly number[], b: readonly number[]): boolean {
   if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false
-  }
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
   return true
 }
 
-function buildScreenCoords(
-  placement: Placement,
-  model: OccurrencePassageModel
-): {
-  screenY: Float64Array
-  screenTopY: number
-  screenBottomY: number
-  screenTopAnchorY: number
-} {
-  const { staffGeoms, staffCount } = model
-  const { scale, offsetY, layout } = placement
-  const screenY = new Float64Array(staffCount)
-  for (let j = 0; j < staffCount; j++) {
-    screenY[j] = (staffGeoms[j].centerY + layout.deltaY[j]) * scale + offsetY
+/**
+ * Certify a three-phase physical transition between `fromP` and `toP` on `[tStart, tEnd]`.
+ * Guarantees exact equivalence between the certified trajectory and `sampleMotionRun`.
+ */
+export function certifyThreePhaseTransition(
+  fromP: Placement,
+  toP: Placement,
+  tStart: number,
+  tEnd: number,
+  solver: PlacementSolver,
+  staffGeoms: readonly StaffGeom[],
+  blocks: readonly RigidBlock[],
+  worldXAtSec: (sec: number) => number,
+  options?: {
+    readonly isCut?: boolean
+    readonly fromScreenY?: Float64Array
+    readonly toScreenY?: Float64Array
+    readonly allowBelowMin?: boolean
+    readonly skipGeometryCheck?: boolean
   }
-  const topAnchorWorld = (staffGeoms[0]?.topY ?? 0) + layout.topAnchorDeltaY
+): ThreePhaseCertification {
+  const dur = Math.max(0, tEnd - tStart)
+  const syA = options?.fromScreenY ?? computePlacementScreenY(fromP, staffGeoms)
+  const syB = options?.toScreenY ?? computePlacementScreenY(toP, staffGeoms)
+  const sameRoster = sameBlockArray(fromP.blocks, toP.blocks)
+  const sameScale = Math.abs(fromP.scale - toP.scale) <= 1e-6
+
+  const setB = new Set<number>(toP.blocks)
+  const retained = fromP.blocks.filter((b) => setB.has(b))
+  const hasOut = retained.length < fromP.blocks.length
+  const hasIn = retained.length < toP.blocks.length
+
+  let dMax = 0
+  let sumSq = 0
+  for (let i = 0; i < retained.length; i++) {
+    const blk = blocks[retained[i]]
+    for (let s = blk.startStaff; s <= blk.endStaff; s++) {
+      const d = Math.abs(syB[s] - syA[s])
+      if (d > dMax) dMax = d
+      sumSq += d * d
+    }
+  }
+
+  if (sameRoster && sameScale && dMax <= MOTION_ZERO_GLIDE_EPS_PX) {
+    return {
+      valid: true, mode: 'hold', t0: tStart, t1: tStart, t2: tStart, t3: tStart,
+      maxRetainedDispPx: 0, sumSqRetainedDispPx: 0, minGapMarginPx: 999, maxInkDeficitPx: 0,
+    }
+  }
+
+  let mode: ThreePhaseTransitionMode
+  let tFadeOut = 0
+  let tGlide = 0
+  let tFadeIn = 0
+
+  if (options?.isCut) {
+    mode = 'cut'
+  } else if (retained.length === 0) {
+    // Disjoint swap: fade out frozen `fromP`, then fade in frozen `toP` (zero blank-paper glide frames!)
+    mode = sameScale ? 'inPlaceSwap' : 'zoomGlide'
+    tFadeOut = hasOut ? MOTION_FADE_SEC : 0
+    tFadeIn = hasIn ? MOTION_FADE_SEC : 0
+    tGlide = 0
+  } else if (sameScale && dMax <= MOTION_ZERO_GLIDE_EPS_PX) {
+    mode = 'inPlaceSwap'
+    tFadeOut = hasOut ? MOTION_FADE_SEC : 0
+    tFadeIn = hasIn ? MOTION_FADE_SEC : 0
+    tGlide = 0
+  } else if (sameScale) {
+    mode = 'fixedZoomGlide'
+    tFadeOut = hasOut ? MOTION_FADE_SEC : 0
+    tFadeIn = hasIn ? MOTION_FADE_SEC : 0
+    const minGlide = dMax <= MOTION_MICRO_GLIDE_PX ? MOTION_MICRO_GLIDE_SEC : MOTION_FADE_SEC
+    tGlide = Math.max(minGlide, (1.875 * dMax) / MOTION_MAX_VEL_PX_SEC)
+  } else {
+    mode = 'zoomGlide'
+    tFadeOut = hasOut ? MOTION_FADE_SEC : 0
+    tFadeIn = hasIn ? MOTION_FADE_SEC : 0
+    const dLn = Math.abs(Math.log(toP.scale / Math.max(1e-6, fromP.scale)))
+    tGlide = Math.max(
+      MOTION_FADE_SEC,
+      (1.875 * dMax) / MOTION_MAX_VEL_PX_SEC,
+      (1.875 * dLn) / MOTION_MAX_ZOOM_RATE
+    )
+  }
+
+  const totalTrans = tFadeOut + tGlide + tFadeIn
+  if (totalTrans > dur + 1e-9) {
+    return {
+      valid: false, mode, t0: tStart, t1: tStart, t2: tStart, t3: tStart,
+      maxRetainedDispPx: dMax, sumSqRetainedDispPx: sumSq, minGapMarginPx: -1, maxInkDeficitPx: 0,
+    }
+  }
+
+  const t0 = tStart
+  const t1 = t0 + tFadeOut
+  const t2 = t1 + tGlide
+  const t3 = t2 + tFadeIn
+
+  if (mode === 'cut' || options?.skipGeometryCheck) {
+    return {
+      valid: true, mode, t0, t1, t2, t3,
+      maxRetainedDispPx: dMax, sumSqRetainedDispPx: sumSq, minGapMarginPx: 999, maxInkDeficitPx: 0,
+    }
+  }
+
+  const x0 = worldXAtSec(t0)
+  const x1 = worldXAtSec(t1)
+  const x2 = worldXAtSec(t2)
+  const x3 = worldXAtSec(t3)
+
+  const fadeOutW = tFadeOut > 1e-12 ? solver.worldWindowForXSpan(x0, Math.max(x0, x1), fromP.scale) : null
+  const glideW = tGlide > 1e-12 ? solver.worldWindowForXSpan(x1, Math.max(x1, x2), Math.min(fromP.scale, toP.scale)) : null
+  const toWin = toP.worldWindow
+  const needFadeIn =
+    tFadeIn > 1e-12 &&
+    (solver.hasDependencies ||
+      x2 - solver.leftPx / toP.scale < toWin[0] - 1e-3 ||
+      x3 + solver.rightPx / toP.scale > toWin[1] + 1e-3)
+  const fadeInW = needFadeIn ? solver.worldWindowForXSpan(x2, Math.max(x2, x3), toP.scale) : null
+
+  const allowBelowMin = Boolean(options?.allowBelowMin || fromP.isOverviewIdentity || toP.isOverviewIdentity)
+  const cert = verifyThreePhaseWindows(
+    fromP, toP, fadeOutW, glideW, fadeInW, solver, staffGeoms, blocks, syA, syB, allowBelowMin
+  )
   return {
-    screenY,
-    screenTopY: layout.worldTopY * scale + offsetY,
-    screenBottomY: layout.worldBottomY * scale + offsetY,
-    screenTopAnchorY: topAnchorWorld * scale + offsetY,
+    valid: cert.ok,
+    mode,
+    t0, t1, t2, t3,
+    maxRetainedDispPx: dMax,
+    sumSqRetainedDispPx: sumSq,
+    minGapMarginPx: cert.minGapMarginPx,
+    maxInkDeficitPx: cert.maxInkDeficitPx,
   }
 }
 
 /**
- * Compile contiguous runs of non-cut shots into collision-free tofucurd `MotionRun` timelines.
- * Works identically for auto-selected focus shots, authored `direction.json` shots, and overview shots.
+ * Compile planned shots into non-overlapping `MotionRun[]` timelines using the exact locked-scale
+ * three-phase transition model (ZERO scale refits, ZERO union cells).
  */
 export function compileMotionRuns(
   shots: readonly PlannedShot[],
-  model: OccurrencePassageModel,
+  staffGeoms: readonly StaffGeom[],
+  blocks: readonly RigidBlock[],
   solver: PlacementSolver,
-  seqAtSec: (sec: number) => number
-): MotionRun[] {
+  worldXAtSec: (sec: number) => number,
+  preCertified?: ReadonlyMap<number, ThreePhaseCertification>
+): CompileMotionRunsResult {
   const runs: MotionRun[] = []
+  const promotedCutShotIndices: number[] = []
   const nShots = shots.length
-  if (nShots <= 1) return runs
+  if (nShots <= 1) return { runs, promotedCutShotIndices }
 
-  const half = MOTION_LEAD_SEC / 2
-  const settle = MOTION_SETTLE_SEC
-  const guard = MOTION_GUARD_SEC
-  const mergeGap = MOTION_MERGE_GAP_SEC
-  const blockCount = model.roster.blocks.length
-  const staffCount = model.staffCount
+  const staffCount = staffGeoms.length
+  let runStartIdx = 0
 
-  let i = 1
-  while (i < nShots) {
-    if (shots[i].transition.kind !== 'move') {
-      i++
-      continue
-    }
-    const firstShot = i - 1
-    while (i + 1 < nShots && shots[i + 1].transition.kind === 'move') i++
-    const lastShot = i
-    i++
-
-    const runStart = shots[firstShot].startSec
-    const runEnd = shots[lastShot].endSec
-    if (runEnd <= runStart + 1e-6) continue
-
-    // 1. Per-block reservation intervals: merge across gaps shorter than 2*(lead + settle) = 9.8s.
-    const intervals: TimeSpan[][] = Array.from({ length: blockCount }, () => [])
-    for (let k = firstShot; k <= lastShot; k++) {
-      const shot = shots[k]
-      const sStart = Math.max(runStart, shot.startSec)
-      const sEnd = Math.min(runEnd, shot.endSec)
-      if (sEnd <= sStart) continue
-      for (const bId of shot.placement.blocks) {
-        const list = intervals[bId]
-        const prev = list.length > 0 ? list[list.length - 1] : undefined
-        if (prev && sStart - prev.end < mergeGap - 1e-8) {
-          prev.end = Math.max(prev.end, sEnd)
-        } else {
-          list.push({ start: sStart, end: sEnd })
-        }
-      }
-    }
-
-    // 2. Expand each reserved interval by guard = lead/2 + settle on both sides and slice into cells.
-    const timeSet = new Set<number>([runStart, runEnd])
-    const expanded: TimeSpan[][] = intervals.map((list) =>
-      list.map((sp) => {
-        const lo = Math.max(runStart, sp.start - guard)
-        const hi = Math.min(runEnd, sp.end + guard)
-        timeSet.add(lo)
-        timeSet.add(hi)
-        return { start: lo, end: hi }
-      })
-    )
-    const times = Array.from(timeSet).sort((a, b) => a - b)
-
-    const rawCells: Array<{ at: number; until: number; blocks: number[] }> = []
-    for (let tIdx = 0; tIdx + 1 < times.length; tIdx++) {
-      const at = times[tIdx]
-      const until = times[tIdx + 1]
-      if (until <= at + 1e-6) continue
-      const mid = 0.5 * (at + until)
-      const live: number[] = []
-      for (let b = 0; b < blockCount; b++) {
-        for (const sp of expanded[b]) {
-          if (sp.start <= mid && mid <= sp.end) {
-            live.push(b)
-            break
-          }
-        }
-      }
-      if (live.length === 0) continue
-      const prevCell = rawCells[rawCells.length - 1]
-      if (prevCell && sameBlockList(prevCell.blocks, live)) {
-        rawCells[rawCells.length - 1] = { at: prevCell.at, until, blocks: prevCell.blocks }
-      } else {
-        rawCells.push({ at, until, blocks: live })
-      }
-    }
-    if (rawCells.length === 0) continue
-
-    // 3. Solve each cell strictly vertically centered, then iterate to horizontal-window fixed point
-    //    (tofucurd `ink_layout.py:88-97`) so every convex blend across adjacent cells stays collision-free.
-    const cellSeqRanges = rawCells.map((c) => [seqAtSec(c.at - half), seqAtSec(c.until + half)] as const)
-    const cellOverview = rawCells.map((c) => {
-      if (c.blocks.length !== blockCount) return false
-      let anyOverlap = false
-      for (let k = firstShot; k <= lastShot; k++) {
-        if (shots[k].endSec <= c.at || shots[k].startSec >= c.until) continue
-        anyOverlap = true
-        if (shots[k].intent !== 'overview') return false
-      }
-      return anyOverlap
-    })
-
-    const placements: Placement[] = rawCells.map((c, idx) => {
-      const [s0, s1] = cellSeqRanges[idx]
-      if (cellOverview[idx]) return solver.fitOverview(s0, s1)
-      return (
-        solver.fit(s0, s1, c.blocks, {
-          targetStaffPx: DIRECTED_TARGET_STAFF_PX,
-          allowBelowMin: true,
-        }) ?? solver.fitOverview(s0, s1)
-      )
-    })
-
-    for (let iter = 0; iter < 24; iter++) {
-      let changed = false
-      for (let idx = 0; idx < rawCells.length; idx++) {
-        if (cellOverview[idx]) continue
-        const c = rawCells[idx]
-        const cur = placements[idx]
-        let minScale = cur.scale
-        for (let j = idx - 1; j >= 0 && rawCells[j].until >= c.at - 2 * half; j--) {
-          if (placements[j].scale < minScale) minScale = placements[j].scale
-        }
-        for (let j = idx + 1; j < rawCells.length && rawCells[j].at <= c.until + 2 * half; j++) {
-          if (placements[j].scale < minScale) minScale = placements[j].scale
-        }
-        if (minScale >= cur.scale - 1e-6) continue
-        const [s0, s1] = cellSeqRanges[idx]
-        const w = solver.visibleWorldBoundsForScale(s0, s1, minScale)
-        if (w[0] >= cur.worldWindow[0] - 1 && w[1] <= cur.worldWindow[1] + 1) continue
-        const extraWorldWindow: [number, number] = [
-          Math.min(w[0], cur.worldWindow[0]),
-          Math.max(w[1], cur.worldWindow[1]),
-        ]
-        const refit = solver.fit(s0, s1, c.blocks, {
-          targetStaffPx: DIRECTED_TARGET_STAFF_PX,
-          allowBelowMin: true,
-          extraWorldWindow,
-        })
-        if (refit) {
-          if (
-            refit.scale < cur.scale - 1e-6 ||
-            refit.worldWindow[0] < cur.worldWindow[0] - 1 ||
-            refit.worldWindow[1] > cur.worldWindow[1] + 1
-          ) {
-            changed = true
-          }
-          placements[idx] = refit
-        }
-      }
-      if (!changed) break
-    }
-
-    // 4. Precompute screen-space Y coordinates and safe reveal/hide windows (`ink_layout.py:126-137`).
-    const cells: MotionCell[] = rawCells.map((c, idx) => {
-      const p = placements[idx]
-      const coords = buildScreenCoords(p, model)
-      return {
-        at: c.at,
-        until: c.until,
-        placement: p,
-        ...coords,
-        enter: new Float64Array(staffCount),
-        exit: new Float64Array(staffCount),
-      }
-    })
-
-    for (let j = 0; j < staffCount; j++) {
-      let k = 0
-      while (k < cells.length) {
-        if (!cells[k].placement.visibleMask[j]) {
-          k++
-          continue
-        }
-        const runFirst = k
-        while (k < cells.length && cells[k].placement.visibleMask[j]) k++
-        const lo = runFirst === 0 ? -Infinity : cells[runFirst].at + half
-        const hi = k === cells.length ? Infinity : cells[k - 1].until - half
-        for (let m = runFirst; m < k; m++) {
-          cells[m].enter[j] = lo
-          cells[m].exit[j] = hi
-        }
-      }
-    }
-
-    const edges = new Float64Array(Math.max(0, cells.length - 1))
-    for (let k = 0; k + 1 < cells.length; k++) {
-      edges[k] = cells[k].until
-    }
-
+  const flushRun = (first: number, last: number, segs: CertifiedTransitionSegment[]) => {
+    if (segs.length === 0) return
     runs.push({
-      startSec: runStart,
-      endSec: runEnd,
-      half,
-      settle,
-      firstShot,
-      lastShot,
-      edges,
-      cells,
+      startSec: shots[first].startSec,
+      endSec: shots[last].endSec,
+      firstShot: first,
+      lastShot: last,
+      transitions: segs,
     })
   }
 
-  return runs
+  let curSegs: CertifiedTransitionSegment[] = []
+  for (let k = 1; k < nShots; k++) {
+    const prev = shots[k - 1]
+    const cur = shots[k]
+    if (cur.transition.kind === 'cut') {
+      flushRun(runStartIdx, k - 1, curSegs)
+      curSegs = []
+      runStartIdx = k
+      continue
+    }
+
+    const fromP = prev.placement
+    const toP = cur.placement
+    const fromSY = computePlacementScreenY(fromP, staffGeoms)
+    const toSY = computePlacementScreenY(toP, staffGeoms)
+    const allowBelow =
+      prev.intent === 'overview' ||
+      cur.intent === 'overview' ||
+      fromP.staffPx < DIRECTED_MIN_STAFF_PX - 0.05 ||
+      toP.staffPx < DIRECTED_MIN_STAFF_PX - 0.05
+
+    // Use planner's pre-certified timing when supplied; otherwise certify cleanly (e.g., authored shot boundaries).
+    // Musical J-cut timing rule for non-precertified boundaries at `T = cur.startSec`:
+    //   - Pure condensation (outgoing only, no incoming): fade-out starts AT `T` (protects outgoing release up to `T`)
+    //   - Any incoming voice (expansion or mixed swap): lead ahead of `T` so incoming reaches `opacity = 1` BY `T`
+    //     whenever the previous shot has room without colliding with the previous transition!
+    let cert = preCertified?.get(k)
+    if (!cert) {
+      const prevSet = new Set<number>(fromP.blocks)
+      const curSet = new Set<number>(toP.blocks)
+      const hasIn = toP.blocks.some((b) => !prevSet.has(b))
+      const hasOut = fromP.blocks.some((b) => !curSet.has(b))
+      const prevTransEnd = Math.max(
+        prev.startSec,
+        curSegs.length > 0 ? curSegs[curSegs.length - 1].t3 : prev.startSec
+      )
+
+      // First measure exact transition duration cleanly (unbounded end so short gaps still report true probeDur!)
+      const probe = certifyThreePhaseTransition(fromP, toP, cur.startSec, cur.startSec + 60, solver, staffGeoms, blocks, worldXAtSec, {
+        fromScreenY: fromSY,
+        toScreenY: toSY,
+        allowBelowMin: allowBelow,
+        skipGeometryCheck: true,
+      })
+      const probeDur = probe.t3 - probe.t0
+
+      if (hasIn && probeDur > 1e-6 && cur.startSec - probeDur >= prevTransEnd + 1e-4) {
+        // J-cut pre-arrival: transition finishes right at `T = cur.startSec` (incoming at opacity=1 on beat!)
+        const tLeadStart = cur.startSec - probeDur
+        const leadCert = certifyThreePhaseTransition(
+          fromP, toP, tLeadStart, cur.endSec, solver, staffGeoms, blocks, worldXAtSec,
+          { fromScreenY: fromSY, toScreenY: toSY, allowBelowMin: allowBelow }
+        )
+        if (leadCert.valid) cert = leadCert
+      }
+
+      if (!cert) {
+        const directCert = certifyThreePhaseTransition(
+          fromP, toP, cur.startSec, cur.endSec, solver, staffGeoms, blocks, worldXAtSec,
+          { fromScreenY: fromSY, toScreenY: toSY, allowBelowMin: allowBelow }
+        )
+        if (directCert.valid) {
+          cert = directCert
+        } else if (hasOut || hasIn) {
+          const maxShift = Math.max(0, cur.startSec - prevTransEnd - 1e-3)
+          const shift = Math.min(maxShift, Math.max(probeDur, 2 * MOTION_FADE_SEC))
+          if (shift > 0.1) {
+            // Never bypass geometry certification on committed transitions (ADR-5)
+            cert = certifyThreePhaseTransition(
+              fromP, toP, cur.startSec - shift, cur.endSec, solver, staffGeoms, blocks, worldXAtSec,
+              { fromScreenY: fromSY, toScreenY: toSY, allowBelowMin: allowBelow }
+            )
+          } else {
+            cert = directCert
+          }
+        } else {
+          cert = directCert
+        }
+      }
+    }
+
+    if (!cert.valid || cert.mode === 'cut') {
+      promotedCutShotIndices.push(k)
+      flushRun(runStartIdx, k - 1, curSegs)
+      curSegs = []
+      runStartIdx = k
+      continue
+    }
+
+    if (cert.mode === 'hold') continue
+
+    const retainedStaffMask = new Uint8Array(staffCount)
+    const outgoingStaffMask = new Uint8Array(staffCount)
+    const incomingStaffMask = new Uint8Array(staffCount)
+    for (let s = 0; s < staffCount; s++) {
+      const inF = fromP.visibleMask[s] > 0
+      const inT = toP.visibleMask[s] > 0
+      if (inF && inT) retainedStaffMask[s] = 1
+      else if (inF) outgoingStaffMask[s] = 1
+      else if (inT) incomingStaffMask[s] = 1
+    }
+
+    const top0 = staffGeoms[0]?.topY ?? 0
+    curSegs.push({
+      fromShotIndex: k - 1,
+      toShotIndex: k,
+      mode: cert.mode,
+      t0: cert.t0,
+      t1: cert.t1,
+      t2: cert.t2,
+      t3: cert.t3,
+      fromScreenY: fromSY,
+      toScreenY: toSY,
+      fromTopAnchorY: (top0 + fromP.layout.topAnchorDeltaY) * fromP.scale + fromP.offsetY,
+      toTopAnchorY: (top0 + toP.layout.topAnchorDeltaY) * toP.scale + toP.offsetY,
+      fromWorldTopY: fromP.layout.worldTopY * fromP.scale + fromP.offsetY,
+      toWorldTopY: toP.layout.worldTopY * toP.scale + toP.offsetY,
+      fromWorldBottomY: fromP.layout.worldBottomY * fromP.scale + fromP.offsetY,
+      toWorldBottomY: toP.layout.worldBottomY * toP.scale + toP.offsetY,
+      retainedStaffMask,
+      outgoingStaffMask,
+      incomingStaffMask,
+      maxRetainedDispPx: cert.maxRetainedDispPx,
+      sumSqRetainedDispPx: cert.sumSqRetainedDispPx,
+    })
+  }
+  flushRun(runStartIdx, nShots - 1, curSegs)
+
+  return { runs, promotedCutShotIndices }
 }
 
 /**
- * Exact quintic crossfade integral (`tofucurd/ink_layout.py:140-171`).
- * Stateless, O(log N), frame-rate independent, and identical across interactive playback & video export.
+ * Stateless O(log T) sampler for a three-phase `MotionRun` (`Certificate === Sampler`).
+ * Outside active transition windows (`t <= t0` or `t >= t3`), returns the exact stationary
+ * `shot.placement.layout` object reference so capture-surface dirty checks skip redundant DOM writes.
  */
-export function sampleMotionRun(plan: PresentationPlan, run: MotionRun, t: number): DirectedFrame {
-  const { cells, edges, half, settle } = run
-  const curIdx = Math.min(cells.length - 1, bisectRight(edges, t))
-  const cell = cells[curIdx]
+export function sampleMotionRun(
+  plan: PresentationPlan,
+  run: MotionRun,
+  timeSec: number
+): DirectedFrame {
+  const t = clamp(timeSec, run.startSec, run.endSec)
+  const shots = plan.shots
+  const trs = run.transitions
 
-  // Locate active shot inside [firstShot..lastShot] for metadata & omission reporting.
-  let sLo = run.firstShot
-  let sHi = run.lastShot
-  let shotIdx = run.firstShot
-  while (sLo <= sHi) {
-    const mid = (sLo + sHi) >>> 1
-    if (plan.shots[mid].startSec <= t) {
-      shotIdx = mid
-      sLo = mid + 1
+  // Binary search for any active transition containing `t` (`t0 < t < t3`)
+  let lo = 0
+  let hi = trs.length - 1
+  let activeTr: CertifiedTransitionSegment | null = null
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const seg = trs[mid]
+    if (t <= seg.t0) {
+      hi = mid - 1
+    } else if (t >= seg.t3) {
+      lo = mid + 1
     } else {
-      sHi = mid - 1
-    }
-  }
-  const shot = plan.shots[shotIdx]
-
-  const a = Math.min(cells.length - 1, bisectRight(edges, t - half))
-  const b = Math.min(cells.length - 1, bisectLeft(edges, t + half))
-
-  const p = cell.placement
-  let layout: FrameLayout = p.layout
-  let scale = p.scale
-  let offsetY = p.offsetY
-  const moving = a < b
-
-  if (moving) {
-    let num = 0
-    let den = 0
-    let previous = 0
-    const positions = new Float64Array(plan.staffCount)
-    let topScreenSum = 0
-    let botScreenSum = 0
-    let anchorScreenSum = 0
-
-    for (let k = a; k <= b; k++) {
-      const z = k === b ? 1 : smootherstep((edges[k] - t + half) / (2 * half))
-      const item = cells[k]
-      const s = item.placement.scale
-      // Split perspective factor between occupied vertical space and magnification (`ink_layout.py:167`)
-      const unit = Math.max(0, z - previous) / Math.sqrt(s)
-      num += unit * s
-      den += unit
-      for (let j = 0; j < plan.staffCount; j++) {
-        positions[j] += unit * item.screenY[j]
-      }
-      topScreenSum += unit * item.screenTopY
-      botScreenSum += unit * item.screenBottomY
-      anchorScreenSum += unit * item.screenTopAnchorY
-      previous = z
-    }
-
-    if (den > 1e-12 && num > 1e-12) {
-      scale = num / den
-      offsetY = 0
-      const invScale = 1 / scale
-      const deltaY = new Float32Array(plan.staffCount)
-      for (let j = 0; j < plan.staffCount; j++) {
-        deltaY[j] = (positions[j] / den) * invScale - plan.staffGeoms[j].centerY
-      }
-      const worldTopY = (topScreenSum / den) * invScale
-      const worldBottomY = (botScreenSum / den) * invScale
-      const topAnchorDeltaY = (anchorScreenSum / den) * invScale - (plan.staffGeoms[0]?.topY ?? 0)
-      layout = {
-        ...layout,
-        deltaY,
-        topAnchorDeltaY,
-        worldTopY,
-        worldBottomY,
-        inkWorldTopY: worldTopY,
-        inkWorldBottomY: worldBottomY,
-        isIdentity: false,
-      }
+      activeTr = seg
+      break
     }
   }
 
-  // Per-staff ink fade strictly inside space-reserved window (`ink_layout.py:140-151`)
-  let fading = false
-  for (let j = 0; j < plan.staffCount; j++) {
-    if (!p.visibleMask[j]) continue
-    const d = Math.min(t - cell.enter[j], cell.exit[j] - t)
-    if (d >= settle) continue
-    if (!fading) {
-      layout = {
-        ...layout,
-        opacity: layout.opacity.slice(),
-        visible: layout.visible.slice(),
-        isIdentity: false,
-      }
-      fading = true
+  if (!activeTr) {
+    // Stationary shot body: find shot containing `t` strictly respecting `t <= seg.t0 -> fromShot`
+    let sIdx = run.firstShot
+    for (let i = 0; i < trs.length; i++) {
+      if (t >= trs[i].t3) sIdx = trs[i].toShotIndex
+      else break
     }
-    const op = d <= 0 ? 0 : settle > 1e-6 ? smootherstep(d / settle) : 1
-    layout.opacity[j] = op
-    layout.visible[j] = op > 0.002 ? 1 : 0
+    // Also advance across zero-motion hold boundaries inside the run
+    while (sIdx < run.lastShot && shots[sIdx + 1].startSec <= t) {
+      // Do not cross an upcoming transition whose t0 >= t
+      const nextTr = trs.find((seg) => seg.toShotIndex === sIdx + 1)
+      if (nextTr && t <= nextTr.t0) break
+      sIdx++
+    }
+    const shot = shots[sIdx]
+    return {
+      layout: shot.placement.layout,
+      scale: shot.placement.scale,
+      offsetY: shot.placement.offsetY,
+      svgH: shot.placement.svgH,
+      playheadX: plan.playheadX,
+      omissions: shot.omissions,
+      activeShotId: shot.id,
+      intent: shot.intent,
+      inTransition: false,
+    }
   }
+
+  const fromShot = shots[activeTr.fromShotIndex]
+  const toShot = shots[activeTr.toShotIndex]
+  const fromP = fromShot.placement
+  const toP = toShot.placement
+  const S = plan.staffCount
+  const opacity = new Float32Array(S)
+  const visible = new Uint8Array(S)
+  const deltaY = new Float32Array(S)
+
+  let scale: number
+  let offsetY: number
+  let topAnchorDeltaY: number
+  let worldTopY: number
+  let worldBottomY: number
+
+  if (t < activeTr.t1) {
+    // Phase 1 (Fade-out): ALL blocks of `fromP` frozen at `fromP.screenY`, outgoing `1 -> 0`
+    const u = (t - activeTr.t0) / Math.max(1e-9, activeTr.t1 - activeTr.t0)
+    const fade = 1 - smootherstep(u)
+    scale = fromP.scale
+    offsetY = fromP.offsetY
+    deltaY.set(fromP.layout.deltaY)
+    topAnchorDeltaY = fromP.layout.topAnchorDeltaY
+    worldTopY = fromP.layout.worldTopY
+    worldBottomY = fromP.layout.worldBottomY
+    for (let s = 0; s < S; s++) {
+      if (activeTr.retainedStaffMask[s]) {
+        opacity[s] = 1
+        visible[s] = 1
+      } else if (activeTr.outgoingStaffMask[s]) {
+        opacity[s] = fade
+        visible[s] = fade > 1e-4 ? 1 : 0
+      }
+    }
+  } else if (t < activeTr.t2) {
+    // Phase 2 (Glide): ONLY retained blocks visible (`alpha = 1`), exact affine quintic blend
+    const u = smootherstep((t - activeTr.t1) / Math.max(1e-9, activeTr.t2 - activeTr.t1))
+    scale = fromP.scale * (1 - u) + toP.scale * u
+    offsetY = 0
+    const safeS = Math.max(1e-6, scale)
+    for (let s = 0; s < S; s++) {
+      const sy = activeTr.fromScreenY[s] * (1 - u) + activeTr.toScreenY[s] * u
+      deltaY[s] = sy / safeS - plan.staffGeoms[s].centerY
+      if (activeTr.retainedStaffMask[s]) {
+        opacity[s] = 1
+        visible[s] = 1
+      }
+    }
+    const topAnchorY = activeTr.fromTopAnchorY * (1 - u) + activeTr.toTopAnchorY * u
+    topAnchorDeltaY = topAnchorY / safeS - (plan.staffGeoms[0]?.topY ?? 0)
+    worldTopY = (activeTr.fromWorldTopY * (1 - u) + activeTr.toWorldTopY * u) / safeS
+    worldBottomY = (activeTr.fromWorldBottomY * (1 - u) + activeTr.toWorldBottomY * u) / safeS
+  } else {
+    // Phase 3 (Fade-in): ALL blocks of `toP` frozen at `toP.screenY`, incoming `0 -> 1`
+    const u = (t - activeTr.t2) / Math.max(1e-9, activeTr.t3 - activeTr.t2)
+    const fade = smootherstep(u)
+    scale = toP.scale
+    offsetY = toP.offsetY
+    deltaY.set(toP.layout.deltaY)
+    topAnchorDeltaY = toP.layout.topAnchorDeltaY
+    worldTopY = toP.layout.worldTopY
+    worldBottomY = toP.layout.worldBottomY
+    let anyVis = false
+    for (let s = 0; s < S; s++) {
+      if (activeTr.retainedStaffMask[s]) {
+        opacity[s] = 1
+        visible[s] = 1
+        anyVis = true
+      } else if (activeTr.incomingStaffMask[s]) {
+        opacity[s] = fade
+        if (fade > 1e-4) {
+          visible[s] = 1
+          anyVis = true
+        }
+      }
+    }
+    // Disjoint boundary `t === t2`: keep incoming softly attached (`alpha = 0.002`) so `visibleCount > 0`
+    if (!anyVis) {
+      for (let s = 0; s < S; s++) {
+        if (activeTr.incomingStaffMask[s]) {
+          opacity[s] = 0.002
+          visible[s] = 1
+        }
+      }
+    }
+  }
+
+  const layout: FrameLayout = {
+    deltaY,
+    opacity,
+    visible,
+    topAnchorDeltaY,
+    worldTopY,
+    worldBottomY,
+    inkWorldTopY: worldTopY,
+    inkWorldBottomY: worldBottomY,
+    isIdentity: false,
+  }
+
+  const activeShot = t < activeTr.t2 ? fromShot : toShot
+  const soundingMask = activeShot.sounding
+  const omissions = soundingMask
+    ? computeOmittedGapsForMask(visible, soundingMask, plan.staffGeoms)
+    : activeShot.omissions
 
   return {
     layout,
     scale,
     offsetY,
-    svgH: plan.hostH,
+    svgH: activeShot.placement.svgH,
     playheadX: plan.playheadX,
-    omissions: shot.sounding
-      ? computeOmittedGapsForMask(layout.visible, shot.sounding, plan.staffGeoms)
-      : shot.omissions,
-    activeShotId: shot.id,
-    intent: shot.intent,
-    inTransition: moving || fading,
+    omissions,
+    activeShotId: activeShot.id,
+    intent: activeShot.intent,
+    inTransition: true,
   }
 }

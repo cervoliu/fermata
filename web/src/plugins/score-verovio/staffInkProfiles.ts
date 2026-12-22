@@ -463,3 +463,213 @@ export function buildSyntheticSceneInkGeometry(input: {
     blockSpanH,
   }
 }
+
+export interface InkProfileRangeIndex {
+  readonly queryMaxTop: (blockId: number, binLo: number, binHi: number) => number
+  readonly queryMaxBottom: (blockId: number, binLo: number, binHi: number) => number
+  readonly queryPairGap: (
+    bA: number,
+    bB: number,
+    binLo: number,
+    binHi: number,
+    minBlockGap: number,
+    clearance: number
+  ) => number
+}
+
+const PYR_CHUNK = 16 // 2^4
+const PYR_SUPER = 8  // 128 bins
+const PYR_MEGA = 8   // 1,024 bins
+
+/**
+ * 3-level dense typed-array range-max index (16 / 128 / 1,024 bins) over fine horizontal ink profiles.
+ * Mathematically bit-identical to brute-force `computeProfilePairGap` / `computeProfileMaxTop` /
+ * `computeProfileMaxBottom`, with zero inner-loop string/Map allocations.
+ */
+export function createInkProfileRangeIndex(sceneInk: SceneInkGeometry): InkProfileRangeIndex {
+  const { profiles, binCount, blockCount } = sceneInk
+  const numChunks = Math.max(1, Math.ceil(binCount / PYR_CHUNK))
+  const numSupers = Math.max(1, Math.ceil(numChunks / PYR_SUPER))
+  const numMegas = Math.max(1, Math.ceil(numSupers / PYR_MEGA))
+
+  const chTop = new Float32Array(blockCount * numChunks)
+  const chBot = new Float32Array(blockCount * numChunks)
+  const suTop = new Float32Array(blockCount * numSupers)
+  const suBot = new Float32Array(blockCount * numSupers)
+  const mgTop = new Float32Array(blockCount * numMegas)
+  const mgBot = new Float32Array(blockCount * numMegas)
+
+  for (let b = 0; b < blockCount; b++) {
+    const prof = profiles[b]
+    if (!prof || prof.binCount <= 0) continue
+    const tArr = prof.top
+    const bArr = prof.bottom
+    const chBase = b * numChunks
+    const suBase = b * numSupers
+    const mgBase = b * numMegas
+    for (let c = 0; c < numChunks; c++) {
+      const lo = c << 4
+      const hi = Math.min(binCount - 1, lo + 15)
+      let ct = 0
+      let cb = 0
+      for (let k = lo; k <= hi; k++) {
+        if (tArr[k] > ct) ct = tArr[k]
+        if (bArr[k] > cb) cb = bArr[k]
+      }
+      chTop[chBase + c] = ct
+      chBot[chBase + c] = cb
+    }
+    for (let sc = 0; sc < numSupers; sc++) {
+      const c0 = sc << 3
+      const c1 = Math.min(numChunks, c0 + 8)
+      let st = 0
+      let sb = 0
+      for (let c = c0; c < c1; c++) {
+        if (chTop[chBase + c] > st) st = chTop[chBase + c]
+        if (chBot[chBase + c] > sb) sb = chBot[chBase + c]
+      }
+      suTop[suBase + sc] = st
+      suBot[suBase + sc] = sb
+    }
+    for (let mi = 0; mi < numMegas; mi++) {
+      const s0 = mi << 3
+      const s1 = Math.min(numSupers, s0 + 8)
+      let mt = 0
+      let mb = 0
+      for (let sc = s0; sc < s1; sc++) {
+        if (suTop[suBase + sc] > mt) mt = suTop[suBase + sc]
+        if (suBot[suBase + sc] > mb) mb = suBot[suBase + sc]
+      }
+      mgTop[mgBase + mi] = mt
+      mgBot[mgBase + mi] = mb
+    }
+  }
+
+  const pairCh: Array<Float64Array | null> = new Array(blockCount * blockCount).fill(null)
+  const pairSu: Array<Float64Array | null> = new Array(blockCount * blockCount).fill(null)
+  const pairMg: Array<Float64Array | null> = new Array(blockCount * blockCount).fill(null)
+
+  const ensurePair = (bA: number, bB: number): { ch: Float64Array; su: Float64Array; mg: Float64Array } => {
+    const idx = bA * blockCount + bB
+    let ch = pairCh[idx]
+    let su = pairSu[idx]
+    let mg = pairMg[idx]
+    if (ch && su && mg) return { ch, su, mg }
+    ch = new Float64Array(numChunks)
+    su = new Float64Array(numSupers)
+    mg = new Float64Array(numMegas)
+    const botA = profiles[bA].bottom
+    const topB = profiles[bB].top
+    for (let c = 0; c < numChunks; c++) {
+      const lo = c << 4
+      const hi = Math.min(binCount - 1, lo + 15)
+      let mx = 0
+      for (let k = lo; k <= hi; k++) {
+        const s = botA[k] + topB[k]
+        if (s > mx) mx = s
+      }
+      ch[c] = mx
+    }
+    for (let sc = 0; sc < numSupers; sc++) {
+      const c0 = sc << 3
+      const c1 = Math.min(numChunks, c0 + 8)
+      let mx = 0
+      for (let c = c0; c < c1; c++) if (ch[c] > mx) mx = ch[c]
+      su[sc] = mx
+    }
+    for (let mi = 0; mi < numMegas; mi++) {
+      const s0 = mi << 3
+      const s1 = Math.min(numSupers, s0 + 8)
+      let mx = 0
+      for (let sc = s0; sc < s1; sc++) if (su[sc] > mx) mx = su[sc]
+      mg[mi] = mx
+    }
+    pairCh[idx] = ch
+    pairSu[idx] = su
+    pairMg[idx] = mg
+    return { ch, su, mg }
+  }
+
+  const querySingle = (
+    arr: Float32Array,
+    chArr: Float32Array,
+    suArr: Float32Array,
+    mgArr: Float32Array,
+    b: number,
+    binLo: number,
+    binHi: number
+  ): number => {
+    if (binCount <= 0) return 0
+    const lo = clampInt(binLo, 0, binCount - 1)
+    const hi = clampInt(binHi, lo, binCount - 1)
+    const cLo = lo >> 4
+    const cHi = hi >> 4
+    let mx = 0
+    if (cLo === cHi) {
+      for (let k = lo; k <= hi; k++) if (arr[k] > mx) mx = arr[k]
+      return mx
+    }
+    const headEnd = ((cLo + 1) << 4) - 1
+    for (let k = lo; k <= headEnd; k++) if (arr[k] > mx) mx = arr[k]
+    const chBase = b * numChunks
+    const suBase = b * numSupers
+    const mgBase = b * numMegas
+    let c = cLo + 1
+    while (c < cHi && (c & 7) !== 0) { if (chArr[chBase + c] > mx) mx = chArr[chBase + c]; c++ }
+    while (c + 8 <= cHi && ((c >> 3) & 7) !== 0) { const v = suArr[suBase + (c >> 3)]; if (v > mx) mx = v; c += 8 }
+    while (c + 64 <= cHi) { const v = mgArr[mgBase + (c >> 6)]; if (v > mx) mx = v; c += 64 }
+    while (c + 8 <= cHi) { const v = suArr[suBase + (c >> 3)]; if (v > mx) mx = v; c += 8 }
+    while (c < cHi) { if (chArr[chBase + c] > mx) mx = chArr[chBase + c]; c++ }
+    const tailStart = cHi << 4
+    for (let k = tailStart; k <= hi; k++) if (arr[k] > mx) mx = arr[k]
+    return mx
+  }
+
+  return {
+    queryMaxTop(blockId, binLo, binHi) {
+      const prof = profiles[blockId]
+      if (!prof || binCount <= 0) return 0
+      return querySingle(prof.top, chTop, suTop, mgTop, blockId, binLo, binHi)
+    },
+    queryMaxBottom(blockId, binLo, binHi) {
+      const prof = profiles[blockId]
+      if (!prof || binCount <= 0) return 0
+      return querySingle(prof.bottom, chBot, suBot, mgBot, blockId, binLo, binHi)
+    },
+    queryPairGap(bA, bB, binLo, binHi, minBlockGap, clearance) {
+      if (binCount <= 0 || !profiles[bA] || !profiles[bB]) return minBlockGap
+      const lo = clampInt(binLo, 0, binCount - 1)
+      const hi = clampInt(binHi, lo, binCount - 1)
+      const botA = profiles[bA].bottom
+      const topB = profiles[bB].top
+      const cLo = lo >> 4
+      const cHi = hi >> 4
+      let mx = 0
+      if (cLo === cHi) {
+        for (let k = lo; k <= hi; k++) {
+          const s = botA[k] + topB[k]
+          if (s > mx) mx = s
+        }
+      } else {
+        const { ch, su, mg } = ensurePair(bA, bB)
+        const headEnd = ((cLo + 1) << 4) - 1
+        for (let k = lo; k <= headEnd; k++) {
+          const s = botA[k] + topB[k]
+          if (s > mx) mx = s
+        }
+        let c = cLo + 1
+        while (c < cHi && (c & 7) !== 0) { if (ch[c] > mx) mx = ch[c]; c++ }
+        while (c + 8 <= cHi && ((c >> 3) & 7) !== 0) { const v = su[c >> 3]; if (v > mx) mx = v; c += 8 }
+        while (c + 64 <= cHi) { const v = mg[c >> 6]; if (v > mx) mx = v; c += 64 }
+        while (c + 8 <= cHi) { const v = su[c >> 3]; if (v > mx) mx = v; c += 8 }
+        while (c < cHi) { if (ch[c] > mx) mx = ch[c]; c++ }
+        const tailStart = cHi << 4
+        for (let k = tailStart; k <= hi; k++) {
+          const s = botA[k] + topB[k]
+          if (s > mx) mx = s
+        }
+      }
+      return Math.max(minBlockGap, mx + clearance)
+    },
+  }
+}
