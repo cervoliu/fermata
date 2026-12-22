@@ -85,6 +85,11 @@ import {
 } from './occurrencePassageModel'
 import { planDirectedPresentation } from './directorPlanner'
 import {
+  canUseDirectorWorker,
+  planDirectedInWorker,
+  releaseDirectorWorkerScene,
+} from './directorClient'
+import {
   OmittedStaffGap,
   PresentationPlan,
   samplePresentationPlan,
@@ -132,6 +137,18 @@ interface MeasureCullItem {
 }
 
 type InteractionState = 'idle' | 'pointer' | 'drag' | 'wheel' | 'coast'
+
+const planInputIds = new WeakMap<object, number>()
+let nextPlanInputId = 1
+function getPlanInputId(obj: object | null | undefined): number {
+  if (!obj) return 0
+  let id = planInputIds.get(obj)
+  if (id === undefined) {
+    id = nextPlanInputId++
+    planInputIds.set(obj, id)
+  }
+  return id
+}
 
 export interface AnchoredVirtualItem {
   el: Element
@@ -363,6 +380,8 @@ interface WorldScene {
   condenseLayout: FrameLayout
   condenseVersion: number
   directedPlan: PresentationPlan | null
+  directorSessionKey: string
+  appliedPlanKey: string | null
   passageModelCache: {
     motifs: readonly MotifDef[] | undefined
     motifStaffRosterHash: string | undefined
@@ -398,6 +417,8 @@ const PLAYHEAD_TOP_PAD_PX = 8
 const PLAYHEAD_BOTTOM_PAD_PX = 12
 const PLAYHEAD_LINE_TOP_PX = 0
 const PLAYHEAD_BOTTOM_INSET_PX = 0
+const DIRECTOR_RESIZE_DEBOUNCE_MS = 180
+let nextDirectorSessionSeq = 1
 
 function syncFixedPlayheadEl(
   playheadLineEl: HTMLDivElement,
@@ -615,6 +636,18 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const effectiveGlobalDelayMs = activeRecording?.globalDelayMs ?? ui.globalDelayMs ?? 0
   const { t } = useLocale()
   const geometryRevisionRef = useRef(0)
+  const directorPlanGenRef = useRef(0)
+  const directorPlanPendingRef = useRef(false)
+  const directorResizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastObservedViewportRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 })
+  const scrollFramingRef = useRef<ScrollFramingMode>(scrollFraming)
+  scrollFramingRef.current = scrollFraming
+  const clearDirectorResizeTimer = useCallback(() => {
+    if (directorResizeTimerRef.current !== null) {
+      clearTimeout(directorResizeTimerRef.current)
+      directorResizeTimerRef.current = null
+    }
+  }, [])
   const tRef = useRef(t)
   tRef.current = t
   const onEngraveErrorRef = useRef(onEngraveError)
@@ -1172,7 +1205,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         frame.passIndex,
         Boolean(frame.isTerminal)
       )
-      if (activeRef.current && captureCoordinator && geometryRevisionRef.current > 0) {
+      if (
+        activeRef.current &&
+        captureCoordinator &&
+        geometryRevisionRef.current > 0 &&
+        !directorPlanPendingRef.current
+      ) {
         captureCoordinator.reportScoreAck({
           sequence: captureCoordinator.getCurrentSequence(),
           generation: engraveGenRef.current,
@@ -1186,41 +1224,207 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     [bundle.meter, captureCoordinator, clearZoomSettleTimer, controller, musicXml, renderVisualState]
   )
 
-  // Stage 4 helper: Recompute viewport layout (invariant horizontal scale, clip, stripW, playhead, gutter)
-  const updateViewportLayout = useCallback(() => {
-    const host = hostRef.current
-    const scene = sceneRef.current
-    if (!host || !scene) return
+  const commitViewportLayout = useCallback(
+    (
+      scene: WorldScene,
+      dims: {
+        hostW: number
+        hostH: number
+        gutterWidth: number
+        scoreAreaW: number
+        fitAllScale: number
+        maxScale: number
+        fullWorldH: number
+        safeMedianH: number
+        verticalPadPx: number
+      },
+      directedPlan: PresentationPlan | null,
+      planKey: string | null,
+      markScoreReady: boolean
+    ) => {
+      const {
+        hostW, hostH, gutterWidth, scoreAreaW, fitAllScale,
+        maxScale, fullWorldH, safeMedianH, verticalPadPx,
+      } = dims
 
-    const hostW = Math.max(1, Math.floor(host.clientWidth))
-    const hostH = Math.max(1, Math.floor(host.clientHeight))
-    if (hostW <= 1 || hostH <= 1) return
+      let scale = fitAllScale
+      let playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
+      let svgH = hostH
+      let offsetY = 0
 
-    const baseGutterW = hostW < 520 ? 84 : hostW < 760 ? 152 : 192
-    const maxGutterW =
-      hostW < 520 ? baseGutterW : baseGutterW + scene.gutter.extraSignatureWidth
+      if (directedPlan) {
+        const initialSample = samplePresentationPlan(directedPlan, controller.getFrame().timeSec)
+        scene.directedPlan = directedPlan
+        scene.appliedPlanKey = planKey
+        scene.condenseVersion += 1
+        scene.condenseLayout = initialSample.layout
+        scale = initialSample.scale
+        playheadX = directedPlan.playheadX
+        svgH = initialSample.svgH
+        offsetY = initialSample.offsetY
+        scene.baseScale = scale
+        scene.basePlayheadX = playheadX
+      } else {
+        scene.directedPlan = null
+        scene.appliedPlanKey = planKey
+        if (!scene.condenseLayout.isIdentity) {
+          scene.condenseVersion += 1
+          scene.condenseLayout = buildIdentityFrameLayout(
+            scene.staffGeoms.length,
+            scene.origWorldTopY,
+            scene.origWorldBottomY
+          )
+        }
+        if (overviewStaffPx !== null && Number.isFinite(overviewStaffPx)) {
+          const fixedScale = Math.max(0.001, Math.min(maxScale, overviewStaffPx / safeMedianH))
+          scale = isCaptureSurface
+            ? Math.min(fixedScale, fitAllScale)
+            : Number(fixedScale.toFixed(6))
+        } else {
+          scale = fitAllScale
+        }
+        playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
+        svgH = Math.max(hostH, Math.ceil(fullWorldH * scale + verticalPadPx))
+        offsetY = computeCenteredOffsetY(
+          scene.condenseLayout,
+          scale,
+          svgH,
+          PLAYHEAD_TOP_PAD_PX,
+          PLAYHEAD_BOTTOM_PAD_PX
+        )
+        scene.baseScale = scale
+        scene.basePlayheadX = playheadX
+      }
 
-    const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
-    const availH = Math.max(1, hostH - verticalPadPx)
-    const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
-    const safeMedianH = Math.max(1, scene.medianStaffHeight)
-    const maxScale = Number((56 / safeMedianH).toFixed(6))
-    const fitAllScale = Number(
-      (Math.floor(Math.max(0.001, Math.min(maxScale, availH / fullWorldH)) * 1e6) / 1e6).toFixed(6)
-    )
+      if (effectiveAlignment.length >= 2 && effectiveDurationSec > 0) {
+        const planForCamera = scene.directedPlan
+        const fallbackScale = scene.baseScale
+        scene.timeCamera = createTimeScrollCamera({
+          exactCamera: scene.exactCamera,
+          alignment: effectiveAlignment,
+          durationSec: effectiveDurationSec,
+          globalDelayMs: effectiveGlobalDelayMs,
+          scaleAtTimeSec: planForCamera
+            ? (tSec) => samplePresentationPlan(planForCamera, tSec).scale
+            : () => fallbackScale,
+          maxDriftPx: FIXED_PLAYHEAD_MAX_DRIFT_PX,
+        })
+      } else {
+        scene.timeCamera = null
+      }
 
-    const gutterWidth =
-      hostW < 520
-        ? baseGutterW
-        : scene.gutter.computePreferredWidth(fitAllScale, maxGutterW)
-    const scoreAreaW = Math.max(80, hostW - gutterWidth)
+      applyCondensationToSystem(scene.systemBinding, scene.condenseLayout, scene.condenseVersion)
+      for (let i = 0; i < scene.measures.length; i++) {
+        const m = scene.measures[i]
+        if (m.attached) {
+          applyCondensationToMeasure(m.binding, scene.condenseLayout, scene.condenseVersion)
+        }
+      }
 
-    let scale = fitAllScale
-    let playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
-    let svgH = hostH
-    let offsetY = 0
+      const stripW = isCaptureSurface
+        ? Math.max(1, Math.round(scoreAreaW))
+        : computeStripWidth(scoreAreaW, window.devicePixelRatio || 1)
+      const topLineY = PLAYHEAD_LINE_TOP_PX
 
-    if (scrollFraming === 'directed' && effectiveAlignment.length >= 2) {
+      clearZoomSettleTimer()
+      scene.bakedStrip.initialized = false
+      scene.layout = {
+        hostW,
+        hostH,
+        svgH,
+        scale,
+        offsetY,
+        lastGutterOffsetY: offsetY,
+        gutterWidth,
+        playheadX,
+        topLineY,
+        stripW,
+        windowOriginPx: scene.layout.windowOriginPx,
+        windowInitialized: false,
+        lastTx: scene.layout.lastTx,
+      }
+
+      scene.stageEl.style.width = `${hostW}px`
+      scene.stageEl.style.height = `${svgH}px`
+      scene.clipEl.style.left = `${gutterWidth}px`
+
+      scene.stripSvg.setAttribute('width', String(stripW))
+      scene.stripSvg.setAttribute('height', String(svgH))
+
+      syncFixedPlayheadEl(scene.playheadLineEl, playheadBadgeRef.current, playheadX, svgH)
+
+      scene.gutter.updateLayout(gutterWidth, svgH, scale, offsetY, scene.condenseLayout)
+
+      geometryRevisionRef.current += 1
+      captureCoordinator?.notifyLayoutInvalidated()
+
+      const gx = gestureControlRef.current.getVisualWorldX()
+      if (gx !== null && interactionStateRef.current !== 'idle') {
+        const perfTick = scene.exactCamera.tickAtX(gx)
+        const occ = findOccurrenceAtPerfTick(scene.projection, perfTick)
+        renderVisualState(gx, perfTick, true, false, true, occ?.urtextM, undefined, occ?.passIndex ?? 1)
+      } else {
+        applyFrameToDom(controller.getFrame(), true, true)
+      }
+      if (activeRef.current && markScoreReady) {
+        window.__fermataScoreReady = true
+      }
+    },
+    [
+      applyFrameToDom,
+      captureCoordinator,
+      clearZoomSettleTimer,
+      controller,
+      effectiveAlignment,
+      effectiveDurationSec,
+      effectiveGlobalDelayMs,
+      isCaptureSurface,
+      overviewStaffPx,
+      renderVisualState,
+    ]
+  )
+
+  // Stage 4 helper: Recompute viewport layout (with async Web Worker offload & resize debounce for Directed mode)
+  const updateViewportLayout = useCallback(
+    (trigger: 'immediate' | 'resize' = 'immediate') => {
+      const host = hostRef.current
+      const scene = sceneRef.current
+      if (!host || !scene) return
+
+      const hostW = Math.max(1, Math.floor(host.clientWidth))
+      const hostH = Math.max(1, Math.floor(host.clientHeight))
+      if (hostW <= 1 || hostH <= 1) return
+
+      const baseGutterW = hostW < 520 ? 84 : hostW < 760 ? 152 : 192
+      const maxGutterW =
+        hostW < 520 ? baseGutterW : baseGutterW + scene.gutter.extraSignatureWidth
+
+      const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
+      const availH = Math.max(1, hostH - verticalPadPx)
+      const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
+      const safeMedianH = Math.max(1, scene.medianStaffHeight)
+      const maxScale = Number((56 / safeMedianH).toFixed(6))
+      const fitAllScale = Number(
+        (Math.floor(Math.max(0.001, Math.min(maxScale, availH / fullWorldH)) * 1e6) / 1e6).toFixed(6)
+      )
+
+      const gutterWidth =
+        hostW < 520 ? baseGutterW : scene.gutter.computePreferredWidth(fitAllScale, maxGutterW)
+      const scoreAreaW = Math.max(80, hostW - gutterWidth)
+      const dims = {
+        hostW, hostH, gutterWidth, scoreAreaW, fitAllScale,
+        maxScale, fullWorldH, safeMedianH, verticalPadPx,
+      }
+
+      if (scrollFraming !== 'directed' || effectiveAlignment.length < 2) {
+        clearDirectorResizeTimer()
+        directorPlanGenRef.current += 1
+        directorPlanPendingRef.current = false
+        commitViewportLayout(scene, dims, null, null, true)
+        return
+      }
+
+      // Build or O(1)-rebind main-thread `OccurrencePassageModel` (DOMParser only exists on main thread)
       const focusMeta = focusMetaRef.current
       let passageModel: OccurrencePassageModel
       const cached = scene.passageModelCache
@@ -1281,181 +1485,188 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           model: passageModel,
         }
       }
-      const solver = createPlacementSolver({
-        staffGeoms: scene.staffGeoms,
-        blocks: passageModel.roster.blocks,
-        measureGeoms: scene.measureGeoms,
-        inkTable: scene.inkTable,
-        inkGeometry: scene.inkGeometry,
-        familyByBlock: passageModel.roster.familyByBlock,
-        medianStaffHeight: scene.medianStaffHeight,
-        origWorldTopY: scene.origWorldTopY,
-        origWorldBottomY: scene.origWorldBottomY,
+
+      const planKey = [
+        scene.directorSessionKey,
         hostW,
         hostH,
         gutterWidth,
-        topPadPx: PLAYHEAD_TOP_PAD_PX,
-        bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
-        openingHeaderUnits: scene.openingHeaderUnits,
-      })
-      const directedPlan = planDirectedPresentation({
-        model: passageModel,
-        solver,
-        meter: bundle.meter,
-        hostW,
-        hostH,
-        topPadPx: PLAYHEAD_TOP_PAD_PX,
-        bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
-        origWorldTopY: scene.origWorldTopY,
-        origWorldBottomY: scene.origWorldBottomY,
-        form: bundle.form,
-        direction: bundle.direction,
-      })
-      for (const diag of directedPlan.diagnostics) {
-        console.warn(`[ScoreDirector:${diag.code}] ${diag.message}`)
+        effectiveDurationSec,
+        effectiveGlobalDelayMs,
+        getPlanInputId(effectiveAlignment),
+        getPlanInputId(passageModel),
+        getPlanInputId(bundle.direction),
+        getPlanInputId(bundle.form),
+        getPlanInputId(focusMeta.motifs),
+      ].join('|')
+
+      // Synchronous reuse if identical plan is already committed: invalidate any in-flight
+      // Worker job first so an A->B->A resize sequence can never commit stale response B!
+      if (scene.appliedPlanKey === planKey && scene.directedPlan) {
+        clearDirectorResizeTimer()
+        directorPlanGenRef.current += 1
+        directorPlanPendingRef.current = false
+        commitViewportLayout(scene, dims, scene.directedPlan, planKey, true)
+        return
       }
-      const initialSample = samplePresentationPlan(directedPlan, controller.getFrame().timeSec)
-      scene.directedPlan = directedPlan
-      scene.condenseVersion += 1
-      scene.condenseLayout = initialSample.layout
-      scale = initialSample.scale
-      playheadX = directedPlan.playheadX
-      svgH = initialSample.svgH
-      offsetY = initialSample.offsetY
-      scene.baseScale = scale
-      scene.basePlayheadX = playheadX
-    } else {
-      scene.directedPlan = null
-      if (!scene.condenseLayout.isIdentity) {
-        scene.condenseVersion += 1
-        scene.condenseLayout = buildIdentityFrameLayout(
-          scene.staffGeoms.length,
-          scene.origWorldTopY,
-          scene.origWorldBottomY
+
+      const runSyncFallback = () => {
+        const solver = createPlacementSolver({
+          staffGeoms: scene.staffGeoms,
+          blocks: passageModel.roster.blocks,
+          measureGeoms: scene.measureGeoms,
+          inkTable: scene.inkTable,
+          inkGeometry: scene.inkGeometry,
+          familyByBlock: passageModel.roster.familyByBlock,
+          medianStaffHeight: scene.medianStaffHeight,
+          origWorldTopY: scene.origWorldTopY,
+          origWorldBottomY: scene.origWorldBottomY,
+          hostW,
+          hostH,
+          gutterWidth,
+          topPadPx: PLAYHEAD_TOP_PAD_PX,
+          bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+          openingHeaderUnits: scene.openingHeaderUnits,
+        })
+        const directedPlan = planDirectedPresentation({
+          model: passageModel,
+          solver,
+          meter: bundle.meter,
+          hostW,
+          hostH,
+          topPadPx: PLAYHEAD_TOP_PAD_PX,
+          bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+          origWorldTopY: scene.origWorldTopY,
+          origWorldBottomY: scene.origWorldBottomY,
+          form: bundle.form,
+          direction: bundle.direction,
+          cameraKnots: scene.exactCamera.knots,
+        })
+        for (const diag of directedPlan.diagnostics) {
+          console.warn(`[ScoreDirector:${diag.code}] ${diag.message}`)
+        }
+        directorPlanPendingRef.current = false
+        commitViewportLayout(scene, dims, directedPlan, planKey, true)
+      }
+
+      // Synchronous path when Worker is unavailable (jsdom / Vitest tests, or after Worker infra failure)
+      if (!canUseDirectorWorker()) {
+        clearDirectorResizeTimer()
+        directorPlanGenRef.current += 1
+        runSyncFallback()
+        return
+      }
+
+      // Asynchronous off-thread Web Worker path (ADR-5 item 3):
+      clearDirectorResizeTimer()
+      const reqGen = ++directorPlanGenRef.current
+
+      const dispatchWorkerJob = () => {
+        if (directorPlanGenRef.current !== reqGen || sceneRef.current !== scene || !activeRef.current) {
+          return
+        }
+        planDirectedInWorker(
+          {
+            sessionKey: scene.directorSessionKey,
+            modelData: passageModel.serializableData,
+            inkGeometry: scene.inkGeometry,
+            staffGeoms: scene.staffGeoms,
+            measureGeoms: scene.measureGeoms,
+            cameraKnots: scene.exactCamera.knots,
+            medianStaffHeight: scene.medianStaffHeight,
+            origWorldTopY: scene.origWorldTopY,
+            origWorldBottomY: scene.origWorldBottomY,
+            openingHeaderUnits: scene.openingHeaderUnits,
+          },
+          {
+            sessionKey: scene.directorSessionKey,
+            alignment: effectiveAlignment,
+            durationSec: effectiveDurationSec,
+            globalDelayMs: effectiveGlobalDelayMs,
+            meter: bundle.meter,
+            hostW,
+            hostH,
+            gutterWidth,
+            topPadPx: PLAYHEAD_TOP_PAD_PX,
+            bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+            form: bundle.form,
+            direction: bundle.direction,
+          }
         )
+          .then((directedPlan) => {
+            if (
+              directorPlanGenRef.current !== reqGen ||
+              sceneRef.current !== scene ||
+              !activeRef.current ||
+              scrollFramingRef.current !== 'directed'
+            ) {
+              return
+            }
+            for (const diag of directedPlan.diagnostics) {
+              console.warn(`[ScoreDirector:${diag.code}] ${diag.message}`)
+            }
+            directorPlanPendingRef.current = false
+            commitViewportLayout(scene, dims, directedPlan, planKey, true)
+          })
+          .catch((err) => {
+            if (
+              directorPlanGenRef.current !== reqGen ||
+              sceneRef.current !== scene ||
+              !activeRef.current ||
+              scrollFramingRef.current !== 'directed'
+            ) {
+              return
+            }
+            console.warn('[ScoreDirector:worker-fallback]', err)
+            try {
+              runSyncFallback()
+            } catch (syncErr) {
+              directorPlanPendingRef.current = false
+              if (isCaptureSurface && captureCoordinator) {
+                captureCoordinator.reportScoreError(
+                  syncErr instanceof Error ? syncErr.message : 'DIRECTOR_PLAN_FAILED'
+                )
+              }
+            }
+          })
       }
-      if (overviewStaffPx !== null && Number.isFinite(overviewStaffPx)) {
-        const fixedScale = Math.max(0.001, Math.min(maxScale, overviewStaffPx / safeMedianH))
-        scale = isCaptureSurface
-          ? Math.min(fixedScale, fitAllScale)
-          : Number(fixedScale.toFixed(6))
+
+      if (isCaptureSurface) {
+        // Deterministic capture surface: zero debounce, gate reportScoreAck until Worker finishes!
+        directorPlanPendingRef.current = true
+        if (activeRef.current) window.__fermataScoreReady = false
+        captureCoordinator?.reportScorePending()
+        dispatchWorkerJob()
       } else {
-        scale = fitAllScale
+        // Interactive playback: render immediate lightweight preview on first mount (zero UI freeze!),
+        // and debounce viewport resize drags so stale intermediate sizes are cancelled before planning.
+        if (!scene.directedPlan && scene.layout.hostW === 0) {
+          commitViewportLayout(scene, dims, null, null, false)
+        }
+        if (trigger === 'resize') {
+          directorResizeTimerRef.current = setTimeout(() => {
+            directorResizeTimerRef.current = null
+            dispatchWorkerJob()
+          }, DIRECTOR_RESIZE_DEBOUNCE_MS)
+        } else {
+          dispatchWorkerJob()
+        }
       }
-      playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
-      svgH = Math.max(hostH, Math.ceil(fullWorldH * scale + verticalPadPx))
-      offsetY = computeCenteredOffsetY(
-        scene.condenseLayout,
-        scale,
-        svgH,
-        PLAYHEAD_TOP_PAD_PX,
-        PLAYHEAD_BOTTOM_PAD_PX
-      )
-      scene.baseScale = scale
-      scene.basePlayheadX = playheadX
-    }
-
-    // Build real-time-domain constrained smooth score camera for BOTH Directed and Overview modes
-    // while keeping the blue playhead hairline strictly pinned at layout.playheadX.
-    if (effectiveAlignment.length >= 2 && effectiveDurationSec > 0) {
-      const planForCamera = scene.directedPlan
-      const fallbackScale = scene.baseScale
-      scene.timeCamera = createTimeScrollCamera({
-        exactCamera: scene.exactCamera,
-        alignment: effectiveAlignment,
-        durationSec: effectiveDurationSec,
-        globalDelayMs: effectiveGlobalDelayMs,
-        scaleAtTimeSec: planForCamera
-          ? (tSec) => samplePresentationPlan(planForCamera, tSec).scale
-          : () => fallbackScale,
-        maxDriftPx: FIXED_PLAYHEAD_MAX_DRIFT_PX,
-      })
-    } else {
-      scene.timeCamera = null
-    }
-
-    // Apply current condensation layout (e.g. restoring full staves when switching Directed -> Overview)
-    applyCondensationToSystem(scene.systemBinding, scene.condenseLayout, scene.condenseVersion)
-    for (let i = 0; i < scene.measures.length; i++) {
-      const m = scene.measures[i]
-      if (m.attached) {
-        applyCondensationToMeasure(m.binding, scene.condenseLayout, scene.condenseVersion)
-      }
-    }
-
-    // Keep sliding SVG strip safely <= 10,240 device px and bounded forward slack for <3ms re-centers;
-    // on the deterministic capture surface, size the strip directly to the visible viewport width.
-    const stripW = isCaptureSurface
-      ? Math.max(1, Math.round(scoreAreaW))
-      : computeStripWidth(scoreAreaW, window.devicePixelRatio || 1)
-
-    const topLineY = PLAYHEAD_LINE_TOP_PX
-
-    clearZoomSettleTimer()
-    scene.bakedStrip.initialized = false
-    scene.layout = {
-      hostW,
-      hostH,
-      svgH,
-      scale,
-      offsetY,
-      lastGutterOffsetY: offsetY,
-      gutterWidth,
-      playheadX,
-      topLineY,
-      stripW,
-      windowOriginPx: scene.layout.windowOriginPx,
-      windowInitialized: false,
-      lastTx: scene.layout.lastTx,
-    }
-
-    scene.stageEl.style.width = `${hostW}px`
-    scene.stageEl.style.height = `${svgH}px`
-    scene.clipEl.style.left = `${gutterWidth}px`
-
-    scene.stripSvg.setAttribute('width', String(stripW))
-    scene.stripSvg.setAttribute('height', String(svgH))
-
-    syncFixedPlayheadEl(scene.playheadLineEl, playheadBadgeRef.current, playheadX, svgH)
-
-    scene.gutter.updateLayout(
-      gutterWidth,
-      svgH,
-      scale,
-      offsetY,
-      scene.condenseLayout
-    )
-
-    geometryRevisionRef.current += 1
-    captureCoordinator?.notifyLayoutInvalidated()
-
-    const gx = gestureControlRef.current.getVisualWorldX()
-    if (gx !== null && interactionStateRef.current !== 'idle') {
-      const perfTick = scene.exactCamera.tickAtX(gx)
-      const occ = findOccurrenceAtPerfTick(scene.projection, perfTick)
-      renderVisualState(gx, perfTick, true, false, true, occ?.urtextM, undefined, occ?.passIndex ?? 1)
-    } else {
-      applyFrameToDom(controller.getFrame(), true, true)
-    }
-    if (activeRef.current) {
-      window.__fermataScoreReady = true
-    }
-  }, [
-    applyFrameToDom,
-    bundle.direction,
-    bundle.form,
-    bundle.meter,
-    captureCoordinator,
-    clearZoomSettleTimer,
-    controller,
-    effectiveAlignment,
-    effectiveDurationSec,
-    effectiveGlobalDelayMs,
-    isCaptureSurface,
-    overviewStaffPx,
-    renderVisualState,
-    scrollFraming,
-  ])
+    },
+    [
+      bundle.direction,
+      bundle.form,
+      bundle.meter,
+      captureCoordinator,
+      clearDirectorResizeTimer,
+      commitViewportLayout,
+      effectiveAlignment,
+      effectiveDurationSec,
+      effectiveGlobalDelayMs,
+      isCaptureSurface,
+      scrollFraming,
+    ]
+  )
 
   // Stage 1: Engrave MusicXML into single continuous Verovio system off the main thread (Web Worker)
   useLayoutEffect(() => {
@@ -1481,6 +1692,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     setLoading(Boolean(projection))
     setError(projectionState.error)
     engravedRef.current = null
+    if (sceneRef.current) releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
     sceneRef.current = null
     mountedVersionRef.current = 0
     mountRef.current?.replaceChildren()
@@ -1523,6 +1735,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   useEffect(() => {
     return () => {
       clearZoomSettleTimer()
+      clearDirectorResizeTimer()
+      directorPlanGenRef.current += 1
+      if (sceneRef.current) releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
       sceneRef.current = null
       engravedRef.current = null
       mountedVersionRef.current = 0
@@ -1541,6 +1756,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     if (mountedVersionRef.current === engraveVersion && sceneRef.current) return
 
     mount.replaceChildren()
+    if (sceneRef.current) releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
     sceneRef.current = null
     window.__fermataScoreReady = false
 
@@ -2266,6 +2482,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       condenseLayout: initialCondenseLayout,
       condenseVersion: 0,
       directedPlan: null,
+      directorSessionKey: `${instanceId}:s${nextDirectorSessionSeq++}`,
+      appliedPlanKey: null,
       passageModelCache: null,
       noteToStaffIdx,
       baseScale: 0.055,
@@ -2366,25 +2584,46 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     applyFrameToDom,
   ])
 
-  // Recompute viewport layout whenever framing mode or overview focal length changes
+  // Stage 4: Viewport sync + debounced ResizeObserver (consolidated to avoid redundant mount dispatches)
   useEffect(() => {
-    if (!active || !sceneRef.current) return
-    updateViewportLayout()
-  }, [active, scrollFraming, overviewStaffPx, updateViewportLayout])
-
-  // Stage 4: Viewport ResizeObserver (suspended while hidden; immediately syncs on re-activation)
-  useEffect(() => {
-    if (!active) return
+    if (!active) {
+      clearDirectorResizeTimer()
+      directorPlanGenRef.current += 1
+      return
+    }
     const host = hostRef.current
     if (!host || !sceneRef.current) return
 
-    updateViewportLayout()
+    lastObservedViewportRef.current = {
+      w: Math.floor(host.clientWidth),
+      h: Math.floor(host.clientHeight),
+    }
+    updateViewportLayout('immediate')
+
     const ro = new ResizeObserver(() => {
-      updateViewportLayout()
+      const nextW = Math.floor(host.clientWidth)
+      const nextH = Math.floor(host.clientHeight)
+      const prev = lastObservedViewportRef.current
+      if (nextW === prev.w && nextH === prev.h) return
+      lastObservedViewportRef.current = { w: nextW, h: nextH }
+      updateViewportLayout('resize')
     })
     ro.observe(host)
-    return () => ro.disconnect()
-  }, [active, sceneVersion, updateViewportLayout])
+    return () => {
+      ro.disconnect()
+      clearDirectorResizeTimer()
+    }
+  }, [active, sceneVersion, scrollFraming, overviewStaffPx, clearDirectorResizeTimer, updateViewportLayout])
+
+  // Release Worker LRU scene cache cleanly on component unmount
+  useEffect(() => {
+    return () => {
+      clearDirectorResizeTimer()
+      directorPlanGenRef.current += 1
+      const s = sceneRef.current
+      if (s) releaseDirectorWorkerScene(s.directorSessionKey)
+    }
+  }, [clearDirectorResizeTimer])
 
   // Stage 5: 60-120fps imperative playback subscription (suspended while hidden)
   useEffect(() => {
