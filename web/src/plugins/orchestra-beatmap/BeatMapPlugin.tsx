@@ -1,296 +1,332 @@
-import React, { useEffect, useMemo, useRef } from 'react'
-import { BEATMAP_HEIGHT_DEFAULT, PluginProps } from '../../core/types'
+import React, { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  BEATMAP_HEIGHT_DEFAULT, type BeatMapViewMode, type OrchestralFamilyId,
+  type MovementBundle, type PluginProps,
+} from '../../core/types'
 import { useFermata } from '../../core/context'
+import { buildFullScoreCacheKey, getCachedFullScoreXml } from '../../core/scoreResources'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
+import { buildPerformanceTimeline, projectBeatmapToPerformance } from '../../core/performanceTimeline'
+import { drawFollow, drawOverview, prepareStrip, projectMotifs, type PulseCanvas } from './pulseStripCanvas'
 import {
-  buildPerformanceTimeline,
-  projectBeatmapToPerformance,
-} from '../../core/performanceTimeline'
-import { projectScoreIntervalToTimeline } from '../score-verovio/continuousScoreProjection'
+  buildXmlOverviewScene, computeCanonicalRosterHash, recoverAuthoritativeRoster, type XmlOverviewScene,
+} from './pulseStripModel'
+
+const inactive = () => false
+const noScene = () => null
+const noSubscription = () => () => {}
+const CAPTURE_FONT_TIMEOUT_MS = 10_000
+// Match the full-score cache's retention budget. Each key holds an entire score.
+const MAX_ROSTER_HASHES = 4
+type FullRoster = { rosterHash?: string, staffRefs?: readonly string[] }
+
+// Scope the cache to this mounted view. An unavailable digest is also a settled
+// result, so reapplying a frame never waits on the same XML twice.
+function useSourceRoster(bundle: MovementBundle, xml: string | null) {
+  const coordinator = useCaptureCoordinator()
+  const expected = bundle.isExternalImport ? undefined : bundle.motifStaffRosterHash
+  const motifs = expected ? bundle.motifs : undefined
+  const [rosters, setRosters] = useState(() => new Map<string, {
+    expected?: string, motifs?: MovementBundle['motifs'], roster: FullRoster,
+  }>())
+  const entry = xml === null ? undefined : rosters.get(xml)
+  const roster = entry && entry.expected === expected && entry.motifs === motifs ? entry.roster : undefined
+  const pending = xml !== null && !roster
+  useLayoutEffect(() => {
+    if (!pending || xml === null) return
+    const controller = new AbortController()
+    const settle = (roster: FullRoster) => {
+      if (controller.signal.aborted) return
+      setRosters(previous => {
+        const next = new Map(previous).set(xml, { expected, motifs, roster })
+        if (next.size > MAX_ROSTER_HASHES) next.delete(next.keys().next().value!)
+        return next
+      })
+    }
+    const verification = expected && motifs
+      ? recoverAuthoritativeRoster(xml, motifs, expected, controller.signal)
+      : computeCanonicalRosterHash(xml).then(rosterHash => ({ rosterHash }))
+    void verification.then(settle, error => {
+      if (controller.signal.aborted) return
+      if (coordinator) coordinator.reportScoreError(error instanceof Error ? error.message : String(error))
+      else settle({})
+    })
+    return () => controller.abort()
+  }, [coordinator, expected, motifs, pending, xml])
+  return { pending, roster }
+}
 
 export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
-  const { controller, actions } = useFermata()
+  const { controller, actions, scoreBridge, surface } = useFermata()
   const captureCoordinator = useCaptureCoordinator()
   const { t } = useLocale()
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const playheadRef = useRef<HTMLDivElement | null>(null)
-  const sizeRef = useRef<{ width: number; height: number; dpr: number }>({
-    width: 0,
-    height: 0,
-    dpr: 1,
-  })
+  const canvasRef = useRef<PulseCanvas>(null)
+  const playheadRef = useRef<HTMLDivElement>(null)
+  const [preferredMode, setPreferredMode] = useState<BeatMapViewMode>('follow')
+  const isBroadcast = ui.mode === 'broadcast' || surface === 'capture'
+  const scroll = ui.scrollMode === 'scroll'
+  // Capture freezes the selected edition in the base XML slot, even for a full score.
+  const edition = surface === 'capture' ? ui.scoreEditionByMode[ui.scrollMode]
+    : scoreBridge?.displayedEdition ?? ui.scoreEditionByMode[ui.scrollMode]
+  const bridge = scroll ? scoreBridge?.pulseStrip : undefined
+  // Scene changes can switch the source XML. Frame revisions go directly to the canvas.
+  const active = useSyncExternalStore(bridge?.subscribe ?? noSubscription, bridge?.isActive ?? inactive)
+  const published = useSyncExternalStore(bridge?.subscribe ?? noSubscription, bridge?.getScene ?? noScene)
+  const height = ui.beatmapHeight || BEATMAP_HEIGHT_DEFAULT
+  const recording = ui.recordings.find(r => r.id === ui.activeRecordingId)
+  const segments = recording ? recording.segments : bundle.defaultAlignment.segments
+  const timeline = useMemo(() => buildPerformanceTimeline(bundle.meter, segments), [bundle.meter, segments])
+  const overview = useMemo(() => projectBeatmapToPerformance(bundle.beatmapEvents, timeline, bundle.meter),
+    [bundle.beatmapEvents, timeline, bundle.meter])
+  const motifs = useMemo(() => projectMotifs(bundle.motifs, timeline), [bundle.motifs, timeline])
+  const palette = useMemo(() => {
+    const motifColors = new Map(bundle.motifs.map(m => [m.id, m.color]))
+    return {
+      families: bundle.beatmapFamilies, motifs, motifColors, activeMotifId: ui.activeMotifId,
+      motifStaffRosterHash: bundle.motifStaffRosterHash,
+      laneCode: (id: OrchestralFamilyId | 'keys') => t(`beatmap.lane.${id}`),
+      laneLabel: (id: OrchestralFamilyId) => t(`family.${id}`),
+      colorByMotif: ui.beatmapColorBy === 'motif' &&
+        (motifs.all.length > 0 || overview.some(ev => ev.motifId && motifColors.has(ev.motifId))),
+    }
+  }, [bundle.beatmapFamilies, bundle.motifs, bundle.motifStaffRosterHash, motifs, overview, t,
+    ui.activeMotifId, ui.beatmapColorBy])
 
-  const activeRec = ui.recordings.find((r) => r.id === ui.activeRecordingId)
-  const timeline = useMemo(
-    () => buildPerformanceTimeline(bundle.meter, activeRec?.segments),
-    [bundle.meter, activeRec?.segments]
-  )
-  const projectedEvents = useMemo(
-    () => projectBeatmapToPerformance(bundle.beatmapEvents, timeline, bundle.meter),
-    [bundle.beatmapEvents, timeline, bundle.meter]
-  )
-  const safeTotalTicks = Math.max(1, timeline.totalPerfTicks)
-  const motifColorMap = useMemo(
-    () => new Map(bundle.motifs.map((m) => [m.id, m.color])),
-    [bundle.motifs]
-  )
-  const familyColorMap = useMemo(
-    () => new Map(bundle.beatmapFamilies.map((f) => [f.id, f.color])),
-    [bundle.beatmapFamilies]
-  )
-  const familyIdxMap = useMemo(
-    () => new Map(bundle.beatmapFamilies.map((f, idx) => [f.id, idx])),
-    [bundle.beatmapFamilies]
-  )
+  const activeFullMusicXml = edition === 'full'
+    ? published?.sourceMusicXml ?? (surface === 'capture' ? bundle.musicXml
+      : getCachedFullScoreXml(buildFullScoreCacheKey(bundle)) ?? bundle.musicXml)
+    : null
+  const { roster, pending: rosterPending } = useSourceRoster(bundle, activeFullMusicXml)
+  const needsPagedScene = !scroll && (!overview.length || (edition === 'full' && bundle.motifStaffRosterHash))
+  const pagedXml = needsPagedScene ? activeFullMusicXml ?? bundle.musicXml : null
+  const pagedScene = useMemo(() => pagedXml === null ? null :
+    buildXmlOverviewScene(pagedXml, bundle.meter, segments, edition), [pagedXml, bundle.meter, segments, edition])
+  const seekRef = useRef<(x: number) => void>(() => {})
+  const drawingRef = useRef<{ paint: () => void, resize: () => void } | null>(null)
 
-  // Project verified motif occurrences onto performance timeline per family so BeatMap motif coloring
-  // stays 100% grounded in motifs.json even when beatmap.json events omit manual motifId tags.
-  const motifSpansByFamily = useMemo(() => {
-    const map = new Map<string, Array<{ tickStart: number; tickEnd: number; motifId: string; color: string }>>()
-    for (const motif of bundle.motifs) {
-      for (const occ of motif.occurrences) {
-        const performed = projectScoreIntervalToTimeline(occ, timeline)
-        for (const famId of occ.target.families) {
-          let list = map.get(famId)
-          if (!list) {
-            list = []
-            map.set(famId, list)
-          }
-          for (const span of performed) {
-            list.push({
-              tickStart: span.tickStart,
-              tickEnd: span.tickEnd,
-              motifId: motif.id,
-              color: motif.color,
-            })
-          }
-        }
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current
+    const head = playheadRef.current
+    if (!canvas || !head) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      captureCoordinator?.reportScoreError('BeatMap 2D canvas context unavailable')
+      return
+    }
+    const fonts = typeof document !== 'undefined' ? document.fonts : undefined
+    let fontsReady = !captureCoordinator || !fonts
+    let reportedReady = false
+    let cancelled = false
+    let width = 0
+    let h = 0
+    let lastDpr = 0
+    let staticLayerReady = false
+    let overviewLeft = 0
+    let totalTicks = 1
+    let strip: ReturnType<typeof prepareStrip> | undefined
+    let preparedScene: XmlOverviewScene | null = null
+    let preparedFollow = false
+    let lastPublished: typeof published = null
+    let cachedScrollScene: typeof published = null
+    const overviewScene = pagedScene && { ...pagedScene, ...roster }
+
+    const syncCanvasDimensions = () => {
+      const nextW = canvas.clientWidth
+      const nextH = canvas.clientHeight
+      const dpr = window.devicePixelRatio || 1
+      if (nextW === width && nextH === h && dpr === lastDpr) return
+      width = nextW
+      h = nextH
+      lastDpr = dpr
+      staticLayerReady = false
+      if (width > 0 && h > 0) {
+        canvas.width = Math.round(width * dpr)
+        canvas.height = Math.round(h * dpr)
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       }
     }
-    return map
-  }, [bundle.motifs, timeline])
 
-  const hasUsableMotifEvents = useMemo(
-    () =>
-      bundle.motifs.length > 0 &&
-      (motifSpansByFamily.size > 0 ||
-        bundle.beatmapEvents.some((ev) => Boolean(ev.motifId && motifColorMap.has(ev.motifId)))),
-    [bundle.motifs.length, bundle.beatmapEvents, motifColorMap, motifSpansByFamily]
-  )
-  const effectiveColorBy =
-    ui.beatmapColorBy === 'motif' && hasUsableMotifEvents ? 'motif' : 'family'
+    const paint = (resizing = false) => {
+      // Capture can publish between a layout change and its ResizeObserver delivery.
+      if (resizing || captureCoordinator || width === 0 || h === 0) syncCanvasDimensions()
+      if (width <= 0 || h <= 0) {
+        // Keep the score ack so the coordinator can settle layout and retry the paint.
+        captureCoordinator?.notifyLayoutInvalidated()
+        return
+      }
+      // The first frame can arrive before React commits a scene change. Paint
+      // directly from the bridge, without carrying a hash across sources.
+      const live = bridge?.getScene() ?? null
+      if (live !== lastPublished) {
+        lastPublished = live
+        cachedScrollScene = live && { ...live, rosterHash: undefined,
+          ...(live.sourceMusicXml === activeFullMusicXml ? roster : undefined) }
+      }
+      const scrollScene = cachedScrollScene
+      const scene = scrollScene ?? overviewScene
+      const frame = bridge?.isActive() ? bridge.getFrame() : null
+      const follow = preferredMode === 'follow' && !!scrollScene && !!frame
+      if (!strip || preparedScene !== scene || preparedFollow !== follow) {
+        preparedScene = scene
+        preparedFollow = follow
+        strip = prepareStrip(scene, palette, follow ? [] : overview)
+        canvas.setAttribute('aria-label', [t('beatmap.title'), ...strip.lanes.map(l => l.label)].join(' · '))
+        staticLayerReady = false
+      }
+      if (follow) {
+        canvas.__fermataPulseStats = drawFollow(ctx, strip, scrollScene, frame, width, h)
+        staticLayerReady = false
+      } else {
+        totalTicks = Math.max(1, scene?.totalPerfTicks ?? timeline.totalPerfTicks)
+        // Only an active scroll frame supplies a gutter. Keep paint and click-seek on the same axis.
+        const gutter = frame?.gutterWidth ?? 0
+        const left = gutter > 0 && gutter < width * 0.5 ? gutter : Math.min(92, width * 0.25)
+        if (left !== overviewLeft) {
+          overviewLeft = left
+          staticLayerReady = false
+        }
+        if (!staticLayerReady) {
+          drawOverview(ctx, strip, scene, width, h, overviewLeft, totalTicks)
+          staticLayerReady = true
+        }
+        const { perfTick, timeSec } = frame ?? controller.getFrame()
+        const ratio = Math.min(1, Math.max(0, perfTick / totalTicks))
+        canvas.__fermataPulseStats = {
+          mode: 'overview', revision: frame?.revision ?? 0, perfTick, timeSec,
+          playheadX: overviewLeft + ratio * (width - overviewLeft), gutterWidth: overviewLeft,
+          visibleExpandedCount: 0, visibleFoldedCount: 0, activeFoldedTags: [], renderedFoldedBlockIds: [],
+        }
+      }
+      const { playheadX, mode } = canvas.__fermataPulseStats
+      head.style.transform = `translate3d(${(playheadX - 1).toFixed(2)}px, 0, 0)`
+      if (canvas.dataset.beatmapMode !== mode) canvas.dataset.beatmapMode = mode
+      // The first camera frame can arrive after the last resize and font load.
+      if (captureCoordinator && !reportedReady && fontsReady && !rosterPending && live === published &&
+          (!scroll || preferredMode !== 'follow' || follow)) {
+        reportedReady = true
+        captureCoordinator.reportViewReady('beatmap')
+      }
+    }
 
-  // Static beatmap canvas layer: redraws ONLY on data/filter changes or resize (zero 60-120fps canvas cost)
-  useEffect(() => {
+    seekRef.current = x => {
+      const frame = bridge?.getFrame()
+      const scene = bridge?.getScene()
+      if (canvas.__fermataPulseStats?.mode === 'follow' && scene && frame) {
+        if (x >= frame.gutterWidth) actions.seekPerfTick(Math.round(scene.tickAtWorldX((x - frame.tx) / frame.scale)))
+      } else if (width > overviewLeft) {
+        const ratio = Math.max(0, Math.min(1, (x - overviewLeft) / (width - overviewLeft)))
+        actions.seekPerfTick(Math.round(ratio * totalTicks))
+      }
+    }
+    const resize = () => {
+      // Font loads also trigger resize without changing the canvas dimensions.
+      staticLayerReady = false
+      paint(true)
+    }
+    drawingRef.current = { paint, resize }
+    resize()
+    // The coordinator's own font timeout starts only after this view reports ready.
+    let fontTimer: number | undefined
+    if (captureCoordinator && fonts) {
+      const paintWithFonts = async () => {
+        try {
+          await Promise.race([
+            Promise.all([fonts.load?.('400 14px "JetBrains Mono"'), fonts.ready]),
+            new Promise<never>((_, reject) => {
+              fontTimer = window.setTimeout(reject, CAPTURE_FONT_TIMEOUT_MS)
+            }),
+          ])
+        } catch {
+          if (!cancelled) captureCoordinator.reportScoreError(
+            `Required local capture fonts failed to settle within ${CAPTURE_FONT_TIMEOUT_MS}ms`)
+          return
+        } finally {
+          window.clearTimeout(fontTimer)
+        }
+        if (cancelled) return
+        // Canvas text keeps its original pixels when a web font replaces the fallback.
+        fontsReady = true
+        resize()
+      }
+      void paintWithFonts().catch(error => {
+        if (!cancelled) captureCoordinator.reportScoreError(error instanceof Error ? error.message : String(error))
+      })
+    } else {
+      fonts?.addEventListener?.('loadingdone', resize)
+    }
+    return () => {
+      cancelled = true
+      window.clearTimeout(fontTimer)
+      drawingRef.current = null
+      if (!captureCoordinator) fonts?.removeEventListener?.('loadingdone', resize)
+    }
+  }, [actions, bridge, captureCoordinator, controller, height, overview, pagedScene, palette, preferredMode,
+    activeFullMusicXml, published, rosterPending, roster, scroll, t, timeline])
+
+  // Keep the layout subscription ahead of PagedScoreView's passive listener when the roster resolves.
+  useLayoutEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-
-    const updatePlayhead = (tick: number) => {
-      const el = playheadRef.current
-      const { width } = sizeRef.current
-      if (!el || width <= 0) return
-      const headX = Math.max(0, Math.min(width, (tick / safeTotalTicks) * width))
-      el.style.transform = `translate3d(${(headX - 0.75).toFixed(2)}px, 0, 0)`
-    }
-
-    const drawStaticLayer = () => {
-      const width = canvas.clientWidth
-      const height = canvas.clientHeight
-      if (width <= 0 || height <= 0) return
-      const dpr = window.devicePixelRatio || 1
-      sizeRef.current = { width, height, dpr }
-
-      const backingW = Math.round(width * dpr)
-      const backingH = Math.round(height * dpr)
-      if (canvas.width !== backingW || canvas.height !== backingH) {
-        canvas.width = backingW
-        canvas.height = backingH
-      }
-
-      ctx.save()
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-      ctx.clearRect(0, 0, width, height)
-
-      const families = bundle.beatmapFamilies
-      const laneH = height / Math.max(1, families.length)
-
-      if (laneH >= 5) {
-        ctx.strokeStyle = 'rgba(207, 203, 185, 0.45)'
-        ctx.lineWidth = 0.5
-        for (let i = 1; i < families.length; i++) {
-          const y = Math.round(i * laneH) + 0.5
-          ctx.beginPath()
-          ctx.moveTo(0, y)
-          ctx.lineTo(width, y)
-          ctx.stroke()
-        }
-      }
-
-      const lanePad = Math.min(2, laneH * 0.18)
-      const maxBarH = Math.max(1.5, laneH - lanePad * 2)
-      const minBarH = Math.max(1, maxBarH * 0.45)
-
-      const drawSegment = (
-        segStartTick: number,
-        segEndTick: number,
-        cy: number,
-        barH: number,
-        articulation: string,
-        fill: string,
-        alpha: number
-      ) => {
-        const x0 = Math.max(0, Math.min(width, (segStartTick / safeTotalTicks) * width))
-        const x1 = Math.max(0, Math.min(width, (segEndTick / safeTotalTicks) * width))
-        const w = Math.max(2, x1 - x0)
-        ctx.fillStyle = fill
-        ctx.globalAlpha = alpha
-        if (articulation === 'pizz' || articulation === 'spiccato') {
-          const step = articulation === 'pizz' ? 6 : 4.5
-          const dotR = Math.max(0.8, Math.min(barH * 0.42, laneH * 0.38))
-          for (let px = x0 + 2; px < x1; px += step) {
-            ctx.beginPath()
-            ctx.arc(px, cy, dotR, 0, Math.PI * 2)
-            ctx.fill()
-          }
-        } else {
-          ctx.beginPath()
-          ctx.roundRect(x0, cy - barH / 2, w, barH, Math.min(1.5, barH * 0.45))
-          ctx.fill()
-        }
-      }
-
-      for (const ev of projectedEvents) {
-        const famIdx = familyIdxMap.get(ev.familyId)
-        if (famIdx === undefined) continue
-
-        const cy = famIdx * laneH + laneH / 2
-        const barH = minBarH + ev.intensity * (maxBarH - minBarH)
-        const baseFill = familyColorMap.get(ev.familyId) ?? '#2b7a9b'
-        const baseAlpha = 0.35 + ev.intensity * 0.5
-
-        if (effectiveColorBy === 'motif') {
-          const famMotifSpans = motifSpansByFamily.get(ev.familyId) ?? []
-          // First draw neutral background activity across the event span
-          const bgAlpha = ui.activeMotifId ? 0.1 : 0.22
-          drawSegment(ev.tickStart, ev.tickEnd, cy, barH, ev.articulation, '#9a978d', bgAlpha)
-
-          // Overlay every verified motif occurrence intersecting this family event
-          let drewAny = false
-          for (const ms of famMotifSpans) {
-            if (ms.tickEnd <= ev.tickStart || ms.tickStart >= ev.tickEnd) continue
-            const lo = Math.max(ev.tickStart, ms.tickStart)
-            const hi = Math.min(ev.tickEnd, ms.tickEnd)
-            if (hi <= lo) continue
-            drewAny = true
-            const alpha = ui.activeMotifId && ms.motifId !== ui.activeMotifId ? 0.22 : 0.88
-            drawSegment(lo, hi, cy, barH, ev.articulation, ms.color, alpha)
-          }
-          if (!drewAny && ev.motifId && motifColorMap.has(ev.motifId)) {
-            const alpha = ui.activeMotifId && ev.motifId !== ui.activeMotifId ? 0.22 : 0.85
-            drawSegment(ev.tickStart, ev.tickEnd, cy, barH, ev.articulation, motifColorMap.get(ev.motifId)!, alpha)
-          }
-        } else {
-          let alpha = baseAlpha
-          if (ui.activeMotifId) {
-            const famMotifSpans = motifSpansByFamily.get(ev.familyId) ?? []
-            const hasActive = famMotifSpans.some(
-              (ms) =>
-                ms.motifId === ui.activeMotifId &&
-                ms.tickEnd > ev.tickStart &&
-                ms.tickStart < ev.tickEnd
-            )
-            if (!hasActive) alpha *= 0.28
-          }
-          drawSegment(ev.tickStart, ev.tickEnd, cy, barH, ev.articulation, baseFill, alpha)
-        }
-      }
-
-      ctx.restore()
-      updatePlayhead(controller.getFrame().perfTick)
-      captureCoordinator?.reportViewReady('beatmap')
-    }
-
-    drawStaticLayer()
-    const ro = new ResizeObserver(() => {
+    const paint = () => drawingRef.current?.paint()
+    const resize = () => drawingRef.current?.resize()
+    const observer = new ResizeObserver(() => {
       captureCoordinator?.notifyLayoutInvalidated()
-      drawStaticLayer()
+      resize()
     })
-    ro.observe(canvas)
-    const unsub = controller.subscribe((frame) => updatePlayhead(frame.perfTick))
-
+    observer.observe(canvas)
+    const unsubscribe = bridge?.subscribe(paint)
+    const stop = controller.subscribe(() => {
+      // An active camera publishes its own frame, even during a pointer-locked seek.
+      if (!scroll || !bridge?.isActive() || !bridge.getFrame()) paint()
+    })
+    const unregister = captureCoordinator?.registerReapply(() => {
+      // Only a settled layout can distinguish a transient resize from a lost canvas.
+      if (canvas.clientWidth <= 0 || canvas.clientHeight <= 0) {
+        captureCoordinator.reportScoreError('BeatMap canvas collapsed to zero dimensions during capture')
+        return
+      }
+      resize()
+    })
     return () => {
-      unsub()
-      ro.disconnect()
+      unregister?.()
+      stop()
+      unsubscribe?.()
+      observer.disconnect()
     }
-  }, [
-    bundle,
-    projectedEvents,
-    captureCoordinator,
-    controller,
-    effectiveColorBy,
-    ui.activeMotifId,
-    safeTotalTicks,
-    motifColorMap,
-    motifSpansByFamily,
-    familyColorMap,
-    familyIdxMap,
-  ])
-
-  const isBroadcast = ui.mode === 'broadcast'
-
-  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (isBroadcast) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    if (rect.width <= 0) return
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    actions.seekPerfTick(Math.round(ratio * safeTotalTicks))
-  }
+  }, [bridge, captureCoordinator, controller, scroll])
 
   return (
-    <div className="relative bg-[var(--fm-paper-subtle)] px-6 py-2">
-      <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--fm-ink-muted)]">
-        <span>{t('beatmap.title')}</span>
-
-        <div className="hidden items-center gap-2.5 md:flex">
-          {effectiveColorBy === 'motif'
-            ? bundle.motifs.map((m) => (
-                <span key={m.id} className="inline-flex items-center gap-1">
-                  <span
-                    className="inline-block h-[6px] w-[6px] rounded-full"
-                    style={{ backgroundColor: m.color }}
-                  />
-                  {m.code}
-                </span>
-              ))
-            : bundle.beatmapFamilies.map((f) => (
-                <span key={f.id} className="inline-flex items-center gap-1">
-                  <span
-                    className="inline-block h-[6px] w-[6px] rounded-full"
-                    style={{ backgroundColor: f.color }}
-                  />
-                  {f.label}
-                </span>
-              ))}
-        </div>
-      </div>
-
-      <div className="relative overflow-hidden">
-        <canvas
-          ref={canvasRef}
-          onClick={handleCanvasClick}
-          style={{ height: `${ui.beatmapHeight || BEATMAP_HEIGHT_DEFAULT}px` }}
-          className={`block w-full ${isBroadcast ? 'cursor-default' : 'cursor-pointer'}`}
-        />
-        <div
-          ref={playheadRef}
-          aria-hidden="true"
-          className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-[var(--fm-accent)]"
-          style={{ willChange: 'transform' }}
-        />
-      </div>
+    <div
+      className="relative w-full shrink-0 overflow-hidden first:border-b last:border-t border-[var(--fm-hairline)] bg-[var(--fm-paper-subtle)]"
+      style={{ height }}
+    >
+      <canvas
+        ref={canvasRef}
+        className={`block h-full w-full ${isBroadcast ? 'cursor-default' : 'cursor-pointer'}`}
+        onClick={isBroadcast ? undefined : e => seekRef.current(e.clientX - e.currentTarget.getBoundingClientRect().left)}
+      />
+      <div
+        ref={playheadRef}
+        data-beatmap-playhead
+        aria-hidden="true"
+        className="pointer-events-none absolute top-0 bottom-0 left-0"
+        style={{ width: 2, background: 'var(--fm-accent)', opacity: 0.88, willChange: 'transform' }}
+      />
+      {!isBroadcast && scroll && active && (
+        <button
+          type="button"
+          data-beatmap-mode-toggle
+          className={`absolute top-1/2 -translate-y-1/2 right-2.5 z-10 rounded bg-[var(--fm-paper-elevated)] px-1.5 py-0 text-[var(--fm-ink-secondary)] hover:text-[var(--fm-accent)] ${
+            height < 20
+              ? 'text-[9.5px] leading-[13px] inset-ring inset-ring-[var(--fm-hairline-strong)] hover:inset-ring-[var(--fm-accent)]'
+              : 'text-[10px] leading-[16px] border border-[var(--fm-hairline-strong)] hover:border-[var(--fm-accent)]'
+          }`}
+          onClick={() => setPreferredMode(mode => mode === 'follow' ? 'overview' : 'follow')}
+        >
+          {t(preferredMode === 'follow' ? 'beatmap.modeFollow' : 'beatmap.modeOverview')}
+        </button>
+      )}
     </div>
   )
 })

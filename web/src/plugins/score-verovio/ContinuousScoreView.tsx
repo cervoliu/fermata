@@ -7,6 +7,7 @@ import {
   ScoreEdition,
   RenderFrame,
 } from '../../core/types'
+import { buildPulseScene, createPulseStripHub, pulseTiming } from '../orchestra-beatmap/pulseStripModel'
 import { useFermata } from '../../core/context'
 import type { ScrollFramingMode } from '../../export/contracts'
 import { useCaptureCoordinator, useCaptureSettings } from '../../render/CaptureProvider'
@@ -115,6 +116,7 @@ import {
 } from './motifNoteBindings'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
+const NO_ALIGNMENT: readonly AlignmentPoint[] = []
 
 interface EngravedScore {
   sourceMusicXml: string
@@ -373,6 +375,9 @@ interface WorldScene {
   measureByNum: Map<number, MeasureGeom>
   measureStaffNoteIds: Map<number, string[][]>
   staffGeoms: StaffGeom[]
+  projectedRoster: OccurrencePassageModel['roster']
+  pulseSecAtTick?: (tick: number) => number
+  lastVisualTick?: number
   inkTable: MeasureInkTable
   inkGeometry: SceneInkGeometry
   staffRosterLookup: StaffRosterLookup | null
@@ -551,7 +556,7 @@ export interface ContinuousScoreViewProps extends PluginProps {
   onEngraveError?: (failedMusicXml: string, message: string) => void
 }
 
-const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.memo(({ bundle }) => {
+const RulerSectionMarking = React.memo(({ bundle, active }: Pick<ContinuousScoreViewProps, 'bundle' | 'active'>) => {
   const { controller } = useFermata()
   const resolveMarking = useCallback(
     (m: number) => {
@@ -581,14 +586,21 @@ const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.m
   )
 
   const [marking, setMarking] = useState(() => resolveMarking(controller.getFrame().m))
+  const lastTextRef = useRef(marking)
 
   useEffect(() => {
-    setMarking(resolveMarking(controller.getFrame().m))
-    return controller.subscribe((frame) => {
-      const next = resolveMarking(frame.m)
-      setMarking((prev) => (prev === next ? prev : next))
+    if (!active) return
+    // subscribe synchronously supplies the current bar, including on reactivation.
+    let lastM: number | undefined
+    return controller.subscribe(({ m }) => {
+      if (m === lastM) return
+      lastM = m
+      const next = resolveMarking(m)
+      if (next === lastTextRef.current) return
+      lastTextRef.current = next
+      setMarking(next)
     })
-  }, [controller, resolveMarking])
+  }, [active, controller, resolveMarking])
 
   if (!marking) return null
   return (
@@ -606,7 +618,25 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   active,
   onEngraveError,
 }) => {
-  const { controller, actions, surface } = useFermata()
+  const { controller, actions, surface, scoreBridge } = useFermata()
+  const hubRef = useRef<ReturnType<typeof createPulseStripHub> | null>(null)
+  const hub = hubRef.current ??= createPulseStripHub()
+  const pulseStripBridge = hub.bridge
+  useLayoutEffect(() => {
+    if (active && scoreBridge && scoreBridge.pulseStrip !== pulseStripBridge) {
+      actions.reportScoreShellBridge({ ...scoreBridge, pulseStrip: pulseStripBridge })
+    }
+  }, [active, actions, scoreBridge, pulseStripBridge])
+  const canPublishPulse = (!Array.isArray(bundle.enabledPlugins) || bundle.enabledPlugins.includes('orchestra-beatmap')) &&
+    ui.beatmapOpen !== false
+  // Read subscriber demand at notification time, including while paused between renders.
+  const pulseDemandRef = useRef({ canPublishPulse, open: ui.beatmapOpen })
+  pulseDemandRef.current = { canPublishPulse, open: ui.beatmapOpen }
+  const hasPulseDemand = useCallback(() => {
+    const { canPublishPulse, open } = pulseDemandRef.current
+    return canPublishPulse && (Boolean(open) || hub.hasSubscribers())
+  }, [hub])
+  useLayoutEffect(() => () => hub.setScene(null, false), [active, hub])
   const captureCoordinator = useCaptureCoordinator()
   const captureSettings = useCaptureSettings()
   const isCaptureSurface = surface === 'capture'
@@ -631,7 +661,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       return { projection: null, error: err instanceof Error ? err.message : 'SCORE_RENDER_FAILED' }
     }
   }, [musicXml, bundle.meter, effectiveSegments])
-  const effectiveAlignment = activeRecording?.alignment ?? bundle.defaultAlignment?.points ?? []
+  const effectiveAlignment = activeRecording?.alignment ?? bundle.defaultAlignment?.points ?? NO_ALIGNMENT
   const effectiveDurationSec = activeRecording?.durationSec ?? bundle.defaultAlignment?.durationSec ?? 0
   const effectiveGlobalDelayMs = activeRecording?.globalDelayMs ?? ui.globalDelayMs ?? 0
   const { t } = useLocale()
@@ -852,6 +882,37 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     [clearZoomSettleTimer, controller, isCaptureSurface, syncStripWindow]
   )
 
+  // Only opacity follows the engraving. Physical motif references belong to the source.
+  const ensurePulseScene = useCallback((scene: WorldScene) => {
+    if (!activeRef.current || !hasPulseDemand()) {
+      scene.pulseSecAtTick = undefined
+      hub.setScene(null, false)
+      return
+    }
+    const key = [scene.directorSessionKey, edition, getPlanInputId(effectiveAlignment),
+      effectiveDurationSec, effectiveGlobalDelayMs].join('|')
+    if (hub.bridge.getScene()?.sceneKey !== key) {
+      const timing = pulseTiming(effectiveAlignment, effectiveDurationSec, effectiveGlobalDelayMs, scene.projection.totalPerfTicks)
+      scene.pulseSecAtTick = timing.secAtPerfTick
+      hub.setScene(buildPulseScene({
+        projection: scene.projection, roster: scene.projectedRoster, staffGeoms: scene.staffGeoms,
+        ...timing,
+      }, scene.exactCamera, edition, key, scene.sourceMusicXml, bundle.meter), true)
+    }
+    return scene.pulseSecAtTick
+  }, [hub, hasPulseDemand, edition, effectiveAlignment, effectiveDurationSec, effectiveGlobalDelayMs, bundle.meter])
+
+  const publishPulseFrame = useCallback((scene: WorldScene, perfTick: number, timeSec: number, isTerminal: boolean) => {
+    const { hostW, gutterWidth, playheadX, lastTx: tx, scale } = scene.layout
+    hub.publish({
+      perfTick, timeSec, isTerminal, scrollFraming,
+      hostW, gutterWidth, playheadX, tx, scale,
+      visWorldLeft: (gutterWidth - tx) / scale,
+      visWorldRight: (hostW - tx) / scale,
+      staffOpacity: scene.condenseLayout.opacity,
+    })
+  }, [hub, scrollFraming])
+
   const renderVisualState = useCallback(
     (
       worldX: number,
@@ -869,6 +930,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const { layout, timemap, noteIndex, gutter } = scene
       if (layout.hostW <= 0 || layout.scale <= 0) return
 
+      // A gesture may have chosen the later tick on a camera plateau. Preserve that choice on opening.
+      scene.lastVisualTick = tick
+      const effectiveTimeSec = timeSec ?? scene.pulseSecAtTick?.(tick)
+        ?? (scene.directedPlan ? scene.passageModelCache?.model.secAtPerfTick(tick) : undefined)
+        ?? controller.getFrame().timeSec
       if (deterministic || isCaptureSurface) {
         // Strict canonical deterministic commit order for capture frames:
         // 1. Sample condensation weights & CompactedVerticalLayout
@@ -877,7 +943,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         // 4. Update gutter via scale-aware placement & sync fixed playhead, set host.scrollTop = projection.scrollTop
         clearZoomSettleTimer()
         scene.bakedStrip.initialized = false
-        const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
         let directedOmissions: readonly OmittedStaffGap[] | undefined
         let projection: {
           scale: number
@@ -1023,7 +1088,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           )
           scene.lastWorldX = worldX
         } else {
-          const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
           let condenseChanged = false
           const sampled = samplePresentationPlan(scene.directedPlan, effectiveTimeSec)
           const directedOmissions = sampled.omissions
@@ -1151,16 +1215,23 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (badgeEl) {
         const occ = explicitMeasure === undefined ? findOccurrenceAtPerfTick(scene.projection, tick) : null
         const nextM = explicitMeasure ?? occ?.urtextM
-        if (nextM === undefined) return
         const passSuffix = formatPassBadge(occ?.passIndex ?? passIndex)
         const nextText = passSuffix ? `${nextM} · ${passSuffix}` : String(nextM)
-        if (scene.lastBadgeText !== nextText) {
+        if (nextM !== undefined && scene.lastBadgeText !== nextText) {
           scene.lastBadgeText = nextText
           badgeEl.textContent = nextText
         }
       }
+
+      // Commit the strip synchronously, including gesture-only frames, before the score ack.
+      if (activeRef.current && hasPulseDemand() && hub.bridge.isActive()) {
+        publishPulseFrame(scene, tick, effectiveTimeSec, isTerminal)
+      }
     },
     [
+      hub,
+      hasPulseDemand,
+      publishPulseFrame,
       clearZoomSettleTimer,
       controller,
       isCaptureSurface,
@@ -1169,6 +1240,20 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       syncStripWindow,
     ]
   )
+
+  const acknowledgeFrame = useCallback((frame: RenderFrame) => {
+    if (!captureCoordinator || !activeRef.current || geometryRevisionRef.current <= 0 ||
+        directorPlanPendingRef.current) return
+    // A collapsed strip invalidates layout during publish. Settlement needs this ack to reapply it.
+    captureCoordinator.reportScoreAck({
+      sequence: captureCoordinator.getCurrentSequence(),
+      generation: engraveGenRef.current,
+      mode: 'scroll',
+      tick: frame.perfTick,
+      measure: frame.m,
+      geometryRevision: geometryRevisionRef.current,
+    })
+  }, [captureCoordinator])
 
   // Stage 5: Synchronous, stateless 60-120fps frame application
   const applyFrameToDom = useCallback(
@@ -1205,23 +1290,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         frame.passIndex,
         Boolean(frame.isTerminal)
       )
-      if (
-        activeRef.current &&
-        captureCoordinator &&
-        geometryRevisionRef.current > 0 &&
-        !directorPlanPendingRef.current
-      ) {
-        captureCoordinator.reportScoreAck({
-          sequence: captureCoordinator.getCurrentSequence(),
-          generation: engraveGenRef.current,
-          mode: 'scroll',
-          tick: frame.perfTick,
-          measure: frame.m,
-          geometryRevision: geometryRevisionRef.current,
-        })
-      }
+      acknowledgeFrame(frame)
     },
-    [bundle.meter, captureCoordinator, clearZoomSettleTimer, controller, musicXml, renderVisualState]
+    [bundle.meter, acknowledgeFrame, clearZoomSettleTimer, controller, musicXml, renderVisualState]
   )
 
   const commitViewportLayout = useCallback(
@@ -1416,6 +1487,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         maxScale, fullWorldH, safeMedianH, verticalPadPx,
       }
 
+      ensurePulseScene(scene)
       if (scrollFraming !== 'directed' || effectiveAlignment.length < 2) {
         clearDirectorResizeTimer()
         directorPlanGenRef.current += 1
@@ -1660,6 +1732,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       captureCoordinator,
       clearDirectorResizeTimer,
       commitViewportLayout,
+      ensurePulseScene,
       effectiveAlignment,
       effectiveDurationSec,
       effectiveGlobalDelayMs,
@@ -1692,6 +1765,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     setLoading(Boolean(projection))
     setError(projectionState.error)
     engravedRef.current = null
+    hub.setScene(null, false)
     if (sceneRef.current) releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
     sceneRef.current = null
     mountedVersionRef.current = 0
@@ -1705,7 +1779,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         if (!result || cancelled || engraveGenRef.current !== gen) return
         const binding = await prepareScoreRoster(projection.musicXml, verifyRoster)
         if (cancelled || engraveGenRef.current !== gen) return
-        engravedRef.current = { ...result, sourceMusicXml: musicXml, sourceMeterKey, verifyRoster, projection, binding }
+        engravedRef.current = {
+          ...result, sourceMusicXml: musicXml, sourceMeterKey, verifyRoster, projection, binding,
+        }
         setLoading(false)
         setEngraveVersion((v) => v + 1)
       } catch (err) {
@@ -1723,7 +1799,34 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     return () => {
       cancelled = true
     }
-  }, [active, musicXml, verifyRoster, sourceMeterKey, projectionState, clearZoomSettleTimer])
+  }, [active, musicXml, verifyRoster, sourceMeterKey, projectionState, clearZoomSettleTimer, hub])
+
+  // A paused score may have no future frame or resize. Publish its current geometry on demand
+  // without rerunning layout, rescheduling the director or issuing a capture acknowledgement.
+  useLayoutEffect(() => {
+    if (!active) return
+    const sync = () => {
+      const scene = sceneRef.current
+      if (!scene) return
+      const secAtTick = ensurePulseScene(scene)
+      if (!secAtTick || scene.layout.hostW <= 0) return
+      const gx = gestureControlRef.current.getVisualWorldX()
+      if (gx !== null) {
+        const tick = scene.lastVisualTick ?? scene.exactCamera.tickAtX(gx)
+        publishPulseFrame(scene, tick, secAtTick(tick), false)
+      } else {
+        const frame = controller.getFrame()
+        publishPulseFrame(scene, frame.perfTick, frame.timeSec, Boolean(frame.isTerminal))
+      }
+    }
+    hub.onFirstSubscriber = sync
+    hub.onLastSubscriber = sync
+    sync()
+    return () => {
+      hub.onFirstSubscriber = null
+      hub.onLastSubscriber = null
+    }
+  }, [active, canPublishPulse, ui.beatmapOpen, controller, hub, ensurePulseScene, publishPulseFrame])
 
   useEffect(() => {
     if (!active) {
@@ -2475,6 +2578,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       measureByNum,
       measureStaffNoteIds,
       staffGeoms,
+      projectedRoster: binding.roster,
       inkTable,
       inkGeometry,
       staffRosterLookup: matchesRoster ? binding.lookup : null,
@@ -2650,7 +2754,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     }
   }, [active, error, captureCoordinator])
 
-  const isBroadcast = ui.mode === 'broadcast'
+  const isBroadcast = ui.mode === 'broadcast' || isCaptureSurface
 
   // Toggle passive cursor class on stage in Broadcast mode
   useEffect(() => {
@@ -3109,7 +3213,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       <div
         className={`fm-playhead-ruler ${loading || displayError ? 'hidden' : ''}`}
       >
-        <RulerSectionMarking bundle={bundle} />
+        <RulerSectionMarking bundle={bundle} active={active} />
         <div
           ref={playheadBadgeRef}
           aria-hidden="true"
