@@ -165,6 +165,13 @@ export interface PlacementSolver {
     worldWindow: readonly [number, number],
     seqRange?: readonly [number, number]
   ) => Placement | null
+  readonly placeFixedAnchored?: (
+    blockIds: readonly number[],
+    scale: number,
+    worldWindow: readonly [number, number],
+    anchor: Placement,
+    seqRange?: readonly [number, number]
+  ) => Placement | null
   readonly topHeadroomForWindow: (bFirst: number, worldWindow: readonly [number, number]) => number
   readonly botFootroomForWindow: (bLast: number, worldWindow: readonly [number, number]) => number
   readonly prepareWindowContext: (worldWindow: readonly [number, number]) => WindowGapContext
@@ -1024,6 +1031,69 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     return buildPlacementFromStack(finalStack, scale, worldWindow, [w0, w1])
   }
 
+  // Subtract the hard stack prefix from each block top. Feasibility
+  // reduces to nondecreasing slack, constant across every rigid chain.
+  // Keep the old offset and copy the exact Float32 translations of survivors.
+  const placeFixedAnchored: NonNullable<PlacementSolver['placeFixedAnchored']> = (
+    blockIds, scale, worldWindow, anchor, seqRange
+  ) => {
+    if (scale !== anchor.scale || scale <= 0 || !blockIds.length) return null
+    const sorted = [...new Set(blockIds)].sort((a,b) => a-b)
+    if (sorted[0] < 0 || sorted[sorted.length-1] >= blockCount) return null
+    const [w0,w1] = seqBoundsForWorldWindow(worldWindow)
+    const { blocks: ids, rigidNext } = expandDependenciesForWindow(sorted, worldWindow)
+    const { gaps, rigidGapFlags } = computeHardGaps(ids, rigidNext, w0, w1, worldWindow)
+    const topHead = computeTopHeadroom(ids[0], w0, w1, worldWindow)
+    const botFoot = computeBotFootroom(ids[ids.length-1], w0, w1, worldWindow)
+    const prefix = new Float64Array(ids.length)
+    const chain = new Int32Array(ids.length)
+    const slack: number[] = []
+    let cursor = (topPadPx - anchor.offsetY) / scale + topHead
+    let group = 0, found = false
+    const tolerance = .001 / scale
+    for (let i = 0; i < ids.length; i++) {
+      const b = ids[i], staff = blocks[b].startStaff
+      prefix[i] = cursor
+      if (i && !rigidGapFlags[i-1]) group++
+      chain[i] = group
+      if (anchor.visibleMask[staff]) {
+        const fixed = staffGeoms[staff].topY + anchor.layout.deltaY[staff] - cursor
+        if (slack[group] !== undefined && Math.abs(fixed - slack[group]) > tolerance) return null
+        slack[group] = fixed
+        found = true
+      }
+      cursor += blockSpanH[b] + (gaps[i] ?? 0)
+    }
+    if (!found) return null
+    const spare = (hostH - bottomPadPx - anchor.offsetY) / scale - botFoot - cursor
+    if (spare < -1e-6 / scale) return null
+    slack[group+1] = spare
+    let last = -1, prev = 0
+    for (let j = 0; j <= group+1; j++) {
+      if (slack[j] === undefined) continue
+      if (slack[j] < prev - tolerance) return null
+      for (let k = last+1; k < j; k++) slack[k] = prev + (slack[j]-prev) * (k-last) / (j-last)
+      prev = slack[j]
+      last = j
+    }
+    for (let i = 0; i < gaps.length; i++) gaps[i] += slack[chain[i+1]] - slack[chain[i]]
+    const stack = buildStackFromGaps(ids,gaps,rigidGapFlags,topHead,botFoot)
+    const shift = prefix[0] + slack[0] - staffGeoms[0].topY
+    for (let i = 0; i < staffCount; i++) stack.deltaY[i] += shift
+    for (let i = 0; i < ids.length; i++) {
+      const { startStaff, endStaff } = blocks[ids[i]]
+      const delta = prefix[i] + slack[chain[i]] - staffGeoms[startStaff].topY
+      for (let j = startStaff; j <= endStaff; j++) {
+        stack.deltaY[j] = anchor.visibleMask[j] ? anchor.layout.deltaY[j] : delta
+      }
+    }
+    const p = buildPlacementFromStack({
+      ...stack, worldTopY: stack.worldTopY + shift, worldBottomY: stack.worldBottomY + shift,
+      topAnchorDeltaY: shift,
+    }, scale, worldWindow, seqRange ?? [w0,w1])
+    return { ...p, offsetY: anchor.offsetY }
+  }
+
   const topHeadroomForWindow = (bFirst: number, worldWindow: readonly [number, number]): number => {
     const [w0, w1] =
       pinnedSeqs.length > 0 || !rangeIndex ? seqBoundsForWorldWindow(worldWindow) : [0, 0]
@@ -1196,6 +1266,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     hardHeightForWindow,
     fitsFixed,
     placeFixed,
+    placeFixedAnchored,
     topHeadroomForWindow,
     botFootroomForWindow,
     prepareWindowContext,

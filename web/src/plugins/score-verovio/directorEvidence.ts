@@ -4,6 +4,7 @@
  *
  * Pure stateless TypeScript (zero DOM access; runs identically in main thread, Web Worker, and tests).
  */
+import { createAcousticPrior, log2Positive, type AcousticNote } from './directorAcousticSalience'
 import type { OccurrencePassageModel } from './occurrencePassageModel'
 import {
   NOTE_FLAG_EXPRESSIVE,
@@ -12,6 +13,7 @@ import {
   NOTE_FLAG_SLUR,
   NOTE_FLAG_SOLO,
   NOTE_FLAG_TREMOLO,
+  NOTE_FLAG_TIE_STOP,
   NOTE_FLAG_UNPITCHED,
 } from './occurrencePassageModel'
 import { DIRECTED_TIER_STAFF_PX, type PlacementSolver } from './placementSolver'
@@ -106,14 +108,14 @@ export const DEFAULT_DIRECTOR_PARAMS: DirectorParams = {
   tiersPx: DIRECTED_TIER_STAFF_PX,
   readabilityByTier: { 18: 1.0, 24: 1.12, 32: 1.18 },
   eta: 0.08,
-  lambdaBlank: 0.30,
+  lambdaBlank: 0.465,
   lambdaMotion: 0.80,
-  tauEvent: 8.0,
-  tauSwap: 4.0,
-  tauZoom: 16.0,
+  tauEvent: 19.5,
+  tauSwap: 2.25,
+  tauZoom: 10.0,
   maxKnotDurSec: 4.0,
   maxLookbackSec: 60.0,
-  beamWidth: 10,
+  beamWidth: 7,
   maxBnBNodes: 1500,
 }
 
@@ -135,9 +137,8 @@ export interface EvidenceAtom {
   readonly sounding: Uint8Array
   readonly clusterId: Int16Array
   readonly numClusters: number
-  readonly vpBlank18: Uint8Array
-  readonly vpBlank24: Uint8Array
-  readonly vpBlank32: Uint8Array
+  readonly entry: Float32Array
+  readonly excessRest: Uint8Array
   readonly clauses: readonly HardClause[]
 }
 
@@ -149,9 +150,7 @@ export interface KnotTimeline {
   readonly K: number
   readonly B: number
   readonly prefSoundDur: Float64Array
-  readonly prefVpBlank18: Float64Array
-  readonly prefVpBlank24: Float64Array
-  readonly prefVpBlank32: Float64Array
+  readonly prefRest: Float64Array
   readonly prefV: Float64Array
   readonly knotClauses: readonly (readonly HardClause[])[]
   readonly knotScoreAtoms: readonly (readonly EvidenceAtom[])[]
@@ -167,8 +166,10 @@ export function readabilityAtPx(px: number, params: DirectorParams): number {
   const r24 = params.readabilityByTier[24] ?? 1.12
   const r32 = params.readabilityByTier[32] ?? 1.18
   if (px <= 18) return r18
-  if (px <= 24) return r18 + ((r24 - r18) * Math.log(px / 18)) / Math.log(24 / 18)
-  if (px <= 32) return r24 + ((r32 - r24) * Math.log(px / 24)) / Math.log(32 / 24)
+  if (px === 24) return r24
+  if (px >= 32) return r32
+  if (px <= 24) return r18 + ((r24 - r18) * log2Positive(px / 18)) / log2Positive(24 / 18)
+  if (px <= 32) return r24 + ((r32 - r24) * log2Positive(px / 24)) / log2Positive(32 / 24)
   return r32
 }
 
@@ -183,7 +184,7 @@ export function evalAtomRateContinuous(
   const nc = at.numClusters
   const eta = params.eta
   const rRead = readabilityAtPx(staffPx, params)
-  const vpArr = staffPx < 21 ? at.vpBlank18 : staffPx < 28 ? at.vpBlank24 : at.vpBlank32
+  const rest = at.excessRest
 
   let blankW = 0
   let uMusic = 0
@@ -195,9 +196,10 @@ export function evalAtomRateContinuous(
       const b = blocks[i]
       const a = alphaByBlock ? alphaByBlock[b] : 1
       if (a <= 1e-6) continue
-      if (vpArr[b]) blankW += a
+      if (rest[b]) blankW += a
       const cid = at.clusterId[b]
       if (cid >= 0) {
+        uMusic += at.entry[b] * a
         const av = at.v[b] * a
         if (av > clMax[cid]) clMax[cid] = av
         clSum[cid] += av
@@ -210,7 +212,7 @@ export function evalAtomRateContinuous(
     for (let i = 0; i < blocks.length; i++) {
       const b = blocks[i]
       const a = alphaByBlock ? alphaByBlock[b] : 1
-      if (a > 1e-6 && vpArr[b]) blankW += a
+      if (a > 1e-6 && rest[b]) blankW += a
     }
   }
   return rRead * uMusic - params.lambdaBlank * blankW
@@ -345,7 +347,7 @@ export function buildGapEvidenceAndKnots(
   }
 
   // Pre-convert note intervals intersecting `[tStart, tEnd]` once
-  const noteByBlock: Array<Array<{ sSec: number; eSec: number; onTick: number; midi: number; dyn: number; flags: number }>> =
+  const noteByBlock: Array<Array<AcousticNote & { eSec: number }>> =
     Array.from({ length: B }, () => [])
 
   for (let i = 0; i < nt.count; i++) {
@@ -361,10 +363,32 @@ export function buildGapEvidenceAndKnots(
     rawPts.push({ t: clS, isKnot: isProm }, { t: clE, isKnot: isProm })
     if (isProm) mandatoryTimesRaw.push(clS, clE)
     noteByBlock[b].push({
-      sSec, eSec, onTick: nt.onsetTick[i],
+      b, sSec, eSec, onTick: nt.onsetTick[i],
       midi: nt.concertMidi[i], dyn: nt.dynamicLevel[i], flags,
     })
   }
+
+  // Union all simultaneous and tied events before granting release/entry grace.
+  // Split only the evidence grid. These are not mandatory camera cuts.
+  const rests = noteByBlock.map(events => {
+    events.sort((x,y) => x.sSec - y.sSec || x.midi - y.midi)
+    const intervals: Array<[number, number]> = []
+    let release = tStart
+    const gap = (end: number) => {
+      const l = release + (release > tStart ? 3.25 : 0)
+      const r = end - (end < tEnd ? 2.5 : 0)
+      if (r > l) {
+        intervals.push([l,r])
+        rawPts.push({t:l,isKnot:false}, {t:r,isKnot:false})
+      }
+    }
+    for (const ev of events) {
+      if (ev.sSec > release) gap(ev.sSec)
+      release = Math.max(release,ev.eSec)
+    }
+    gap(tEnd)
+    return intervals
+  })
 
   // Enforce STRICT HARD CEILING `maxKnotDur` before building atoms
   mandatoryTimesRaw.sort((a, b) => a - b)
@@ -450,6 +474,10 @@ export function buildGapEvidenceAndKnots(
   }
 
   // Exact unified direct-overlap sweep (`min(e, a1) - max(s, a0) > 1e-12`)
+  const acoustic = createAcousticPrior(model.roster)
+  const notes: AcousticNote[][] = Array.from({ length: E }, () => [])
+  const excess = Array.from({ length: E }, () => new Uint8Array(B))
+  const entrance = Array.from({ length: E }, () => new Float32Array(B))
   const soundingArr = Array.from({ length: E }, () => new Uint8Array(B))
   const midiSum = Array.from({ length: E }, () => new Float64Array(B))
   const midiCnt = Array.from({ length: E }, () => new Int32Array(B))
@@ -460,14 +488,23 @@ export function buildGapEvidenceAndKnots(
 
   for (let b = 0; b < B; b++) {
     const evs = noteByBlock[b]
-    evs.sort((x, y) => x.sSec - y.sSec)
+    let ri = 0
+    for (const [l,r] of rests[b]) {
+      while (ri < E && atomTimes[ri] < l - 1e-12) ri++
+      while (ri < E && atomTimes[ri] < r - 1e-12) excess[ri++][b] = 1
+    }
+    let lastRelease = tStart, entry = -Infinity
     let aLo = 0
     for (let i = 0; i < evs.length; i++) {
       const ev = evs[i]
+      if (!(ev.flags & NOTE_FLAG_TIE_STOP) && ev.sSec - lastRelease >= 3) entry = ev.sSec
+      lastRelease = Math.max(lastRelease,ev.eSec)
       while (aLo < E && atomTimes[aLo + 1] <= ev.sSec) aLo++
       for (let a = aLo; a < E && atomTimes[a] < ev.eSec; a++) {
         const ov = Math.min(atomTimes[a + 1], ev.eSec) - Math.max(atomTimes[a], ev.sSec)
         if (ov <= 1e-12) continue
+        notes[a].push(ev)
+        entrance[a][b] = Math.max(0, 1 - (atomTimes[a] - entry) / 4)
         soundingArr[a][b] = 1
         if (ev.midi >= 0) {
           midiSum[a][b] += ev.midi
@@ -489,27 +526,6 @@ export function buildGapEvidenceAndKnots(
     }
   }
 
-  const computeVpBlank = (tierPx: number): Uint8Array[] => {
-    const s = solver.scaleForTier(tierPx)
-    const leftW = solver.leftPx / s
-    const rightW = solver.rightPx / s
-    const out = Array.from({ length: E }, () => new Uint8Array(B))
-    let lo = 0, hi = 0
-    for (let a = 0; a < E; a++) {
-      const wL = atomX0[a] - leftW
-      const wR = atomX1[a] + rightW
-      while (lo < E && atomX1[lo] < wL) lo++
-      while (hi < E && atomX0[hi] <= wR) hi++
-      const hiIdx = Math.max(lo + 1, Math.min(E, hi))
-      for (let b = 0; b < B; b++) {
-        out[a][b] = rawPrefSound[hiIdx * B + b] - rawPrefSound[lo * B + b] <= 1e-9 ? 1 : 0
-      }
-    }
-    return out
-  }
-  const vp18 = computeVpBlank(18)
-  const vp24 = computeVpBlank(24)
-  const vp32 = computeVpBlank(32)
   const pop12 = (m: number): number => { let x = m, c = 0; while (x) { x &= x - 1; c++ } return c }
 
   const atoms: EvidenceAtom[] = []
@@ -557,28 +573,20 @@ export function buildGapEvidenceAndKnots(
           0.30 * Math.min(1, ent / 3.0) +
           0.25 * Math.min(1, pvar / 8.0) +
           0.25 * cont4 +
-          0.35 * isTop +
+          0.80 * isTop +
           0.12 * isBot +
-          0.12 * ((fl & NOTE_FLAG_SLUR) ? 1 : 0) +
+          0.22 * ((fl & NOTE_FLAG_SLUR) ? 1 : 0) +
           0.15 * clamp(relDyn, -1, 1.5) +
           0.35 * ((fl & NOTE_FLAG_PROMINENCE) || model.barProm[seq * B + b] ? 1 : 0) +
-          0.18 * ((fl & NOTE_FLAG_EXPRESSIVE) || model.barExpr[seq * B + b] ? 1 : 0) +
-          0.20 * ((fl & NOTE_FLAG_SOLO) || model.barSolo[seq * B + b] ? 1 : 0) -
+          0.38 * ((fl & NOTE_FLAG_EXPRESSIVE) || model.barExpr[seq * B + b] ? 1 : 0) +
+          0.70 * ((fl & NOTE_FLAG_SOLO) || model.barSolo[seq * B + b] ? 1 : 0) -
           0.28 * ((fl & NOTE_FLAG_PIZZ) ? 1 : 0) -
           0.18 * ((fl & NOTE_FLAG_TREMOLO) ? 1 : 0) -
           (isUnp ? 0.45 : 0)
       }
-      let sum = 0
-      for (const b of active) sum += rawScore[b]
-      const mean = sum / active.length
-      let sq = 0
-      for (const b of active) sq += (rawScore[b] - mean) ** 2
-      const std = Math.sqrt(sq / active.length)
-      for (const b of active) {
-        const z = std > 1e-6 ? clamp((rawScore[b] - mean) / std, -2, 2) : 0
-        const isUnp = (flagsOr[a][b] & NOTE_FLAG_UNPITCHED) !== 0
-        v[b] = isUnp ? clamp(0.55 + 0.15 * z, 0.35, 0.85) : clamp(1.0 + 0.175 * z, 0.65, 1.35)
-      }
+      // A bounded independent score prior keeps a soft melodic line valuable
+      // even when masked. Do not z-clip the physical component.
+      for (const b of active) v[b] = Math.max(.08, .38 + rawScore[b])
     }
 
     // Instantaneous synchronous unison/octave doubling clusters (onset <= 60 ticks & PC Jaccard >= 0.75)
@@ -604,6 +612,21 @@ export function buildGapEvidenceAndKnots(
       let cid = rootToCid.get(r)
       if (cid === undefined) { cid = rootToCid.size; rootToCid.set(r, cid) }
       clusterId[active[i]] = cid
+    }
+
+    if (active.length) {
+      let strongest = -1
+      for (const b of active) strongest = Math.max(strongest, dynMax[a][b])
+      const physical = acoustic(notes[a], sSec, rootToCid.size, undefined, dur)
+      for (const b of active) {
+        // Arrival conveys a change of instrumentation even when it doubles
+        // a sustained line. Price that brief innovation separately from body.
+        const dyn = dynMax[a][b]
+        const contrast = dyn < 0 ? .25 : 1 / (1 + 2 * (strongest - dyn))
+        entrance[a][b] = Math.round(entrance[a][b] * contrast * 2 * 16384) / 16384
+        const value = .62 * v[b] + .6 * physical[b]
+        v[b] = Math.round(value * 16384) / 16384
+      }
     }
 
     // Hard clauses on atom a (unique sounding + explicit prominence + motif OR-sets)
@@ -666,7 +689,7 @@ export function buildGapEvidenceAndKnots(
     atoms.push({
       idx: a, sSec, eSec, dur, seq, x0: atomX0[a], x1: atomX1[a],
       v, sounding: soundingArr[a], clusterId, numClusters: rootToCid.size,
-      vpBlank18: vp18[a], vpBlank24: vp24[a], vpBlank32: vp32[a], clauses,
+      entry: entrance[a], excessRest: excess[a], clauses,
     })
   }
 
@@ -742,20 +765,15 @@ export function buildGapEvidenceAndKnots(
     knotX[k] = ai < E ? atomX0[ai] : (E > 0 ? atomX1[E - 1] : 0)
   }
 
-  const prefSoundDur = new Float64Array((E + 1) * B)
-  const prefVpBlank18 = new Float64Array((E + 1) * B)
-  const prefVpBlank24 = new Float64Array((E + 1) * B)
-  const prefVpBlank32 = new Float64Array((E + 1) * B)
+  const prefSoundDur = rawPrefSound
+  const prefRest = new Float64Array((E + 1) * B)
   const prefV = new Float64Array((E + 1) * B)
   for (let a = 0; a < E; a++) {
     const at = atoms[a], dur = at.dur
     for (let b = 0; b < B; b++) {
       const i0 = a * B + b, i1 = (a + 1) * B + b
-      prefSoundDur[i1] = prefSoundDur[i0] + (at.sounding[b] ? dur : 0)
-      prefVpBlank18[i1] = prefVpBlank18[i0] + (at.vpBlank18[b] ? dur : 0)
-      prefVpBlank24[i1] = prefVpBlank24[i0] + (at.vpBlank24[b] ? dur : 0)
-      prefVpBlank32[i1] = prefVpBlank32[i0] + (at.vpBlank32[b] ? dur : 0)
-      prefV[i1] = prefV[i0] + at.v[b] * dur
+      prefRest[i1] = prefRest[i0] + (at.excessRest[b] ? dur : 0)
+      prefV[i1] = prefV[i0] + (at.v[b] + at.entry[b]) * dur
     }
   }
 
@@ -764,8 +782,8 @@ export function buildGapEvidenceAndKnots(
     if (u.numClusters !== w.numClusters) return false
     for (let b = 0; b < B; b++) {
       if (u.sounding[b] !== w.sounding[b] || u.clusterId[b] !== w.clusterId[b]) return false
-      if (u.vpBlank18[b] !== w.vpBlank18[b] || u.vpBlank24[b] !== w.vpBlank24[b] || u.vpBlank32[b] !== w.vpBlank32[b]) return false
-      if (u.v[b] !== w.v[b]) return false
+      if (u.excessRest[b] !== w.excessRest[b]) return false
+      if (u.entry[b] !== w.entry[b] || u.v[b] !== w.v[b]) return false
     }
     return true
   }
@@ -801,7 +819,7 @@ export function buildGapEvidenceAndKnots(
 
   return {
     atoms, knotAtomIdx, knotSec, knotX, K, B,
-    prefSoundDur, prefVpBlank18, prefVpBlank24, prefVpBlank32, prefV,
+    prefSoundDur, prefRest, prefV,
     knotClauses, knotScoreAtoms,
   }
 }
@@ -1073,7 +1091,8 @@ export function generateTopMSubsetsExactOrGuided(
   params: DirectorParams,
   topM: number,
   bonusByBlock?: Float64Array | null,
-  allowedBlocks?: readonly number[]
+  allowedBlocks?: readonly number[],
+  greedyOnly = false
 ): Mask[] {
   const B = tl.B
   const scale = solver.scaleForTier(tierPx)
@@ -1082,14 +1101,14 @@ export function generateTopMSubsetsExactOrGuided(
   const allowSet = allowedBlocks ? new Set(allowedBlocks) : null
 
   const pool: number[] = []
-  const vpPref = tierPx <= 18 ? tl.prefVpBlank18 : tierPx <= 24 ? tl.prefVpBlank24 : tl.prefVpBlank32
+  const restPref = tl.prefRest
   const rRead = readabilityAtPx(tierPx, params)
   const blockUpperGain = new Float64Array(B)
   for (let b = 0; b < B; b++) {
     if (allowSet && !allowSet.has(b)) continue
     if (maskHas(coreMask, b)) continue
     const vInt = tl.prefV[a1 * B + b] - tl.prefV[a0 * B + b]
-    const blkInt = vpPref[a1 * B + b] - vpPref[a0 * B + b]
+    const blkInt = restPref[a1 * B + b] - restPref[a0 * B + b]
     const bon = bonusByBlock ? bonusByBlock[b] : 0
     let depV = 0
     if (solver.hasDependencies && vInt <= 1e-5) {
@@ -1129,7 +1148,7 @@ export function generateTopMSubsetsExactOrGuided(
   }
 
   // Case 1: Exact Top-M monotone B&B when active pool <= 10
-  if (pool.length <= 10) {
+  if (!greedyOnly && pool.length <= 10) {
     const nP = pool.length
     const suffixPosUB = new Float64Array(nP + 1)
     for (let i = nP - 1; i >= 0; i--) suffixPosUB[i] = suffixPosUB[i + 1] + Math.max(0, blockUpperGain[pool[i]])
@@ -1261,7 +1280,7 @@ export function generateTopMSubsetsExactOrGuided(
           nextH = solver.hardHeightForWindow(nextBlocks, worldWindow)
           if (nextH > maxWorldH) continue
         }
-        let gain = -lamB * (vpPref[a1 * B + b] - vpPref[a0 * B + b]) + (bonusByBlock ? bonusByBlock[b] : 0)
+        let gain = -lamB * (restPref[a1 * B + b] - restPref[a0 * B + b]) + (bonusByBlock ? bonusByBlock[b] : 0)
         if (fastNoDeps) {
           for (let ia = 0; ia < nSample; ia++) {
             const at = tl.atoms[sampleIdx[ia]]
@@ -1270,7 +1289,7 @@ export function generateTopMSubsetsExactOrGuided(
               const vb = at.v[b]
               const prevMax = cid < STRIDE ? clMax[ia * STRIDE + cid] : 0
               const dMax = vb > prevMax ? vb - prevMax : 0
-              gain += rRead * ((1 - eta) * dMax + eta * vb) * sampleW[ia]
+              gain += rRead * ((1 - eta) * dMax + eta * vb + at.entry[b]) * sampleW[ia]
             }
           }
         } else {

@@ -6,6 +6,7 @@
  * physically certified fixed-scale display configurations `q = (R, h, P)` connected by exact
  * three-phase `Certificate === Sampler` transitions.
  */
+import { log2Positive } from './directorAcousticSalience'
 import type {
   DirectionFile,
   DirectionFocusShotSpec,
@@ -37,9 +38,10 @@ import {
 import {
   MOTION_FADE_SEC,
   MOTION_MAX_VEL_PX_SEC,
+  MOTION_MAX_ZOOM_RATE,
+  verifyThreePhaseWindows,
   certifyThreePhaseTransition,
   compileMotionRuns,
-  computePlacementPosKey,
   computePlacementScreenY,
   verifyPlacementSubsetStrict,
   type ThreePhaseCertification,
@@ -55,6 +57,8 @@ import {
   evalKnotMergedReward,
   generateTopMSubsetsExactOrGuided,
   maskAnd,
+  maskOr,
+  maskAdd,
   maskEq,
   maskHas,
   maskKey,
@@ -111,6 +115,7 @@ interface DagEdge {
 interface SharedDpCaches {
   readonly knotRewCache: Map<bigint, number>
   readonly shotCfgCache: Map<bigint, CertifiedConfig | null>
+  readonly anchors: Map<number, CertifiedConfig | null>
   readonly transCache: Map<bigint, { valid: boolean; cert: ThreePhaseCertification; edgeRew: number }>
   dynId: number
 }
@@ -121,7 +126,7 @@ const GL3_NODES = [0.5 - Math.sqrt(0.6) * 0.5, 0.5, 0.5 + Math.sqrt(0.6) * 0.5]
 const GL3_WEIGHTS = [5 / 18, 8 / 18, 5 / 18]
 
 function createSharedDpCaches(): SharedDpCaches {
-  return { knotRewCache: new Map(), shotCfgCache: new Map(), transCache: new Map(), dynId: 1 }
+  return { anchors: new Map(), knotRewCache: new Map(), shotCfgCache: new Map(), transCache: new Map(), dynId: 1 }
 }
 
 function knotRewBigKey(k: number, tierPx: number, m: Mask): bigint {
@@ -134,9 +139,25 @@ function shotCfgBigKey(i: number, j: number, tierPx: number, m: Mask): bigint {
   return (BigInt(i) << 88n) | (BigInt(j) << 72n) | packedConfigKey(tierPx, m)
 }
 
+// The sampler interpolates scale linearly in smootherstep, so the peak
+// relative rate precedes its midpoint. Bound the unique maximum by
+// bracketing the zero of the derivative of scale'/scale.
+function zoomSeconds(a: number, b: number): number {
+  const low = Math.min(a,b), delta = Math.abs(a-b)
+  if (!delta) return 0
+  let l = 0, r = .5
+  for (let i = 0; i < 32; i++) {
+    const t = (l+r)/2, u = t*(1-t), v = 30*u*u
+    if (60*u*(1-2*t)*(low+delta*smootherstep(t)) > delta*v*v) l = t
+    else r = t
+  }
+  const u = r*(1-r)
+  return 30*u*u*delta / ((low+delta*smootherstep(l))*MOTION_MAX_ZOOM_RATE)
+}
+
 /**
  * Evaluate exact 3-phase transition certification + hard-clause visibility + bounded numerical
- * transition-phase reward integration (3-pt Gauss-Legendre split at 21/28 px blank-tier crossings)
+ * transition-phase reward integration (3-pt Gauss-Legendre split at readability knots)
  * + exact analytical quintic retained-motion disturbance `(10/7) * sum(d^2) / (T_g * v_max^2)`.
  */
 function evaluateDagTransitionEdge(
@@ -152,7 +173,7 @@ function evaluateDagTransitionEdge(
   worldXAtSec: (sec: number) => number,
   params: DirectorParams
 ): { valid: boolean; cert: ThreePhaseCertification; transReward: number; cost: number; transEndAtomIdx: number } {
-  const cert = certifyThreePhaseTransition(
+  let cert = certifyThreePhaseTransition(
     fromCfg.placement,
     toCfg.placement,
     tStart,
@@ -161,7 +182,7 @@ function evaluateDagTransitionEdge(
     model.staffGeoms,
     model.roster.blocks,
     worldXAtSec,
-    { fromScreenY: fromCfg.screenY, toScreenY: toCfg.screenY }
+    { fromScreenY: fromCfg.screenY, toScreenY: toCfg.screenY, skipGeometryCheck: true }
   )
   if (!cert.valid) {
     return { valid: false, cert, transReward: 0, cost: 1e9, transEndAtomIdx: aStart }
@@ -170,6 +191,22 @@ function evaluateDagTransitionEdge(
     return { valid: true, cert, transReward: 0, cost: 0, transEndAtomIdx: aStart }
   }
 
+  if (cert.t2 > cert.t1) {
+    // Include rounding headroom when translating durations to absolute
+    // times. The outgoing window was certified in checkFadeOutCached.
+    const glide = Math.max(cert.t2 - cert.t1, zoomSeconds(fromCfg.scale, toCfg.scale)) + 1e-8
+    const end = cert.t1 + glide, finish = end + (cert.t3-cert.t2)
+    if (finish > tEnd) return { valid:false, cert, transReward:0, cost:1e9, transEndAtomIdx:aStart }
+    const glideWin = solver.worldWindowForXSpan(worldXAtSec(cert.t1),worldXAtSec(end),Math.min(fromCfg.scale,toCfg.scale))
+    // Incoming is covered by the full shot window, including the fade.
+    const fadeWin = solver.hasDependencies && finish > end
+      ? solver.worldWindowForXSpan(worldXAtSec(end),worldXAtSec(finish),toCfg.scale) : null
+    const check = verifyThreePhaseWindows(fromCfg.placement,toCfg.placement,null,glideWin,fadeWin,
+      solver,model.staffGeoms,model.roster.blocks,fromCfg.screenY,toCfg.screenY)
+    if (!check.ok) return { valid:false, cert, transReward:0, cost:1e9, transEndAtomIdx:aStart }
+    cert = { ...cert, t2:end, t3:finish, minGapMarginPx:Math.min(cert.minGapMarginPx,check.minGapMarginPx),
+      maxInkDeficitPx:Math.max(cert.maxInkDeficitPx,check.maxInkDeficitPx) }
+  }
   const { t0, t1, t2, t3 } = cert
   const totalTrans = t3 - t0
   const retainedMask = maskAnd(fromCfg.mask, toCfg.mask)
@@ -208,8 +245,7 @@ function evaluateDagTransitionEdge(
     }
     return t1 + 0.5 * (loS + hiS) * tGlide
   }
-  const cross21 = findZoomCross(21)
-  const cross28 = findZoomCross(28)
+  const cross24 = findZoomCross(24)
 
   let transReward = 0
   let afterAtomIdx = aStart
@@ -236,9 +272,7 @@ function evaluateDagTransitionEdge(
         } else {
           const cuts: number[] = [lo0]
           if (kind === 1) {
-            if (cross21 !== null && cross21 > lo0 + 1e-9 && cross21 < hi0 - 1e-9) cuts.push(cross21)
-            if (cross28 !== null && cross28 > lo0 + 1e-9 && cross28 < hi0 - 1e-9) cuts.push(cross28)
-            if (cuts.length > 2) cuts.sort((x, y) => x - y)
+            if (cross24 !== null && cross24 > lo0 + 1e-9 && cross24 < hi0 - 1e-9) cuts.push(cross24)
           }
           cuts.push(hi0)
           for (let ci = 0; ci + 1 < cuts.length; ci++) {
@@ -280,9 +314,12 @@ function evaluateDagTransitionEdge(
       ? ((10 / 7) * cert.sumSqRetainedDispPx) / (tGlide * MOTION_MAX_VEL_PX_SEC * MOTION_MAX_VEL_PX_SEC)
       : 0
   const swapCnt = maskSymDiffPopcnt(fromCfg.mask, toCfg.mask)
-  const zoomNorm = Math.abs(Math.log(toCfg.tierPx / fromCfg.tierPx)) / Math.log(32 / 18)
+  const zoomNorm = Math.abs(log2Positive(toCfg.tierPx / fromCfg.tierPx)) / log2Positive(32 / 18)
+  // Fades have a fixed attention cost. Movement adds a continuous
+  // disturbance on the scale of one staff, even before the energy term.
+  const shift = cert.maxRetainedDispPx / toCfg.tierPx
   const cost =
-    params.tauEvent +
+    params.tauEvent * (.65 + .35 * shift / (1 + shift)) +
     params.tauSwap * swapCnt +
     params.tauZoom * zoomNorm +
     params.lambdaMotion * motionIntegral
@@ -303,7 +340,9 @@ function runSemiMarkovDagDp(
   params: DirectorParams,
   maxLookbackKnots: number,
   shared: SharedDpCaches,
-  maxPosPerMask = 1
+  maxPosPerMask = 1,
+  allowDisjoint = false,
+  dutyPrice = 0
 ): { ok: boolean; totalObjective: number; edges: DagEdge[]; firstBlockedKnot: number } {
   const K = tl.K
   const B = tl.B
@@ -316,6 +355,27 @@ function runSemiMarkovDagDp(
     v = evalKnotMergedReward(tl, k, mask, tierPx, params)
     knotRewCache.set(key, v)
     return v
+  }
+
+  function config(P: Placement, tierPx: number): CertifiedConfig {
+    const screenY = computePlacementScreenY(P, model.staffGeoms)
+    // Rounded pixel signatures can collapse two distinct anchored layouts.
+    const posKey = P.blocks.map(b => screenY[model.roster.blocks[b].startStaff]).join(',')
+    return { id: shared.dynId++, mask: blocksToMask(P.blocks), tierPx, scale: P.scale,
+      placement: P, screenY, posKey }
+  }
+
+  function anchored(from: CertifiedConfig, to: CertifiedConfig) {
+    if (!solver.placeFixedAnchored) return null
+    const key = from.id * 0x4000000 + to.id
+    const hit = shared.anchors.get(key)
+    if (hit !== undefined) return hit
+    const { blocks, worldWindow } = to.placement
+    const p = solver.placeFixedAnchored(blocks,to.scale,worldWindow,from.placement)
+    const value = p && verifyPlacementSubsetStrict(p, blocks, worldWindow, solver,
+      model.staffGeoms, model.roster.blocks).ok ? config(p,to.tierPx) : null
+    shared.anchors.set(key,value)
+    return value
   }
 
   const getShotCfg = (i: number, j: number, mask: Mask, tierPx: number): CertifiedConfig | null => {
@@ -345,16 +405,7 @@ function runSemiMarkovDagDp(
       shotCfgCache.set(key, null)
       return null
     }
-    const sy = computePlacementScreenY(P, model.staffGeoms)
-    const cfg: CertifiedConfig = {
-      id: shared.dynId++,
-      mask: blocksToMask(P.blocks),
-      tierPx,
-      scale: P.scale,
-      placement: P,
-      screenY: sy,
-      posKey: computePlacementPosKey(P, model.roster.blocks, sy),
-    }
+    const cfg = config(P, tierPx)
     shotCfgCache.set(key, cfg)
     return cfg
   }
@@ -369,6 +420,10 @@ function runSemiMarkovDagDp(
   const statesByKnot: Array<Map<string, DpState>> = Array.from({ length: K + 1 }, () => new Map())
   const bestPosScore: Array<Map<string, number>> = Array.from({ length: K + 1 }, () => new Map())
 
+  // At most maxPosPerMask positions survive finalizeFrontier. Once that
+  // many distinct positions dominate an upper bound, no new position with
+  // that bound can enter the frontier, even if anchoring succeeds.
+  const leaders = Array.from({length: K+1}, () => new Map<bigint, DpState[]>())
   const stateFullKey = (mBig: bigint, posKey: string): string => `${mBig.toString(36)}:${posKey}`
 
   const relaxState = (j: number, cfg: CertifiedConfig, sc: number, prevKnot: number, prevKey: string, edge: DagEdge) => {
@@ -388,6 +443,12 @@ function runSemiMarkovDagDp(
     } else {
       map.set(fullKey, { cfg, score: sc, prevKnot, prevStateKey: prevKey, edge })
     }
+    const state = map.get(fullKey)!
+    let list = leaders[j].get(mBig)
+    if (!list) { list = []; leaders[j].set(mBig,list) }
+    if (!list.includes(state)) list.push(state)
+    list.sort((a,b) => b.score - a.score)
+    if (list.length > maxPosPerMask) list.pop()
     const curBest = bestPosScore[j].get(fullKey) ?? -1e18
     if (sc > curBest) bestPosScore[j].set(fullKey, sc)
   }
@@ -443,6 +504,7 @@ function runSemiMarkovDagDp(
       const at = tl.atoms[a]
       const ov = Math.min(at.eSec, t0 + MOTION_FADE_SEC) - Math.max(at.sSec, t0)
       if (ov <= 0 || at.numClusters <= 0) continue
+      let uAll = 0
       const nc = at.numClusters
       const cMax = nc <= 64 ? SCRATCH_CL_MAX_DP : new Float64Array(nc)
       const cSum = nc <= 64 ? SCRATCH_CL_SUM_DP : new Float64Array(nc)
@@ -450,22 +512,33 @@ function runSemiMarkovDagDp(
       for (let b = 0; b < B; b++) {
         const cid = at.clusterId[b]
         if (cid >= 0) {
+          uAll += at.entry[b]
           const vb = at.v[b]
           if (vb > cMax[cid]) cMax[cid] = vb
           cSum[cid] += vb
         }
       }
-      let uAll = 0
       for (let c = 0; c < nc; c++) uAll += (1 - eta) * cMax[c] + eta * cSum[c]
       hi += r32 * uAll * ov
     }
     exactMaxFadeOutMusic[i] = hi
   }
 
-  const exactToBlank = (aStart: number, aEnd: number, m: Mask, tierPx: number): number => {
-    const vpPref = tierPx <= 18 ? tl.prefVpBlank18 : tierPx <= 24 ? tl.prefVpBlank24 : tl.prefVpBlank32
+  // After the longest possible glide the target is stationary. Only the
+  // affected prefix can recover blank cost or benefit from a larger tier.
+  const headEnd = new Int32Array(K)
+  const maxMotion = 2 * MOTION_FADE_SEC + Math.max(
+    zoomSeconds(solver.scaleForTier(18), solver.scaleForTier(32)), 1.875 * (solver.availH + .002) / MOTION_MAX_VEL_PX_SEC
+  ) + 1e-8
+  for (let i = 0; i < K; i++) {
+    let j = i+1
+    while (j < K && tl.knotSec[j] < tl.knotSec[i] + maxMotion) j++
+    headEnd[i] = j
+  }
+  const exactToBlank = (aStart: number, aEnd: number, m: Mask): number => {
+    const restPref = tl.prefRest
     let blkSec = 0
-    for (let b = 0; b < B; b++) if (maskHas(m, b)) blkSec += vpPref[aEnd * B + b] - vpPref[aStart * B + b]
+    for (let b = 0; b < B; b++) if (maskHas(m, b)) blkSec += restPref[aEnd * B + b] - restPref[aStart * B + b]
     return params.lambdaBlank * blkSec
   }
 
@@ -527,12 +600,16 @@ function runSemiMarkovDagDp(
         if (!ok) { runningClauseFail.add(mBig); continue }
         runningRew.set(mBig, { lastJ: j, rew: segRew })
 
-        const toBlank = exactToBlank(aStart, aEnd, cm, ct)
-        const segMusicNonNeg = Math.max(0, segRew + toBlank)
+        const head = Math.min(j,headEnd[i])
+        const toBlank = exactToBlank(aStart, tl.knotAtomIdx[head], cm)
+        let headRew = 0
+        for (let k = i; k < head; k++) headRew += getKnotRew(k,cm,ct)
+        const segMusicNonNeg = Math.max(0, headRew + toBlank)
         const rTo = readabilityAtPx(ct, params)
         const maxZoomBoost = ct < 32 ? ((r32 - rTo) / rTo) * segMusicNonNeg : 0
         const maxPossibleSlack = fadeMusicSlack + toBlank + maxZoomBoost
 
+        const top = leaders[j].get(mBig)
         let lazyShotCfg: CertifiedConfig | null | undefined = undefined
         let lazyShotBest = -1e18
 
@@ -542,14 +619,17 @@ function runSemiMarkovDagDp(
           const sameR = maskEq(fromCfg.mask, cm)
           const sameT = fromCfg.tierPx === ct
 
+          const canAnchor = sameT && !sameR && !!solver.placeFixedAnchored
           // Exact O(1) placement-aware early skip for non-hold transitions sharing `(i, j, cm, ct)` placement `lazyShotCfg`!
-          if ((!sameR || !sameT) && lazyShotCfg !== undefined) {
+          if (!canAnchor && (!sameR || !sameT) && lazyShotCfg !== undefined) {
             if (!lazyShotCfg) continue
             if (prevSt.score + segRew + maxPossibleSlack <= lazyShotBest + 1e-9) continue
           }
 
+          if (top && top.length === maxPosPerMask && prevSt.score + segRew + maxPossibleSlack < top[top.length-1].score - 1e-9) break
           if (!sameR || !sameT) {
             const retM = maskAnd(fromCfg.mask, cm)
+            if (!allowDisjoint && !retM.lo && !retM.hi) continue
             const hasOut = !maskEq(retM, fromCfg.mask)
             const hasIn = !maskEq(retM, cm)
             const minDur =
@@ -563,9 +643,12 @@ function runSemiMarkovDagDp(
           const lbCost =
             sameR && sameT
               ? 0
-              : params.tauEvent +
+              : .65 * params.tauEvent +
                 params.tauSwap * maskSymDiffPopcnt(fromCfg.mask, cm) +
-                params.tauZoom * (Math.abs(Math.log(ct / fromCfg.tierPx)) / Math.log(32 / 18))
+                params.tauZoom * (Math.abs(log2Positive(ct / fromCfg.tierPx)) / log2Positive(32 / 18))
+
+          if (top && top.length === maxPosPerMask &&
+              prevSt.score + segRew + maxPossibleSlack - lbCost < top[top.length-1].score - 1e-9) continue
 
           // Zero-motion hold fast-path (already verified `fromCfg.mask === closedMask`!)
           let effectiveToCfg: CertifiedConfig | null = null
@@ -584,7 +667,7 @@ function runSemiMarkovDagDp(
               }
             }
             if (!lazyShotCfg) continue
-            effectiveToCfg = lazyShotCfg
+            effectiveToCfg = canAnchor ? anchored(fromCfg,lazyShotCfg) ?? lazyShotCfg : lazyShotCfg
           }
 
           // Exact placement-aware admissible pruning: ONLY compare against best score of the
@@ -620,7 +703,7 @@ function runSemiMarkovDagDp(
           }
           if (!tc.valid) continue
 
-          const candSc = prevSt.score + tc.edgeRew
+          const candSc = prevSt.score + tc.edgeRew - dutyPrice * (tc.cert.t3 - tc.cert.t0)
           relaxState(j, effectiveToCfg, candSc, i, prevKey, {
             i, j, t0: tStart, t1: tEnd,
             fromConfig: fromCfg, toConfig: effectiveToCfg, cert: tc.cert, edgeWeight: tc.edgeRew,
@@ -785,6 +868,28 @@ function solveAutoGapConfigGraph(
   const allActiveBlocks = barRangeActiveBlocks(model, span.seqStart, span.seqEnd)
   const allActiveMask = blocksToMask(allActiveBlocks.length > 0 ? allActiveBlocks : Array.from({ length: B }, (_, i) => i))
 
+  // Freeze each seed as the mandatory core of the incremental greedy
+  // generator. Candidate admission still uses exact dependency closure.
+  function complete(seed: Mask, core: Mask, a0: number, a1: number, tier: number,
+    win: readonly [number,number], add: (mask: Mask) => void) {
+    const bs = solver.depClose(maskToBlocks(maskOr(seed,core),B),win).blocks
+    if (!bs.length || !solver.fitsFixed(bs,solver.scaleForTier(tier),win)) return
+    const fixed = blocksToMask(bs)
+    add(fixed)
+    for (const m of generateTopMSubsetsExactOrGuided(model,tl,solver,a0,a1,tier,win,fixed,params,1,null,undefined,true)) add(m)
+  }
+  function pruneRest(seed: Mask, a0: number, a1: number) {
+    let keep: Mask = { lo: 0, hi: 0 }
+    for (const b of maskToBlocks(seed,B)) {
+      if (tl.prefRest[a1*B+b] === tl.prefRest[a0*B+b] ||
+          tl.prefSoundDur[a1*B+b] > tl.prefSoundDur[a0*B+b]) keep = maskAdd(keep,b)
+    }
+    return keep
+  }
+  // Preserve a connected way through full-ensemble rests, including a
+  // long silent tail. An arbitrary first-staff fallback may be disjoint
+  // from every reachable configuration at the final release.
+  let lastSounding: Mask = { lo: 0, hi: 0 }
   let hadHardInfeasible = false
   for (let k = 1; k <= K; k++) {
     const a0 = tl.knotAtomIdx[k - 1]
@@ -793,21 +898,39 @@ function solveAutoGapConfigGraph(
     const x0 = tl.atoms[a0].x0
     const x1 = tl.atoms[a1 - 1].x1
 
-    // Backward horizons ENDING at t_k
-    let kBack12 = k - 1
-    while (kBack12 > 0 && tl.knotSec[k] - tl.knotSec[kBack12 - 1] <= 14.0 && k - kBack12 < maxLbKnots) kBack12--
-    let kBack32 = kBack12
-    while (kBack32 > 0 && tl.knotSec[k] - tl.knotSec[kBack32 - 1] <= 34.0 && k - kBack32 < maxLbKnots) kBack32--
-    let kBack55 = kBack32
-    while (kBack55 > 0 && tl.knotSec[k] - tl.knotSec[kBack55 - 1] <= 55.0 && k - kBack55 < maxLbKnots) kBack55--
-    let kFwd12 = k
-    while (kFwd12 < K && tl.knotSec[kFwd12 + 1] - tl.knotSec[k - 1] <= 14.0) kFwd12++
+    let silent = true
+    for (let a = a1-1; a >= a0; a--) {
+      const at = tl.atoms[a]
+      if (!at.numClusters) continue
+      silent = false
+      lastSounding = { lo: 0, hi: 0 }
+      for (let b = 0; b < B; b++) if (at.sounding[b]) lastSounding = maskAdd(lastSounding,b)
+      break
+    }
 
-    const aBack12 = tl.knotAtomIdx[kBack12]
-    const aBack32 = tl.knotAtomIdx[kBack32]
-    const aBack55 = tl.knotAtomIdx[kBack55]
-    const aFwd12 = tl.knotAtomIdx[kFwd12]
-    const spanUnionClauses = kBack12 < k - 1 ? collectKnotRangeClauses(tl, kBack12, k) : null
+    // Sample the same power-law family in either direction. Choose the
+    // nearest knot without crossing either physical or graph lookback.
+    const horizon = (fraction: number, direction: -1 | 1) => {
+      const start = direction < 0 ? k : k-1
+      const target = params.maxLookbackSec * fraction * Math.sqrt(fraction)
+      let end = start + direction
+      while (Math.abs(end-start) < maxLbKnots) {
+        const next = end + direction
+        if (next < 0 || next > K) break
+        const span = Math.abs(tl.knotSec[next] - tl.knotSec[start])
+        if (span > params.maxLookbackSec || span + Math.abs(tl.knotSec[end] - tl.knotSec[start]) > 2*target) break
+        end = next
+      }
+      return end
+    }
+    const kNear = horizon(1/3,-1), kMid = horizon(2/3,-1), kFar = horizon(1,-1)
+    const kAhead = horizon(1/3,1)
+
+    const aNear = tl.knotAtomIdx[kNear]
+    const aMid = tl.knotAtomIdx[kMid]
+    const aFar = tl.knotAtomIdx[kFar]
+    const aAhead = tl.knotAtomIdx[kAhead]
+    const spanUnionClauses = kNear < k - 1 ? collectKnotRangeClauses(tl, kNear, k) : null
     const nextClauses = k < K ? tl.knotClauses[k] : []
 
     const protectedList: Array<{ mask: Mask; tierPx: number }> = []
@@ -835,7 +958,7 @@ function solveAutoGapConfigGraph(
       const dk = packedConfigKey(tierPx, cm)
       if (seen.has(dk)) return
       seen.add(dk)
-      scoredList.push({ mask: cm, tierPx, score: evalKnotSpanCached(kBack12, k, cm, tierPx) })
+      scoredList.push({ mask: cm, tierPx, score: evalKnotSpanCached(kNear, k, cm, tierPx) })
     }
 
     let anyTierOk = false
@@ -866,13 +989,14 @@ function solveAutoGapConfigGraph(
       anyTierOk = true
 
       addProt(coreRes.cores[0], tierPx, scale, win)
+      if (silent) addProt(lastSounding, tierPx, scale, win)
 
       if (spanUnionClauses && spanUnionClauses.length > clauses.length) {
-        const uWin = solver.worldWindowForXSpan(tl.atoms[aBack12].x0, x1, scale)
+        const uWin = solver.worldWindowForXSpan(tl.atoms[aNear].x0, x1, scale)
         const uRes = solveMandatoryCoresBnB(spanUnionClauses, scale, uWin, solver, B, 2, 400)
         if (uRes.status === 'ok') {
           addProt(uRes.cores[0], tierPx, scale, win)
-          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aBack12, a1, tierPx, uWin, uRes.cores[0], params, 2)) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aNear, a1, tierPx, uWin, uRes.cores[0], params, 2)) {
             addScored(m, tierPx, scale, win)
           }
         }
@@ -893,10 +1017,19 @@ function solveAutoGapConfigGraph(
         const brRes = solveMandatoryCoresBnB([...clauses, ...nextClauses], scale, win, solver, B, 2, 400)
         if (brRes.status === 'ok') {
           addProt(brRes.cores[0], tierPx, scale, win)
-          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, aFwd12, tierPx, win, brRes.cores[0], params, 2)) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, aAhead, tierPx, win, brRes.cores[0], params, 2)) {
             addScored(m, tierPx, scale, win)
           }
         }
+      }
+
+      const predecessor = rankedByKnot[k-1].find(c => c.tierPx === tierPx)
+      if (predecessor) {
+        const seed = predecessor.mask
+        const pruned = pruneRest(seed,a0,a1)
+        const fill = (m: Mask) => addScored(m,tierPx,scale,win)
+        complete(seed,coreRes.cores[0],a0,aAhead,tierPx,win,fill)
+        if (!maskEq(seed,pruned)) complete(pruned,coreRes.cores[0],a0,aAhead,tierPx,win,fill)
       }
 
       const nCoreUse = Math.min(2, coreRes.cores.length)
@@ -904,28 +1037,28 @@ function solveAutoGapConfigGraph(
       const topMSec = isSmallEnsemble ? 3 : 1
       for (let ci = 0; ci < nCoreUse; ci++) {
         const core = coreRes.cores[ci]
-        if (isSmallEnsemble || k === 1 || clauses.length > 0 || aBack12 === a0) {
+        if (isSmallEnsemble || k === 1 || clauses.length > 0 || aNear === a0) {
           for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, a1, tierPx, win, core, params, topMSec)) {
             addScored(m, tierPx, scale, win)
           }
         }
-        if (aBack12 < a0) {
-          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aBack12, a1, tierPx, win, core, params, topMMain)) {
+        if (aNear < a0) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aNear, a1, tierPx, win, core, params, topMMain)) {
             addScored(m, tierPx, scale, win)
           }
         }
-        if (aBack32 < aBack12) {
-          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aBack32, a1, tierPx, win, core, params, isSmallEnsemble ? topMMain : 1)) {
+        if (aMid < aNear) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aMid, a1, tierPx, win, core, params, isSmallEnsemble ? topMMain : 1)) {
             addScored(m, tierPx, scale, win)
           }
         }
-        if (isSmallEnsemble && aBack55 < aBack32) {
-          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aBack55, a1, tierPx, win, core, params, topMSec)) {
+        if (isSmallEnsemble && aFar < aMid) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, aFar, a1, tierPx, win, core, params, topMSec)) {
             addScored(m, tierPx, scale, win)
           }
         }
-        if (isSmallEnsemble && aFwd12 > a1) {
-          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, aFwd12, tierPx, win, core, params, topMSec)) {
+        if (isSmallEnsemble && aAhead > a1) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, aAhead, tierPx, win, core, params, topMSec)) {
             addScored(m, tierPx, scale, win)
           }
         }
@@ -1015,11 +1148,13 @@ function solveAutoGapConfigGraph(
     candByKnot[k] = ranked.slice(0, Math.max(minKeepByKnot[k], params.beamWidth))
   }
 
-  // Phase A: Placement-aware Semi-Markov DAG DP (`maxPosPerMask = 2` default, with bounded progressive beam widening on exhaustion!)
-  let activeMaxPos = 2
+  // Phase A: widen the placement frontier only on exhaustion.
+  let activeMaxPos = 1
   let dp = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params, maxLbKnots, shared, activeMaxPos)
   if (!dp.ok && !hadHardInfeasible) {
     const retryPlan: ReadonlyArray<readonly [number, number]> = [
+      [Math.max(10, params.beamWidth), 1],
+      [Math.max(12, params.beamWidth), 2],
       [Math.max(16, params.beamWidth), 3],
       [Math.max(24, params.beamWidth), 4],
     ]
@@ -1040,96 +1175,109 @@ function solveAutoGapConfigGraph(
     }
   }
 
+  // A single-slot stage with successive compulsory solos can require a
+  // disjoint handoff. Only permit it after exhausting connected frontiers.
+  if (!dp.ok && !hadHardInfeasible) {
+    dp = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params, maxLbKnots, shared, activeMaxPos, true)
+  }
+
   // Phase B: Boundary micro-shift (dependency-closed BEFORE clause check!) + neighbor-priced B&B augmentation.
-  // Round 0 seeds from BOTH the winning `activeMaxPos` path and the complementary 1-pos backbone (warm cache)
-  // so Phase B never loses a stronger refinement trajectory when Phase A's 2-pos tie-break shifts one boundary.
+  // On a widened search, also refine the complementary single-position path.
   if (dp.ok) {
     const pricedIntervalKeys = new Set<string>()
-    const maxRounds = 2
-    for (let round = 0; round < maxRounds; round++) {
-      let added = 0
-      const seedPaths: Array<readonly DagEdge[]> = [dp.edges]
-      if (round === 0 && activeMaxPos > 1) {
-        const dpComp = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params, maxLbKnots, shared, 1)
-        if (dpComp.ok && dpComp.edges.length > 0) seedPaths.push(dpComp.edges)
+    let added = 0
+    const seedPaths: Array<readonly DagEdge[]> = [dp.edges]
+    if (activeMaxPos > 1) {
+      const dpComp = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params, maxLbKnots, shared, 1)
+      if (dpComp.ok && dpComp.edges.length > 0) seedPaths.push(dpComp.edges)
+    }
+    const intervals: Array<{ i: number; j: number; prevMask: Mask | null; nextMask: Mask | null }> = []
+    for (const edges of seedPaths) {
+      for (let ei = 0; ei < edges.length; ei++) {
+        const e = edges[ei]
+        const m = e.toConfig.mask
+        const t = e.toConfig.tierPx
+        const scale = solver.scaleForTier(t)
+        for (const dk of [-2, -1, 1, 2]) {
+          const kj = e.j + dk
+          if (kj < 1 || kj > K) continue
+          const kjA0 = tl.knotAtomIdx[kj - 1]
+          const kjA1 = tl.knotAtomIdx[kj]
+          const kjWin = solver.worldWindowForXSpan(tl.atoms[kjA0].x0, tl.atoms[kjA1 - 1].x1, scale)
+          const closed = solver.depClose(maskToBlocks(m, B), kjWin).blocks
+          const cm = blocksToMask(closed)
+          if (!satisfiesClauses(cm, tl.knotClauses[kj - 1])) continue
+          if (!solver.fitsFixed(closed, scale, kjWin)) continue
+          if (!candByKnot[kj].some((x) => x.tierPx === t && maskEq(x.mask, cm))) {
+            candByKnot[kj].push({ mask: cm, tierPx: t })
+            added++
+          }
+        }
+        const pushIv = (iK: number, jK: number, prevM: Mask | null, nextM: Mask | null) => {
+          const ivKey = `${iK}:${jK}:${prevM ? maskKey(prevM) : '-'}:${nextM ? maskKey(nextM) : '-'}`
+          if (pricedIntervalKeys.has(ivKey)) return
+          pricedIntervalKeys.add(ivKey)
+          intervals.push({ i: iK, j: jK, prevMask: prevM, nextMask: nextM })
+        }
+        pushIv(
+          edges[ei].i,
+          edges[ei].j,
+          ei > 0 ? edges[ei - 1].toConfig.mask : null,
+          ei + 1 < edges.length ? edges[ei + 1].toConfig.mask : null
+        )
+        if (ei + 1 < edges.length && edges[ei + 1].t1 - edges[ei].t0 <= params.maxLookbackSec) {
+          pushIv(
+            edges[ei].i,
+            edges[ei + 1].j,
+            ei > 0 ? edges[ei - 1].toConfig.mask : null,
+            ei + 2 < edges.length ? edges[ei + 2].toConfig.mask : null
+          )
+        }
       }
-      const intervals: Array<{ i: number; j: number; prevMask: Mask | null; nextMask: Mask | null }> = []
-      for (const edges of seedPaths) {
-        for (let ei = 0; ei < edges.length; ei++) {
-          const e = edges[ei]
-          const m = e.toConfig.mask
-          const t = e.toConfig.tierPx
-          const scale = solver.scaleForTier(t)
-          for (const dk of [-2, -1, 1, 2]) {
-            const kj = e.j + dk
-            if (kj < 1 || kj > K) continue
-            const kjA0 = tl.knotAtomIdx[kj - 1]
-            const kjA1 = tl.knotAtomIdx[kj]
-            const kjWin = solver.worldWindowForXSpan(tl.atoms[kjA0].x0, tl.atoms[kjA1 - 1].x1, scale)
-            const closed = solver.depClose(maskToBlocks(m, B), kjWin).blocks
+    }
+    for (const iv of intervals) {
+      const a0 = tl.knotAtomIdx[iv.i], a1 = tl.knotAtomIdx[iv.j]
+      const clauses = collectKnotRangeClauses(tl, iv.i, iv.j)
+      const bonus = new Float64Array(B)
+      for (let b = 0; b < B; b++) {
+        let bon = 0
+        if (iv.prevMask) bon += maskHas(iv.prevMask, b) ? params.tauSwap : -params.tauSwap
+        if (iv.nextMask) bon += maskHas(iv.nextMask, b) ? params.tauSwap : -params.tauSwap
+        bonus[b] = bon
+      }
+      const x0 = tl.atoms[a0].x0, x1 = tl.atoms[a1 - 1].x1
+      for (const tierPx of params.tiersPx) {
+        const scale = solver.scaleForTier(tierPx)
+        const win = solver.worldWindowForXSpan(x0, x1, scale)
+        const coreRes = solveMandatoryCoresBnB(clauses, scale, win, solver, B, 3, 500)
+        if (coreRes.status !== 'ok') continue
+        if (iv.prevMask) {
+          const seeds = [iv.prevMask,pruneRest(iv.prevMask,a0,a1)]
+          if (iv.nextMask) seeds.push(maskAnd(iv.prevMask,iv.nextMask))
+          for (const seed of new Map(seeds.map(m => [maskKey(m),m])).values()) {
+            complete(seed,coreRes.cores[0],a0,a1,tierPx,win,mask => {
+              if (candByKnot[iv.j].some(c => c.tierPx === tierPx && maskEq(c.mask,mask))) return
+              candByKnot[iv.j].push({ mask, tierPx })
+              added++
+            })
+          }
+        }
+        for (const core of coreRes.cores) {
+          for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, a1, tierPx, win, core, params, 2, bonus)) {
+            const closed = solver.depClose(maskToBlocks(m, B), win).blocks
+            if (!solver.fitsFixed(closed, scale, win)) continue
             const cm = blocksToMask(closed)
-            if (!satisfiesClauses(cm, tl.knotClauses[kj - 1])) continue
-            if (!solver.fitsFixed(closed, scale, kjWin)) continue
-            if (!candByKnot[kj].some((x) => x.tierPx === t && maskEq(x.mask, cm))) {
-              candByKnot[kj].push({ mask: cm, tierPx: t })
+            if (!candByKnot[iv.j].some((x) => x.tierPx === tierPx && maskEq(x.mask, cm))) {
+              candByKnot[iv.j].push({ mask: cm, tierPx })
               added++
             }
           }
-          const pushIv = (iK: number, jK: number, prevM: Mask | null, nextM: Mask | null) => {
-            const ivKey = `${iK}:${jK}:${prevM ? maskKey(prevM) : '-'}:${nextM ? maskKey(nextM) : '-'}`
-            if (pricedIntervalKeys.has(ivKey)) return
-            pricedIntervalKeys.add(ivKey)
-            intervals.push({ i: iK, j: jK, prevMask: prevM, nextMask: nextM })
-          }
-          pushIv(
-            edges[ei].i,
-            edges[ei].j,
-            ei > 0 ? edges[ei - 1].toConfig.mask : null,
-            ei + 1 < edges.length ? edges[ei + 1].toConfig.mask : null
-          )
-          if (ei + 1 < edges.length && edges[ei + 1].t1 - edges[ei].t0 <= params.maxLookbackSec) {
-            pushIv(
-              edges[ei].i,
-              edges[ei + 1].j,
-              ei > 0 ? edges[ei - 1].toConfig.mask : null,
-              ei + 2 < edges.length ? edges[ei + 2].toConfig.mask : null
-            )
-          }
         }
       }
-      for (const iv of intervals) {
-        const a0 = tl.knotAtomIdx[iv.i], a1 = tl.knotAtomIdx[iv.j]
-        const clauses = collectKnotRangeClauses(tl, iv.i, iv.j)
-        const bonus = new Float64Array(B)
-        for (let b = 0; b < B; b++) {
-          let bon = 0
-          if (iv.prevMask) bon += maskHas(iv.prevMask, b) ? params.tauSwap : -params.tauSwap
-          if (iv.nextMask) bon += maskHas(iv.nextMask, b) ? params.tauSwap : -params.tauSwap
-          bonus[b] = bon
-        }
-        const x0 = tl.atoms[a0].x0, x1 = tl.atoms[a1 - 1].x1
-        for (const tierPx of params.tiersPx) {
-          const scale = solver.scaleForTier(tierPx)
-          const win = solver.worldWindowForXSpan(x0, x1, scale)
-          const coreRes = solveMandatoryCoresBnB(clauses, scale, win, solver, B, 3, 500)
-          if (coreRes.status !== 'ok') continue
-          for (const core of coreRes.cores) {
-            for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, a1, tierPx, win, core, params, 2, bonus)) {
-              const closed = solver.depClose(maskToBlocks(m, B), win).blocks
-              if (!solver.fitsFixed(closed, scale, win)) continue
-              const cm = blocksToMask(closed)
-              if (!candByKnot[iv.j].some((x) => x.tierPx === tierPx && maskEq(x.mask, cm))) {
-                candByKnot[iv.j].push({ mask: cm, tierPx })
-                added++
-              }
-            }
-          }
-        }
-      }
-      if (added === 0) break
+    }
+    if (added > 0) {
       const dpNext = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params, maxLbKnots, shared, activeMaxPos)
       if (dpNext.ok && dpNext.totalObjective > dp.totalObjective + 1e-6) dp = dpNext
-      else break
     }
   }
 
@@ -1161,6 +1309,18 @@ function solveAutoGapConfigGraph(
       intent: fallbackP.isOverviewIdentity ? 'overview' : 'focus',
       ...span, placement: fallbackP, primaryBlocks: [], explicitCut: false,
     }]
+  }
+
+  // The transition intervals are serialized, so their union is additive.
+  // Reprice the same certified edges if a movement overspends its budget.
+  // Hard coverage still takes precedence in a physically constrained gap.
+  const budget = .07 * (tEnd - tStart)
+  const duty = (path: typeof dp) => path.edges.reduce((total,e) => total + (e.cert.t3-e.cert.t0),0)
+  for (const price of [6, 18, 54, 162]) {
+    if (duty(dp) <= budget) break
+    const calmer = runSemiMarkovDagDp(candByKnot, model, tl, solver, worldXAtSec, params,
+      maxLbKnots, shared, activeMaxPos, false, price)
+    if (calmer.ok && duty(calmer) < duty(dp)) dp = calmer
   }
 
   // Coalesce consecutive zero-motion hold edges carrying the exact same Placement reference into one PlannedShot
