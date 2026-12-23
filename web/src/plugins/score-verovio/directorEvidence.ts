@@ -106,12 +106,12 @@ export interface DirectorParams {
 
 export const DEFAULT_DIRECTOR_PARAMS: DirectorParams = {
   tiersPx: DIRECTED_TIER_STAFF_PX,
-  readabilityByTier: { 18: 1.0, 24: 1.12, 32: 1.18 },
-  eta: 0.08,
+  readabilityByTier: { 18: 1.0, 24: 1.12, 32: 1.17 },
+  eta: 0.18,
   lambdaBlank: 0.465,
   lambdaMotion: 0.80,
-  tauEvent: 19.5,
-  tauSwap: 2.25,
+  tauEvent: 35,
+  tauSwap: 1,
   tauZoom: 10.0,
   maxKnotDurSec: 4.0,
   maxLookbackSec: 60.0,
@@ -137,8 +137,9 @@ export interface EvidenceAtom {
   readonly sounding: Uint8Array
   readonly clusterId: Int16Array
   readonly numClusters: number
-  readonly entry: Float32Array
-  readonly excessRest: Uint8Array
+  readonly entry: Float64Array
+  readonly entrySlope: Float64Array
+  readonly excessRest: Float32Array
   readonly clauses: readonly HardClause[]
 }
 
@@ -153,12 +154,21 @@ export interface KnotTimeline {
   readonly prefRest: Float64Array
   readonly prefV: Float64Array
   readonly knotClauses: readonly (readonly HardClause[])[]
+  /** Performance seconds from release to a sustained, salient re-entry. */
+  readonly breaks: readonly (readonly [number, number])[]
   readonly knotScoreAtoms: readonly (readonly EvidenceAtom[])[]
 }
 
 const clamp = (v: number, lo: number, hi: number): number => (v <= lo ? lo : v >= hi ? hi : v)
 const SCRATCH_CL_MAX = new Float64Array(64)
 const SCRATCH_CL_SUM = new Float64Array(64)
+
+// Integrate the clipped linear decay and a short rectangular attack.
+export function entranceAverage(start: number, end: number, readiness: number): number {
+  const l = clamp(start, 0, 4), r = clamp(end, 0, 4)
+  const onset = Math.max(0, Math.min(.6, end) - Math.max(0, start))
+  return ((r - l) * (2 - (l + r) / 4) + 36 * readiness * onset) / (end - start)
+}
 
 /** Continuous concave readability efficiency curve (ADR-4). */
 export function readabilityAtPx(px: number, params: DirectorParams): number {
@@ -177,14 +187,18 @@ export function readabilityAtPx(px: number, params: DirectorParams): number {
 export function evalAtomRateContinuous(
   at: EvidenceAtom,
   blocks: readonly number[],
-  alphaByBlock: Float32Array | null,
+  alphaByBlock: Float32Array | Float64Array | null,
   staffPx: number,
-  params: DirectorParams
+  params: DirectorParams,
+  sampleSec?: number
 ): number {
   const nc = at.numClusters
   const eta = params.eta
   const rRead = readabilityAtPx(staffPx, params)
   const rest = at.excessRest
+  // Note onset, pulse end and decay end are already atom boundaries.
+  // On each piece the mean is the exact value at its midpoint.
+  const dt = sampleSec === undefined ? 0 : sampleSec - at.sSec - at.dur / 2
 
   let blankW = 0
   let uMusic = 0
@@ -195,12 +209,11 @@ export function evalAtomRateContinuous(
     for (let i = 0; i < blocks.length; i++) {
       const b = blocks[i]
       const a = alphaByBlock ? alphaByBlock[b] : 1
-      if (a <= 1e-6) continue
-      if (rest[b]) blankW += a
+      if (a <= 0) continue
+      blankW += a * rest[b]
       const cid = at.clusterId[b]
       if (cid >= 0) {
-        uMusic += at.entry[b] * a
-        const av = at.v[b] * a
+        const av = (at.v[b] + at.entry[b] + dt * at.entrySlope[b]) * a
         if (av > clMax[cid]) clMax[cid] = av
         clSum[cid] += av
       }
@@ -212,7 +225,7 @@ export function evalAtomRateContinuous(
     for (let i = 0; i < blocks.length; i++) {
       const b = blocks[i]
       const a = alphaByBlock ? alphaByBlock[b] : 1
-      if (a > 1e-6 && rest[b]) blankW += a
+      if (a > 0) blankW += a * rest[b]
     }
   }
   return rRead * uMusic - params.lambdaBlank * blankW
@@ -369,26 +382,76 @@ export function buildGapEvidenceAndKnots(
   }
 
   // Union all simultaneous and tied events before granting release/entry grace.
-  // Split only the evidence grid. These are not mandatory camera cuts.
-  const rests = noteByBlock.map(events => {
+  // Reserve complete fade/glide time for sustained, salient arrivals.
+  // Several simultaneous attacks share the same two decision points.
+  const post = 2.9, pre = 2.6
+  const arrivals = new Map<number, number>()
+  const exits = new Set<number>()
+  const entries: { b: number; time: number; strength: number; rest: number; peak: number }[] = []
+  const decision = (t: number) => {
+    if (t <= tStart || t >= tEnd) return
+    rawPts.push({ t, isKnot: true })
+    mandatoryTimesRaw.push(t)
+  }
+  const rests = noteByBlock.map((events, b) => {
     events.sort((x,y) => x.sSec - y.sSec || x.midi - y.midi)
-    const intervals: Array<[number, number]> = []
-    let release = tStart
+    const intervals: Array<[number, number, number]> = []
+    let release = tStart, lastDyn = -1
     const gap = (end: number) => {
-      const l = release + (release > tStart ? 3.25 : 0)
-      const r = end - (end < tEnd ? 2.5 : 0)
+      const l = release + (release > tStart ? post : 0)
+      const r = end - (end < tEnd ? pre : 0)
       if (r > l) {
-        intervals.push([l,r])
+        // Spread a convex piecewise-linear cost over the entire excess.
+        // This prices an early exit even when the rest starts gently.
+        const excess = r - l
+        const rate = .7 + 1.4 * Math.max(0, excess - 6) / excess
+        intervals.push([l, r, rate])
+        if (release > tStart && excess > 12 && lastDyn >= 6) exits.add(l)
         rawPts.push({t:l,isKnot:false}, {t:r,isKnot:false})
       }
     }
-    for (const ev of events) {
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i]
+      if (!(ev.flags & NOTE_FLAG_TIE_STOP) && ev.sSec - release >= 3) {
+        const time = ev.sSec
+        // Union sounding time, not note count, so chords, ties and
+        // arbitrary evidence subdivisions cannot amplify readiness.
+        let off = time, sound = 0
+        for (let j = i; j < events.length && events[j].sSec < time + 4; j++) {
+          const n = events[j]
+          const end = Math.min(time + 4, n.eSec)
+          sound += Math.max(0, end - Math.max(off, n.sSec))
+          off = Math.max(off, end)
+        }
+        const forte = clamp((ev.dyn - 5) / 2, 0, 1)
+        const strength = clamp(sound / 3, 0, 1) * (.25 + .75 * forte)
+        entries.push({ b, time, strength, rest: time - release, peak: 0 })
+        if ((strength >= .6 && (ev.sSec - release >= 8 || ev.dyn >= 7)) || (ev.flags & (NOTE_FLAG_PROMINENCE | NOTE_FLAG_SOLO))) {
+          arrivals.set(time, Math.max(strength, arrivals.get(time) ?? 0))
+        }
+        if (time + 4 < tEnd) rawPts.push({ t: time + 4, isKnot: false })
+        if (time + .6 < tEnd) rawPts.push({ t: time + .6, isKnot: false })
+      }
       if (ev.sSec > release) gap(ev.sSec)
+      if (ev.eSec >= release) lastDyn = ev.eSec === release ? Math.max(lastDyn, ev.dyn) : ev.dyn
       release = Math.max(release,ev.eSec)
     }
     gap(tEnd)
     return intervals
   })
+
+  const candidates = [...arrivals].flatMap(([t, weight]) =>
+    [{ t: t - 2.45, weight }, { t: t - 1.3, weight }])
+  for (const t of exits) candidates.push({ t, weight: 0 })
+  candidates.sort((a,b) => b.weight - a.weight || a.t - b.t)
+  const occupied = new Map<number, number>()
+  for (const { t } of candidates) {
+    const bin = Math.floor(t / .5)
+    if (t <= tStart || t >= tEnd) continue
+    if ([bin-1, bin, bin+1].some(i => Math.abs((occupied.get(i) ?? Infinity) - t) < .5)) continue
+    occupied.set(bin, t)
+    decision(t)
+  }
 
   // Enforce STRICT HARD CEILING `maxKnotDur` before building atoms
   mandatoryTimesRaw.sort((a, b) => a - b)
@@ -476,8 +539,8 @@ export function buildGapEvidenceAndKnots(
   // Exact unified direct-overlap sweep (`min(e, a1) - max(s, a0) > 1e-12`)
   const acoustic = createAcousticPrior(model.roster)
   const notes: AcousticNote[][] = Array.from({ length: E }, () => [])
-  const excess = Array.from({ length: E }, () => new Uint8Array(B))
-  const entrance = Array.from({ length: E }, () => new Float32Array(B))
+  const excess = Array.from({ length: E }, () => new Float32Array(B))
+  const entrance = Array.from({ length: E }, () => new Float64Array(B))
   const soundingArr = Array.from({ length: E }, () => new Uint8Array(B))
   const midiSum = Array.from({ length: E }, () => new Float64Array(B))
   const midiCnt = Array.from({ length: E }, () => new Int32Array(B))
@@ -489,9 +552,9 @@ export function buildGapEvidenceAndKnots(
   for (let b = 0; b < B; b++) {
     const evs = noteByBlock[b]
     let ri = 0
-    for (const [l,r] of rests[b]) {
+    for (const [l,r,rate] of rests[b]) {
       while (ri < E && atomTimes[ri] < l - 1e-12) ri++
-      while (ri < E && atomTimes[ri] < r - 1e-12) excess[ri++][b] = 1
+      while (ri < E && atomTimes[ri] < r - 1e-12) excess[ri++][b] = rate
     }
     let lastRelease = tStart, entry = -Infinity
     let aLo = 0
@@ -504,9 +567,11 @@ export function buildGapEvidenceAndKnots(
         const ov = Math.min(atomTimes[a + 1], ev.eSec) - Math.max(atomTimes[a], ev.sSec)
         if (ov <= 1e-12) continue
         notes[a].push(ev)
-        entrance[a][b] = Math.max(0, 1 - (atomTimes[a] - entry) / 4)
+        if (atomTimes[a] < entry + 4) {
+          entrance[a][b] = entranceAverage(atomTimes[a] - entry, atomTimes[a+1] - entry, 0)
+        }
         soundingArr[a][b] = 1
-        if (ev.midi >= 0) {
+        if (ev.midi >= 0 && !(ev.flags & NOTE_FLAG_UNPITCHED)) {
           midiSum[a][b] += ev.midi
           midiCnt[a][b]++
           pcMask[a][b] |= 1 << (((ev.midi % 12) + 12) % 12)
@@ -540,6 +605,7 @@ export function buildGapEvidenceAndKnots(
     const winDur4 = Math.max(0.1, atomTimes[wHi4] - atomTimes[wLo4])
 
     const v = new Float32Array(B)
+    const entrySlope = new Float64Array(B)
     const meanMidi = new Float32Array(B).fill(Number.NaN)
     const active: number[] = []
     let maxMidi = -Infinity, minMidi = Infinity
@@ -573,7 +639,7 @@ export function buildGapEvidenceAndKnots(
           0.30 * Math.min(1, ent / 3.0) +
           0.25 * Math.min(1, pvar / 8.0) +
           0.25 * cont4 +
-          0.80 * isTop +
+          1.25 * isTop +
           0.12 * isBot +
           0.22 * ((fl & NOTE_FLAG_SLUR) ? 1 : 0) +
           0.15 * clamp(relDyn, -1, 1.5) +
@@ -619,11 +685,10 @@ export function buildGapEvidenceAndKnots(
       for (const b of active) strongest = Math.max(strongest, dynMax[a][b])
       const physical = acoustic(notes[a], sSec, rootToCid.size, undefined, dur)
       for (const b of active) {
-        // Arrival conveys a change of instrumentation even when it doubles
-        // a sustained line. Price that brief innovation separately from body.
         const dyn = dynMax[a][b]
-        const contrast = dyn < 0 ? .25 : 1 / (1 + 2 * (strongest - dyn))
-        entrance[a][b] = Math.round(entrance[a][b] * contrast * 2 * 16384) / 16384
+        const contrast = dyn < 0 ? .25 : 1 / (1 + .5 * (strongest - dyn))
+        if (entrance[a][b] > 0) entrySlope[b] = -.5 * contrast
+        entrance[a][b] *= contrast
         const value = .62 * v[b] + .6 * physical[b]
         v[b] = Math.round(value * 16384) / 16384
       }
@@ -689,8 +754,84 @@ export function buildGapEvidenceAndKnots(
     atoms.push({
       idx: a, sSec, eSec, dur, seq, x0: atomX0[a], x1: atomX1[a],
       v, sounding: soundingArr[a], clusterId, numClusters: rootToCid.size,
-      entry: entrance[a], excessRest: excess[a], clauses,
+      entry: entrance[a], entrySlope, excessRest: excess[a], clauses,
     })
+  }
+
+  const breaks: [number, number][] = []
+  // Estimate exposure from independent sounding seconds, discounting
+  // synchronous doubling and dense accompaniment across the phrase.
+  entries.sort((x,y) => x.time - y.time)
+  let first = 0
+  for (const entry of entries) {
+    const { b, time, strength, rest } = entry
+    while (first < E && atomTimes[first+1] <= time + 1e-12) first++
+    if (first === E) break
+    let independent = 0, density = 0, sounding = 0
+    for (let a = first; a < E && atomTimes[a] < time + 4; a++) {
+      const at = atoms[a], id = at.clusterId[b]
+      if (id < 0) continue
+      let copies = 0
+      for (let c = 0; c < B; c++) if (at.clusterId[c] === id) copies++
+      const dur = Math.min(time + 4, at.eSec) - at.sSec
+      independent += dur / copies
+      density += dur * at.numClusters
+      sounding += dur
+    }
+    if (!sounding) continue
+    const dyn = dynMax[first][b]
+    let competitors = 0
+    for (let c = 0; c < B; c++) {
+      if (c !== b && soundingArr[first][c] && dynMax[first][c] >= dyn) competitors++
+    }
+    const exposed = clamp(7 - density / sounding, 0, 2) / 2
+    const solo = clamp((independent - 2) / 1.5, 0, 1)
+    const contrast = clamp((dyn - 5) / 2 + Math.min(rest / 40, .5), 0, 1) * clamp(dyn - 5, 0, 1)
+    const novelty = clamp(rest / 16, 0, 1)
+    // Independence is measured over a phrase. A brief doubled first
+    // note can introduce a distinct line. Unpitched blocks have no pitch
+    // class for this comparison, so temper the independence estimate.
+    const readiness = strength * .1 + 7 * solo * (midiCnt[first][b] ? 1 : .25) * exposed * contrast *
+      (.2 + .8 * novelty) / (1 + competitors / 3)
+    if (rest > 12 && time - rest > tStart && readiness >= 1) {
+      breaks.push([time - rest, time])
+    }
+    const trail = Math.min(1, readiness / 2)
+    // Fixed attack-window mean at onset contrast, independent of knot density.
+    const sustain = 3 * trail + .8
+    entry.peak = -2 * atoms[first].entrySlope[b] * entranceAverage(0,.6,0) + 36 * readiness + sustain
+    for (let a = first; a < E && atomTimes[a] < time + 4; a++) {
+      if (!soundingArr[a][b]) continue
+      entrance[a][b] += (atomTimes[a] < time + .6 ? 36 * readiness : 0) + sustain
+    }
+  }
+
+  // A prominent re-entry defines a useful exchange interval. During
+  // it, sustained silence costs the opportunity to show another line.
+  // Breaths and both grace intervals remain completely free.
+  let index = 0
+  for (const [release, arrival] of breaks) {
+    if (arrival - release > params.maxLookbackSec) continue
+    while (index > 0 && atomTimes[index] > release) index--
+    while (index < E && atomTimes[index+1] <= release) index++
+    let peak = 0
+    for (const entry of entries) {
+      if (entry.time >= arrival - pre) break
+      if (entry.time + .6 > release) peak = Math.max(peak, entry.peak)
+    }
+    const active = new Uint8Array(B)
+    for (let a = index; a < E && atomTimes[a] < arrival - pre; a++) {
+      for (let b = 0; b < B; b++) {
+        if (soundingArr[a][b]) active[b] = 1
+      }
+    }
+    const pressure = Math.max(0, peak - 36) / 4
+    if (!pressure) continue
+    for (let a = index; a < E && atomTimes[a] < arrival - pre; a++) {
+      for (let b = 0; b < B; b++) {
+        if (!active[b] && excess[a][b] > .8) excess[a][b] = Math.max(excess[a][b], pressure)
+      }
+    }
   }
 
   // Build decision knots from `atomIsPlannedKnot` PLUS major clause-change boundaries (motif/prominence)
@@ -772,7 +913,7 @@ export function buildGapEvidenceAndKnots(
     const at = atoms[a], dur = at.dur
     for (let b = 0; b < B; b++) {
       const i0 = a * B + b, i1 = (a + 1) * B + b
-      prefRest[i1] = prefRest[i0] + (at.excessRest[b] ? dur : 0)
+      prefRest[i1] = prefRest[i0] + at.excessRest[b] * dur
       prefV[i1] = prefV[i0] + (at.v[b] + at.entry[b]) * dur
     }
   }
@@ -818,7 +959,7 @@ export function buildGapEvidenceAndKnots(
   }
 
   return {
-    atoms, knotAtomIdx, knotSec, knotX, K, B,
+    atoms, breaks, knotAtomIdx, knotSec, knotX, K, B,
     prefSoundDur, prefRest, prefV,
     knotClauses, knotScoreAtoms,
   }
@@ -1140,7 +1281,8 @@ export function generateTopMSubsetsExactOrGuided(
   })
 
   const wCtx = solver.prepareWindowContext(worldWindow)
-  const fastNoDeps = !wCtx.hasActiveDeps
+  // The incremental height-only path assumes a roster-independent scale.
+  const fastNoDeps = !wCtx.hasActiveDeps && !solver.visibleFloor
   const scoreWithBonus = (m: Mask): number => {
     let sc = evalAtomsReward(tl, a0, a1, m, tierPx, params)
     if (bonusByBlock) for (let b = 0; b < B; b++) if (maskHas(m, b)) sc += bonusByBlock[b]
@@ -1198,7 +1340,9 @@ export function generateTopMSubsetsExactOrGuided(
       } else {
         const nextBlocks = solver.depClose(maskToBlocks(maskAdd(curMask, b), B), worldWindow).blocks
         const nextH = solver.hardHeightForWindow(nextBlocks, worldWindow)
-        if (nextH <= maxWorldH) dfs(idx + 1, blocksToMask(nextBlocks), nextBlocks, nextH)
+        if (nextH <= maxWorldH && (!solver.visibleFloor || nextH * solver.visibleFloor(nextBlocks) <= solver.availH + 1e-6)) {
+          dfs(idx + 1, blocksToMask(nextBlocks), nextBlocks, nextH)
+        }
       }
       dfs(idx + 1, curMask, curBlocks, curH)
     }
@@ -1218,21 +1362,11 @@ export function generateTopMSubsetsExactOrGuided(
     if (!seenRes.has(k)) { seenRes.add(k); results.push(m) }
   }
 
-  const rawSpanAtoms = a1 - a0
-  const atomStep = rawSpanAtoms > 64 ? Math.ceil(rawSpanAtoms / 48) : 1
-  const sampleIdx: number[] = []
-  const sampleW: number[] = []
-  for (let a = a0; a < a1; a += atomStep) {
-    let w = 0
-    const end = Math.min(a1, a + atomStep)
-    for (let u = a; u < end; u++) w += tl.atoms[u].dur
-    sampleIdx.push(a)
-    sampleW.push(w)
-  }
-  const nSample = sampleIdx.length
+  // Preserve every attack even in long candidate windows.
+  const nSample = a1 - a0
   let maxClusterCount = 1
   for (let ia = 0; ia < nSample; ia++) {
-    const nc = tl.atoms[sampleIdx[ia]].numClusters
+    const nc = tl.atoms[a0 + ia].numClusters
     if (nc > maxClusterCount) maxClusterCount = nc
   }
 
@@ -1243,14 +1377,14 @@ export function generateTopMSubsetsExactOrGuided(
     const eta = params.eta
     const lamB = params.lambdaBlank
     const STRIDE = maxClusterCount
-    const clMax = new Float32Array(nSample * STRIDE)
+    const clMax = new Float64Array(nSample * STRIDE)
     for (let ia = 0; ia < nSample; ia++) {
-      const at = tl.atoms[sampleIdx[ia]]
+      const at = tl.atoms[a0 + ia]
       const base = ia * STRIDE
       for (let i = 0; i < curBlocks.length; i++) {
         const b = curBlocks[i]
         const cid = at.clusterId[b]
-        if (cid >= 0 && cid < STRIDE && at.v[b] > clMax[base + cid]) clMax[base + cid] = at.v[b]
+        if (cid >= 0) clMax[base + cid] = Math.max(clMax[base + cid], at.v[b] + at.entry[b])
       }
     }
     const used = new Uint8Array(pool.length)
@@ -1278,18 +1412,18 @@ export function generateTopMSubsetsExactOrGuided(
         } else {
           nextBlocks = solver.depClose(maskToBlocks(maskAdd(curMask, b), B), worldWindow).blocks
           nextH = solver.hardHeightForWindow(nextBlocks, worldWindow)
-          if (nextH > maxWorldH) continue
+          if (nextH > maxWorldH || (solver.visibleFloor && nextH * solver.visibleFloor(nextBlocks) > solver.availH + 1e-6)) continue
         }
         let gain = -lamB * (restPref[a1 * B + b] - restPref[a0 * B + b]) + (bonusByBlock ? bonusByBlock[b] : 0)
         if (fastNoDeps) {
           for (let ia = 0; ia < nSample; ia++) {
-            const at = tl.atoms[sampleIdx[ia]]
+            const at = tl.atoms[a0 + ia]
             const cid = at.clusterId[b]
             if (cid >= 0) {
-              const vb = at.v[b]
+              const vb = at.v[b] + at.entry[b]
               const prevMax = cid < STRIDE ? clMax[ia * STRIDE + cid] : 0
               const dMax = vb > prevMax ? vb - prevMax : 0
-              gain += rRead * ((1 - eta) * dMax + eta * vb + at.entry[b]) * sampleW[ia]
+              gain += rRead * ((1 - eta) * dMax + eta * vb) * at.dur
             }
           }
         } else {
@@ -1308,20 +1442,20 @@ export function generateTopMSubsetsExactOrGuided(
         curBlocks.splice(pos, 0, bestB)
         curH = bestNextH
         for (let ia = 0; ia < nSample; ia++) {
-          const at = tl.atoms[sampleIdx[ia]]
+          const at = tl.atoms[a0 + ia]
           const cid = at.clusterId[bestB]
-          if (cid >= 0 && cid < STRIDE && at.v[bestB] > clMax[ia * STRIDE + cid]) clMax[ia * STRIDE + cid] = at.v[bestB]
+          if (cid >= 0) clMax[ia * STRIDE + cid] = Math.max(clMax[ia * STRIDE + cid], at.v[bestB] + at.entry[bestB])
         }
       } else {
         curBlocks = bestNextBlocks!
         curMask = blocksToMask(curBlocks)
         curH = bestNextH
         for (let ia = 0; ia < nSample; ia++) {
-          const at = tl.atoms[sampleIdx[ia]]
+          const at = tl.atoms[a0 + ia]
           const base = ia * STRIDE
           for (const bx of curBlocks) {
             const cid = at.clusterId[bx]
-            if (cid >= 0 && cid < STRIDE && at.v[bx] > clMax[base + cid]) clMax[base + cid] = at.v[bx]
+            if (cid >= 0) clMax[base + cid] = Math.max(clMax[base + cid], at.v[bx] + at.entry[bx])
           }
         }
       }

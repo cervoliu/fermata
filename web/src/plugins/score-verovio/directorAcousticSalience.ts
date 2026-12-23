@@ -322,19 +322,22 @@ export function createAcousticPrior(roster: ExtractedScoreRoster) {
     const p = roster.partById.get(partId)
     const keys = resolveRadiation(p?.instrumentSound ?? '', p?.midiProgram ?? 0)
     const section = keys.every(k => SECTIONS[k])
-    const ids = (section ? keys : ['part:' + partId]).map(name => {
+    const poolId = (name: string) => {
       if (!pools.has(name)) { pools.set(name, counts.length); counts.push(SECTIONS[name] ?? 1) }
       return pools.get(name)!
-    })
+    }
+    const ids = (section ? keys : ['part:' + partId]).map(poolId)
+    const noise = [poolId('noise:' + partId)]
     const key = keys.join(',')
     let responses = cache.get(key)
     if (!responses) { responses = new Map(); cache.set(key,responses) }
-    return { keys, ids, responses }
+    return { keys, ids, noise, responses }
   })
   const requests = new Float64Array(counts.length)
   const mix = new Float64Array(N), signal = new Float64Array(N), weight = new Float64Array(N)
   const level = new Int32Array(N), fractionScale = new Float64Array(N)
   const excited: Response[] = []
+  const allocation: number[][] = []
   const groups: number[] = [], next: number[] = [], key: number[] = []
   const byBlock = new Float64Array(voices.length)
   return (notes: readonly AcousticNote[], time: number, clusters: number, trace?: AcousticGroup[], duration = 0) => {
@@ -344,9 +347,11 @@ export function createAcousticPrior(roster: ExtractedScoreRoster) {
     let ng = 0
     for (let i = 0; i < notes.length; i++) {
       const n = notes[i], v = voices[n.b]
-      if (v.ids.length === 1) requests[v.ids[0]]++
-      else for (const id of v.ids) requests[id] += 1 / v.ids.length
-      const pc = n.midi < 0 ? 12 : n.midi % 12
+      const isUnp = n.midi < 0 || (n.flags & NOTE_FLAG_UNPITCHED) !== 0
+      const ids = allocation[i] = isUnp ? v.noise : v.ids
+      if (ids.length === 1) requests[ids[0]]++
+      else for (const id of ids) requests[id] += 1 / ids.length
+      const pc = isUnp ? 12 : ((n.midi % 12) + 12) % 12
       const groupKey = n.onTick * 16 + pc
       let g = 0
       while (g < ng && key[g] !== groupKey) g++
@@ -357,8 +362,9 @@ export function createAcousticPrior(roster: ExtractedScoreRoster) {
     for (let i = 0; i < notes.length; i++) {
       const n = notes[i], v = voices[n.b]
       let heads = 0
-      if (v.ids.length === 1) heads = counts[v.ids[0]] / requests[v.ids[0]]
-      else for (const id of v.ids) heads += counts[id] / (requests[id] * v.ids.length)
+      const ids = allocation[i]
+      if (ids.length === 1) heads = counts[ids[0]] / requests[ids[0]]
+      else for (const id of ids) heads += counts[id] / (requests[id] * ids.length)
       const articulation = n.flags & (NOTE_FLAG_SLUR | NOTE_FLAG_TREMOLO | NOTE_FLAG_PIZZ)
       const code = (n.midi + 1) * 128 + (n.dyn + 1) * 8 + (articulation ? 2 : 0) + (n.flags & NOTE_FLAG_UNPITCHED)
       let bank = v.responses.get(heads)
