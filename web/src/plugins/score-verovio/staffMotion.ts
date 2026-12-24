@@ -235,6 +235,53 @@ function sameBlockArray(a: readonly number[], b: readonly number[]): boolean {
   return true
 }
 
+/** Peak |d log(scale) / dv| for the sampler's affine quintic, in unit time. */
+export function peakQuinticLogZoomFactor(fromScale: number, toScale: number): number {
+  const a = Math.min(fromScale, toScale)
+  const b = Math.max(fromScale, toScale)
+  if (!(a > 0) || !Number.isFinite(b)) return Infinity
+  if (a === b) return 0
+  // Reversing time exchanges the scales. On (0, 1/2), the stationary
+  // equation below decreases from positive to negative. Its derivative
+  // is -4*(base+p) - 30*v²*(1-v)²*(1-2*v). Beyond 1/2 the rate falls.
+  const base = a / (b - a)
+  // For extreme ratios the root is O(cbrt(base)). Bisect in units of
+  // that size so 64 halvings still resolve it, even if a/b underflows.
+  // At v = cbrt(base) the stationary equation is already negative.
+  const unit = base < 1e-12 ? 2 * Math.cbrt(a) / Math.cbrt(b - a) : 1
+  const scaledBase = unit === 1 ? base : 1 / 8
+  const denominator = (x: number, v: number) =>
+    scaledBase + x * x * x * (v * (v * 6 - 15) + 10)
+  let lo = 0
+  let hi = 0.5
+  for (let i = 0; i < 64; i++) {
+    const x = (lo + hi) / 2
+    const v = x * unit
+    const w = x * (1 - v)
+    if (2 * (1 - 2 * v) * denominator(x, v) > 30 * w * w * w) lo = x
+    else hi = x
+  }
+  const rate = (x: number) => {
+    const v = x * unit
+    const w = x * (1 - v)
+    return (30 * w * w) / denominator(x, v) / unit
+  }
+  return Math.max(rate(lo), rate((lo + hi) / 2), rate(hi), 1.875 / (base + 0.5))
+}
+
+// The planner tests many edges between the same three tiers.
+const zoomFactors: { a: number; b: number; peak: number }[] = []
+function zoomFactor(a: number, b: number): number {
+  if (a === b) return 0
+  for (const pair of zoomFactors) {
+    if ((pair.a === a && pair.b === b) || (pair.a === b && pair.b === a)) return pair.peak
+  }
+  const peak = peakQuinticLogZoomFactor(a, b)
+  if (zoomFactors.length === 8) zoomFactors.shift()
+  zoomFactors.push({ a, b, peak })
+  return peak
+}
+
 /**
  * Certify a three-phase physical transition between `fromP` and `toP` on `[tStart, tEnd]`.
  * Guarantees exact equivalence between the certified trajectory and `sampleMotionRun`.
@@ -256,27 +303,65 @@ export function certifyThreePhaseTransition(
     readonly skipGeometryCheck?: boolean
   }
 ): ThreePhaseCertification {
+  const invalidPlacement = (): ThreePhaseCertification => ({
+    valid: false, mode: options?.isCut ? 'cut' : 'zoomGlide',
+    t0: tStart, t1: tStart, t2: tStart, t3: tStart,
+    maxRetainedDispPx: 0, sumSqRetainedDispPx: 0, minGapMarginPx: -1, maxInkDeficitPx: 0,
+  })
+  // The sampler divides by max(1e-6, scale).
+  const scaleFloor = 1e-6
+  const maxScale = Math.max(fromP.scale, toP.scale)
+  const minScale = Math.min(fromP.scale, toP.scale)
+  if (!(minScale >= scaleFloor) || !Number.isFinite(maxScale)) return invalidPlacement()
   const dur = Math.max(0, tEnd - tStart)
   const syA = options?.fromScreenY ?? computePlacementScreenY(fromP, staffGeoms)
   const syB = options?.toScreenY ?? computePlacementScreenY(toP, staffGeoms)
+  // The glide stores Float32 offsets for every staff, including hidden ones.
+  // Bound both screen positions at both ends of the scale range.
+  for (let s = 0; s < staffGeoms.length; s++) {
+    const center = staffGeoms[s].centerY
+    if (!Number.isFinite(syA[s]) || !Number.isFinite(syB[s]) ||
+        !Number.isFinite(center * maxScale) ||
+        Math.abs(syA[s] / minScale - center) > 3.4e38 ||
+        Math.abs(syB[s] / minScale - center) > 3.4e38 ||
+        Math.abs(syA[s] / maxScale - center) > 3.4e38 ||
+        Math.abs(syB[s] / maxScale - center) > 3.4e38) return invalidPlacement()
+  }
   const sameRoster = sameBlockArray(fromP.blocks, toP.blocks)
-  const sameScale = Math.abs(fromP.scale - toP.scale) <= 1e-6
+  const sameScale = fromP.scale === toP.scale
 
-  const setB = new Set<number>(toP.blocks)
-  const retained = fromP.blocks.filter((b) => setB.has(b))
-  const hasOut = retained.length < fromP.blocks.length
-  const hasIn = retained.length < toP.blocks.length
-
+  // Placement block ids are sorted. Accumulate the bounds during the
+  // intersection so each candidate edge needs no temporary set or array.
+  let retainedCount = 0
+  let j = 0
   let dMax = 0
+  let maxOffsetPx = 0
+  let maxScreenY = 0
   let sumSq = 0
-  for (let i = 0; i < retained.length; i++) {
-    const blk = blocks[retained[i]]
+  for (const id of fromP.blocks) {
+    while (j < toP.blocks.length && toP.blocks[j] < id) j++
+    if (toP.blocks[j] !== id) continue
+    retainedCount++
+    const blk = blocks[id]
     for (let s = blk.startStaff; s <= blk.endStaff; s++) {
       const d = Math.abs(syB[s] - syA[s])
+      // scale * deltaY = screenY - scale * centerY is affine in the
+      // blend, so the largest absolute rounding exposure is at an end.
+      const center = staffGeoms[s].centerY
+      maxScreenY = Math.max(maxScreenY, Math.abs(syA[s]), Math.abs(syB[s]))
+      maxOffsetPx = Math.max(
+        maxOffsetPx,
+        Math.abs(syA[s] - center * fromP.scale),
+        Math.abs(syB[s] - center * toP.scale)
+      )
       if (d > dMax) dMax = d
       sumSq += d * d
     }
   }
+  // Subtraction can still overflow for finite operands of opposite sign.
+  if (!Number.isFinite(maxOffsetPx) || !Number.isFinite(sumSq)) return invalidPlacement()
+  const hasOut = retainedCount < fromP.blocks.length
+  const hasIn = retainedCount < toP.blocks.length
 
   if (sameRoster && sameScale && dMax <= MOTION_ZERO_GLIDE_EPS_PX) {
     return {
@@ -289,11 +374,15 @@ export function certifyThreePhaseTransition(
   let tFadeOut = 0
   let tGlide = 0
   let tFadeIn = 0
+  let peakZoom = 0
+  let zoomLimit = MOTION_MAX_ZOOM_RATE
+  let velocityLimit = MOTION_MAX_VEL_PX_SEC
 
   if (options?.isCut) {
     mode = 'cut'
-  } else if (retained.length === 0) {
-    // Disjoint swap: fade out frozen `fromP`, then fade in frozen `toP` (zero blank-paper glide frames!)
+  } else if (retainedCount === 0) {
+    // Disjoint swaps cannot spend time gliding on blank paper. A scale
+    // change here would be instantaneous, so it requires an explicit cut.
     mode = sameScale ? 'inPlaceSwap' : 'zoomGlide'
     tFadeOut = hasOut ? MOTION_FADE_SEC : 0
     tFadeIn = hasIn ? MOTION_FADE_SEC : 0
@@ -303,36 +392,67 @@ export function certifyThreePhaseTransition(
     tFadeOut = hasOut ? MOTION_FADE_SEC : 0
     tFadeIn = hasIn ? MOTION_FADE_SEC : 0
     tGlide = 0
-  } else if (sameScale) {
-    mode = 'fixedZoomGlide'
-    tFadeOut = hasOut ? MOTION_FADE_SEC : 0
-    tFadeIn = hasIn ? MOTION_FADE_SEC : 0
-    const minGlide = dMax <= MOTION_MICRO_GLIDE_PX ? MOTION_MICRO_GLIDE_SEC : MOTION_FADE_SEC
-    tGlide = Math.max(minGlide, (1.875 * dMax) / MOTION_MAX_VEL_PX_SEC)
   } else {
-    mode = 'zoomGlide'
+    mode = sameScale ? 'fixedZoomGlide' : 'zoomGlide'
     tFadeOut = hasOut ? MOTION_FADE_SEC : 0
     tFadeIn = hasIn ? MOTION_FADE_SEC : 0
-    const dLn = Math.abs(Math.log(toP.scale / Math.max(1e-6, fromP.scale)))
+    const micro = Math.abs(fromP.scale - toP.scale) <= 1e-6 && dMax <= MOTION_MICRO_GLIDE_PX
+    peakZoom = zoomFactor(fromP.scale, toP.scale)
+    // Near the end of a downward zoom, cancellation in 1 - u is
+    // amplified by the scale ratio in a 60 Hz log-scale difference.
+    const scaleRatio = maxScale / minScale
+    zoomLimit -= 60 * Number.EPSILON * scaleRatio
+    // The quintic itself can round above 1. Allow 16 eps per sample
+    // for its products and sums, amplified by |from - to| / to.
+    // For ordinary zooms the duration padding already covers this.
+    const blendError = 16 * Number.EPSILON
+    if (fromP.scale > toP.scale) {
+      const blendErrorRate = 60 * 2 * blendError * (scaleRatio - 1)
+      if (blendErrorRate > MOTION_MAX_ZOOM_RATE * 1e-12) {
+        zoomLimit = Math.min(zoomLimit, MOTION_MAX_ZOOM_RATE - blendErrorRate)
+      }
+      // If u rounds above 1, rendering uses the undershot scale while
+      // deltaY divides by the floor. Bound |sy * (scale / safeS - 1)|
+      // at both ends of a 60 Hz difference, even for a stationary staff.
+      const scaleError = blendError * (fromP.scale - toP.scale)
+      const undershoot = Math.max(0, scaleError - (toP.scale - scaleFloor))
+      velocityLimit -= 60 * 2 * (undershoot / scaleFloor) * maxScreenY
+    }
+    // Account for binary64 blending before storage in the Float32 layout.
+    velocityLimit -= 60 * 2 * blendError * maxScreenY
+    // Float32 deltaY has relative error in the normal range and an
+    // absolute spacing of 2^-149 world units in the subnormal range.
+    velocityLimit -= 60 * 2 ** -23 * maxOffsetPx
+    velocityLimit -= 60 * 2 ** -148 * maxScale
+    // Rounding at both frame timestamps can stretch a nominal 1/60 s step.
+    const timeRelSlack = 60 * 4 * Number.EPSILON * Math.max(1, Math.abs(tStart), Math.abs(tEnd))
+    zoomLimit -= MOTION_MAX_ZOOM_RATE * timeRelSlack
+    velocityLimit -= MOTION_MAX_VEL_PX_SEC * timeRelSlack
     tGlide = Math.max(
-      MOTION_FADE_SEC,
-      (1.875 * dMax) / MOTION_MAX_VEL_PX_SEC,
-      (1.875 * dLn) / MOTION_MAX_ZOOM_RATE
+      micro ? MOTION_MICRO_GLIDE_SEC : MOTION_FADE_SEC,
+      velocityLimit > 0 ? (1.875 * dMax) / velocityLimit : Infinity,
+      zoomLimit > 0 ? (peakZoom / zoomLimit) * (1 + 1e-12) : Infinity
     )
   }
 
-  const totalTrans = tFadeOut + tGlide + tFadeIn
-  if (totalTrans > dur + 1e-9) {
+  const t0 = tStart
+  const t1 = t0 + tFadeOut
+  let t2 = t1 + tGlide
+  // Certify the actual binary64 interval used for interpolation. Adding
+  // a short glide to a large timestamp can round the duration down.
+  if (tGlide > 0 && Number.isFinite(t2)) {
+    while ((1.875 * dMax) / (t2 - t1) > velocityLimit ||
+           peakZoom / (t2 - t1) > zoomLimit) {
+      t2 += Number.EPSILON * Math.max(1, Math.abs(t1), Math.abs(t2))
+    }
+  }
+  const t3 = t2 + tFadeIn
+  if ((mode === 'zoomGlide' && t2 === t1) || !Number.isFinite(t3) || t3 - t0 > dur + 1e-9) {
     return {
       valid: false, mode, t0: tStart, t1: tStart, t2: tStart, t3: tStart,
       maxRetainedDispPx: dMax, sumSqRetainedDispPx: sumSq, minGapMarginPx: -1, maxInkDeficitPx: 0,
     }
   }
-
-  const t0 = tStart
-  const t1 = t0 + tFadeOut
-  const t2 = t1 + tGlide
-  const t3 = t2 + tFadeIn
 
   if (mode === 'cut' || options?.skipGeometryCheck) {
     return {
@@ -533,8 +653,19 @@ export function compileMotionRuns(
   return { runs, promotedCutShotIndices }
 }
 
+// The retained mask can occur on either side of t2 with different sounding
+// staves. Keep the four cases separate and leave the transferable run untouched.
+type GapPhase = 'outgoing' | 'retainedFrom' | 'retainedTo' | 'incoming'
+interface TransitionGaps {
+  staffGeoms: readonly StaffGeom[]
+  from: PlannedShot
+  to: PlannedShot
+  gaps: Partial<Record<GapPhase, DirectedFrame['omissions']>>
+}
+const gapCache = new WeakMap<CertifiedTransitionSegment, TransitionGaps>()
+
 /**
- * Stateless O(log T) sampler for a three-phase `MotionRun` (`Certificate === Sampler`).
+ * Stateless sampler with O(log T) transition lookup and O(log S) stationary shot lookup.
  * Outside active transition windows (`t <= t0` or `t >= t3`), returns the exact stationary
  * `shot.placement.layout` object reference so capture-surface dirty checks skip redundant DOM writes.
  */
@@ -550,7 +681,6 @@ export function sampleMotionRun(
   // Binary search for any active transition containing `t` (`t0 < t < t3`)
   let lo = 0
   let hi = trs.length - 1
-  let activeTr: CertifiedTransitionSegment | null = null
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1
     const seg = trs[mid]
@@ -559,50 +689,85 @@ export function sampleMotionRun(
     } else if (t >= seg.t3) {
       lo = mid + 1
     } else {
-      activeTr = seg
-      break
+      return sampleTransition(plan, seg, t)
     }
   }
 
-  if (!activeTr) {
-    // Stationary shot body: find shot containing `t` strictly respecting `t <= seg.t0 -> fromShot`
-    let sIdx = run.firstShot
-    for (let i = 0; i < trs.length; i++) {
-      if (t >= trs[i].t3) sIdx = trs[i].toShotIndex
-      else break
-    }
-    // Also advance across zero-motion hold boundaries inside the run
-    while (sIdx < run.lastShot && shots[sIdx + 1].startSec <= t) {
-      // Do not cross an upcoming transition whose t0 >= t
-      const nextTr = trs.find((seg) => seg.toShotIndex === sIdx + 1)
-      if (nextTr && t <= nextTr.t0) break
-      sIdx++
-    }
-    const shot = shots[sIdx]
-    return {
-      layout: shot.placement.layout,
-      scale: shot.placement.scale,
-      offsetY: shot.placement.offsetY,
-      svgH: shot.placement.svgH,
-      playheadX: plan.playheadX,
-      omissions: shot.omissions,
-      activeShotId: shot.id,
-      intent: shot.intent,
-      inTransition: false,
-    }
+  // lo separates completed transitions from upcoming ones. Only holds can lie between them.
+  const nextTr = lo < trs.length ? trs[lo] : undefined
+  let sLo = lo > 0 ? trs[lo - 1].toShotIndex : run.firstShot
+  let sHi = nextTr && t <= nextTr.t0 ? Math.min(run.lastShot, nextTr.toShotIndex - 1) : run.lastShot
+  while (sLo < sHi) {
+    const sMid = (sLo + sHi + 1) >>> 1
+    if (shots[sMid].startSec <= t) sLo = sMid
+    else sHi = sMid - 1
   }
+  const shot = shots[sLo]
+  return {
+    layout: shot.placement.layout,
+    scale: shot.placement.scale,
+    offsetY: shot.placement.offsetY,
+    svgH: shot.placement.svgH,
+    playheadX: plan.playheadX,
+    omissions: shot.omissions,
+    activeShotId: shot.id,
+    intent: shot.intent,
+    inTransition: false,
+  }
+}
 
+function sampleTransition(plan: PresentationPlan, activeTr: CertifiedTransitionSegment, t: number): DirectedFrame {
+  const shots = plan.shots
   const fromShot = shots[activeTr.fromShotIndex]
   const toShot = shots[activeTr.toShotIndex]
   const fromP = fromShot.placement
   const toP = toShot.placement
+  const activeShot = t < activeTr.t2 ? fromShot : toShot
+  const moving = t >= activeTr.t1 && t < activeTr.t2
+  const glide = moving ? smootherstep((t - activeTr.t1) / Math.max(1e-9, activeTr.t2 - activeTr.t1)) : 0
+  const scale = moving ? fromP.scale * (1 - glide) + toP.scale * glide : activeShot.placement.scale
+
+  // The horizontal camera only reads scale. Defer per-staff work until a
+  // renderer needs it, sharing the same visibility mask in either read order.
+  let detail: ReturnType<typeof transitionLayout> | undefined
+  let omissionsMemo: DirectedFrame['omissions'] | undefined
+  const materialize = () => detail ??= transitionLayout(plan, activeTr, t, glide, scale)
+  return {
+    get layout() { return materialize().layout },
+    scale,
+    offsetY: moving ? 0 : activeShot.placement.offsetY,
+    svgH: activeShot.placement.svgH,
+    playheadX: plan.playheadX,
+    get omissions() {
+      if (omissionsMemo) return omissionsMemo
+      if (!activeShot.sounding) return activeShot.omissions
+      const { layout, gapPhase } = materialize()
+      let cached = gapCache.get(activeTr)
+      if (!cached || cached.staffGeoms !== plan.staffGeoms || cached.from !== fromShot || cached.to !== toShot) {
+        cached = { staffGeoms: plan.staffGeoms, from: fromShot, to: toShot, gaps: {} }
+        gapCache.set(activeTr, cached)
+      }
+      omissionsMemo = cached.gaps[gapPhase] ??= computeOmittedGapsForMask(
+        layout.visible, activeShot.sounding, plan.staffGeoms
+      )
+      return omissionsMemo
+    },
+    activeShotId: activeShot.id,
+    intent: activeShot.intent,
+    inTransition: true,
+  }
+}
+
+function transitionLayout(
+  plan: PresentationPlan, activeTr: CertifiedTransitionSegment, t: number, glide: number, scale: number
+) {
+  const fromP = plan.shots[activeTr.fromShotIndex].placement
+  const toP = plan.shots[activeTr.toShotIndex].placement
   const S = plan.staffCount
   const opacity = new Float32Array(S)
   const visible = new Uint8Array(S)
   const deltaY = new Float32Array(S)
-
-  let scale: number
-  let offsetY: number
+  let gapPhase: GapPhase
   let topAnchorDeltaY: number
   let worldTopY: number
   let worldBottomY: number
@@ -611,8 +776,7 @@ export function sampleMotionRun(
     // Phase 1 (Fade-out): ALL blocks of `fromP` frozen at `fromP.screenY`, outgoing `1 -> 0`
     const u = (t - activeTr.t0) / Math.max(1e-9, activeTr.t1 - activeTr.t0)
     const fade = 1 - smootherstep(u)
-    scale = fromP.scale
-    offsetY = fromP.offsetY
+    gapPhase = fade > 1e-4 ? 'outgoing' : 'retainedFrom'
     deltaY.set(fromP.layout.deltaY)
     topAnchorDeltaY = fromP.layout.topAnchorDeltaY
     worldTopY = fromP.layout.worldTopY
@@ -628,9 +792,8 @@ export function sampleMotionRun(
     }
   } else if (t < activeTr.t2) {
     // Phase 2 (Glide): ONLY retained blocks visible (`alpha = 1`), exact affine quintic blend
-    const u = smootherstep((t - activeTr.t1) / Math.max(1e-9, activeTr.t2 - activeTr.t1))
-    scale = fromP.scale * (1 - u) + toP.scale * u
-    offsetY = 0
+    const u = glide
+    gapPhase = 'retainedFrom'
     const safeS = Math.max(1e-6, scale)
     for (let s = 0; s < S; s++) {
       const sy = activeTr.fromScreenY[s] * (1 - u) + activeTr.toScreenY[s] * u
@@ -648,8 +811,6 @@ export function sampleMotionRun(
     // Phase 3 (Fade-in): ALL blocks of `toP` frozen at `toP.screenY`, incoming `0 -> 1`
     const u = (t - activeTr.t2) / Math.max(1e-9, activeTr.t3 - activeTr.t2)
     const fade = smootherstep(u)
-    scale = toP.scale
-    offsetY = toP.offsetY
     deltaY.set(toP.layout.deltaY)
     topAnchorDeltaY = toP.layout.topAnchorDeltaY
     worldTopY = toP.layout.worldTopY
@@ -669,6 +830,7 @@ export function sampleMotionRun(
       }
     }
     // Disjoint boundary `t === t2`: keep incoming softly attached (`alpha = 0.002`) so `visibleCount > 0`
+    gapPhase = fade > 1e-4 || !anyVis ? 'incoming' : 'retainedTo'
     if (!anyVis) {
       for (let s = 0; s < S; s++) {
         if (activeTr.incomingStaffMask[s]) {
@@ -691,21 +853,5 @@ export function sampleMotionRun(
     isIdentity: false,
   }
 
-  const activeShot = t < activeTr.t2 ? fromShot : toShot
-  const soundingMask = activeShot.sounding
-  const omissions = soundingMask
-    ? computeOmittedGapsForMask(visible, soundingMask, plan.staffGeoms)
-    : activeShot.omissions
-
-  return {
-    layout,
-    scale,
-    offsetY,
-    svgH: activeShot.placement.svgH,
-    playheadX: plan.playheadX,
-    omissions,
-    activeShotId: activeShot.id,
-    intent: activeShot.intent,
-    inTransition: true,
-  }
+  return { layout, gapPhase }
 }
