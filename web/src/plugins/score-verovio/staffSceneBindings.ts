@@ -1,5 +1,6 @@
 import type { StaffGeom } from './staffGutter'
 import type { FrameLayout } from './placementSolver'
+import { TOP_PINNED_CLEARANCE_WORLD } from './staffInkProfiles'
 
 export interface AttachedElementBinding {
   el: SVGGElement
@@ -20,12 +21,17 @@ export interface TopPinnedElementBinding {
   el: SVGGElement
   baseTransform: string
   nativeScaleY: number
+  /** Original uncondensed world-space horizontal bounds of this top-pinned element. */
+  origLeft?: number
+  origRight?: number
   /** Original uncondensed world-space top Y of this top-pinned element (for stacked headroom). */
   origTopY?: number
   /** Original uncondensed world-space bottom Y of this top-pinned element (for collision clearance). */
   origBottomY?: number
   /** Original uncondensed world-space height of this top-pinned element (for local headroom budget). */
   origHeight?: number
+  /** Optional per-element upper ink top Y per staff (used by system-level volta spans). */
+  staffUpperInkTopY?: Float32Array
 }
 
 export interface BarLineBlockSpan {
@@ -75,6 +81,8 @@ export interface MeasureCondenseBinding {
   staves: Array<{ staffIdx: number; el: SVGGElement; baseTransform: string; nativeScaleY: number }>
   attachedEls: AttachedElementBinding[]
   topPinnedEls: TopPinnedElementBinding[]
+  /** Lower-staff replicas of authoritative system-top tempos, hidden in condensed mode and restored in identity mode. */
+  suppressedEls?: Array<{ el: SVGGElement; baseTransform: string }>
   barLineSegments: BarLineSegmentBinding[]
   /** Per-staff upper ink top Y in this specific measure (populated only when topPinnedEls is non-empty). */
   staffUpperInkTopY?: Float32Array
@@ -95,6 +103,71 @@ export interface SystemCondenseBinding {
 }
 
 const TOP_PINNED_CLASSES = new Set(['mNum', 'tempo', 'reh'])
+const NON_TEXT_GRAPHIC_SELECTOR = 'path, line, rect, circle, ellipse, polygon, polyline, use'
+
+function extractPureTextSignature(el: Element): string | null {
+  if (el.querySelector('text') === null) return null
+  if (el.querySelector(NON_TEXT_GRAPHIC_SELECTOR) !== null) return null
+  const sig = (el.textContent ?? '').normalize('NFC').replace(/\s+/g, ' ').trim()
+  return sig.length > 0 ? sig : null
+}
+
+function sameOptionalTstamp(a: string | null, b: string | null): boolean {
+  const ta = a?.trim() ?? ''
+  const tb = b?.trim() ?? ''
+  if (!ta && !tb) return true
+  if (!ta || !tb) return false
+  const na = Number(ta)
+  const nb = Number(tb)
+  if (Number.isFinite(na) && Number.isFinite(nb)) return Math.abs(na - nb) <= 1e-6
+  return ta === tb
+}
+
+/**
+ * Identify lower-staff `<g class="dir|tempo">` markings inside a measure that are exact
+ * same-timestamp, above-placed text replicas of an authoritative top-pinned `<g class="tempo">`.
+ * shortcut: matches only when an authoritative staff-1 g.tempo exists, upgrade if explicit system-dir schema is added.
+ */
+export function collectSuppressedSystemHeaderReplicas(
+  mEl: Element,
+  staffCount?: number
+): SVGGElement[] {
+  const topTempos: Array<{ sig: string; tstamp: string | null }> = []
+  for (const child of Array.from(mEl.children)) {
+    if (child.tagName.toLowerCase() !== 'g') continue
+    const cls = (child.getAttribute('class') ?? '').trim().split(/\s+/)[0] ?? ''
+    if (cls !== 'tempo') continue
+    if ((child.getAttribute('data-place') ?? '').trim().toLowerCase() === 'below') continue
+    if (child.hasAttribute('data-endid')) continue
+    const rawStaff = (child.getAttribute('data-staff') ?? '').trim().split(/\s+/)[0] ?? ''
+    const staffNum = rawStaff ? Number.parseInt(rawStaff, 10) : 1
+    if (staffNum !== 1) continue
+    const sig = extractPureTextSignature(child)
+    if (sig) topTempos.push({ sig, tstamp: child.getAttribute('data-tstamp') })
+  }
+  if (topTempos.length === 0) return []
+
+  const replicas: SVGGElement[] = []
+  for (const child of Array.from(mEl.children)) {
+    if (child.tagName.toLowerCase() !== 'g') continue
+    const gEl = child as SVGGElement
+    const cls = (gEl.getAttribute('class') ?? '').trim().split(/\s+/)[0] ?? ''
+    if (cls !== 'dir' && cls !== 'tempo') continue
+    if ((gEl.getAttribute('data-place') ?? '').trim().toLowerCase() === 'below') continue
+    if (gEl.hasAttribute('data-endid')) continue
+    const rawStaff = (gEl.getAttribute('data-staff') ?? '').trim().split(/\s+/)[0] ?? ''
+    const staffNum = rawStaff ? Number.parseInt(rawStaff, 10) : Number.NaN
+    if (!Number.isInteger(staffNum) || staffNum <= 1) continue
+    if (staffCount !== undefined && staffNum > staffCount) continue
+    const sig = extractPureTextSignature(gEl)
+    if (!sig) continue
+    const tstamp = gEl.getAttribute('data-tstamp')
+    if (topTempos.some((t) => t.sig === sig && sameOptionalTstamp(t.tstamp, tstamp))) {
+      replicas.push(gEl)
+    }
+  }
+  return replicas
+}
 
 const VERTICAL_PATH_RE =
   /^\s*M\s*([+-]?[\d.]+)[,\s]+([+-]?[\d.]+)\s+L\s*([+-]?[\d.]+)[,\s]+([+-]?[\d.]+)\s*$/i
@@ -264,6 +337,8 @@ export function indexMeasureCondenseBinding(
   const staves: MeasureCondenseBinding['staves'] = []
   const attachedEls: AttachedElementBinding[] = []
   const topPinnedEls: TopPinnedElementBinding[] = []
+  const suppressedEls: Array<{ el: SVGGElement; baseTransform: string }> = []
+  const replicaSet = new Set<SVGGElement>(collectSuppressedSystemHeaderReplicas(mEl, staffCount))
   const barLineSegments: BarLineSegmentBinding[] = []
   const barLineMeta: Array<{ worldX: number; worldY1: number }> = []
   const textBoxes: Array<{
@@ -379,9 +454,19 @@ export function indexMeasureCondenseBinding(
         el: gEl,
         baseTransform: gEl.getAttribute('transform') ?? '',
         nativeScaleY: computeNativeScaleY(gEl, mapPoint),
+        origLeft: box?.left !== undefined && Number.isFinite(box.left) ? box.left : undefined,
+        origRight: box?.right !== undefined && Number.isFinite(box.right) ? box.right : undefined,
         origTopY: box && Number.isFinite(box.top) ? box.top : undefined,
         origBottomY: box && Number.isFinite(box.bottom) ? box.bottom : undefined,
         origHeight,
+      })
+      continue
+    }
+
+    if (replicaSet.has(gEl)) {
+      suppressedEls.push({
+        el: gEl,
+        baseTransform: gEl.getAttribute('transform') ?? '',
       })
       continue
     }
@@ -511,6 +596,7 @@ export function indexMeasureCondenseBinding(
     staves,
     attachedEls,
     topPinnedEls,
+    suppressedEls: suppressedEls.length > 0 ? suppressedEls : undefined,
     barLineSegments,
     staffHasRequiredNotation,
     coupledPairs,
@@ -594,7 +680,9 @@ export function indexSystemCondenseBinding(
   systemEl: SVGGElement | null,
   staffGeoms: readonly StaffGeom[],
   mapPoint: (el: Element, x: number, y: number) => { x: number; y: number },
-  mapBBox: (el: SVGGraphicsElement) => { top: number; bottom: number; centerY: number } | null,
+  mapBBox: (
+    el: SVGGraphicsElement
+  ) => { left?: number; right?: number; top: number; bottom: number; centerY: number } | null,
   staffToBlockIdx?: Int32Array
 ): SystemCondenseBinding {
   const grpSyms: GrpSymBinding[] = []
@@ -676,10 +764,20 @@ export function indexSystemCondenseBinding(
     // Volta brackets (`<g class="ending">`) are system-level siblings of measures in Verovio SVG
     if (tag === 'g' && child.classList.contains('ending')) {
       const gEl = child as SVGGElement
+      const box = mapBBox(gEl)
+      const origHeight =
+        box && Number.isFinite(box.top) && Number.isFinite(box.bottom)
+          ? Math.max(0, box.bottom - box.top)
+          : undefined
       topPinnedEls.push({
         el: gEl,
         baseTransform: gEl.getAttribute('transform') ?? '',
         nativeScaleY: computeNativeScaleY(gEl, mapPoint),
+        origLeft: box?.left !== undefined && Number.isFinite(box.left) ? box.left : undefined,
+        origRight: box?.right !== undefined && Number.isFinite(box.right) ? box.right : undefined,
+        origTopY: box && Number.isFinite(box.top) ? box.top : undefined,
+        origBottomY: box && Number.isFinite(box.bottom) ? box.bottom : undefined,
+        origHeight,
       })
     }
   }
@@ -835,6 +933,21 @@ function updateBarLineSegment(seg: BarLineSegmentBinding, layout: FrameLayout): 
   )
 }
 
+function resolveTopAnchor(layout: FrameLayout): { ownerStaff: number; pinOpacity: number } {
+  if (layout.topAnchorStaffIdx !== undefined) {
+    const s = layout.topAnchorStaffIdx
+    return {
+      ownerStaff: s,
+      pinOpacity: s >= 0 ? Math.max(0, Math.min(1, layout.topAnchorOpacity ?? 1)) : 0,
+    }
+  }
+  for (let s = 0; s < layout.visible.length; s++) {
+    const op = layout.visible[s] ? (layout.opacity[s] ?? 1) : 0
+    if (op > 0.002) return { ownerStaff: s, pinOpacity: Math.min(1, op) }
+  }
+  return { ownerStaff: -1, pinOpacity: 0 }
+}
+
 /**
  * Apply vertical FrameLayout to one visible measure (zero DOM layout reads).
  */
@@ -862,57 +975,54 @@ export function applyCondensationToMeasure(
     }
   }
 
-  const TOP_PINNED_CLEARANCE_WORLD = 160
-  let maxOp = 0
-  for (let s = 0; s < layout.opacity.length; s++) {
-    const op = layout.visible[s] ? layout.opacity[s] : 0
-    if (op > maxOp) maxOp = op
+  if (binding.suppressedEls) {
+    for (const sup of binding.suppressedEls) {
+      if (layout.isIdentity) {
+        applyVisibilityOpacity(sup.el, 1)
+        applyTranslateY(sup.el, sup.baseTransform, 0)
+      } else {
+        applyVisibilityOpacity(sup.el, 0)
+      }
+    }
   }
 
-  // Lift all top-pinned markings in a measure as ONE rigid vertical group so stacked elements
-  // (e.g. metronome `(♩ = ♩)` above `L'istesso tempo`, or rehearsal mark above tempo) never
-  // compress into each other when clearing the topmost visible staff's upper ink.
-  let measureTopLift = 0
-  if (
-    binding.topPinnedEls.length > 0 &&
-    !layout.isIdentity &&
-    maxOp > 0.002 &&
-    binding.staffUpperInkTopY &&
-    binding.staffUpperInkTopY.length === layout.opacity.length
-  ) {
-    let maxOrigBottomY = Number.NEGATIVE_INFINITY
+  if (layout.isIdentity) {
     for (const pinned of binding.topPinnedEls) {
-      if (pinned.origBottomY !== undefined && pinned.origBottomY > maxOrigBottomY) {
-        maxOrigBottomY = pinned.origBottomY
+      applyVisibilityOpacity(pinned.el, 1)
+      applyTranslateY(pinned.el, pinned.baseTransform, 0)
+    }
+  } else if (binding.topPinnedEls.length > 0) {
+    const { ownerStaff, pinOpacity } = resolveTopAnchor(layout)
+    if (ownerStaff < 0 || pinOpacity <= 0.002) {
+      for (const pinned of binding.topPinnedEls) {
+        applyVisibilityOpacity(pinned.el, 0)
+      }
+    } else {
+      // Lift all top-pinned markings in a measure as ONE rigid vertical group using pure
+      // immutable geometry of `ownerStaff` (never blending lift weights by staff opacity).
+      let measureTopLift = 0
+      if (binding.staffUpperInkTopY && ownerStaff < binding.staffUpperInkTopY.length) {
+        let maxOrigBottomY = Number.NEGATIVE_INFINITY
+        for (const pinned of binding.topPinnedEls) {
+          if (pinned.origBottomY !== undefined && pinned.origBottomY > maxOrigBottomY) {
+            maxOrigBottomY = pinned.origBottomY
+          }
+        }
+        if (Number.isFinite(maxOrigBottomY)) {
+          const placedBottomY = maxOrigBottomY + layout.topAnchorDeltaY
+          const staffInkTopY = binding.staffUpperInkTopY[ownerStaff] + layout.deltaY[ownerStaff]
+          measureTopLift = Math.max(
+            0,
+            placedBottomY - (staffInkTopY - TOP_PINNED_CLEARANCE_WORLD)
+          )
+        }
+      }
+      const sharedTopDeltaY = layout.topAnchorDeltaY - measureTopLift
+      for (const pinned of binding.topPinnedEls) {
+        applyVisibilityOpacity(pinned.el, pinOpacity)
+        applyTranslateY(pinned.el, pinned.baseTransform, sharedTopDeltaY * pinned.nativeScaleY)
       }
     }
-    if (Number.isFinite(maxOrigBottomY)) {
-      let remaining = maxOp
-      let liftSum = 0
-      let liftWeightSum = 0
-      const placedBottomY = maxOrigBottomY + layout.topAnchorDeltaY
-      for (let s = 0; s < layout.opacity.length && remaining > 1e-6; s++) {
-        const w = layout.visible[s] ? layout.opacity[s] : 0
-        if (w <= 0) continue
-        const share = Math.min(remaining, w)
-        const staffInkTopY = binding.staffUpperInkTopY[s] + layout.deltaY[s]
-        const clearanceNeeded = Math.max(
-          0,
-          placedBottomY - (staffInkTopY - TOP_PINNED_CLEARANCE_WORLD)
-        )
-        liftSum += clearanceNeeded * share
-        liftWeightSum += share
-        remaining -= share
-      }
-      if (liftWeightSum > 0) {
-        measureTopLift = liftSum / liftWeightSum
-      }
-    }
-  }
-
-  const sharedTopDeltaY = layout.topAnchorDeltaY - measureTopLift
-  for (const pinned of binding.topPinnedEls) {
-    applyTranslateY(pinned.el, pinned.baseTransform, sharedTopDeltaY * pinned.nativeScaleY)
   }
 
   for (const seg of binding.barLineSegments) {
@@ -950,7 +1060,32 @@ export function applyCondensationToSystem(
       applyTranslateY(gs.el, gs.baseTransform, layout.deltaY[gs.staffIdx] * gs.nativeScaleY)
     }
   }
-  for (const pinned of sysBinding.topPinnedEls) {
-    applyTranslateY(pinned.el, pinned.baseTransform, layout.topAnchorDeltaY * pinned.nativeScaleY)
+  if (layout.isIdentity) {
+    for (const pinned of sysBinding.topPinnedEls) {
+      applyVisibilityOpacity(pinned.el, 1)
+      applyTranslateY(pinned.el, pinned.baseTransform, 0)
+    }
+  } else if (sysBinding.topPinnedEls.length > 0) {
+    const { ownerStaff, pinOpacity } = resolveTopAnchor(layout)
+    if (ownerStaff < 0 || pinOpacity <= 0.002) {
+      for (const pinned of sysBinding.topPinnedEls) {
+        applyVisibilityOpacity(pinned.el, 0)
+      }
+    } else {
+      for (const pinned of sysBinding.topPinnedEls) {
+        let lift = 0
+        if (
+          pinned.origBottomY !== undefined &&
+          pinned.staffUpperInkTopY &&
+          ownerStaff < pinned.staffUpperInkTopY.length
+        ) {
+          const placedBottomY = pinned.origBottomY + layout.topAnchorDeltaY
+          const staffInkTopY = pinned.staffUpperInkTopY[ownerStaff] + layout.deltaY[ownerStaff]
+          lift = Math.max(0, placedBottomY - (staffInkTopY - TOP_PINNED_CLEARANCE_WORLD))
+        }
+        applyVisibilityOpacity(pinned.el, pinOpacity)
+        applyTranslateY(pinned.el, pinned.baseTransform, (layout.topAnchorDeltaY - lift) * pinned.nativeScaleY)
+      }
+    }
   }
 }

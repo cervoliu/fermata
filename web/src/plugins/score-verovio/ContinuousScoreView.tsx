@@ -74,6 +74,8 @@ import {
   normalizeStaffDependencies,
   stampBlockInkRange,
   stampRefinedStaffInk,
+  TOP_PINNED_CLEARANCE_WORLD,
+  worldXToBinRange,
   type SceneInkGeometry,
   type StaffDependency,
 } from './staffInkProfiles'
@@ -98,6 +100,7 @@ import {
   applyCondensationToMeasure,
   applyCondensationToSystem,
   attachCrossMeasureBarlineTextGaps,
+  collectSuppressedSystemHeaderReplicas,
   indexMeasureCondenseBinding,
   indexSystemCondenseBinding,
   MeasureCondenseBinding,
@@ -1842,8 +1845,15 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       el.style.display = 'none'
     })
 
-    // Resolve g.dir label collisions BEFORE measuring final ink bounds
-    resolveDirCollisions(worldEl)
+    // Resolve g.dir label collisions BEFORE measuring final ink bounds, skipping lower-staff
+    // replicas of authoritative top-pinned system tempos so they never push condensed controls.
+    const suppressedReplicaSet = new Set<Element>()
+    for (const mEl of Array.from(worldEl.querySelectorAll<SVGGElement>('g.measure'))) {
+      for (const rep of collectSuppressedSystemHeaderReplicas(mEl)) {
+        suppressedReplicaSet.add(rep)
+      }
+    }
+    resolveDirCollisions(worldEl, suppressedReplicaSet)
 
     const pageMarginEl = worldEl.querySelector('g.page-margin')
     const fallbackOffset = parsePageMarginOffset(pageMarginEl)
@@ -2094,7 +2104,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       // L-02: Measure actual ink bounds for measures carrying attached spanning notation (slurs,
       // hairpins, ties, directions) so wide extending graphics are never prematurely culled.
       const inkBox =
-        needFallbackBounds || binding.attachedEls.length > 0 ? mapBBoxForEl(mEl) : null
+        needFallbackBounds || binding.attachedEls.length > 0 || binding.topPinnedEls.length > 0
+          ? mapBBoxForEl(mEl)
+          : null
       if (needFallbackBounds) {
         musicalLeft = inkBox ? inkBox.left : seqIdx * 1500
         musicalRight = inkBox ? inkBox.right : musicalLeft + 1500
@@ -2208,23 +2220,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     for (let seq = 0; seq < M; seq++) {
       const { binding } = measures[seq]
-      let staffUpperInkTopY: Float32Array | undefined
-      if (binding.topPinnedEls.length > 0 && S > 0) {
-        let maxPinH = 0
-        let minTop = Number.POSITIVE_INFINITY
-        let maxBot = Number.NEGATIVE_INFINITY
-        for (const p of binding.topPinnedEls) {
-          if (p.origHeight !== undefined && p.origHeight > maxPinH) maxPinH = p.origHeight
-          if (p.origTopY !== undefined && p.origTopY < minTop) minTop = p.origTopY
-          if (p.origBottomY !== undefined && p.origBottomY > maxBot) maxBot = p.origBottomY
-        }
-        const unionSpan =
-          Number.isFinite(minTop) && Number.isFinite(maxBot) ? Math.max(0, maxBot - minTop) : 0
-        inkTable.topPinnedHeight[seq] = Math.ceil(Math.max(maxPinH, unionSpan))
-        staffUpperInkTopY = new Float32Array(S)
-        for (let s = 0; s < S; s++) staffUpperInkTopY[s] = staffGeoms[s].topY
-        binding.staffUpperInkTopY = staffUpperInkTopY
-      }
 
       for (const { staffIdx, el } of binding.staves) {
         const box = mapBBoxForEl(el)
@@ -2236,9 +2231,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           const bTopY = staffGeoms[blk.startStaff]?.topY ?? 0
           const bBotY = staffGeoms[blk.endStaff]?.bottomY ?? 0
           stampRefinedStaffInk(el, box, blockProfiles[bId], bTopY, bBotY, mapBBoxForEl)
-        }
-        if (staffUpperInkTopY && box.top < staffUpperInkTopY[staffIdx]) {
-          staffUpperInkTopY[staffIdx] = box.top
         }
       }
 
@@ -2327,9 +2319,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
             )
           }
         }
-        if (staffUpperInkTopY && box.top < staffUpperInkTopY[staffIdx]) {
-          staffUpperInkTopY[staffIdx] = box.top
-        }
       }
     }
 
@@ -2338,6 +2327,124 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       stageRoster.blocks,
       inkTable
     )
+
+    // Pass 2: Resolve exact X-span upper-ink clearance and solver headroom for all top-pinned
+    // measure groups and system voltas AFTER the complete scene ink profiles are populated
+    // (captures cross-barline overflow into subsequent measures without unrelated whole-bar lift).
+    const blockPinTopHead = new Float32Array(Math.max(1, M) * B)
+    if (S > 0 && M > 0) {
+      const top0 = staffGeoms[0]?.topY ?? 0
+      const stampPinGroup = (
+        pins: readonly {
+          origLeft?: number
+          origRight?: number
+          origTopY?: number
+          origBottomY?: number
+          origHeight?: number
+        }[],
+        fallbackSeq: number
+      ): Float32Array => {
+        const upperInkTopByStaff = new Float32Array(S)
+        for (let s = 0; s < S; s++) upperInkTopByStaff[s] = staffGeoms[s].topY
+        const maxBlockEx = new Float32Array(B)
+        let pinLeft = Number.POSITIVE_INFINITY
+        let pinRight = Number.NEGATIVE_INFINITY
+        let minTop = Number.POSITIVE_INFINITY
+        let maxBot = Number.NEGATIVE_INFINITY
+        let maxPinH = 0
+        let hasHoriz = false
+
+        for (const p of pins) {
+          if (p.origHeight !== undefined && p.origHeight > maxPinH) maxPinH = p.origHeight
+          if (p.origTopY !== undefined && p.origTopY < minTop) minTop = p.origTopY
+          if (p.origBottomY !== undefined && p.origBottomY > maxBot) maxBot = p.origBottomY
+          if (
+            binCount > 0 &&
+            p.origLeft !== undefined &&
+            p.origRight !== undefined &&
+            Number.isFinite(p.origLeft) &&
+            Number.isFinite(p.origRight) &&
+            p.origRight >= p.origLeft
+          ) {
+            hasHoriz = true
+            if (p.origLeft < pinLeft) pinLeft = p.origLeft
+            if (p.origRight > pinRight) pinRight = p.origRight
+            const [binLo, binHi] = worldXToBinRange(xOrigin, binWidth, binCount, p.origLeft, p.origRight)
+            for (let b = 0; b < B; b++) {
+              const topArr = blockProfiles[b].top
+              let ex = maxBlockEx[b]
+              for (let k = binLo; k <= binHi; k++) {
+                if (topArr[k] > ex) ex = topArr[k]
+              }
+              maxBlockEx[b] = ex
+            }
+          }
+        }
+
+        if (!hasHoriz && fallbackSeq >= 0) {
+          for (let b = 0; b < B; b++) {
+            maxBlockEx[b] = blockTopPad[fallbackSeq * B + b]
+          }
+        }
+
+        for (let b = 0; b < B; b++) {
+          const blk = stageRoster.blocks[b]
+          for (let s = blk.startStaff; s <= blk.endStaff; s++) {
+            upperInkTopByStaff[s] = staffGeoms[s].topY - maxBlockEx[b]
+          }
+        }
+
+        const unionSpan =
+          Number.isFinite(minTop) && Number.isFinite(maxBot) ? Math.max(0, maxBot - minTop) : 0
+        const pinSpanH = Math.ceil(Math.max(maxPinH, unionSpan))
+        const authoredSpan = Number.isFinite(minTop) ? Math.max(0, top0 - minTop) : 0
+        const effectivePinH = Math.ceil(Math.max(pinSpanH, authoredSpan - TOP_PINNED_CLEARANCE_WORLD))
+
+        let qFirst = fallbackSeq >= 0 ? fallbackSeq : 0
+        let qLast = fallbackSeq >= 0 ? fallbackSeq : -1
+        if (hasHoriz) {
+          if (fallbackSeq >= 0) {
+            while (qFirst > 0 && measures[qFirst - 1].geom.right > pinLeft + 1) qFirst--
+            while (qLast + 1 < M && measures[qLast + 1].geom.left < pinRight - 1) qLast++
+          } else {
+            qFirst = M
+            qLast = -1
+            for (let q = 0; q < M; q++) {
+              if (measures[q].geom.right >= pinLeft - 1 && measures[q].geom.left <= pinRight + 1) {
+                if (q < qFirst) qFirst = q
+                if (q > qLast) qLast = q
+              }
+            }
+          }
+        }
+
+        for (let q = qFirst; q <= qLast; q++) {
+          if (effectivePinH > inkTable.topPinnedHeight[q]) {
+            inkTable.topPinnedHeight[q] = effectivePinH
+          }
+          for (let b = 0; b < B; b++) {
+            const reqHead = Math.ceil(
+              Math.max(authoredSpan, maxBlockEx[b] + TOP_PINNED_CLEARANCE_WORLD + pinSpanH)
+            )
+            const idx = q * B + b
+            if (reqHead > blockPinTopHead[idx]) blockPinTopHead[idx] = reqHead
+          }
+        }
+
+        return upperInkTopByStaff
+      }
+
+      for (let seq = 0; seq < M; seq++) {
+        const { binding } = measures[seq]
+        if (binding.topPinnedEls.length > 0) {
+          binding.staffUpperInkTopY = stampPinGroup(binding.topPinnedEls, seq)
+        }
+      }
+      for (const volta of systemBinding.topPinnedEls) {
+        volta.staffUpperInkTopY = stampPinGroup([volta], -1)
+      }
+    }
+
     const inkGeometry: SceneInkGeometry = {
       generation: 1,
       staffCount: S,
@@ -2352,6 +2459,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       familyByBlock: stageRoster.familyByBlock,
       blockTopPad,
       blockBotPad,
+      blockPinTopHead,
       blockSpanH,
     }
 

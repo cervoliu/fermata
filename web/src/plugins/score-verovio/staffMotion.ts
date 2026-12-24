@@ -52,8 +52,8 @@ export interface CertifiedTransitionSegment {
   readonly t3: number // transEndSec
   readonly fromScreenY: Float64Array
   readonly toScreenY: Float64Array
-  readonly fromTopAnchorY: number
-  readonly toTopAnchorY: number
+  readonly fromTopStaffIdx: number
+  readonly toTopStaffIdx: number
   readonly fromWorldTopY: number
   readonly toWorldTopY: number
   readonly fromWorldBottomY: number
@@ -526,7 +526,10 @@ export function compileMotionRuns(
   for (let k = 1; k < nShots; k++) {
     const prev = shots[k - 1]
     const cur = shots[k]
-    if (cur.transition.kind === 'cut') {
+    if (
+      cur.transition.kind === 'cut' ||
+      prev.placement.isOverviewIdentity !== cur.placement.isOverviewIdentity
+    ) {
       flushRun(runStartIdx, k - 1, curSegs)
       curSegs = []
       runStartIdx = k
@@ -624,7 +627,6 @@ export function compileMotionRuns(
       else if (inT) incomingStaffMask[s] = 1
     }
 
-    const top0 = staffGeoms[0]?.topY ?? 0
     curSegs.push({
       fromShotIndex: k - 1,
       toShotIndex: k,
@@ -635,8 +637,8 @@ export function compileMotionRuns(
       t3: cert.t3,
       fromScreenY: fromSY,
       toScreenY: toSY,
-      fromTopAnchorY: (top0 + fromP.layout.topAnchorDeltaY) * fromP.scale + fromP.offsetY,
-      toTopAnchorY: (top0 + toP.layout.topAnchorDeltaY) * toP.scale + toP.offsetY,
+      fromTopStaffIdx: fromP.blocks.length > 0 ? blocks[fromP.blocks[0]].startStaff : -1,
+      toTopStaffIdx: toP.blocks.length > 0 ? blocks[toP.blocks[0]].startStaff : -1,
       fromWorldTopY: fromP.layout.worldTopY * fromP.scale + fromP.offsetY,
       toWorldTopY: toP.layout.worldTopY * toP.scale + toP.offsetY,
       fromWorldBottomY: fromP.layout.worldBottomY * fromP.scale + fromP.offsetY,
@@ -768,7 +770,6 @@ function transitionLayout(
   const visible = new Uint8Array(S)
   const deltaY = new Float32Array(S)
   let gapPhase: GapPhase
-  let topAnchorDeltaY: number
   let worldTopY: number
   let worldBottomY: number
 
@@ -778,7 +779,6 @@ function transitionLayout(
     const fade = 1 - smootherstep(u)
     gapPhase = fade > 1e-4 ? 'outgoing' : 'retainedFrom'
     deltaY.set(fromP.layout.deltaY)
-    topAnchorDeltaY = fromP.layout.topAnchorDeltaY
     worldTopY = fromP.layout.worldTopY
     worldBottomY = fromP.layout.worldBottomY
     for (let s = 0; s < S; s++) {
@@ -803,8 +803,6 @@ function transitionLayout(
         visible[s] = 1
       }
     }
-    const topAnchorY = activeTr.fromTopAnchorY * (1 - u) + activeTr.toTopAnchorY * u
-    topAnchorDeltaY = topAnchorY / safeS - (plan.staffGeoms[0]?.topY ?? 0)
     worldTopY = (activeTr.fromWorldTopY * (1 - u) + activeTr.toWorldTopY * u) / safeS
     worldBottomY = (activeTr.fromWorldBottomY * (1 - u) + activeTr.toWorldBottomY * u) / safeS
   } else {
@@ -812,7 +810,6 @@ function transitionLayout(
     const u = (t - activeTr.t2) / Math.max(1e-9, activeTr.t3 - activeTr.t2)
     const fade = smootherstep(u)
     deltaY.set(toP.layout.deltaY)
-    topAnchorDeltaY = toP.layout.topAnchorDeltaY
     worldTopY = toP.layout.worldTopY
     worldBottomY = toP.layout.worldBottomY
     let anyVis = false
@@ -841,11 +838,79 @@ function transitionLayout(
     }
   }
 
+  // Top-pinned ownership & opacity track: always bound to an actual rendered top staff,
+  // switching owners only at zero opacity so annotations never drift or float over empty space.
+  const a = activeTr.fromTopStaffIdx
+  const b = activeTr.toTopStaffIdx
+  const aRetained = a >= 0 && activeTr.retainedStaffMask[a] > 0
+  const bRetained = b >= 0 && activeTr.retainedStaffMask[b] > 0
+  let topAnchorStaffIdx = -1
+  let topAnchorOpacity = 0
+
+  if (a >= 0 && a === b) {
+    topAnchorStaffIdx = a
+    topAnchorOpacity = 1
+  } else if (!aRetained && !bRetained) {
+    if (t < activeTr.t1 && a >= 0) {
+      topAnchorStaffIdx = a
+      topAnchorOpacity = 1 - smootherstep((t - activeTr.t0) / Math.max(1e-9, activeTr.t1 - activeTr.t0))
+    } else if (t >= activeTr.t2 && b >= 0) {
+      topAnchorStaffIdx = b
+      topAnchorOpacity = smootherstep((t - activeTr.t2) / Math.max(1e-9, activeTr.t3 - activeTr.t2))
+    }
+  } else if (!aRetained && bRetained) {
+    if (activeTr.t3 > activeTr.t1 + 1e-9) {
+      if (t < activeTr.t1) {
+        topAnchorStaffIdx = a
+        topAnchorOpacity = 1 - smootherstep((t - activeTr.t0) / Math.max(1e-9, activeTr.t1 - activeTr.t0))
+      } else {
+        topAnchorStaffIdx = b
+        topAnchorOpacity = smootherstep((t - activeTr.t1) / Math.max(1e-9, activeTr.t3 - activeTr.t1))
+      }
+    } else {
+      const u = (t - activeTr.t0) / Math.max(1e-9, activeTr.t1 - activeTr.t0)
+      if (u < 0.5) {
+        topAnchorStaffIdx = a
+        topAnchorOpacity = 1 - smootherstep(2 * u)
+      } else {
+        topAnchorStaffIdx = b
+        topAnchorOpacity = smootherstep(2 * u - 1)
+      }
+    }
+  } else if (aRetained && !bRetained) {
+    if (activeTr.t2 > activeTr.t0 + 1e-9) {
+      if (t < activeTr.t2) {
+        topAnchorStaffIdx = a
+        topAnchorOpacity = 1 - smootherstep((t - activeTr.t0) / Math.max(1e-9, activeTr.t2 - activeTr.t0))
+      } else {
+        topAnchorStaffIdx = b
+        topAnchorOpacity = smootherstep((t - activeTr.t2) / Math.max(1e-9, activeTr.t3 - activeTr.t2))
+      }
+    } else {
+      const u = (t - activeTr.t2) / Math.max(1e-9, activeTr.t3 - activeTr.t2)
+      if (u < 0.5) {
+        topAnchorStaffIdx = a
+        topAnchorOpacity = 1 - smootherstep(2 * u)
+      } else {
+        topAnchorStaffIdx = b
+        topAnchorOpacity = smootherstep(2 * u - 1)
+      }
+    }
+  }
+
+  const top0 = plan.staffGeoms[0]?.topY ?? 0
+  const topAnchorDeltaY =
+    topAnchorStaffIdx >= 0 && topAnchorStaffIdx < S
+      ? plan.staffGeoms[topAnchorStaffIdx].topY + deltaY[topAnchorStaffIdx] - top0
+      : 0
+
   const layout: FrameLayout = {
     deltaY,
     opacity,
     visible,
     topAnchorDeltaY,
+    topAnchorStaffIdx,
+    topAnchorOpacity,
     worldTopY,
     worldBottomY,
     inkWorldTopY: worldTopY,

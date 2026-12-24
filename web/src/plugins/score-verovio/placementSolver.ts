@@ -4,6 +4,7 @@ import { findVisibleMeasureRange } from './staffActivity'
 import {
   buildCoarseBlockProjections,
   createInkProfileRangeIndex,
+  TOP_PINNED_CLEARANCE_WORLD,
   worldXToBinRange,
   type InkProfileRangeIndex,
   type SceneInkGeometry,
@@ -40,6 +41,8 @@ export interface FrameLayout {
   readonly opacity: Float32Array
   readonly visible: Uint8Array
   readonly topAnchorDeltaY: number
+  readonly topAnchorStaffIdx?: number
+  readonly topAnchorOpacity?: number
   readonly worldTopY: number
   readonly worldBottomY: number
   readonly inkWorldTopY: number
@@ -266,6 +269,8 @@ export function buildIdentityFrameLayout(
     opacity: new Float32Array(staffCount).fill(1),
     visible: new Uint8Array(staffCount).fill(1),
     topAnchorDeltaY: 0,
+    topAnchorStaffIdx: staffCount > 0 ? 0 : -1,
+    topAnchorOpacity: staffCount > 0 ? 1 : 0,
     worldTopY: origWorldTopY,
     worldBottomY: origWorldBottomY,
     inkWorldTopY: origWorldTopY,
@@ -281,6 +286,8 @@ export function buildIdentityFrameLayout(
 export function frameLayoutsDiffer(next: FrameLayout, prev: FrameLayout): boolean {
   if (next === prev) return false
   if (next.isIdentity !== prev.isIdentity) return true
+  if ((next.topAnchorStaffIdx ?? -1) !== (prev.topAnchorStaffIdx ?? -1)) return true
+  if (Math.abs((next.topAnchorOpacity ?? 1) - (prev.topAnchorOpacity ?? 1)) > 1e-4) return true
   if (Math.abs(next.topAnchorDeltaY - prev.topAnchorDeltaY) > 1e-3) return true
   if (
     Math.abs(next.worldTopY - prev.worldTopY) > 1e-3 ||
@@ -415,6 +422,11 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   const dependencies = inkGeometry?.dependencies ?? []
   const rangeIndex: InkProfileRangeIndex | null =
     hasFineProfiles && inkGeometry ? createInkProfileRangeIndex(inkGeometry) : null
+  const blockPinTopHead =
+    inkGeometry?.blockPinTopHead &&
+    inkGeometry.blockPinTopHead.length === measureCount * blockCount
+      ? inkGeometry.blockPinTopHead
+      : null
   const pinnedSeqs: number[] = []
   for (let seq = 0; seq < measureCount; seq++) {
     if ((inkTable.topPinnedHeight[seq] ?? 0) > 0) pinnedSeqs.push(seq)
@@ -649,15 +661,28 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
           const seq = pinnedSeqs[i]
           if (seq < w0) continue
           if (seq > w1) break
-          const need = blockTopPad[seq * blockCount + bFirst] + edgeInkPad + inkTable.topPinnedHeight[seq] + clearance
+          const pinHead = blockPinTopHead ? blockPinTopHead[seq * blockCount + bFirst] : 0
+          const need =
+            pinHead > 0
+              ? pinHead + edgeInkPad
+              : blockTopPad[seq * blockCount + bFirst] +
+                edgeInkPad +
+                inkTable.topPinnedHeight[seq] +
+                TOP_PINNED_CLEARANCE_WORLD
           if (need > maxTop) maxTop = need
         }
       }
       return maxTop
     }
     for (let seq = w0; seq <= w1; seq++) {
+      const pinHead = blockPinTopHead ? blockPinTopHead[seq * blockCount + bFirst] : 0
       const pinH = inkTable.topPinnedHeight[seq] ?? 0
-      const need = blockTopPad[seq * blockCount + bFirst] + edgeInkPad + (pinH > 0 ? pinH + clearance : 0)
+      const need =
+        pinHead > 0
+          ? pinHead + edgeInkPad
+          : blockTopPad[seq * blockCount + bFirst] +
+            edgeInkPad +
+            (pinH > 0 ? pinH + TOP_PINNED_CLEARANCE_WORLD : 0)
       if (need > maxTop) maxTop = need
     }
     return maxTop
@@ -1009,11 +1034,14 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
         visible[s] = 1
       }
     }
+    const topStaffIdx = finalBlocks.length > 0 ? blocks[finalBlocks[0]].startStaff : -1
     const layout: FrameLayout = {
       deltaY: finalStack.deltaY,
       opacity,
       visible,
       topAnchorDeltaY: finalStack.topAnchorDeltaY,
+      topAnchorStaffIdx: topStaffIdx,
+      topAnchorOpacity: topStaffIdx >= 0 ? 1 : 0,
       worldTopY: finalStack.worldTopY,
       worldBottomY: finalStack.worldBottomY,
       inkWorldTopY: finalStack.worldTopY,

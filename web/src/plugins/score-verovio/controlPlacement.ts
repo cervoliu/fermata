@@ -181,10 +181,10 @@ function computeMeasureHorizontalSpan(mEl: Element): { x1: number; x2: number } 
  * Strictly idempotent: restores each element's original transform captured in
  * `dataset.fmOrigTransform` before computing placements.
  */
-export function resolveControlCollisions(root: Element): void {
+export function resolveControlCollisions(root: Element, skipEls?: ReadonlySet<Element>): void {
   const controlEls = Array.from(
     root.querySelectorAll<SVGGElement>('g.dir, g.dynam, g.tempo, g.reh')
-  )
+  ).filter((el) => !skipEls?.has(el))
   if (controlEls.length === 0) return
 
   // Restore original transforms first so repeated calls are strictly idempotent

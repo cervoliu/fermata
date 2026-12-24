@@ -56,6 +56,7 @@ export const CONTINUOUS_VEROVIO_OPTIONS: Record<string, unknown> = {
     'dynam@place',
     'dir@staff',
     'dir@place',
+    'dir@tstamp',
     'hairpin@staff',
     'hairpin@startid',
     'hairpin@endid',
@@ -66,6 +67,7 @@ export const CONTINUOUS_VEROVIO_OPTIONS: Record<string, unknown> = {
     'tie@endid',
     'tempo@staff',
     'tempo@place',
+    'tempo@tstamp',
     'reh@staff',
     'reh@place',
     'fermata@staff',
@@ -778,8 +780,8 @@ export function extractFallbackStaffLabels(musicXml: string): string[] {
  * `<g class="dynam">`, `<g class="tempo">`, and `<g class="reh">` markings.
  * Delegates to `controlPlacement.ts` using calibrated ink geometry from `scoreInkGeometry.ts`.
  */
-export function resolveDirCollisions(root: Element): void {
-  resolveControlCollisions(root)
+export function resolveDirCollisions(root: Element, skipEls?: ReadonlySet<Element>): void {
+  resolveControlCollisions(root, skipEls)
 }
 
 export interface ChordNoteIndex {

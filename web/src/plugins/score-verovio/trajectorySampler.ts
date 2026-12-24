@@ -167,6 +167,8 @@ export function samplePresentationPlan(
       opacity: new Float32Array(plan.staffCount).fill(1),
       visible: new Uint8Array(plan.staffCount).fill(1),
       topAnchorDeltaY: 0,
+      topAnchorStaffIdx: plan.staffCount > 0 ? 0 : -1,
+      topAnchorOpacity: plan.staffCount > 0 ? 1 : 0,
       worldTopY: plan.origWorldTopY,
       worldBottomY: plan.origWorldBottomY,
       inkWorldTopY: plan.origWorldTopY,
