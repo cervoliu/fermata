@@ -19,6 +19,7 @@ import { buildDefaultMeasureInkTable, createPlacementSolver } from '../plugins/s
 import {
   certifyThreePhaseTransition, computePlacementScreenY, verifyPlacementSubsetStrict,
 } from '../plugins/score-verovio/staffMotion'
+import { buildSyntheticSceneInkGeometry } from '../plugins/score-verovio/staffInkProfiles'
 import { samplePresentationPlan } from '../plugins/score-verovio/trajectorySampler'
 
 const sounds = ['strings.violin', 'wind.reed.oboe', 'brass.trumpet', 'drum.timpani']
@@ -1038,6 +1039,50 @@ describe('Motion across a destination knot', () => {
     }
   })
 
+  function trumpetScene() {
+    const scene = stage(['CCCCCCCCCCCC', 'C-----------', 'E-----------', 'GGGGGGGGGGGG'], 155)
+    const rosterHash = createHash('sha256').update(scene.model.roster.canonicalText).digest('hex').slice(0, 16)
+    const model = buildOccurrencePassageModel({ ...scene.modelInput, rosterHash, motifStaffRosterHash: rosterHash,
+      motifs: [{ id: 'm', code: 'a', name: 'cue', color: '#aaaaaa', description: 'Opening trumpet', prototypeId: 'c',
+        occurrences: [{ id: 'c', staves: ['P2'], start: { m: 1 }, end: { m: 2 }, tickStart: 0, tickEnd: 1920,
+          role: 'exposition', target: { families: ['brass'] } }] }] })
+    expect(model.cues[0].requirementBlockSets).toEqual([[2]])
+    const geometry = { ...scene.modelInput, blocks: model.roster.blocks, medianStaffHeight: 720,
+      familyByBlock: model.roster.familyByBlock }
+    const inkGeometry = buildSyntheticSceneInkGeometry({ ...geometry, coarse: scene.inkTable })
+    const solver = createPlacementSolver({ ...scene, ...geometry, inkGeometry, gutterWidth: 160, openingHeaderUnits: 200 })
+    return { ...scene, model, solver }
+  }
+
+  it('keeps the opening trumpet fully opaque until the authored shot starts', () => {
+    const scene = trumpetScene()
+    const plan = planDirectedPresentation({ ...scene, direction: {
+      schemaVersion: 2, staffRosterHash: scene.model.rosterHash,
+      shots: [{ id: 'next', start: { m: 2 }, end: { m: 13 }, primary: ['P0', 'P3'], fill: 'none' }],
+    } })
+    expect(plan.diagnostics).toEqual([])
+    expect(plan.shots.map(s => s.source)).toEqual(['auto', 'authored'])
+    expect(plan.motion?.flatMap(r => r.transitions)).toMatchObject([{ t0: 4 }])
+    for (let frame = 0; frame < 240; frame++) {
+      const { layout } = samplePresentationPlan(plan, frame / 60)
+      expect(layout.visible[2]).toBe(1)
+      expect(layout.opacity[2]).toBe(1)
+    }
+  })
+
+  it('diagnoses a cut when the preceding authored shot has no room for a mandatory entrance', () => {
+    const scene = trumpetScene()
+    const plan = planDirectedPresentation({ ...scene, direction: {
+      schemaVersion: 2, staffRosterHash: scene.model.rosterHash,
+      shots: [{ id: 'intro', start: { m: 1 }, end: { m: 1, beat: 2 }, primary: ['P0', 'P3'], fill: 'none' }],
+    } })
+    expect(plan.diagnostics.map(d => d.code)).toEqual(['NO_FEASIBLE_TRANSITION'])
+    expect(plan.shots[1].transition.kind).toBe('cut')
+    for (let frame = 60; frame < 240; frame++) {
+      expect(samplePresentationPlan(plan, frame / 60).layout.opacity[2]).toBe(1)
+    }
+  })
+
   it('reports search exhaustion for the five-bar exact-staff conflict', () => {
     const scene = stage(['CCCCC', 'C----', '-EEEE'], 104, 4, false)
     const model = buildOccurrencePassageModel({ ...scene.modelInput, rosterHash: 'fixture', motifStaffRosterHash: 'fixture',
@@ -1081,14 +1126,30 @@ describe('Position and window reuse', () => {
       const evaluate = (end: number, timing?: { totalTrans: number; finish: number }) =>
         evaluateDagTransitionEdge(from, to, start, end, tl, 0, tl.atoms.length, solver, model, world, params, timing)
       const timing = { totalTrans: 0, finish: start }
-      expect(evaluate(8, timing)).toEqual(evaluate(8))
-      const origin = certifyThreePhaseTransition(from.placement, to.placement, 0, 8, solver,
+      const horizon = evaluate(8, timing)
+      expect(horizon).toStrictEqual(evaluate(8))
+      const physical = certifyThreePhaseTransition(from.placement, to.placement, start, 8, solver,
         model.staffGeoms, model.roster.blocks, world, { skipGeometryCheck: true })
-      expect(timing.totalTrans).toBe(origin.t3)
-      for (const boundary of [start + timing.totalTrans - 1e-9, timing.finish]) {
+      expect(timing.totalTrans).toBe(physical.t3 - physical.t0)
+      for (const boundary of [physical.t3 - 1e-9, horizon.cert.t3]) {
         for (const delta of [-5e-13, 0, 5e-13]) {
           const end = Math.max(start, boundary + delta)
-          expect(evaluate(end, { totalTrans: 0, finish: start })).toEqual(evaluate(end))
+          expect(evaluate(end, { totalTrans: 0, finish: start })).toStrictEqual(evaluate(end))
+          if (end === start) continue
+          // Force an intermediate destination and a final hold. Neither
+          // the opening nor the transition may skip the destination.
+          const axis = buildGapEvidenceAndKnots(model, solver, 0, Math.min(8, end + start), world, params, [start, end])
+          const candidates = Array.from(axis.knotSec, (t, i) =>
+            t === start ? [from] : t === end || i === axis.K ? [to] : [])
+          const solve = (caches: ReturnType<typeof createSharedDpCaches>) =>
+            runSemiMarkovDagDp(candidates, model, axis, solver, world, { ...params, maxLookbackSec: start + 1e-14 },
+              axis.K, caches, 1, true, 0, false)
+          const cached = solve(createSharedDpCaches())
+          expect(cached).toStrictEqual(solve({ ...createSharedDpCaches(), transCache: undefined }))
+          if (horizon.valid && end >= horizon.cert.t3) {
+            expect(cached.ok).toBe(true)
+            expect(cached.edges.map(e => e.t1)).toEqual([start, end, axis.knotSec[axis.K]])
+          }
         }
       }
     }

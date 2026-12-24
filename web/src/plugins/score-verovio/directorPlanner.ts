@@ -66,7 +66,6 @@ import {
   maskEq,
   maskHas,
   maskKey,
-  maskIsSubset,
   maskPopcnt,
   maskSymDiffPopcnt,
   maskToBlocks,
@@ -158,7 +157,7 @@ interface SharedDpCaches {
   readonly positions: Map<number, CertifiedConfig[]>
   nextPosition: number
   readonly anchors: Map<number, Map<number, CertifiedConfig | null>>
-  readonly transCache: Map<number, Map<number, Map<number, TransitionPrefix>>>
+  readonly transCache?: Map<number, Map<number, Map<number, TransitionPrefix>>>
   dynId: number
 }
 
@@ -420,6 +419,36 @@ function addFadeCuts(
   if (cuts.length > count) cuts.sort((a,b)=>a-b)
 }
 
+// Only retained blocks have full opacity throughout the motion.
+function retainsClauses(tl: KnotTimeline, aStart: number, retainedMask: Mask, start: number, finish: number): boolean {
+  if (finish > tl.knotSec[tl.K]) return false
+  // Only sub-tolerance misses need tracking. Each sorted OR-set has its
+  // own run, broken by even one intervening atom without that requirement.
+  let previous: Map<string, number> | undefined
+  for (let a = aStart; a < tl.atoms.length; a++) {
+    const at = tl.atoms[a]
+    if (at.sSec >= finish) break
+    const lo = Math.max(at.sSec, start), hi = Math.min(at.eSec, finish)
+    if (hi <= lo) continue
+    if (satisfiesClauses(retainedMask, at.clauses)) {
+      previous = undefined
+      continue
+    }
+    if (hi - lo > 1e-12) return false
+    const current = new Map<string, number>()
+    if (previous && Math.abs(at.sSec - tl.atoms[a - 1].eSec) > 1e-12) previous = undefined
+    for (const cl of at.clauses) {
+      if (cl.blocks.some(b => maskHas(retainedMask, b))) continue
+      const key = cl.blocks.join(',')
+      const runStart = previous?.get(key) ?? lo
+      if (hi - runStart > 1e-12) return false
+      current.set(key, runStart)
+    }
+    previous = current
+  }
+  return true
+}
+
 /**
  * Evaluate exact 3-phase transition certification + hard-clause visibility + bounded numerical
  * transition-phase reward integration (GL4 fades, GL3 zoom split at readability knots)
@@ -439,15 +468,11 @@ export function evaluateDagTransitionEdge(
   params: DirectorParams,
   timing?: { totalTrans: number; finish: number }
 ): { valid: boolean; cert: ThreePhaseCertification; transReward: number; cost: number; transEndAtomIdx: number } {
-  // For the horizon cache put the start of the glide at zero. This exposes
-  // the unrounded glide duration directly in t2. Geometry is checked below
-  // only after restoring all timestamps in the certifier's addition order.
-  const fadeOut = timing && !maskIsSubset(fromCfg.mask, toCfg.mask) ? MOTION_FADE_SEC : 0
   let cert = certifyThreePhaseTransition(
     fromCfg.placement,
     toCfg.placement,
-    timing ? -fadeOut : tStart,
-    timing ? Infinity : tEnd,
+    tStart,
+    tEnd,
     solver,
     model.staffGeoms,
     model.roster.blocks,
@@ -455,14 +480,8 @@ export function evaluateDagTransitionEdge(
     { fromScreenY: fromCfg.screenY, toScreenY: toCfg.screenY, skipGeometryCheck: true }
   )
   if (timing) {
-    const fadeIn = maskIsSubset(toCfg.mask, fromCfg.mask) ? 0 : MOTION_FADE_SEC
-    const glide = cert.t2
-    timing.totalTrans = fadeOut + glide + fadeIn
-    const t1 = tStart + fadeOut, t2 = t1 + glide
-    cert = { ...cert, t0: tStart, t1, t2, t3: t2 + fadeIn }
-    if (timing.totalTrans > (tEnd - tStart) + 1e-9) {
-      cert = { ...cert, valid: false, t1: tStart, t2: tStart, t3: tStart, minGapMarginPx: -1 }
-    }
+    timing.totalTrans = cert.t3 - cert.t0
+    timing.finish = tStart // Only glides must finish within the destination shot.
   }
   if (!cert.valid) {
     return { valid: false, cert, transReward: 0, cost: 1e9, transEndAtomIdx: aStart }
@@ -472,43 +491,13 @@ export function evaluateDagTransitionEdge(
   }
 
   const retainedMask = maskAnd(fromCfg.mask, toCfg.mask)
-  // Only retained blocks have full opacity throughout the motion.
-  // Reject impossible edges before querying either ink window.
-  const retainsClauses = (start: number, finish: number) => {
-    if (finish > tl.knotSec[tl.K]) return false
-    // Only sub-tolerance misses need tracking. Each sorted OR-set has its
-    // own run, broken by even one intervening atom without that requirement.
-    let previous: Map<string, number> | undefined
-    for (let a = aStart; a < tl.atoms.length; a++) {
-      const at = tl.atoms[a]
-      if (at.sSec >= finish) break
-      const lo = Math.max(at.sSec, start), hi = Math.min(at.eSec, finish)
-      if (hi <= lo) continue
-      if (satisfiesClauses(retainedMask, at.clauses)) {
-        previous = undefined
-        continue
-      }
-      if (hi - lo > 1e-12) return false
-      const current = new Map<string, number>()
-      if (previous && Math.abs(at.sSec - tl.atoms[a - 1].eSec) > 1e-12) previous = undefined
-      for (const cl of at.clauses) {
-        if (cl.blocks.some(b => maskHas(retainedMask, b))) continue
-        const key = cl.blocks.join(',')
-        const runStart = previous?.get(key) ?? lo
-        if (hi - runStart > 1e-12) return false
-        current.set(key, runStart)
-      }
-      previous = current
-    }
-    return true
-  }
   if (cert.t2 > cert.t1) {
     // Include rounding headroom when translating durations to absolute
     // times. The outgoing window was certified in checkFadeOutCached.
     const glide = Math.max(cert.t2 - cert.t1, zoomSeconds(fromCfg.scale, toCfg.scale)) + 1e-8
     const end = cert.t1 + glide, finish = end + (cert.t3-cert.t2)
     if (timing) timing.finish = finish
-    if (finish > tEnd || !retainsClauses(cert.t0, finish)) return { valid:false, cert, transReward:0, cost:1e9, transEndAtomIdx:aStart }
+    if (finish > tEnd || !retainsClauses(tl, aStart, retainedMask, cert.t0, finish)) return { valid:false, cert, transReward:0, cost:1e9, transEndAtomIdx:aStart }
     const glideWin = solver.worldWindowForXSpan(worldXAtSec(cert.t1),worldXAtSec(end),Math.min(fromCfg.scale,toCfg.scale))
     // Incoming is covered by the full shot window, including the fade.
     const fadeWin = solver.hasDependencies && finish > end
@@ -518,7 +507,7 @@ export function evaluateDagTransitionEdge(
     if (!check.ok) return { valid:false, cert, transReward:0, cost:1e9, transEndAtomIdx:aStart }
     cert = { ...cert, t2:end, t3:finish, minGapMarginPx:Math.min(cert.minGapMarginPx,check.minGapMarginPx),
       maxInkDeficitPx:Math.max(cert.maxInkDeficitPx,check.maxInkDeficitPx) }
-  } else if (!retainsClauses(cert.t0, cert.t3)) {
+  } else if (!retainsClauses(tl, aStart, retainedMask, cert.t0, cert.t3)) {
     return { valid: false, cert, transReward: 0, cost: 1e9, transEndAtomIdx: aStart }
   } else if (cert.t3 > tEnd) {
     // Duration headroom can put the fade outside the checked shot window.
@@ -964,8 +953,8 @@ export function runSemiMarkovDagDp(
     if (frontier.length === 0) continue
     const tStart = tl.knotSec[i]
     const aStart = tl.knotAtomIdx[i]
-    let transitions = transCache.get(i)
-    if (!transitions) transCache.set(i, transitions = new Map())
+    let transitions = transCache?.get(i)
+    if (transCache && !transitions) transCache.set(i, transitions = new Map())
     const fadeMusicSlack = exactMaxFadeOutMusic[i]
     // A reachable placement can survive a scoring-window change without
     // being regenerated. Carry the leader directly across one interval.
@@ -1111,17 +1100,23 @@ export function runSemiMarkovDagDp(
 
           // Cache only the motion and the settled prefix it replaces.
           // Segment reward and duty price belong to this endpoint and DP pass.
-          let targets = transitions.get(fromCfg.posId)
-          if (!targets) transitions.set(fromCfg.posId, targets = new Map())
-          let tc = targets.get(destFullKey)
-          if (!tc) {
-            tc = transitionPrefix(fromCfg, effectiveToCfg, tStart, tl.knotSec[K], aStart, tl.atoms.length, true)
-            targets.set(destFullKey, tc)
+          let tc: TransitionPrefix | undefined
+          if (transitions) {
+            let targets = transitions.get(fromCfg.posId)
+            if (!targets) transitions.set(fromCfg.posId, targets = new Map())
+            tc = targets.get(destFullKey)
+            if (!tc) {
+              tc = transitionPrefix(fromCfg, effectiveToCfg, tStart, tl.knotSec[K], aStart, tl.atoms.length, true)
+              targets.set(destFullKey, tc)
+            }
+            // Glide timing depends on the absolute endpoint. Even the duration
+            // guard must use the local certificate, including rejected glides.
+            if (tEnd < tl.knotSec[K] && (tc.cert.mode === 'zoomGlide' || tc.cert.mode === 'fixedZoomGlide')) {
+              tc = undefined
+            } else if (tc.totalTrans > dur + 1e-9 || tc.finish > tEnd) continue
           }
-          if (tc.totalTrans > dur + 1e-9 || tc.finish > tEnd) continue
-          // A knot can split the last affine run. A fade without a glide
-          // can also overhang by up to 1 ns, even reaching a later clause.
-          if (aEnd < tc.transEndAtomIdx || tc.cert.t3 > tEnd) {
+          // A knot may split the final affine run or a fade may overhang it.
+          if (!tc || aEnd < tc.transEndAtomIdx || tc.cert.t3 > tEnd) {
             tc = transitionPrefix(fromCfg, effectiveToCfg, tStart, tEnd, aStart, aEnd, false)
           }
           if (!tc.valid) continue
@@ -1184,6 +1179,7 @@ interface RawScheduledShot {
   readonly endSec: number
   readonly placement: Placement
   readonly primaryBlocks: readonly number[]
+  readonly evidence?: KnotTimeline
   readonly explicitCut: boolean
   readonly preCertified?: ThreePhaseCertification
 }
@@ -1262,7 +1258,7 @@ function solveAutoGapConfigGraph(
     const p = solver.fitOverview(span.seqStart, span.seqEnd)
     return [{
       id: `${gapId}:0`, source: 'auto', intent: 'overview',
-      ...span, placement: p, primaryBlocks: [], explicitCut: false,
+      ...span, evidence: tl, placement: p, primaryBlocks: [], explicitCut: false,
     }]
   }
 
@@ -1872,7 +1868,7 @@ function solveAutoGapConfigGraph(
     return [{
       id: `${gapId}:fallback`, source: 'auto',
       intent: fallbackP.isOverviewIdentity ? 'overview' : 'focus',
-      ...span, placement: fallbackP, primaryBlocks: [], explicitCut: false,
+      ...span, evidence: tl, placement: fallbackP, primaryBlocks: [], explicitCut: false,
     }]
   }
 
@@ -1956,6 +1952,7 @@ function solveAutoGapConfigGraph(
       perfTickEnd: pTick1,
       startSec: e.t0,
       endSec: e.t1,
+      evidence: tl,
       placement: e.toConfig.placement,
       primaryBlocks: e.toConfig.placement.blocks,
       explicitCut: false,
@@ -2370,7 +2367,33 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     }
   })
 
-  const compiled = compileMotionRuns(shots, model.staffGeoms, model.roster.blocks, solver, worldXAtSec, preCertified)
+  const compile = () => compileMotionRuns(shots, model.staffGeoms, model.roster.blocks, solver, worldXAtSec, preCertified)
+  let compiled = compile()
+  // Check the compiler's actual lead or shifted fallback. Pin each unsafe
+  // boundary once, then let the compiler serialize any subsequent J-cuts.
+  if (authoredItems.length) {
+    for (;;) {
+      const before = preCertified.size
+      for (const run of compiled.runs) for (const motion of run.transitions) {
+        const idx = motion.toShotIndex
+        const prev = rawTimeline[idx - 1], seg = rawTimeline[idx]
+        if (prev.source === seg.source || preCertified.has(idx)) continue
+        const tl = prev.evidence ?? seg.evidence!
+        const retained = blocksToMask(shots[idx].transition.retained)
+        const safe = (start: number, end: number) =>
+          retainsClauses(tl, 0, retained, Math.max(start, tl.knotSec[0]), Math.min(end, tl.knotSec[tl.K]))
+        if (safe(motion.t0, motion.t3)) continue
+        const direct = certifyThreePhaseTransition(prev.placement, seg.placement, seg.startSec, seg.endSec,
+          solver, model.staffGeoms, model.roster.blocks, worldXAtSec)
+        // An invalid certificate requests the compiler's diagnosed cut.
+        const valid = direct.valid && direct.t3 <= seg.endSec && safe(direct.t0, direct.t3)
+        preCertified.set(idx, valid ? direct : { ...direct, valid: false })
+        if (valid) shots[idx] = { ...shots[idx], transition: { ...shots[idx].transition, startSec: direct.t0, endSec: direct.t3 } }
+      }
+      if (preCertified.size === before) break
+      compiled = compile()
+    }
+  }
   for (const cutIdx of compiled.promotedCutShotIndices) {
     const prevShot = cutIdx > 0 ? shots[cutIdx - 1] : null
     const curShot = shots[cutIdx]
