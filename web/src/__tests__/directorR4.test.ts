@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import * as evidence from '../plugins/score-verovio/directorEvidence'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import {
   createAcousticPrior, endpoint, exp2, log2Positive, RADIATION, resolveRadiation, TABLE_I,
@@ -7,10 +9,10 @@ import {
 } from '../plugins/score-verovio/directorAcousticSalience'
 import {
   blocksToMask, buildGapEvidenceAndKnots, buildWorldXAtSec, DEFAULT_DIRECTOR_PARAMS,
-  entranceAverage, evalAtomRateContinuous, evalAtomsReward, generateTopMSubsetsExactOrGuided, maskToBlocks,
+  entranceAverage, evalAtomRateContinuous, evalAtomsReward, evalKnotMergedReward, generateTopMSubsetsExactOrGuided, maskToBlocks, planningTimeline,
 } from '../plugins/score-verovio/directorEvidence'
 import {
-  createSharedDpCaches, evaluateDagTransitionEdge, improvesPolish, planDirectedPresentation, runSemiMarkovDagDp,
+  createSharedDpCaches, evaluateDagTransitionEdge, improvesPolish, planDirectedPresentation, runSemiMarkovDagDp, shotCfgBigKey,
 } from '../plugins/score-verovio/directorPlanner'
 import { buildOccurrencePassageModel, NOTE_FLAG_PROMINENCE, NOTE_FLAG_TIE_STOP, NOTE_FLAG_UNPITCHED } from '../plugins/score-verovio/occurrencePassageModel'
 import { buildDefaultMeasureInkTable, createPlacementSolver } from '../plugins/score-verovio/placementSolver'
@@ -20,7 +22,7 @@ import {
 import { samplePresentationPlan } from '../plugins/score-verovio/trajectorySampler'
 
 const sounds = ['strings.violin', 'wind.reed.oboe', 'brass.trumpet', 'drum.timpani']
-function stage(lines: string[], hostH = 480, seconds = 4) {
+function stage(lines: string[], hostH = 480, seconds = 4, tied = false) {
   const bars = lines[0].length
   const meter = { numerator: 4, denominator: 4, totalMeasures: bars }
   const parts = lines.map((_,i) => `<score-part id="P${i}"><part-name>Player</part-name>
@@ -28,9 +30,10 @@ function stage(lines: string[], hostH = 480, seconds = 4) {
   const body = lines.map((line,i) => '<part id="P'+i+'">'+Array.from(line,(c,m) => {
     const pitch = c === '-' ? '<rest/>' : `<pitch><step>${c}</step><octave>${i === 3 ? 2 : 4}</octave></pitch>`
     const attrs = '<attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>'
+    const tie = tied && i === 0 ? '<tie type="' + (m ? 'stop' : 'start') + '"/>' : ''
     const dyn = i >= 2 ? 'ff' : 'mp'
     return `<measure number="${m+1}">${m ? '' : attrs}<direction><direction-type><dynamics><${dyn}/></dynamics></direction-type></direction>
-      <note>${pitch}<duration>4</duration></note></measure>`
+      <note>${pitch}<duration>4</duration>${tie}</note></measure>`
   }).join('')+'</part>')
   const musicXml = '<score-partwise><part-list>'+parts.join('')+'</part-list>'+body.join('')+'</score-partwise>'
   const projection = buildContinuousScoreProjection({musicXml,meter})
@@ -44,14 +47,15 @@ function stage(lines: string[], hostH = 480, seconds = 4) {
   }))
   const alignment = Array.from({length:bars+1},(_,i)=>({ tick:i*1920,m:i+1,beat:1,timeSec:i*seconds }))
   const inkTable = buildDefaultMeasureInkTable(staffGeoms,bars)
-  const model = buildOccurrencePassageModel({projection,meter,staffGeoms,measureGeoms,inkTable,
-    alignment,durationSec:bars*seconds,globalDelayMs:0})
+  const modelInput = {projection,meter,staffGeoms,measureGeoms,inkTable,
+    alignment,durationSec:bars*seconds,globalDelayMs:0}
+  const model = buildOccurrencePassageModel(modelInput)
   const view = {hostW:1560,hostH,topPadPx:10,bottomPadPx:10,origWorldTopY:0,origWorldBottomY:lines.length*2100}
   const solver = createPlacementSolver({...view,staffGeoms,measureGeoms,inkTable,blocks:model.roster.blocks,
     medianStaffHeight:720,gutterWidth:160,openingHeaderUnits:200})
   const world = buildWorldXAtSec(model)
   const tl = buildGapEvidenceAndKnots(model,solver,0,model.durationSec,world,DEFAULT_DIRECTOR_PARAMS)
-  return { ...view,model,solver,meter,world,tl,inkTable }
+  return { ...view,model,solver,meter,world,tl,inkTable,modelInput }
 }
 
 describe('Inline radiation and auditory excitation', () => {
@@ -479,7 +483,7 @@ describe('Director soundness under changes of geometry and time partition', () =
       scale,screenY:computePlacementScreenY(p,model.staffGeoms),posKey:String(id)})
     const start = reverse ? 4 : 3.4
     const left = config(from,1), right = config(to,2)
-    return [1,2,8,32,'single' as const].map(n=>{
+    return [1,2,8,32,64,'single' as const].map(n=>{
       const extra = n === 'single' ? [4.05] : Array.from({length:n-1},(_,i)=>4+.6*(i+1)/n)
       const times = [3.4,4,4.6,5.2,...extra]
       const tl = buildGapEvidenceAndKnots(model,solver,0,8,world,DEFAULT_DIRECTOR_PARAMS,times)
@@ -516,7 +520,294 @@ describe('Director soundness under changes of geometry and time partition', () =
   it.each(['in','out'])('splits a changing unison leader during fade-%s', direction => {
     const scores = fadeScores(stage(['CC','C-','-C']),direction === 'out')
     expectInvariant(scores)
-    if (direction === 'in') expect(scores[0].credit).toBeCloseTo(1.79157512465,10)
+    if (direction === 'in') expect(scores[0].credit).toBeCloseTo(1.793077502571,10)
+  })
+
+  it.each(['in','out'])('preserves tied-unison credit across rebuilt fade-%s partitions', direction => {
+    const scene = stage(['CC','C-','-C'], 480, 4, true)
+    expect([...scene.model.noteTable.flags]).toEqual([0,NOTE_FLAG_TIE_STOP,0,0])
+    const scores = fadeScores(scene, direction === 'out')
+    expectInvariant(scores)
+    expect(scores[0].credit).toBeCloseTo(direction === 'in' ? 1.793097702985 : 1.832618488798, 10)
+  })
+
+  it('ends the attack once when the pulse endpoint and a cut coincide within 1e-12', () => {
+    const {model,solver,world} = stage(['CC','C-','-C'], 480, 4, true)
+    const totals = [0,-5e-13,5e-13].map(offset => {
+      const params = {...DEFAULT_DIRECTOR_PARAMS, evidenceTimes:[4.6 + offset,4.8]}
+      const tl = buildGapEvidenceAndKnots(model,solver,0,8,world,params)
+      const tail = tl.atoms.find(a => a.sSec < 4.7 && a.eSec > 4.7)!
+      const value = tail.entry[2] + (4.7-tail.sSec-tail.dur/2)*tail.entrySlope[2]
+      expect(value).toBeCloseTo(2 - .7/2 + .95, 11)
+      // A nearby decision must preserve both the pulse and its exact end.
+      const planned = buildGapEvidenceAndKnots(model,solver,0,8,world,params,[4.6 + offset])
+      const next = planned.atoms.find(a => a.sSec < 4.7 && a.eSec > 4.7)!
+      expect(next.entry[2] + (4.7-next.sSec-next.dur/2)*next.entrySlope[2]).toBeCloseTo(value, 12)
+      return tl.atoms.reduce((sum,a) => sum + a.dur*a.entry[2], 0)
+    })
+    expect(Math.max(...totals)-Math.min(...totals)).toBeLessThan(1e-12)
+  })
+
+  // Intercept only the raw event sort, before the public observation pass.
+  function withRawCut<T>(t: number, build: () => T) {
+    const sort = Array.prototype.sort
+    let injections = 0
+    const spy = vi.spyOn(Array.prototype, 'sort').mockImplementation(function (this: unknown[], compare) {
+      const first = this[0]
+      if (first && typeof first === 'object' && 'isKnot' in first && 't' in first) {
+        this.push({ t, isKnot: false })
+        injections++
+      }
+      return sort.call(this, compare)
+    })
+    try {
+      const result = build()
+      expect(injections).toBe(1)
+      return result
+    } finally {
+      spy.mockRestore()
+    }
+  }
+
+  it.each(['-C', '-E'])('preserves the complete edge and entrance credit near pulse and phase ends for %s', line => {
+    const {model,solver,world} = stage(['CC','C-',line], 480, 4, true)
+    const params = DEFAULT_DIRECTOR_PARAMS
+    const scale = solver.scaleForTier(18), win = solver.worldWindowForXSpan(world(0),world(8),scale)
+    const from = solver.placeFixed([0,1],scale,win)!
+    const to = solver.placeFixedAnchored!([0,2],scale,win,from)!
+    const config = (placement: typeof from, id: number) => ({
+      id, placement, mask:blocksToMask(placement.blocks), tierPx:18, scale,
+      screenY:computePlacementScreenY(placement,model.staffGeoms),
+    })
+    const left = config(from,1), right = config(to,2)
+    for (const start of [3.4,3.3]) {
+      const build = (knots: number[] = []) =>
+        buildGapEvidenceAndKnots(model,solver,0,8,world,params,[start,4,5.2,...knots])
+      const base = build()
+      const score = (raw: typeof base) => {
+        expect(raw.atoms.every(a=>a.dur > 0)).toBe(true)
+        expect(raw.atoms.some(a=>a.sSec === 4.6)).toBe(true)
+        const integral = raw.atoms.reduce((s,a)=>s+a.dur*a.entry[2],0)
+        const tl = planningTimeline(raw)
+        const a0 = tl.knotAtomIdx[tl.knotSec.indexOf(start)], end = tl.atoms.length
+        const settled = (until: number) => evalAtomsReward(tl,a0,until,right.mask,18,params)
+        const objective = () => {
+          const edge = evaluateDagTransitionEdge(left,right,start,8,tl,a0,end,solver,model,world,params)
+          expect(edge.valid).toBe(true)
+          expect(edge.cert.t3).toBeCloseTo(start + 1.2, 12)
+          return edge.transReward + (settled(end) - settled(edge.transEndAtomIdx)) - edge.cost
+        }
+        const reward = objective()
+        for (const a of tl.atoms) {
+          a.entry[2] = 0
+          a.entrySlope[2] = 0
+        }
+        const without = objective()
+        return {integral,reward,without,credit:reward-without}
+      }
+      const rows = [score(base)]
+      expect(rows[0].integral).toBeGreaterThan(line === '-E' ? 80 : 9)
+      for (const offset of [-5e-13,0,5e-13]) {
+        const t = (start === 3.4 ? 4.6 : 4.5) + offset
+        const raw = withRawCut(t,build)
+        expect(raw.knotSec).toEqual(base.knotSec)
+        if (start === 3.4) expect(raw.atoms.map(a=>a.sSec)).toEqual(base.atoms.map(a=>a.sSec))
+        rows.push(score(raw))
+        const forced = build([t])
+        expect(forced.knotSec.includes(t)).toBe(true)
+        rows.push(score(forced))
+      }
+      for (const key of ['integral','reward','without','credit'] as const) {
+        const values = rows.map(r=>r[key])
+        expect(Math.max(...values)-Math.min(...values),key).toBeLessThan(1e-12)
+      }
+    }
+  })
+
+  it.each([18,32])('integrates both sides of a short phase overlap at tier %i', tier => {
+    const {model,solver,world} = stage(['CC','CC','CC'])
+    const params = DEFAULT_DIRECTOR_PARAMS
+    const config = (tierPx: number, ids: number[]) => {
+      const scale = solver.scaleForTier(tierPx)
+      const placement = solver.placeFixed(ids,scale,solver.worldWindowForXSpan(world(0),world(8),scale))!
+      return {id:ids.length,placement,tierPx,scale,mask:blocksToMask(ids),
+        screenY:computePlacementScreenY(placement,model.staffGeoms)}
+    }
+    const from = config(18,[0,1,2]), to = config(tier,[0,1])
+    const score = (cuts: number[]) => {
+      const tl = planningTimeline(buildGapEvidenceAndKnots(model,solver,0,8,world,params,cuts))
+      for (const t of cuts) expect(tl.knotSec.includes(t)).toBe(true)
+      const edge = evaluateDagTransitionEdge(from,to,0,8,tl,0,tl.atoms.length,solver,model,world,params)
+      expect(edge.valid).toBe(true)
+      const settled = (a: number) => evalAtomsReward(tl,0,a,to.mask,tier,params)
+      return {cert:edge.cert, reward:edge.transReward + (settled(tl.atoms.length) - settled(edge.transEndAtomIdx)) - edge.cost}
+    }
+    const {cert,reward} = score([])
+    expect(cert.t2).toBeGreaterThan(cert.t1)
+    for (const t of [cert.t1,cert.t2]) {
+      const cuts = [t-5e-13,t,t+5e-13]
+      for (const variant of [[cuts[0]],[cuts[2]],cuts]) {
+        expect(Math.abs(score(variant).reward-reward)).toBeLessThan(1e-12)
+      }
+    }
+  })
+
+  it('keeps an interior sliver of a sustained motif from creating a spurious decision', () => {
+    const {model,solver,world} = stage(['CC','C-','-E'])
+    const cue = {kind:'motif' as const, id:'cue', perfTickStart:0, perfTickEnd:3840,
+      seqStart:0, seqEnd:1, weight:1, requirementBlockSets:[[0,1]], familyBlockIds:[]}
+    for (const t of [4.6-5e-13,4.6+5e-13]) {
+      const tl = buildGapEvidenceAndKnots({...model,cues:[cue]},solver,0,8,world,DEFAULT_DIRECTOR_PARAMS,[t])
+      const sliver = tl.atoms.find(a=>a.sSec === Math.min(t,4.6))!
+      expect(sliver.eSec).toBe(Math.max(t,4.6))
+      expect(sliver.clauses.some(c=>c.source === 'motif')).toBe(true)
+      expect(tl.knotSec.includes(t)).toBe(true)
+      expect(tl.knotSec.includes(4.6)).toBe(false)
+    }
+  })
+
+  it('keeps the rest charge and decay on the score grid beside a decision', () => {
+    const {model,solver,world} = stage(['CCCC','C--C','-EEE'])
+    const build = (cuts: number[]) => buildGapEvidenceAndKnots(model,solver,0,16,world,DEFAULT_DIRECTOR_PARAMS,cuts)
+    const base = build([])
+    for (const t of [4+2.9,12-2.6,8]) {
+      for (const offset of [-5e-13,5e-13]) {
+        const cut = t+offset
+        for (const tl of [withRawCut(cut,()=>build([])),build([cut])]) {
+          expect(tl.atoms.some(a=>a.sSec === t)).toBe(true)
+          for (const key of ['prefV','prefRest','prefSoundDur'] as const) {
+            const last = (x: typeof tl) => x[key].slice(-x.B)
+            last(tl).forEach((v,b)=>expect(Math.abs(v-last(base)[b])).toBeLessThan(1e-12))
+          }
+        }
+      }
+    }
+  })
+
+  it('keeps physical scores and clusters independent of mandatory, ceiling and motif knots', () => {
+    const {model,solver,world,tl} = stage(['CCCC-----','-C------C','---G-----','----A---G'])
+    const cue = {kind:'motif' as const, id:'cue', perfTickStart:1234, perfTickEnd:6765,
+      seqStart:0, seqEnd:3, weight:1, requirementBlockSets:[[0,1]], familyBlockIds:[]}
+    const build = (m = model, params = DEFAULT_DIRECTOR_PARAMS, cuts: number[] = []) =>
+      buildGapEvidenceAndKnots(m,solver,0,m.durationSec,world,params,cuts)
+    for (const other of [
+      build(model,DEFAULT_DIRECTOR_PARAMS,[1.23,4.51,9.125,12.04,20.001,29.25]),
+      build(model,{...DEFAULT_DIRECTOR_PARAMS,maxKnotDurSec:.31}),
+      build({...model,cues:[cue]}),
+    ]) {
+      expect(other.knotSec).not.toEqual(tl.knotSec)
+      expect(other.breaks).toEqual(tl.breaks)
+      for (const a of other.atoms) {
+        const mid = a.sSec + a.dur/2
+        const parent = tl.atoms.find(x => x.sSec <= mid && mid < x.eSec)!
+        expect(a.v).toEqual(parent.v)
+        expect(a.clusterId).toEqual(parent.clusterId)
+        expect(a.excessRest).toEqual(parent.excessRest)
+        expect(a.entrySlope).toEqual(parent.entrySlope)
+      }
+    }
+  })
+
+  it('keeps decision times and the complete plan hash under internal evidence refinement', () => {
+    const scene = stage(['CCCC-----','-C------C','---G-----','----A---G'], 165)
+    const {tl,model,solver,world} = scene
+    const evidenceTimes = tl.atoms.flatMap(a => Array.from({length:31},(_,i) => a.sSec + a.dur*(i+1)/32))
+    const params = {...DEFAULT_DIRECTOR_PARAMS,evidenceTimes}
+    const fine = buildGapEvidenceAndKnots(model,solver,0,model.durationSec,world,params)
+    expect(fine.atoms.length).toBe(tl.atoms.length*32)
+    expect(fine.knotSec).toEqual(tl.knotSec)
+    const coarse = planningTimeline(tl)
+    function check(timeline: typeof tl) {
+      const reduced = planningTimeline(timeline)
+      expect(reduced.knotSec).toEqual(coarse.knotSec)
+      expect(reduced.knotAtomIdx).toEqual(coarse.knotAtomIdx)
+      expect(reduced.prefRest).toEqual(coarse.prefRest)
+      expect(reduced.nextSound).toEqual(coarse.nextSound)
+      expect(reduced.prevSound).toEqual(coarse.prevSound)
+      for (const [i,v] of reduced.prefV.entries()) expect(Math.abs(v-coarse.prefV[i])).toBeLessThan(1e-12)
+      for (const [i, {entry, ...state}] of reduced.atoms.entries()) {
+        const {entry: expected, ...other} = coarse.atoms[i]
+        expect(state).toEqual(other)
+        for (const [b,v] of entry.entries()) expect(Math.abs(v-expected[b])).toBeLessThan(1e-12)
+      }
+    }
+    check(fine)
+    const hash = (plan: ReturnType<typeof planDirectedPresentation>) => createHash('sha256')
+      .update(JSON.stringify(plan, (_,v) => ArrayBuffer.isView(v)
+        ? [v.constructor.name, Buffer.from(v.buffer,v.byteOffset,v.byteLength).toString('base64')]
+        : typeof v === 'number' ? Buffer.from(new Float64Array([v]).buffer).toString('base64') : v)).digest('hex')
+    const plan = planDirectedPresentation(scene)
+    expect(plan.shots.length).toBeGreaterThan(1)
+    expect(hash(planDirectedPresentation({...scene,params}))).toBe(hash(plan))
+
+    // Replace the builder at its public boundary. None of its derived
+    // arrays are rebuilt by the test, so stale indexes cannot hide a bug.
+    const split = (raw: typeof tl) => {
+      const atoms = raw.atoms.flatMap(a => Array.from({length:32}, (_,i) => {
+        const sSec = a.sSec + a.dur*i/32, eSec = i===31 ? a.eSec : a.sSec + a.dur*(i+1)/32
+        const dur = eSec - sSec, dt = sSec - a.sSec + (dur - a.dur)/2
+        return { idx:a.idx*32+i, sSec, eSec, dur, seq:a.seq, x0:world(sSec), x1:world(eSec),
+          v:a.v.slice(), sounding:a.sounding.slice(), clusterId:a.clusterId.slice(), numClusters:a.numClusters,
+          entry:a.entry.map((v,b)=>v+dt*a.entrySlope[b]), entrySlope:a.entrySlope.slice(),
+          excessRest:a.excessRest.slice(), clauses:structuredClone(a.clauses) }
+      }))
+      return {...raw, atoms, knotAtomIdx:raw.knotAtomIdx.map(i=>i*32)}
+    }
+    check(split(tl))
+    const build = evidence.buildGapEvidenceAndKnots
+    const spy = vi.spyOn(evidence,'buildGapEvidenceAndKnots').mockImplementation((...args)=>split(build(...args)))
+    try {
+      expect(hash(planDirectedPresentation(scene))).toBe(hash(plan))
+      expect(spy).toHaveBeenCalled()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it.each([[18,.73],[32,.73],[18,3.91],[32,3.91]])('integrates a unison leader change at tier %i and time %f', (tier,crossing) => {
+    const {model,solver,world} = stage(['CC','CC','CC'])
+    const params = DEFAULT_DIRECTOR_PARAMS
+    const config = (tierPx:number, ids:number[]) => {
+      const scale = solver.scaleForTier(tierPx)
+      const placement = solver.placeFixed(ids,scale,solver.worldWindowForXSpan(world(0),world(8),scale))!
+      return {id:ids.length,placement,tierPx,scale,mask:blocksToMask(ids),
+        screenY:computePlacementScreenY(placement,model.staffGeoms)}
+    }
+    const from = config(18,[0,1,2]), to = config(tier,[0,1])
+    const rows = [1,2,8,32,'single' as const].map(n => {
+      const times = n==='single' ? [.65] : Array.from({length:n-1},(_,i)=>.6+3.4*(i+1)/n)
+      const tl = buildGapEvidenceAndKnots(model,solver,0,8,world,params,[.6,4,...times])
+      for (const t of times) expect(tl.knotSec.includes(t)).toBe(true)
+      const k = tl.knotSec.indexOf(.6), end = tl.knotSec.indexOf(4)
+      for (const at of tl.atoms) {
+        at.v.set([1,.5,.1])
+        at.entry.fill(0)
+        at.entrySlope.fill(0)
+        if (at.sSec>=.6 && at.sSec<4) {
+          at.entry[1] = .5 + .125*(crossing - at.sSec - at.dur/2)
+          at.entrySlope[1] = -.125
+        }
+      }
+      const reward = evalAtomsReward(tl,tl.knotAtomIdx[k],tl.knotAtomIdx[end],to.mask,18,params)
+      // The excess over the sustained voice is a triangle up to the intersection.
+      const width = crossing - .6
+      const exact = (1-params.eta)*(3.4+.125*width*width/2) + params.eta*3.4*(2+.125*(crossing-2.3))
+      expect(Math.abs(reward-exact)).toBeLessThan(1e-14)
+      let merged = 0
+      for (let i=k; i<end; i++) merged += evalKnotMergedReward(tl,i,to.mask,18,params)
+      const edge = evaluateDagTransitionEdge(from,to,0,8,tl,0,tl.atoms.length,solver,model,world,params)
+      expect(edge.valid).toBe(true)
+      expect(edge.cert.mode).toBe(tier===18 ? 'fixedZoomGlide' : 'zoomGlide')
+      expect(edge.cert.t1).toBeLessThan(.73)
+      expect(edge.cert.t2).toBeGreaterThan(.73)
+      expect(edge.cert.t3).toBeLessThan(3.91)
+      const head = evalAtomsReward(tl,0,edge.transEndAtomIdx,to.mask,tier,params)
+      return {reward, merged, head, transition:edge.transReward}
+    })
+    for (const key of ['reward','merged','head','transition'] as const) {
+      const values = rows.map(row=>row[key])
+      expect(Math.max(...values)-Math.min(...values),key).toBeLessThan(1e-14)
+    }
   })
 
   it.each(['retained','fading','close pair'])('isolates %s crossings within one fade', kind => {
@@ -545,5 +836,280 @@ describe('Director soundness under changes of geometry and time partition', () =
       return edge.transReward
     })
     expect(Math.max(...rewards)-Math.min(...rewards)).toBeLessThan(1e-12)
+  })
+})
+
+describe('Hard-clause grazing at a swap', () => {
+  it('joins equivalent OR sets only across consecutive atoms and keeps exact cue ends', () => {
+    const { model, solver, world } = stage(['CC', 'C-', '-E'])
+    const params = DEFAULT_DIRECTOR_PARAMS
+    const scale = solver.scaleForTier(18), win = solver.worldWindowForXSpan(world(0), world(8), scale)
+    const from = solver.placeFixed([0,1], scale, win)!
+    const to = solver.placeFixedAnchored!([0,2], scale, win, from)!
+    const config = (placement: typeof from, id: number) => ({
+      id, placement, mask: blocksToMask(placement.blocks), tierPx: 18, scale,
+      screenY: computePlacementScreenY(placement, model.staffGeoms),
+    })
+    const start = 2.8000000000014
+    const points = [4, 4 + 6e-13, 4 + 8e-13, 4 + 1.4e-12]
+    const cue = (i: number, blocks: number[]) => ({
+      kind: 'motif' as const, id: String(i), perfTickStart: 1920+i, perfTickEnd: 1921+i,
+      seqStart: 1, seqEnd: 1, weight: 1, requirementBlockSets: [blocks], familyBlockIds: [],
+    })
+    for (const middle of [[2,1], [2,0], [2], []]) {
+      const cues = [cue(0, [1,2]), cue(2, [1,2])]
+      if (middle.length) cues.push(cue(1, middle))
+      const input = { ...model, cues, secAtPerfTick: (tick: number) => points[tick-1920] ?? model.secAtPerfTick(tick) }
+      const tl = buildGapEvidenceAndKnots(input, solver, 0, 8, world, params, [start, ...points, points[3]+5e-13])
+      expect(tl.atoms.find(a => a.sSec === points[3])!.clauses).toEqual([])
+      const edge = evaluateDagTransitionEdge(config(from, 1), config(to, 2), start, 8, tl,
+        tl.knotAtomIdx[tl.knotSec.indexOf(start)], tl.atoms.length, solver, input, world, params)
+      expect(edge.valid).toBe(!middle.includes(1))
+    }
+  })
+
+  it.each(['unique', 'prominence', 'motif'] as const)('keeps %s feasibility independent of forced cuts', source => {
+    for (const tied of [false, true]) {
+      const scene = stage([source === 'unique' ? 'C-' : 'CC', 'C-', '-E'], 480, 4, tied)
+      const { solver, world } = scene
+      const cue = { kind: 'motif' as const, id: 'incoming', perfTickStart: 1920, perfTickEnd: 3840,
+        seqStart: 1, seqEnd: 1, weight: 1, requirementBlockSets: [[2]], familyBlockIds: [] }
+      const model = { ...scene.model, cues: source === 'motif' ? [cue] : [] }
+      const notes = model.noteTable
+      if (source === 'prominence') notes.flags[notes.blockIdx.indexOf(2)] |= NOTE_FLAG_PROMINENCE
+      const params = DEFAULT_DIRECTOR_PARAMS
+      const scale = solver.scaleForTier(18), win = solver.worldWindowForXSpan(world(0), world(8), scale)
+      const from = solver.placeFixed([0,1], scale, win)!
+      const to = solver.placeFixedAnchored!([0,2], scale, win, from)!
+      const config = (placement: typeof from, id: number) => ({
+        id, placement, mask: blocksToMask(placement.blocks), tierPx: 18, scale,
+        screenY: computePlacementScreenY(placement, model.staffGeoms),
+      })
+      const left = config(from, 1), right = config(to, 2)
+      for (const start of [2.8000000000014, 2.8000000000008, 2.79]) {
+        const t3 = start + .6 + .6
+        const valid = t3 - 4 <= 1e-12
+        for (const cut of [undefined, 4 + 5e-13, t3 - 5e-13, 4 - 5e-13, t3 + 5e-13]) {
+          const knots = cut === undefined ? [start] : [start, cut]
+          const raw = buildGapEvidenceAndKnots(model, solver, 0, 8, world, params, knots)
+          for (const tl of [raw, planningTimeline(raw)]) {
+            for (const t of knots) expect(tl.knotSec.includes(t)).toBe(true)
+            for (const at of tl.atoms) {
+              expect(at.clauses.some(c => c.source === source && c.blocks.includes(2))).toBe(at.sSec >= 4)
+            }
+            const a0 = tl.knotAtomIdx[tl.knotSec.indexOf(start)]
+            const edge = evaluateDagTransitionEdge(left, right, start, 8, tl, a0, tl.atoms.length,
+              solver, model, world, params)
+            expect(edge.cert.t3).toBe(t3)
+            expect(edge.valid).toBe(valid)
+            const candidates = Array.from(tl.knotSec, (t, i) => t === start ? [left] : i === tl.K ? [right] : [])
+            const dp = runSemiMarkovDagDp(candidates, model, tl, solver, world, params, tl.K - 1,
+              createSharedDpCaches(), 1, false, 0, false)
+            expect(dp.ok).toBe(valid)
+            if (dp.ok) expect(dp.edges.map(e => e.cert.mode)).toEqual(['hold', 'inPlaceSwap'])
+          }
+        }
+      }
+    }
+  })
+})
+
+describe('Motion across a destination knot', () => {
+  const start = 2.8000000000014
+  const finish = start + .6 + .6
+  const params = DEFAULT_DIRECTOR_PARAMS
+  const outgoing = { kind: 'motif' as const, id: 'opening', perfTickStart: 0, perfTickEnd: 960,
+    seqStart: 0, seqEnd: 0, weight: 1, requirementBlockSets: [[1]], familyBlockIds: [] }
+
+  function swap(kind: 'unique' | 'prominence' | 'motif' | 'or' | 'free' | 'disjoint', tied = false) {
+    const scene = stage([kind === 'unique' ? 'C-' : 'CC', 'C-', '-E'], 480, 4, tied)
+    const { solver, world } = scene
+    const cues = [outgoing]
+    if (kind === 'motif' || kind === 'or') cues.push({ ...outgoing, id: 'incoming',
+      perfTickStart: 1920, perfTickEnd: 3840, seqStart: 1, seqEnd: 1,
+      requirementBlockSets: [kind === 'or' ? [2,1] : [2]] })
+    const points = [4-7e-13, 4-1e-13, 4+1e-13, 4+7e-13]
+    if (kind === 'disjoint') {
+      for (const i of [0, 2]) cues.push({ ...outgoing, id: 'pulse'+i, perfTickStart: 1919+i,
+        perfTickEnd: 1920+i, seqStart: 0, seqEnd: 1, requirementBlockSets: [[2]] })
+    }
+    const model = { ...scene.model, cues, secAtPerfTick: (tick: number) =>
+      (kind === 'disjoint' ? points[tick-1919] : undefined) ?? scene.model.secAtPerfTick(tick) }
+    const notes = model.noteTable
+    if (kind === 'prominence') notes.flags[notes.blockIdx.indexOf(2)] |= NOTE_FLAG_PROMINENCE
+    const scale = solver.scaleForTier(18), win = solver.worldWindowForXSpan(world(0), world(8), scale)
+    const from = solver.placeFixed([0,1], scale, win)!
+    const to = solver.placeFixedAnchored!([0,2], scale, win, from)!
+    const config = (placement: typeof from, id: number) => ({ id, placement, scale, tierPx: 18,
+      mask: blocksToMask(placement.blocks), screenY: computePlacementScreenY(placement, model.staffGeoms) })
+    const left = config(from, 1), right = config(to, 2)
+    const timeline = (cuts: number[], end = 8) =>
+      buildGapEvidenceAndKnots(model, solver, 0, end, world, params, [start, ...cuts])
+    const edge = (tl: ReturnType<typeof timeline>, end: number, geometry = solver) =>
+      evaluateDagTransitionEdge(left, right, start, end, tl, tl.knotAtomIdx[tl.knotSec.indexOf(start)],
+        tl.knotAtomIdx[tl.knotSec.indexOf(end)], geometry, model, world, params)
+    const solve = (tl: ReturnType<typeof timeline>, ends: number[],
+      last: Pick<typeof right, 'mask' | 'tierPx'> = right, carry = false, limit = 8) => {
+      const candidates = Array.from(tl.knotSec, (t, i) =>
+        t === start ? [left] : i === tl.K ? [last] : ends.includes(t) ? [right] : [])
+      return runSemiMarkovDagDp(candidates, model, tl, solver, world, { ...params, maxLookbackSec: limit },
+        tl.K, createSharedDpCaches(), 1, false, 0, carry)
+    }
+    return { timeline, edge, solve, right, solver, world }
+  }
+
+  it.each(['unique', 'prominence', 'motif', 'or'] as const)('rejects a %s violation through the physical finish', kind => {
+    for (const tied of [false, true]) {
+      const { timeline, edge, solve } = swap(kind, tied)
+      for (const end of [8, 4-5e-13, 4, 4+5e-13, finish-5e-13, finish, finish+5e-13]) {
+        const cuts = end === 8 ? [] : [end]
+        const raw = timeline(cuts)
+        for (const tl of [raw, planningTimeline(raw)]) {
+          expect(tl.knotSec.includes(end)).toBe(true)
+          const direct = edge(tl, end)
+          expect(direct.cert).toMatchObject({ valid: true, mode: 'inPlaceSwap', t3: finish })
+          expect(direct.valid).toBe(false)
+          expect(edge(tl, 8).valid).toBe(false)
+          expect(solve(tl, cuts).ok).toBe(false)
+        }
+      }
+    }
+  })
+
+  it('checks the gap end and the incoming ink through the overhang', () => {
+    const { timeline, edge, solver, world } = swap('free')
+    expect(edge(timeline([], 4), 4).valid).toBe(false)
+    const tl = timeline([4])
+    expect(edge(tl, 4).valid).toBe(true)
+    const window = vi.fn(solver.worldWindowForXSpan)
+    const blocked = { ...solver, worldWindowForXSpan: window, topHeadroomForWindow: () => 1e6 }
+    expect(edge(tl, 4, blocked).valid).toBe(false)
+    expect(window).toHaveBeenCalledWith(world(start+.6), world(finish), solver.scaleForTier(18))
+  })
+
+  it('allows only the same placement to hold until the previous motion ends', () => {
+    const { timeline, solve, right, edge } = swap('free')
+    const mid = finish - 5e-13
+    const tl = timeline([4, mid, finish])
+    const merged = solve(tl, [])
+    const split = solve(tl, [4], right, false, 4)
+    expect(merged.ok && split.ok).toBe(true)
+    expect(split.edges.map(e => e.cert.mode)).toEqual(['hold', 'inPlaceSwap', 'hold'])
+    expect(split.edges[1].cert.t3).toBeGreaterThan(split.edges[1].t1)
+    expect(split.edges[2].toConfig).toBe(split.edges[1].toConfig)
+    expect(edge(tl, 4).transEndAtomIdx).toBe(edge(tl, 8).transEndAtomIdx)
+    expect(split.totalObjective).toBeCloseTo(merged.totalObjective, 12)
+    const next = { tierPx: 18, mask: blocksToMask([0,1,2]) }
+    // No shortcut from start to 8. A second fade may start exactly at t3.
+    for (const end of [4, mid, finish]) {
+      expect(solve(tl, [end], next, false, 4).ok).toBe(end === finish)
+    }
+  })
+
+  it('accepts two separate sub-tolerance requirements on either side of the destination knot', () => {
+    const { solve, timeline, edge } = swap('disjoint')
+    const raw = timeline([4])
+    for (const tl of [raw, planningTimeline(raw)]) {
+      const misses = tl.atoms.filter(a => a.clauses.some(c => c.blocks.includes(2)))
+      expect(misses).toHaveLength(2)
+      expect(misses[0].eSec).toBeLessThan(misses[1].sSec)
+      expect(misses.every(a => a.dur > 0 && a.dur < 1e-12)).toBe(true)
+      expect(misses[0].dur + misses[1].dur).toBeGreaterThan(1e-12)
+      expect(edge(tl, 4).valid && edge(tl, 8).valid).toBe(true)
+      expect(solve(tl, [4], undefined, false, 4).ok).toBe(true)
+    }
+  })
+
+  it('preserves the pending finish across carry holds on sub-picosecond knots', () => {
+    const { solve, timeline, edge } = swap('disjoint')
+    const tl = timeline([4, finish-5e-13, finish])
+    expect(edge(tl, 4).valid).toBe(true)
+    const next = { tierPx: 18, mask: blocksToMask([0,1,2]) }
+    const dp = solve(tl, [4], next, true, 4)
+    expect(dp.ok).toBe(true)
+    expect(dp.edges.some(e => e.cert.t3 > e.t1)).toBe(true)
+    expect(dp.edges.some(e => e.t0 > 4 && e.t0 < finish)).toBe(true)
+    let until = 0
+    for (const e of dp.edges) {
+      if (e.t0 < until) {
+        expect(e.cert.mode).toBe('hold')
+        expect(e.fromConfig).toBe(e.toConfig)
+      } else if (e.cert.mode !== 'hold') until = e.cert.t3
+    }
+  })
+
+  it('reports search exhaustion for the five-bar exact-staff conflict', () => {
+    const scene = stage(['CCCCC', 'C----', '-EEEE'], 104, 4, false)
+    const model = buildOccurrencePassageModel({ ...scene.modelInput, rosterHash: 'fixture', motifStaffRosterHash: 'fixture',
+      motifs: [[0,9600], [0,1344], [1920,9600]].map(([tickStart,tickEnd], i) => ({
+        id: String(i), code: String(i), name: 'cue', color: '', description: '',
+        occurrences: [{ id: String(i), staves: ['P'+i], start: {m: i === 2 ? 2 : 1}, end: {m: i === 1 ? 1 : 5},
+          tickStart, tickEnd, role: 'exposition', target: { families: [] } }],
+      })) })
+    expect(model.cues.map(c => c.requirementBlockSets)).toEqual([[[1]], [[0]], [[2]]])
+    expect(model.secAtPerfTick(1344)).toBe(2.800000000745058)
+    expect(model.secAtPerfTick(1920)).toBe(4)
+    const plan = planDirectedPresentation({ ...scene, model })
+    expect(plan.diagnostics.map(d => d.code)).toEqual(['SEARCH_LIMIT_REACHED'])
+    expect(plan.motion?.flatMap(run => run.transitions)).toEqual([])
+    expect(plan.shots).toHaveLength(1)
+    expect(plan.shots[0]).toMatchObject({ startSec: 0, endSec: 20, placement: { blocks: [0,1,2] } })
+    expect(plan.shots[0].placement.staffPx).toBeCloseTo(12.11976, 5)
+  })
+})
+
+describe('Position and window reuse', () => {
+  it('keeps adjacent shot starts distinct at and above the 16-bit knot limit', () => {
+    const mask = blocksToMask([0, 63])
+    for (const end of [65536, 0xffffffff]) {
+      expect(shotCfgBigKey(65534, end, 18, mask)).not.toBe(shotCfgBigKey(65535, end, 18, mask))
+    }
+  })
+
+  it('matches direct certification at both duration guards and adjacent endpoints', () => {
+    const { model, solver, world, tl } = stage(['CC','CC','CC'])
+    const params = DEFAULT_DIRECTOR_PARAMS
+    const start = 3.4
+    const cfg = (blocks: number[], tierPx: number) => {
+      const scale = solver.scaleForTier(tierPx)
+      const placement = solver.placeFixed(blocks, scale, solver.worldWindowForXSpan(world(0), world(8), scale))!
+      return { id: 1, mask: blocksToMask(blocks), placement, tierPx, scale,
+        screenY: computePlacementScreenY(placement, model.staffGeoms) }
+    }
+    const from = cfg([0,1], 18)
+    for (const to of [from, cfg([0,2], 18), cfg([0,2], 24), cfg([0,1], 32), cfg([2], 24)]) {
+      const evaluate = (end: number, timing?: { totalTrans: number; finish: number }) =>
+        evaluateDagTransitionEdge(from, to, start, end, tl, 0, tl.atoms.length, solver, model, world, params, timing)
+      const timing = { totalTrans: 0, finish: start }
+      expect(evaluate(8, timing)).toEqual(evaluate(8))
+      const origin = certifyThreePhaseTransition(from.placement, to.placement, 0, 8, solver,
+        model.staffGeoms, model.roster.blocks, world, { skipGeometryCheck: true })
+      expect(timing.totalTrans).toBe(origin.t3)
+      for (const boundary of [start + timing.totalTrans - 1e-9, timing.finish]) {
+        for (const delta of [-5e-13, 0, 5e-13]) {
+          const end = Math.max(start, boundary + delta)
+          expect(evaluate(end, { totalTrans: 0, finish: start })).toEqual(evaluate(end))
+        }
+      }
+    }
+  })
+
+  it('shares a gap context only for the same solver and exact pair of coordinates', () => {
+    const { model, solver, tl } = stage(['CC','EE'])
+    const prepare = vi.fn(solver.prepareWindowContext)
+    const first = { ...solver, prepareWindowContext: prepare }
+    const second = { ...first }
+    const win: [number, number] = [100, 3900]
+    const generate = (s: typeof first, w: [number, number]) =>
+      generateTopMSubsetsExactOrGuided(model, tl, s, 0, tl.atoms.length, 18,
+        w, blocksToMask([]), DEFAULT_DIRECTOR_PARAMS, 2)
+    expect(generate(first, win)).toEqual(generate(first, [...win]))
+    expect(prepare).toHaveBeenCalledTimes(1)
+    generate(second, win)
+    win[0] += 5e-13
+    generate(first, win)
+    win[1] += 5e-13
+    generate(first, win)
+    expect(prepare).toHaveBeenCalledTimes(4)
   })
 })
