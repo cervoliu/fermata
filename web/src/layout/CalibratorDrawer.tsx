@@ -127,7 +127,7 @@ export const CalibratorDrawer: React.FC<{ shortcutsSuspended?: boolean }> = ({
       ) {
         return
       }
-      const target = e.target as HTMLElement | null
+      const target = e.target instanceof HTMLElement ? e.target : null
       if (
         target &&
         (target.tagName === 'INPUT' ||
