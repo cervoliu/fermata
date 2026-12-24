@@ -1122,9 +1122,10 @@ describe('continuous camera corridor', () => {
     expect(samples(initial)).toEqual(before)
   })
 
-  // Shared CI runners contend with parallel workers. Adjust only wall-clock measurements.
+  // Azure CI ran ~2.5× slower per core. Time-slicing with parallel workers and ffmpeg
+  // pushed wall-clock times to ~8.2× local, so allow 10× for timing alone.
   const isCI = process.env.CI === 'true' || process.env.CI === '1'
-  const ciWallClockFactor = isCI ? 4 : 1
+  const ciWallClockFactor = isCI ? 10 : 1
 
   it.each([
     { scenario: 'ordinary measures', extra: (_m: number) => 0, budget: 25, samples: 5 },
