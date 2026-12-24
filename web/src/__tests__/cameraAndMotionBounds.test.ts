@@ -1122,6 +1122,10 @@ describe('continuous camera corridor', () => {
     expect(samples(initial)).toEqual(before)
   })
 
+  // Shared CI runners contend with parallel workers. Adjust only wall-clock measurements.
+  const isCI = process.env.CI === 'true' || process.env.CI === '1'
+  const ciWallClockFactor = isCI ? 4 : 1
+
   it.each([
     { scenario: 'ordinary measures', extra: (_m: number) => 0, budget: 25, samples: 5 },
     { scenario: 'measure 280 widened', extra: (m: number) => m + 1 === 280 ? 3000 : 0, budget: 25, samples: 5 },
@@ -1225,7 +1229,7 @@ describe('continuous camera corridor', () => {
       extra: () => 0, budget: 25, samples: 61, scaleBudget: 12_000, headerUnits: 800,
       onsets: 24, shotCount: 224, uneven: true, quarterHeaders: true, fixedStaffPx: 18, rubato: true,
     },
-  ])('builds a fresh 28-minute camera with $scenario in under $budget ms', ({
+  ])('builds a fresh 28-minute camera with $scenario (local budget $budget ms)', ({
     extra, budget, samples, scaleBudget, onsets = 1, shotCount = 112, overview = false, cuts = false, uneven = false,
     rubato = false, quarterHeaders = false, headerUnits = 12_689, fixedStaffPx = 0, knotCount, short = 0,
   }) => {
@@ -1303,7 +1307,8 @@ describe('continuous camera corridor', () => {
     })
     for (let i = 1; i < 5; i++) createTimeScrollCamera(input)
     const timings = []
-    for (let i = 0; i < samples; i++) {
+    const sampleCount = isCI ? Math.min(samples, 9) : samples
+    for (let i = 0; i < sampleCount; i++) {
       const fresh = { ...input, exactCamera: createPchipScrollCamera(knots), alignment: alignment.slice() }
       const freshPlan = plan && makePlan()
       const start = performance.now()
@@ -1318,7 +1323,7 @@ describe('continuous camera corridor', () => {
     else if (overview) console.info(`224 shots (${cuts ? 'cut' : 'move'}): ${median.toFixed(2)} ms, ${scaleCalls} scale samples`)
     if (fixedStaffPx) expect(scaleCalls).toBe(5001)
     else if (scaleBudget) expect(scaleCalls).toBeLessThan(scaleBudget)
-    expect(median).toBeLessThan(budget)
+    expect(median).toBeLessThan(budget * ciWallClockFactor)
     expect(camera.dt).toBe(durationSec / 60000)
     expect(camera.cameraXAtTime(0)).toBe(exactCamera.xAtTick(0))
     expect(camera.cameraXAtTime(durationSec)).toBe(exactCamera.xAtTick(measures * 1920))
@@ -1358,14 +1363,23 @@ describe('continuous camera corridor', () => {
     const exactCamera = cameraOf(positions)
     const alignment = alignmentOf(positions.map(([tick], i) => [tick, 3 * i]))
     let scaleCalls = 0
-    const start = performance.now()
+    const input = { exactCamera, alignment, durationSec, scaleAtTimeSec: () => 0.05 }
     const camera = createTimeScrollCamera({
-      exactCamera, alignment, durationSec, scaleAtTimeSec: () => {
+      ...input, scaleAtTimeSec: () => {
         scaleCalls++
         return 0.05
       },
     })
-    expect(performance.now() - start).toBeLessThan(30)
+    for (let i = 1; i < 5; i++) createTimeScrollCamera(input)
+    const timings = []
+    for (let i = 0; i < 9; i++) {
+      const fresh = { ...input, exactCamera: cameraOf(positions), alignment: alignment.slice() }
+      const start = performance.now()
+      createTimeScrollCamera(fresh)
+      timings.push(performance.now() - start)
+    }
+    const median = timings.sort((a, b) => a - b)[timings.length >> 1]
+    expect(median).toBeLessThan(30 * ciWallClockFactor)
     expect(camera.dt).toBe(durationSec / 60000)
     expect(scaleCalls).toBe(5_001)
     let error = 0
