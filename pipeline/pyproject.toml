@@ -26,7 +26,7 @@ dev = [
 [tool.ruff]
 target-version = "py312"
 line-length = 120
-exclude = [".venv", "workspace"]
+exclude = [".venv", "workspace", "cache", "**/__pycache__"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B"]
@@ -37,8 +37,8 @@ pythonVersion = "3.12"
 venvPath = "."
 venv = ".venv"
 typeCheckingMode = "standard"
-include = ["align_audio.py", "generate_beatmap.py", "inspect_score_facts.py", "meter.py", "motif_matcher.py", "repeat_structure.py", "reduce_study_score.py", "score_events.py", "score_evidence.py", "score_roster.py", "split_movements.py", "xcheck_cards.py", "log_utils.py", "invariants.py", "tests"]
-exclude = [".venv", "workspace"]
+include = ["."]
+exclude = [".venv", "workspace", "cache", "**/__pycache__"]
 reportMissingTypeStubs = false
 reportUnknownMemberType = false
 reportUnknownVariableType = false
