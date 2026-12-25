@@ -3,17 +3,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?$/i
-const CSRF_COOKIE_NAME = 'fermata_export_csrf'
 
 export interface LocalSecurityContext {
-  readonly csrfSecret: string
   readonly expectedPort: () => number | null
   readonly workerTokens: Map<string, { sessionId: string; expiresAt: number }>
 }
 
 export function createLocalSecurityContext(expectedPort: () => number | null): LocalSecurityContext {
   return {
-    csrfSecret: crypto.randomBytes(32).toString('hex'),
     expectedPort,
     workerTokens: new Map(),
   }
@@ -24,27 +21,6 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
   const bufB = Buffer.from(b, 'utf-8')
   if (bufA.length !== bufB.length) return false
   return crypto.timingSafeEqual(bufA, bufB)
-}
-
-export function parseCookies(header: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {}
-  if (!header) return out
-  for (const part of header.split(';')) {
-    const idx = part.indexOf('=')
-    if (idx <= 0) continue
-    const key = part.slice(0, idx).trim()
-    const val = part.slice(idx + 1).trim()
-    if (!key) continue
-    try {
-      out[key] = decodeURIComponent(val)
-    } catch {
-      // Skip malformed unrelated cookies; if this key was the CSRF cookie, fail closed by clearing any prior value.
-      if (key === CSRF_COOKIE_NAME) {
-        delete out[key]
-      }
-    }
-  }
-  return out
 }
 
 export function isAuthorizedLocalRequest(
@@ -76,30 +52,6 @@ export function isAuthorizedLocalRequest(
   const fetchSite = req.headers['sec-fetch-site']
   if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
     return { ok: false, reason: 'Cross-site request rejected' }
-  }
-  return { ok: true }
-}
-
-export function setCsrfCookie(res: ServerResponse, ctx: LocalSecurityContext): void {
-  res.setHeader(
-    'Set-Cookie',
-    `${CSRF_COOKIE_NAME}=${encodeURIComponent(ctx.csrfSecret)}; HttpOnly; SameSite=Strict; Path=/api/export`
-  )
-}
-
-export function verifyCsrfRequest(
-  req: IncomingMessage,
-  ctx: LocalSecurityContext
-): { ok: true } | { ok: false; reason: string } {
-  const headerToken = req.headers['x-fermata-csrf']
-  const headerStr = Array.isArray(headerToken) ? headerToken[0] : headerToken
-  if (!headerStr || !timingSafeEqualStr(headerStr, ctx.csrfSecret)) {
-    return { ok: false, reason: 'Missing or invalid X-Fermata-Csrf header' }
-  }
-  const cookies = parseCookies(req.headers.cookie)
-  const cookieToken = cookies[CSRF_COOKIE_NAME]
-  if (!cookieToken || !timingSafeEqualStr(cookieToken, ctx.csrfSecret)) {
-    return { ok: false, reason: 'Missing or invalid CSRF session cookie' }
   }
   return { ok: true }
 }

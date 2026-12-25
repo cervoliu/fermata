@@ -1,24 +1,14 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { FermataContext, type FermataActions } from '../core/context'
 import { PlaybackController } from '../core/playbackController'
 import { acquireFullScoreXml, buildFullScoreCacheKey, evictFullScoreCacheKey } from '../core/scoreResources'
 import type { AppUIState, MovementBundle, RecordingSlot } from '../core/types'
-import {
-  resolveCaptureSettingsFromSnapshot,
-  type ExportHealth,
-  type ExportJob,
-} from '../export/contracts'
-import * as exportClient from '../export/exportClient'
+import { resolveCaptureSettingsFromSnapshot } from '../export/contracts'
 import { resolveEditorialSettings } from '../export/presets'
 import {
-  buildRenderSessionSnapshot,
   buildRenderSessionSnapshotFromPrepared,
 } from '../export/snapshot'
-import { useExportJobs, type UseExportJobsState } from '../export/useExportJobs'
-import { LocaleProvider } from '../i18n/context'
-import { ExportPanel } from '../layout/ExportPanel'
 import { SegmentedRadio } from '../layout/SegmentedRadio'
 import { CaptureCoordinator } from '../render/CaptureCoordinator'
 import { EditorialOverlays } from '../render/EditorialOverlays'
@@ -117,11 +107,20 @@ describe('export/snapshot & CaptureCoordinator', () => {
     }
 
     const bundle = makeBundle({ fullScoreUrl: '/works/test-work/movements/m1/score/full.mxl' })
-    const built = await buildRenderSessionSnapshot({
+    const built = await buildRenderSessionSnapshotFromPrepared({
       bundle,
-      ui: makeUi(demoSlot),
       locale: 'zh-CN',
-      activeRecording: demoSlot,
+      mode: 'scroll',
+      requestedEdition: 'study',
+      visualSettings: makeUi(demoSlot),
+      recording: {
+        id: demoSlot.id,
+        label: demoSlot.label,
+        durationSec: demoSlot.durationSec,
+        alignment: demoSlot.alignment,
+        globalDelayMs: demoSlot.globalDelayMs,
+        audio: { kind: 'silence' },
+      },
     })
 
     expect(built.snapshot.schemaVersion).toBe(4)
@@ -135,17 +134,15 @@ describe('export/snapshot & CaptureCoordinator', () => {
     })
     expect(built.snapshot.locale).toBe('zh-CN')
     expect(built.snapshot.score.edition).toBe('study')
-    expect(built.snapshot.score.mode).toBe('scroll')
     expect(built.snapshot.score.source).toBe('catalog')
     expect(built.snapshot.score.normalizedForDisplay).toBe(true)
     expect(built.snapshot.score.xmlSha256).toMatch(/^[0-9a-f]{64}$/)
     expect(built.snapshot.recording.audio).toEqual({ kind: 'silence' })
     expect(built.snapshot.recording.globalDelayMs).toBe(120)
-    expect(built.audioFile).toBeUndefined()
     expect(JSON.stringify(built.snapshot)).not.toContain('blob:')
     expect(JSON.stringify(built.snapshot)).not.toContain('fullScoreUrl')
 
-    // CLI prepared-recording path preserves uploaded audio metadata without a browser File handle
+    // Uploaded audio metadata is preserved without a browser File handle
     const cliAudioSha = 'a'.repeat(64)
     const cliBuilt = await buildRenderSessionSnapshotFromPrepared({
       bundle,
@@ -162,35 +159,8 @@ describe('export/snapshot & CaptureCoordinator', () => {
         audio: { kind: 'uploaded', sha256: cliAudioSha },
       },
     })
-    expect(cliBuilt.snapshot.schemaVersion).toBe(4)
-    expect(cliBuilt.snapshot.recording.audio).toEqual({
-      kind: 'uploaded',
-      sha256: cliAudioSha,
-    })
+    expect(cliBuilt.snapshot.recording.audio).toEqual({ kind: 'uploaded', sha256: cliAudioSha })
     expect(cliBuilt.snapshot.recording.globalDelayMs).toBe(-40)
-
-    // Snapshot inherits preview ui.scrollFraming in scroll mode and clamps to overview in paged mode
-    const inheritedScroll = await buildRenderSessionSnapshot({
-      bundle,
-      ui: { ...makeUi(demoSlot), scrollFraming: 'overview', overviewStaffPx: 28 },
-      locale: 'en',
-      activeRecording: demoSlot,
-    })
-    expect(inheritedScroll.snapshot.settings.scrollFraming).toBe('overview')
-    expect(inheritedScroll.snapshot.settings.overviewStaffPx).toBe(28)
-
-    const clampedPaged = await buildRenderSessionSnapshot({
-      bundle,
-      ui: {
-        ...makeUi(demoSlot),
-        scrollMode: 'paged',
-        scoreEditionByMode: { scroll: 'study', paged: 'study' },
-        scrollFraming: 'directed',
-      },
-      locale: 'en',
-      activeRecording: demoSlot,
-    })
-    expect(clampedPaged.snapshot.settings.scrollFraming).toBe('overview')
   })
 
   it('CaptureCoordinator enforces monotonic sequences, waits for React + Score acks, and rejects on error', async () => {
@@ -340,61 +310,6 @@ describe('export/snapshot & CaptureCoordinator', () => {
     ctrl.dispose()
   })
 
-  it('exportClient reads plain-text and JSON error bodies once and retries once after CSRF rotation', async () => {
-    exportClient.resetCachedCsrfTokenForTests()
-    const jsonRes = new Response(JSON.stringify({ error: 'Disk full' }), { status: 507 })
-    expect(await exportClient.readErrorMessage(jsonRes, 'fallback')).toBe('Disk full')
-
-    const textRes = new Response('Plain upstream error', { status: 502 })
-    expect(await exportClient.readErrorMessage(textRes, 'fallback')).toBe('Plain upstream error')
-
-    const cancelJobFixture: ExportJob = {
-      id: 'exp_retry_1',
-      status: 'cancelled',
-      targetKind: 'movement',
-      resolution: '1080p',
-      fps: 30,
-      encoder: 'libx264',
-      scope: { kind: 'full' },
-      workTitle: 'Work',
-      recordingLabel: 'Rec',
-      createdAt: '2026-12-16T00:00:00.000Z',
-      progress: { totalFrames: 30, capturedFrames: 0, submittedFrames: 0, percentage: 0 },
-    }
-    let healthCalls = 0
-    let cancelCalls = 0
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input.toString()
-      if (url === '/api/export/health') {
-        healthCalls += 1
-        return new Response(
-          JSON.stringify({ available: true, csrfToken: `tok_${healthCalls}` }),
-          { status: 200 }
-        )
-      }
-      if (url.endsWith('/cancel')) {
-        cancelCalls += 1
-        if (cancelCalls === 1) {
-          return new Response(
-            JSON.stringify({ error: 'Missing or invalid X-Fermata-Csrf header' }),
-            { status: 403 }
-          )
-        }
-        return new Response(JSON.stringify(cancelJobFixture), { status: 200 })
-      }
-      return new Response('Not found', { status: 404 })
-    })
-    try {
-      const res = await exportClient.cancelExportJob('exp_retry_1')
-      expect(res.status).toBe('cancelled')
-      expect(healthCalls).toBe(2)
-      expect(cancelCalls).toBe(2)
-    } finally {
-      fetchSpy.mockRestore()
-      exportClient.resetCachedCsrfTokenForTests()
-    }
-  })
-
   it('CaptureCoordinator rejects ready() when required local fonts fail to load', async () => {
     const slot: RecordingSlot = {
       id: 'demo',
@@ -490,230 +405,6 @@ describe('export/snapshot & CaptureCoordinator', () => {
         root.unmount()
       })
       container.remove()
-    }
-  })
-
-  it('useExportJobs discards stale in-flight poll responses after queue submit and cancel mutations', async () => {
-    vi.useFakeTimers()
-    const makeJob = (id: string, status: ExportJob['status']): ExportJob => ({
-      id,
-      status,
-      targetKind: 'movement',
-      createdAt: '2026-12-16T00:00:00.000Z',
-      workTitle: 'Test Symphony',
-      recordingLabel: 'Rec',
-      resolution: '1080p',
-      fps: 30,
-      encoder: 'libx264',
-      scope: { kind: 'full' },
-      progress: { totalFrames: 60, capturedFrames: 0, submittedFrames: 0, percentage: 0 },
-    })
-
-    const runningA = makeJob('exp_job_a', 'rendering')
-    const queuedB = makeJob('exp_job_b', 'queued')
-    const cancelledB = makeJob('exp_job_b', 'cancelled')
-    const health: ExportHealth = {
-      available: true,
-      node: { version: '22.0.0', supported: true },
-      browser: { available: true, name: 'chrome', source: 'installed' },
-      ffmpeg: { available: true, ffprobeAvailable: true, encoders: ['libx264'] },
-      output: { displayDirectory: 'recordings/exports', writable: true },
-      limits: { maxAudioBytes: 512 * 1024 * 1024, maxScoreBytes: 32 * 1024 * 1024, maxSnapshotBytes: 32 * 1024 * 1024, maxQueuedJobs: 8 },
-      problems: [],
-    }
-
-    let resolvePoll1: ((jobs: ExportJob[] | null) => void) | null = null
-    let resolvePoll2: ((jobs: ExportJob[] | null) => void) | null = null
-    let listCallCount = 0
-
-    const fetchHealthSpy = vi.spyOn(exportClient, 'fetchExportHealth').mockResolvedValue(health)
-    const listJobsSpy = vi.spyOn(exportClient, 'listExportJobs').mockImplementation(() => {
-      listCallCount += 1
-      if (listCallCount === 1) return Promise.resolve([runningA])
-      if (listCallCount === 2) {
-        return new Promise((resolve) => {
-          resolvePoll1 = resolve
-        })
-      }
-      return new Promise((resolve) => {
-        resolvePoll2 = resolve
-      })
-    })
-    const submitSpy = vi.spyOn(exportClient, 'submitExportJob').mockResolvedValue(queuedB)
-    const cancelSpy = vi.spyOn(exportClient, 'cancelExportJob').mockResolvedValue(cancelledB)
-
-    let latestState: UseExportJobsState | null = null
-    function Harness() {
-      latestState = useExportJobs(true)
-      return null
-    }
-
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
-    try {
-      await act(async () => {
-        root.render(<Harness />)
-        await Promise.resolve()
-      })
-      expect(latestState!.jobs.map((j) => `${j.id}:${j.status}`)).toEqual(['exp_job_a:rendering'])
-
-      // Start poll #1 (in flight while job A is running)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(800)
-      })
-      expect(resolvePoll1).not.toBeNull()
-
-      // Queue job B before stale poll #1 resolves
-      const demoSlot: RecordingSlot = {
-        id: 'demo',
-        label: 'Demo',
-        durationSec: 16,
-        alignment: [
-          { tick: 0, m: 1, beat: 1, timeSec: 0 },
-          { tick: 7680, m: 4, beat: 4, timeSec: 16 },
-        ],
-        globalDelayMs: 0,
-        isDemoClock: true,
-      }
-      await act(async () => {
-        await latestState!.startExport({
-          bundle: makeBundle(),
-          ui: makeUi(demoSlot),
-          locale: 'en',
-          activeRecording: demoSlot,
-          resolution: '1080p',
-          fps: 30,
-          encoder: 'libx264',
-          scope: { kind: 'full' },
-        })
-      })
-      expect(latestState!.jobs.map((j) => `${j.id}:${j.status}`)).toEqual([
-        'exp_job_b:queued',
-        'exp_job_a:rendering',
-      ])
-
-      // Stale poll #1 resolves with pre-submit snapshot ([runningA]) -> must NOT hide job B
-      await act(async () => {
-        resolvePoll1!([runningA])
-        await Promise.resolve()
-      })
-      expect(latestState!.jobs.map((j) => `${j.id}:${j.status}`)).toEqual([
-        'exp_job_b:queued',
-        'exp_job_a:rendering',
-      ])
-
-      // Start poll #2 (in flight with runningA + queuedB), then cancel queuedB before poll #2 resolves
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(800)
-      })
-      expect(resolvePoll2).not.toBeNull()
-
-      await act(async () => {
-        await latestState!.cancelJob('exp_job_b')
-      })
-      expect(latestState!.jobs.map((j) => `${j.id}:${j.status}`)).toEqual([
-        'exp_job_b:cancelled',
-        'exp_job_a:rendering',
-      ])
-
-      // Stale poll #2 resolves with pre-cancel snapshot ([runningA, queuedB]) -> must NOT resurrect queuedB
-      await act(async () => {
-        resolvePoll2!([runningA, queuedB])
-        await Promise.resolve()
-      })
-      expect(latestState!.jobs.map((j) => `${j.id}:${j.status}`)).toEqual([
-        'exp_job_b:cancelled',
-        'exp_job_a:rendering',
-      ])
-    } finally {
-      await act(async () => {
-        root.unmount()
-      })
-      container.remove()
-      fetchHealthSpy.mockRestore()
-      listJobsSpy.mockRestore()
-      submitSpy.mockRestore()
-      cancelSpy.mockRestore()
-      vi.useRealTimers()
-    }
-  })
-
-  it('useExportJobs serializes slow polls (900ms latency) without starving completion updates', async () => {
-    vi.useFakeTimers()
-    const makeJob = (status: ExportJob['status']): ExportJob => ({
-      id: 'exp_slow_1',
-      status,
-      targetKind: 'movement',
-      createdAt: '2026-12-16T00:00:00.000Z',
-      workTitle: 'Test Symphony',
-      recordingLabel: 'Rec',
-      resolution: '1080p',
-      fps: 30,
-      encoder: 'libx264',
-      scope: { kind: 'full' },
-      progress: { totalFrames: 60, capturedFrames: status === 'completed' ? 60 : 30, submittedFrames: 30, percentage: status === 'completed' ? 100 : 50 },
-    })
-
-    const health: ExportHealth = {
-      available: true,
-      node: { version: '22.0.0', supported: true },
-      browser: { available: true, name: 'chrome', source: 'installed' },
-      ffmpeg: { available: true, ffprobeAvailable: true, encoders: ['libx264'] },
-      output: { displayDirectory: 'recordings/exports', writable: true },
-      limits: { maxAudioBytes: 512 * 1024 * 1024, maxScoreBytes: 32 * 1024 * 1024, maxSnapshotBytes: 32 * 1024 * 1024, maxQueuedJobs: 8 },
-      problems: [],
-    }
-
-    let listCalls = 0
-    const fetchHealthSpy = vi.spyOn(exportClient, 'fetchExportHealth').mockResolvedValue(health)
-    const listJobsSpy = vi.spyOn(exportClient, 'listExportJobs').mockImplementation(() => {
-      listCalls += 1
-      if (listCalls === 1) return Promise.resolve([makeJob('rendering')])
-      // Subsequent polls take 900ms (> 800ms poll interval) and return completed on call 3
-      const payload = listCalls >= 3 ? [makeJob('completed')] : [makeJob('rendering')]
-      return new Promise((resolve) => {
-        window.setTimeout(() => resolve(payload), 900)
-      })
-    })
-
-    let latestState: UseExportJobsState | null = null
-    function Harness() {
-      latestState = useExportJobs(true)
-      return null
-    }
-
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
-    try {
-      await act(async () => {
-        root.render(<Harness />)
-        await Promise.resolve()
-      })
-      expect(latestState!.jobs[0]?.status).toBe('rendering')
-
-      // Advance past poll #2 (800ms wait + 900ms latency) and poll #3 (800ms wait + 900ms latency)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(3500)
-      })
-      expect(latestState!.jobs[0]?.status).toBe('completed')
-      expect(latestState!.recentCompleted).toBe(true)
-
-      // Once completed, polling stops cleanly
-      const callsAtCompletion = listCalls
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(3000)
-      })
-      expect(listCalls).toBe(callsAtCompletion)
-    } finally {
-      await act(async () => {
-        root.unmount()
-      })
-      container.remove()
-      fetchHealthSpy.mockRestore()
-      listJobsSpy.mockRestore()
-      vi.useRealTimers()
     }
   })
 
@@ -913,185 +604,4 @@ describe('export/snapshot & CaptureCoordinator', () => {
     }
   })
 
-  it('ExportPanel defaults multi-movement works to Full Work chaptered mode with Title + Outro ON and shows Copy Chapters on completed work jobs', async () => {
-    const sha = 'a'.repeat(64)
-    const activeSlot: RecordingSlot = {
-      id: 'abbado',
-      label: 'Abbado / BPO',
-      durationSec: 300,
-      alignment: [
-        { tick: 0, m: 1, beat: 1, timeSec: 0 },
-        { tick: 7680, m: 4, beat: 4, timeSec: 300 },
-      ],
-      globalDelayMs: 0,
-      isDemoClock: false,
-      workAudioRef: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac' },
-      alignmentTarget: { kind: 'work', ref: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac' }, baseSha256: sha },
-      audioSha256: sha,
-      syncState: 'synced',
-    }
-    const multiMvtBundle = makeBundle({
-      work: {
-        workId: 'sym3',
-        title: 'Symphony No. 3',
-        composer: 'Brahms',
-        locales: ['en'],
-        movements: [
-          { id: 'm1', index: 1, title: 'I. Allegro', tempoMarking: 'Allegro con brio', keySignature: 'F', timeSignature: '6/4', meter: { numerator: 6, denominator: 4, totalMeasures: 4 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
-          { id: 'm2', index: 2, title: 'II. Andante', tempoMarking: 'Andante', keySignature: 'C', timeSignature: '4/4', meter: { numerator: 4, denominator: 4, totalMeasures: 4 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
-        ],
-      },
-      movementId: 'm1',
-      isExternalImport: false,
-    })
-    const ctrl = new PlaybackController(multiMvtBundle.meter, activeSlot)
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          recordings: [
-            {
-              fileName: 'abbado.flac',
-              label: 'Abbado / BPO',
-              audioUrl: '/works/sym3/movements/m2/audio/abbado.flac',
-              audioSha256: sha,
-              baseSha256: sha,
-              alignment: { durationSec: 240, points: [{ tick: 0, m: 1, beat: 1, timeSec: 0 }] },
-            },
-          ],
-          warnings: [],
-        }),
-        { status: 200 }
-      )
-    )
-
-    const completedWorkJob: ExportJob = {
-      id: 'exp_work_done_1',
-      targetKind: 'work',
-      movementCount: 2,
-      status: 'completed',
-      resolution: '1080p',
-      fps: 60,
-      encoder: 'libx264',
-      scope: { kind: 'full' },
-      workTitle: 'Symphony No. 3',
-      recordingLabel: 'Abbado / BPO',
-      createdAt: '2026-12-19T10:00:00.000Z',
-      progress: { totalFrames: 32400, capturedFrames: 32400, submittedFrames: 32400, percentage: 100 },
-      artifact: {
-        filename: 'Symphony-No-3_work_1080p60_done.mp4',
-        bytes: 42 * 1024 * 1024,
-        durationSec: 545.5,
-        downloadUrl: '/api/export/jobs/exp_work_done_1/download',
-        chapters: [
-          { title: 'I. Allegro', startSec: 0, endSec: 303, youtubeTimestamp: '00:00' },
-          { title: 'II. Andante', startSec: 303, endSec: 545.5, youtubeTimestamp: '05:03' },
-        ],
-        chaptersText: '00:00 I. Allegro\n05:03 II. Andante',
-        chaptersFilename: 'Symphony-No-3_work_1080p60_done.chapters.txt',
-        chaptersDownloadUrl: '/api/export/jobs/exp_work_done_1/chapters',
-      },
-    }
-
-    const startWorkExport = vi.fn().mockResolvedValue(completedWorkJob)
-    const exportState: UseExportJobsState = {
-      health: {
-        available: true,
-        node: { version: 'v22.0.0', supported: true },
-        browser: { available: true, name: 'chrome', source: 'installed' },
-        ffmpeg: { available: true, ffprobeAvailable: true, encoders: ['libx264'] },
-        output: { writable: true, displayDirectory: 'recordings/exports' },
-        limits: { maxAudioBytes: 1e9, maxScoreBytes: 1e7, maxSnapshotBytes: 1e7, maxQueuedJobs: 8 },
-        problems: [],
-      },
-      healthLoading: false,
-      jobs: [completedWorkJob],
-      activeJob: null,
-      recentCompleted: false,
-      submitting: false,
-      uploadStage: null,
-      uploadMovementProgress: null,
-      submitError: null,
-      refreshHealth: vi.fn().mockResolvedValue(undefined),
-      refreshJobs: vi.fn().mockResolvedValue(undefined),
-      startExport: vi.fn().mockResolvedValue(null),
-      startWorkExport,
-      cancelJob: vi.fn().mockResolvedValue(undefined),
-      resumeJob: vi.fn().mockResolvedValue(undefined),
-      discardJob: vi.fn().mockResolvedValue(undefined),
-      clearRecentCompleted: vi.fn(),
-      clearSubmitError: vi.fn(),
-    }
-
-    const actions = {
-      getActiveRecording: () => activeSlot,
-      getActiveAlignment: () => activeSlot.alignment,
-      setScrollFraming: () => {},
-      cancelAlignment: async () => {},
-    } as unknown as FermataActions
-
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
-    try {
-      await act(async () => {
-        root.render(
-          <LocaleProvider fixedLocale="en">
-            <FermataContext.Provider
-              value={{
-                bundle: multiMvtBundle,
-                catalog: [],
-                controller: ctrl,
-                ui: makeUi(activeSlot),
-                surface: 'interactive',
-                scoreBridge: null,
-                actions,
-              }}
-            >
-              <ExportPanel
-                open={true}
-                onClose={() => {}}
-                triggerRef={{ current: null }}
-                exportState={exportState}
-              />
-            </FermataContext.Provider>
-          </LocaleProvider>
-        )
-        await Promise.resolve()
-        await Promise.resolve()
-      })
-
-      // Default scope is Full Work (checked radio) and both Title & Outro checkboxes default to ON
-      const fullWorkRadio = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
-        .find((el) => el.textContent === 'Full Work')
-      expect(fullWorkRadio?.getAttribute('aria-checked')).toBe('true')
-
-      const checkboxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
-      expect(checkboxes).toHaveLength(2)
-      expect(checkboxes[0].checked).toBe(true)
-      expect(checkboxes[1].checked).toBe(true)
-
-      // Completed work job renders Copy Chapters button and chapter timestamps preview
-      expect(container.textContent).toContain('Copy Chapters')
-      expect(container.textContent).toContain('00:00 I. Allegro')
-      expect(container.textContent).toContain('05:03 II. Andante')
-
-      // Switching to 15s preview defaults Title & Outro to OFF
-      const previewRadio = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
-        .find((el) => el.textContent === '15s')
-      expect(previewRadio).toBeDefined()
-      await act(async () => {
-        previewRadio!.click()
-      })
-      const afterPreviewBoxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
-      expect(afterPreviewBoxes[0].checked).toBe(false)
-      expect(afterPreviewBoxes[1].checked).toBe(false)
-    } finally {
-      await act(async () => {
-        root.unmount()
-      })
-      container.remove()
-      ctrl.dispose()
-      fetchSpy.mockRestore()
-    }
-  })
 })

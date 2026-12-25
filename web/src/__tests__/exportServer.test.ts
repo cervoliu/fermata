@@ -3,7 +3,6 @@ import { execFile, spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import type { IncomingMessage } from 'node:http'
-import { validateHeaderValue } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -21,6 +20,7 @@ import {
   resetEncoderProbeCacheForTests,
 } from '../../server/export/capabilities'
 import { CheckpointStore, chunkFilename } from '../../server/export/checkpointStore'
+import { acquireExportStoreLock } from '../../server/export/exportLock'
 import { computeRenderFingerprint, runExportWorker } from '../../server/export/exportWorker'
 import {
   buildCanonicalAudioFilter,
@@ -30,47 +30,28 @@ import {
   muxChunksWithAudio,
   startFfmpegChunkPipe,
 } from '../../server/export/ffmpeg'
-import { ExportJobManager } from '../../server/export/jobManager'
 import {
-  acquireExportStoreLock,
-  DURABLE_JOB_RECORD_VERSION,
-  JobStore,
-  RESUMABLE_RETENTION_MS,
-  type DurableJobRecord,
-} from '../../server/export/jobStore'
-import {
-  buildContentDisposition,
   buildExportFilename,
-  getStagingPartPath,
   publishMp4Atomically,
   resolveExportPaths,
   resolveExportPathsAsync,
-  resolveSafeArtifactPath,
   sanitizeSlugSegment,
 } from '../../server/export/outputStore'
 import { SessionStore } from '../../server/export/sessionStore'
 import {
   ffprobeOutputMp4,
   ffprobeVideoChunk,
-  validateExportRequest,
   validateRenderSessionSnapshot,
 } from '../../server/export/validation'
-import {
-  isExportApiUrl,
-  isRequestTargetingProtectedExportDir,
-  resolveLoopbackOriginFromAddress,
-} from '../../server/exportPlugin'
 import {
   createLocalSecurityContext,
   isAuthorizedLocalRequest,
   mintWorkerCapability,
-  parseCookies,
   revokeWorkerCapability,
-  verifyCsrfRequest,
   verifyWorkerCapability,
 } from '../../server/localRequest'
 import { resolveSafeExternalWorkFile } from '../../server/worksPlugin'
-import type { CaptureRequest, ExportJob, FramePlan, RenderSessionSnapshot } from '../export/contracts'
+import type { CaptureRequest, FramePlan, RenderSessionSnapshot } from '../export/contracts'
 import {
   computeCanonicalAudioBounds,
   partitionFramePlan,
@@ -390,7 +371,7 @@ async function encodeAndCommitRealChunk(
 }
 
 describe('server/localRequest security boundary', () => {
-  it('enforces loopback, exact host port, same-origin, CSRF, and worker capability tokens', () => {
+  it('enforces loopback, exact host port, same-origin, and worker capability tokens', () => {
     const ctx = createLocalSecurityContext(() => 5173)
 
     expect(isAuthorizedLocalRequest(mockReq({}), ctx).ok).toBe(true)
@@ -401,44 +382,11 @@ describe('server/localRequest security boundary', () => {
     expect(isAuthorizedLocalRequest(mockReq({ host: 'localhost:5173', origin: 'http://evil.com' }), ctx).ok).toBe(false)
     expect(isAuthorizedLocalRequest(mockReq({ host: 'localhost:5173', origin: 'http://localhost:5173' }), ctx).ok).toBe(true)
 
-    expect(verifyCsrfRequest(mockReq({}), ctx).ok).toBe(false)
-    expect(
-      verifyCsrfRequest(
-        mockReq({ headers: { 'x-fermata-csrf': ctx.csrfSecret, cookie: `fermata_export_csrf=${ctx.csrfSecret}` } }),
-        ctx
-      ).ok
-    ).toBe(true)
-
     const tok = mintWorkerCapability(ctx, 'ses_abc123456789')
     expect(verifyWorkerCapability(mockReq({ headers: { 'x-fermata-worker-token': tok } }), ctx, 'ses_abc123456789').ok).toBe(true)
     expect(verifyWorkerCapability(mockReq({ headers: { 'x-fermata-worker-token': tok } }), ctx, 'ses_other_session').ok).toBe(false)
     revokeWorkerCapability(ctx, tok)
     expect(verifyWorkerCapability(mockReq({ headers: { 'x-fermata-worker-token': tok } }), ctx, 'ses_abc123456789').ok).toBe(false)
-  })
-
-  it('guards parseCookies against malformed percent-encoding and fails closed on malformed CSRF cookie', () => {
-    const ctx = createLocalSecurityContext(() => 5173)
-    const parsed = parseCookies(`bad=%E0%A4%A; fermata_export_csrf=${ctx.csrfSecret}`)
-    expect(parsed.bad).toBeUndefined()
-    expect(parsed.fermata_export_csrf).toBe(ctx.csrfSecret)
-
-    expect(
-      verifyCsrfRequest(
-        mockReq({ headers: { 'x-fermata-csrf': ctx.csrfSecret, cookie: `broken=%ZZ; fermata_export_csrf=${ctx.csrfSecret}` } }),
-        ctx
-      ).ok
-    ).toBe(true)
-    expect(
-      verifyCsrfRequest(
-        mockReq({
-          headers: {
-            'x-fermata-csrf': ctx.csrfSecret,
-            cookie: `fermata_export_csrf=${ctx.csrfSecret}; fermata_export_csrf=%ZZ`,
-          },
-        }),
-        ctx
-      ).ok
-    ).toBe(false)
   })
 
   it('restricts capture requests to exact local origin and worker tokens to the two exact session GET URLs', () => {
@@ -476,9 +424,8 @@ describe('server/export/outputStore', () => {
     expect(fn).not.toMatch(/[/\\:]/)
   })
 
-  it('publishes atomically without overwriting and rejects symlink escapes', () => {
+  it('publishes atomically without overwriting', () => {
     const dir = makeTempDir('fermata-out-')
-    const outside = makeTempDir('fermata-outside-')
     const part = path.join(dir, '.job1.mp4.part')
     const final = path.join(dir, 'render.mp4')
     fs.writeFileSync(part, 'fake-mp4')
@@ -491,13 +438,7 @@ describe('server/export/outputStore', () => {
     fs.writeFileSync(part2, 'new-mp4')
     expect(() => publishMp4Atomically(part2, final)).toThrow()
 
-    expect(resolveSafeArtifactPath(dir, 'render.mp4')).toBe(fs.realpathSync(final))
-    expect(resolveSafeArtifactPath(dir, '../escape.mp4')).toBeNull()
 
-    const secret = path.join(outside, 'secret.mp4')
-    fs.writeFileSync(secret, 'secret')
-    fs.symlinkSync(secret, path.join(dir, 'link.mp4'))
-    expect(resolveSafeArtifactPath(dir, 'link.mp4')).toBeNull()
   })
 
   it('rejects FERMATA_EXPORTS_DIR overlapping web/public, web/dist, or symlinked web/src', async () => {
@@ -540,95 +481,7 @@ describe('server/export/outputStore', () => {
   })
 })
 
-function makeJob(overrides: Partial<ExportJob> & { id: string }): ExportJob {
-  return {
-    status: 'rendering',
-    targetKind: 'movement',
-    resolution: '1080p',
-    fps: 30,
-    encoder: 'libx264',
-    scope: { kind: 'full' },
-    workTitle: 'Test Work',
-    recordingLabel: 'Rec',
-    createdAt: '2026-12-16T00:00:00.000Z',
-    progress: { totalFrames: 300, capturedFrames: 100, submittedFrames: 100, percentage: 33 },
-    ...overrides,
-  }
-}
-
-describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
-  it('marks in-flight jobs interrupted on restart and keeps valid completed artifacts', () => {
-    const root = makeTempDir('fermata-jobs-')
-    const exportsDir = path.join(root, 'exports')
-    fs.mkdirSync(exportsDir, { recursive: true })
-    fs.writeFileSync(path.join(exportsDir, 'done.mp4'), 'mp4-bytes')
-
-    const store = new JobStore(path.join(root, 'jobs'), exportsDir)
-    store.saveAtomic(makeJob({ id: 'exp_running_1' }))
-    store.saveAtomic(
-      makeJob({
-        id: 'exp_done_1',
-        status: 'completed',
-        createdAt: '2026-12-16T00:01:00.000Z',
-        artifact: { filename: 'done.mp4', bytes: 9, durationSec: 10, downloadUrl: '/api/export/jobs/exp_done_1/download' },
-      })
-    )
-
-    const recovered = store.loadAndRecover()
-    expect(recovered.find((j) => j.id === 'exp_running_1')?.status).toBe('interrupted')
-    expect(recovered.find((j) => j.id === 'exp_running_1')?.error?.code).toBe('SERVER_INTERRUPTED')
-    expect(recovered.find((j) => j.id === 'exp_done_1')?.status).toBe('completed')
-    expect(recovered.find((j) => j.id === 'exp_done_1')?.artifact?.filename).toBe('done.mp4')
-  })
-
-  it('rejects path-traversal job IDs on recovery and preserves unrelated .mp4.part files', () => {
-    const root = makeTempDir('fermata-jobs-sec-')
-    const jobsDir = path.join(root, 'jobs')
-    const exportsDir = path.join(root, 'exports')
-    fs.mkdirSync(jobsDir, { recursive: true })
-    fs.mkdirSync(exportsDir, { recursive: true })
-
-    const userPart = path.join(exportsDir, 'interview.mp4.part')
-    fs.writeFileSync(userPart, 'user-data')
-    const fermataPart = getStagingPartPath(exportsDir, 'exp_interrupted_1')
-    fs.writeFileSync(fermataPart, 'partial')
-
-    fs.writeFileSync(
-      path.join(jobsDir, 'exp_malicious_1.json'),
-      JSON.stringify({
-        recordVersion: DURABLE_JOB_RECORD_VERSION,
-        phase: 'rendering',
-        job: { id: '../../escape', status: 'rendering', createdAt: '2026-12-16T00:00:00.000Z' },
-      })
-    )
-    fs.writeFileSync(
-      path.join(jobsDir, 'exp_legacy_v1.json'),
-      JSON.stringify({ id: 'exp_legacy_v1', status: 'rendering', createdAt: '2026-12-16T00:00:00.000Z' })
-    )
-    fs.writeFileSync(
-      path.join(jobsDir, 'exp_interrupted_1.json'),
-      JSON.stringify({
-        recordVersion: DURABLE_JOB_RECORD_VERSION,
-        phase: 'rendering',
-        job: makeJob({ id: 'exp_interrupted_1' }),
-      })
-    )
-
-    const recovered = new JobStore(jobsDir, exportsDir).loadAndRecover()
-    expect(recovered.map((j) => j.id)).toEqual(['exp_interrupted_1'])
-    expect(fs.existsSync(userPart)).toBe(true)
-    expect(fs.existsSync(fermataPart)).toBe(false)
-    expect(fs.existsSync(path.join(root, 'escape.json'))).toBe(false)
-  })
-
-  it('produces valid RFC 5987 Content-Disposition headers and resolves IPv6/IPv4 loopback origins', () => {
-    const header = buildContentDisposition('马勒第二交响曲_full_1080p60_abc123.mp4')
-    expect(() => validateHeaderValue('Content-Disposition', header)).not.toThrow()
-    expect(header).toContain("filename*=UTF-8''")
-    expect(resolveLoopbackOriginFromAddress({ address: '::1', family: 'IPv6', port: 5173 }, 5173)).toBe('http://[::1]:5173')
-    expect(resolveLoopbackOriginFromAddress({ address: '127.0.0.1', family: 'IPv4', port: 5199 }, 5173)).toBe('http://127.0.0.1:5199')
-    expect(resolveLoopbackOriginFromAddress({ address: '::', family: 'IPv6', port: 5173 }, 5173)).toBe('http://localhost:5173')
-  })
+describe('server/export validation & ffmpeg args', () => {
 
   it('builds authoritative video-chunk and concat-mux ffmpeg argv without -shortest', () => {
     const plan = makePlan({ startSec: 5, durationSec: 10, fps: 60 })
@@ -650,7 +503,7 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(silentMux).not.toContain('-shortest')
   })
 
-  it('accepts only schemaVersion 4 snapshots/requests and rejects legacy V1/V2/V3 payloads', () => {
+  it('accepts only schemaVersion 4 snapshots and rejects legacy V1/V2/V3 payloads', () => {
     const validSnap = makeMinimalSnapshot('<score-partwise version="3.1"/>')
     expect(validateRenderSessionSnapshot(validSnap).ok).toBe(true)
     expect(validateRenderSessionSnapshot({ ...validSnap, schemaVersion: 3 }).ok).toBe(false)
@@ -662,93 +515,16 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
         recording: { ...validSnap.recording, audio: { kind: 'uploaded', sha256: 'not-a-sha' } },
       }).ok
     ).toBe(false)
-
-    const baseReq = {
-      resolution: '4k',
-      fps: 60,
-      encoder: 'libx264',
-      idempotencyKey: 'key-1234',
-    }
-    const validMvtTarget = { kind: 'movement', sessionId: 'ses_abc123456789', scope: { kind: 'full' } }
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 1, target: validMvtTarget }).ok).toBe(false)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 2, target: validMvtTarget }).ok).toBe(false)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 3, target: validMvtTarget }).ok).toBe(false)
-    expect(
-      validateExportRequest({
-        ...baseReq,
-        schemaVersion: 4,
-        target: { kind: 'movement', sessionId: '../bad', scope: { kind: 'full' } },
-      }).ok
-    ).toBe(false)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 4, target: validMvtTarget, workers: 3 }).ok).toBe(true)
-    expect(validateExportRequest({ ...baseReq, schemaVersion: 4, target: validMvtTarget, workers: 99 }).ok).toBe(false)
-    expect(
-      validateExportRequest({
-        ...baseReq,
-        resolution: '1080p',
-        schemaVersion: 4,
-        target: validMvtTarget,
-        supersample: true,
-      }).ok
-    ).toBe(true)
-    expect(
-      validateExportRequest({
-        ...baseReq,
-        resolution: '1080p',
-        schemaVersion: 4,
-        target: validMvtTarget,
-        supersample: 'yes',
-      }).ok
-    ).toBe(false)
-    // Work target validation
-    expect(
-      validateExportRequest({
-        ...baseReq,
-        schemaVersion: 4,
-        target: {
-          kind: 'work',
-          workId: 'sym3',
-          movements: [
-            { movementId: 'm1', sessionId: 'ses_abc123456781' },
-            { movementId: 'm2', sessionId: 'ses_abc123456782' },
-          ],
-        },
-      }).ok
-    ).toBe(true)
-    expect(
-      validateExportRequest({
-        ...baseReq,
-        schemaVersion: 4,
-        target: {
-          kind: 'work',
-          workId: 'sym3',
-          movements: [
-            { movementId: 'm1', sessionId: 'ses_abc123456781' },
-            { movementId: 'm1', sessionId: 'ses_abc123456782' },
-          ],
-        },
-      }).ok
-    ).toBe(false)
   })
 
-  it('persists sealed sessions, refuses public DELETE, protects from GC, and catches SHA-256 disk tampering', () => {
+  it('persists sealed sessions across instances and catches SHA-256 disk tampering', () => {
     const root = makeTempDir('fermata-ses-durable-')
     const { store: store1, session: rec } = createSealedSession(root, '<score-partwise version="3.1"/>')
     expect(fs.existsSync(rec.snapshotPath)).toBe(true)
 
-    const delRes = store1.deleteUnsealed(rec.sessionId)
-    expect(delRes.ok).toBe(false)
-    if (!delRes.ok) expect(delRes.status).toBe(409)
-
-    // Backdate mtime past 30-min abandoned TTL and verify protected hydration survives pruning
-    const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000)
-    fs.utimesSync(rec.dir, oldTime, oldTime)
-
     const store2 = new SessionStore(root)
     const hydrated = store2.loadSealed(rec.sessionId)
     expect(hydrated?.snapshot.schemaVersion).toBe(4)
-    store2.pruneAbandoned(new Set([rec.sessionId]))
-    expect(fs.existsSync(rec.dir)).toBe(true)
 
     // Post-hydration disk tampering is caught by verifyDisk: true and evicts stale cache entry
     fs.writeFileSync(rec.scorePath, '<score-partwise version="tampered"/>')
@@ -756,133 +532,6 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(store2.loadSealed(rec.sessionId)).toBeNull()
     expect(new SessionStore(root).loadSealed(rec.sessionId)).toBeNull()
     expect(store1.deleteInternal(rec.sessionId)).toBe(true)
-  })
-
-  it('reconciles publishing-crash artifacts with SHA-256 verification, enforces 7-day retention, exempts resumable jobs from 40-job cap, and tolerates save errors', () => {
-    const root = makeTempDir('fermata-jobs-durable-')
-    const jobsDir = path.join(root, 'jobs')
-    const exportsDir = path.join(root, 'exports')
-    fs.mkdirSync(exportsDir, { recursive: true })
-    const reconciledBytes = Buffer.from('valid-mp4-placeholder')
-    fs.writeFileSync(path.join(exportsDir, 'reconciled.mp4'), reconciledBytes)
-    const reconciledSha = crypto.createHash('sha256').update(reconciledBytes).digest('hex')
-
-    const store = new JobStore(jobsDir, exportsDir)
-    const dummyPlan = makePlan({ durationSec: 10, fps: 30 })
-
-    const publishingRec: DurableJobRecord = {
-      recordVersion: DURABLE_JOB_RECORD_VERSION,
-      targetKind: 'movement',
-      phase: 'publishing',
-      members: [
-        {
-          movementId: 'm1',
-          sessionId: 'ses_published_001',
-          checkpointId: 'exp_pub_crash_1',
-          plan: dummyPlan,
-          chapterTitle: 'I. Test',
-        },
-      ],
-      filename: 'reconciled.mp4',
-      pendingArtifact: {
-        filename: 'reconciled.mp4',
-        bytes: reconciledBytes.length,
-        sha256: reconciledSha,
-        durationSec: 10,
-        totalFrames: 300,
-      },
-      job: makeJob({
-        id: 'exp_pub_crash_1',
-        status: 'finalizing',
-        createdAt: '2026-12-16T11:59:59.500Z',
-        progress: { totalFrames: 300, capturedFrames: 300, submittedFrames: 300, percentage: 99 },
-        artifact: { filename: 'reconciled.mp4', bytes: reconciledBytes.length, durationSec: 10, downloadUrl: '/api/export/jobs/exp_pub_crash_1/download' },
-      }),
-    }
-    store.saveRecordAtomic(publishingRec)
-
-    const nowMs = Date.parse('2026-12-16T12:00:00.000Z')
-    const expiredDate = new Date(nowMs - RESUMABLE_RETENTION_MS - 60_000).toISOString()
-    const resumableDate = new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString()
-    for (const [id, sessionId, dt] of [
-      ['exp_expired_1', 'ses_expired_001', expiredDate],
-      ['exp_keep_resumable', 'ses_keep_resumable', resumableDate],
-    ] as const) {
-      store.saveRecordAtomic({
-        recordVersion: DURABLE_JOB_RECORD_VERSION,
-        targetKind: 'movement',
-        phase: 'terminal',
-        members: [
-          {
-            movementId: 'm1',
-            sessionId,
-            checkpointId: id,
-            plan: dummyPlan,
-            chapterTitle: 'I. Test',
-          },
-        ],
-        filename: `${id}.mp4`,
-        job: makeJob({ id, status: 'interrupted', resumable: true, createdAt: dt, finishedAt: dt }),
-      })
-    }
-    for (let i = 0; i < 42; i++) {
-      store.saveAtomic(
-        makeJob({
-          id: `exp_hist_${String(i).padStart(3, '0')}`,
-          status: 'completed',
-          createdAt: new Date(nowMs - (42 - i) * 1000).toISOString(),
-          progress: { totalFrames: 10, capturedFrames: 10, submittedFrames: 10, percentage: 100 },
-        })
-      )
-    }
-
-    const { records, expiredSessionIds } = store.loadAndRecoverRecords(nowMs)
-    const pub = records.find((r) => r.job.id === 'exp_pub_crash_1')
-    expect(pub?.job.status).toBe('completed')
-    expect(pub?.job.artifact?.filename).toBe('reconciled.mp4')
-    expect(expiredSessionIds).toContain('ses_published_001')
-    expect(expiredSessionIds).toContain('ses_expired_001')
-    expect(records.filter((r) => !r.job.resumable)).toHaveLength(40)
-    expect(records.filter((r) => r.job.resumable).map((r) => r.job.id)).toEqual(['exp_keep_resumable'])
-
-    // Pre-persisted published MP4 still reconciles to completed even if recovery saveAtomic throws
-    const roRoot = makeTempDir('fermata-jobs-ro-')
-    const roExports = path.join(roRoot, 'exports')
-    fs.mkdirSync(roExports, { recursive: true })
-    const symBytes = Buffer.from('mp4-bytes')
-    fs.writeFileSync(path.join(roExports, 'symphony.mp4'), symBytes)
-    const symSha = crypto.createHash('sha256').update(symBytes).digest('hex')
-    const roStore = new JobStore(path.join(roRoot, 'jobs'), roExports)
-    roStore.saveRecordAtomic({
-      recordVersion: DURABLE_JOB_RECORD_VERSION,
-      targetKind: 'movement',
-      phase: 'publishing',
-      filename: 'symphony.mp4',
-      pendingArtifact: {
-        filename: 'symphony.mp4',
-        bytes: symBytes.length,
-        sha256: symSha,
-        durationSec: 2,
-        totalFrames: 60,
-      },
-      job: {
-        ...publishingRec.job,
-        id: 'exp_reconcile_1',
-        artifact: { filename: 'symphony.mp4', bytes: symBytes.length, durationSec: 2, downloadUrl: '/api/export/jobs/exp_reconcile_1/download' },
-      },
-    })
-    const saveSpy = vi.spyOn(roStore, 'saveAtomic').mockImplementation(() => {
-      throw new Error('ENOSPC')
-    })
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    try {
-      const rec = roStore.loadAndRecover()
-      expect(rec[0].status).toBe('completed')
-      expect(rec[0].progress.percentage).toBe(100)
-    } finally {
-      saveSpy.mockRestore()
-      warnSpy.mockRestore()
-    }
   })
 
   it('reports unavailable with load diagnostic when optional playwright-core fails to import', async () => {
@@ -899,18 +548,18 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
   it('enforces exclusive export store ownership under multi-process fresh, stale, and unreadable-lock contention', async () => {
     const esbuild = await import('esbuild')
     const tmp = makeTempDir('fermata-exp-lock-')
-    const bundledJobStore = path.join(tmp, 'jobStore.bundle.mjs')
+    const bundledExportLock = path.join(tmp, 'exportLock.bundle.mjs')
     await esbuild.build({
-      entryPoints: [path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../server/export/jobStore.ts')],
+      entryPoints: [path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../server/export/exportLock.ts')],
       bundle: true,
       platform: 'node',
       format: 'esm',
-      outfile: bundledJobStore,
+      outfile: bundledExportLock,
     })
 
     const runWave = async (stateDir: string, workers: number) => {
       const script = `
-        import { acquireExportStoreLock } from ${JSON.stringify(`file://${bundledJobStore}`)};
+        import { acquireExportStoreLock } from ${JSON.stringify(`file://${bundledExportLock}`)};
         const res = acquireExportStoreLock(${JSON.stringify(stateDir)});
         process.stdout.write(res.ok ? 'WON\\n' : 'LOST\\n');
         if (res.ok) setTimeout(() => { res.lock.release(); process.exit(0); }, 200);
@@ -965,24 +614,6 @@ describe('server/export/jobStore recovery & validation & ffmpeg args', () => {
     expect(fs.readFileSync(unreadablePath, 'utf-8')).toBe(deadLock)
   })
 
-  it('blocks runtime Vite /@fs/ and relative requests targeting active export directories', () => {
-    const tmp = makeTempDir('fermata-exp-guard-')
-    const webRoot = path.join(tmp, 'web')
-    const exportsDir = path.join(tmp, 'custom-exports')
-    const stateDir = path.join(tmp, '.fermata-export-state')
-    const apiExportFiles = path.join(webRoot, 'api', 'export-files')
-    const symRecovered = path.join(tmp, 'recovered-link')
-    for (const d of [webRoot, exportsDir, stateDir, apiExportFiles]) fs.mkdirSync(d, { recursive: true })
-    fs.symlinkSync(apiExportFiles, symRecovered)
-
-    const roots = [exportsDir, stateDir, symRecovered, fs.realpathSync(symRecovered)]
-    expect(isRequestTargetingProtectedExportDir(`/@fs/${exportsDir}/video.mp4`, webRoot, roots)).toBe(true)
-    expect(isRequestTargetingProtectedExportDir('/../custom-exports/video.mp4', webRoot, roots)).toBe(true)
-    expect(isRequestTargetingProtectedExportDir('/api/%65xport-files/video.mp4', webRoot, roots)).toBe(true)
-    expect(isRequestTargetingProtectedExportDir('/src/App.tsx', webRoot, roots)).toBe(false)
-    expect(isExportApiUrl('/api/export/jobs/exp_1/download')).toBe(true)
-    expect(isExportApiUrl('/api/%65xport-files/video.mp4')).toBe(false)
-  })
 })
 
 describe('M2.2 partitionFramePlan & computeCanonicalAudioBounds', () => {
@@ -1412,198 +1043,6 @@ describe.runIf(FFMPEG_PROBE.available)('M2.2 real FFmpeg chunk concat & 44.1 kHz
   }, 60_000)
 })
 
-describe('M2.2 ExportJobManager resume() and discard() state transitions', () => {
-  function saveInterruptedRecord(opts: {
-    jobsDir: string
-    exportsDir: string
-    sessionId: string
-    jobId: string
-    filename: string
-    plan: FramePlan
-    renderFingerprint?: string
-  }) {
-    const now = new Date().toISOString()
-    new JobStore(opts.jobsDir, opts.exportsDir).saveRecordAtomic({
-      recordVersion: DURABLE_JOB_RECORD_VERSION,
-      targetKind: 'movement',
-      phase: 'terminal',
-      members: [
-        {
-          movementId: 'm1',
-          sessionId: opts.sessionId,
-          checkpointId: opts.jobId,
-          plan: opts.plan,
-          chapterTitle: 'I. Test',
-          ...(opts.renderFingerprint ? { renderFingerprint: opts.renderFingerprint } : {}),
-        },
-      ],
-      filename: opts.filename,
-      request: {
-        schemaVersion: 4,
-        target: {
-          kind: 'movement',
-          sessionId: opts.sessionId,
-          scope: { kind: 'full' },
-        },
-        resolution: '1080p',
-        fps: 30,
-        encoder: 'libx264',
-        idempotencyKey: `idem-${opts.jobId}`,
-      },
-      job: {
-        id: opts.jobId,
-        targetKind: 'movement',
-        movementCount: 1,
-        status: 'interrupted',
-        resumable: true,
-        resolution: '1080p',
-        fps: 30,
-        encoder: 'libx264',
-        scope: { kind: 'full' },
-        workTitle: 'Test Work',
-        recordingLabel: 'Rec',
-        createdAt: now,
-        finishedAt: now,
-        progress: { totalFrames: opts.plan.frameCount, capturedFrames: opts.plan.frameCount, submittedFrames: opts.plan.frameCount, percentage: 90 },
-      },
-    })
-  }
-
-  it('discards interrupted resumable jobs, cleans sealed sessions & checkpoints, and rejects invalid/non-resumable calls', async () => {
-    const tmp = makeTempDir('fermata-mgr-discard-')
-    const webRoot = path.join(tmp, 'web')
-    const exportsDir = path.join(tmp, 'exports')
-    fs.mkdirSync(webRoot, { recursive: true })
-    fs.mkdirSync(exportsDir, { recursive: true })
-
-    const prevExportsDir = process.env.FERMATA_EXPORTS_DIR
-    process.env.FERMATA_EXPORTS_DIR = exportsDir
-    let manager: ExportJobManager | null = null
-    try {
-      const paths = resolveExportPaths(webRoot)
-      const { session: ses } = createSealedSession(paths.sessionsDir)
-      const jobId = 'exp_discard_test_001'
-      const plan = makePlan({ durationSec: 20, fps: 30 })
-      const chunks = partitionFramePlan(plan)
-      const cpStore = new CheckpointStore(paths.checkpointsDir)
-      cpStore.prepareOrLoad({ jobId, renderFingerprint: 'fp-discard', plan, encoder: 'libx264', chunks })
-      const tmp0 = cpStore.chunkTempPath(jobId, 0)
-      fs.writeFileSync(tmp0, Buffer.from('partial-chunk-bytes'))
-      cpStore.commitChunk({ jobId, chunk: chunks[0], tmpFilePath: tmp0 })
-
-      saveInterruptedRecord({ jobsDir: paths.jobsDir, exportsDir: paths.exportsDir, sessionId: ses.sessionId, jobId, filename: 'discard-me.mp4', plan })
-      manager = new ExportJobManager({ webRoot, security: createLocalSecurityContext(() => 5173), getServerOrigin: () => 'http://127.0.0.1:5173' })
-
-      expect(manager.getJob(jobId)?.resumable).toBe(true)
-      expect(manager.getJob(jobId)?.checkpointBytes).toBeGreaterThan(0)
-      expect(manager.discard('not-valid')).toEqual({ ok: false, status: 400, message: 'Invalid export job ID' })
-      expect(manager.discard('exp_missing_000001')).toEqual({ ok: false, status: 404, message: 'Export job not found' })
-      expect(await manager.resume('not-valid')).toEqual({ ok: false, status: 400, message: 'Invalid export job ID' })
-      expect(await manager.resume('exp_missing_000001')).toEqual({ ok: false, status: 404, message: 'Export job not found' })
-
-      const disc = manager.discard(jobId)
-      expect(disc.ok).toBe(true)
-      if (disc.ok) {
-        expect(disc.job.resumable).toBe(false)
-        expect(disc.job.checkpointBytes).toBeUndefined()
-      }
-      expect(fs.existsSync(ses.dir)).toBe(false)
-      expect(fs.existsSync(path.join(paths.checkpointsDir, jobId))).toBe(false)
-
-      const resAfterDiscard = await manager.resume(jobId)
-      expect(resAfterDiscard.ok).toBe(false)
-      if (!resAfterDiscard.ok) expect(resAfterDiscard.status).toBe(409)
-    } finally {
-      manager?.shutdown()
-      if (prevExportsDir === undefined) delete process.env.FERMATA_EXPORTS_DIR
-      else process.env.FERMATA_EXPORTS_DIR = prevExportsDir
-    }
-  })
-
-  it.runIf(FFMPEG_PROBE.available)(
-    'resumes an interrupted job via all-chunks-completed fast path and refuses discard()/resume() with 409 while active',
-    async () => {
-      const tmp = makeTempDir('fermata-mgr-resume-')
-      const webRoot = path.join(tmp, 'web')
-      const exportsDir = path.join(tmp, 'exports')
-      fs.mkdirSync(webRoot, { recursive: true })
-      fs.mkdirSync(exportsDir, { recursive: true })
-      const stubBrowserPath = path.join(tmp, 'stub-chromium.sh')
-      fs.writeFileSync(stubBrowserPath, '#!/bin/sh\necho "StubChromium 1.0.0"\n', { mode: 0o755 })
-
-      const prevExportsDir = process.env.FERMATA_EXPORTS_DIR
-      const prevBrowserPath = process.env.FERMATA_BROWSER_PATH
-      process.env.FERMATA_EXPORTS_DIR = exportsDir
-      process.env.FERMATA_BROWSER_PATH = stubBrowserPath
-      let manager: ExportJobManager | null = null
-      try {
-        const paths = resolveExportPaths(webRoot)
-        const { session: ses, snapshot } = createSealedSession(paths.sessionsDir)
-        const jobId = 'exp_resume_active_001'
-        const plan = makePlan({ startSec: 0, durationSec: 1.0, fps: 30 })
-        const chunks = partitionFramePlan(plan)
-        const fingerprint = computeRenderFingerprint({
-          snapshot,
-          plan,
-          chunks,
-          encoder: 'libx264',
-          browserVersion: 'StubChromium 1.0.0',
-          ffmpegVersion: await getFfmpegVersion(),
-          chunkArgsTemplate: buildFfmpegVideoOnlyChunkArgs({
-            plan,
-            chunk: { index: 0, startFrame: 0, endFrame: 0, frameCount: 0, startSec: 0, durationSec: 0 },
-            encoder: 'libx264',
-            outputChunkTmpPath: '__CHUNK__',
-          }),
-        })
-
-        const cpStore = new CheckpointStore(paths.checkpointsDir)
-        cpStore.prepareOrLoad({ jobId, renderFingerprint: fingerprint, plan, encoder: 'libx264', chunks })
-        await encodeAndCommitRealChunk(cpStore, jobId, plan, chunks[0], makeSolidPng(1920, 1080, 250, 248, 242), new AbortController().signal)
-
-        saveInterruptedRecord({
-          jobsDir: paths.jobsDir,
-          exportsDir: paths.exportsDir,
-          sessionId: ses.sessionId,
-          jobId,
-          filename: 'resumed-fastpath.mp4',
-          plan,
-          renderFingerprint: fingerprint,
-        })
-        manager = new ExportJobManager({ webRoot, security: createLocalSecurityContext(() => 5173), getServerOrigin: () => 'http://127.0.0.1:5173' })
-
-        expect((await manager.resume(jobId)).ok).toBe(true)
-        const discWhileActive = manager.discard(jobId)
-        expect(discWhileActive.ok).toBe(false)
-        if (!discWhileActive.ok) expect(discWhileActive.status).toBe(409)
-        const resumeWhileActive = await manager.resume(jobId)
-        expect(resumeWhileActive.ok).toBe(false)
-        if (!resumeWhileActive.ok) expect(resumeWhileActive.status).toBe(409)
-
-        const deadline = Date.now() + 20_000
-        let finalJob = manager.getJob(jobId)
-        while (finalJob && finalJob.status !== 'completed' && finalJob.status !== 'failed' && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 50))
-          finalJob = manager.getJob(jobId)
-        }
-        expect(finalJob?.status).toBe('completed')
-        expect(finalJob?.artifact?.filename).toBe('resumed-fastpath.mp4')
-        expect(finalJob?.resumable).toBe(false)
-        expect(fs.existsSync(path.join(exportsDir, 'resumed-fastpath.mp4'))).toBe(true)
-        expect(fs.existsSync(path.join(paths.checkpointsDir, jobId))).toBe(false)
-        expect(fs.existsSync(ses.dir)).toBe(false)
-      } finally {
-        await manager?.shutdownAsync()
-        if (prevExportsDir === undefined) delete process.env.FERMATA_EXPORTS_DIR
-        else process.env.FERMATA_EXPORTS_DIR = prevExportsDir
-        if (prevBrowserPath === undefined) delete process.env.FERMATA_BROWSER_PATH
-        else process.env.FERMATA_BROWSER_PATH = prevBrowserPath
-      }
-    },
-    30_000
-  )
-})
-
 describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
   it.runIf(FFMPEG_PROBE.available)(
     'probes real encoders with production chunk flags, caches successes by resolution/fps, and never caches failed probes',
@@ -1925,7 +1364,7 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     }
   })
 
-  it('validates checkpoints asynchronously with cancellation and hardens job recovery edge cases', async () => {
+  it('validates checkpoints asynchronously with cancellation', async () => {
     const dir = makeTempDir('fermata-cr-fixes-')
     const cpStore = new CheckpointStore(path.join(dir, 'checkpoints'))
     const plan: FramePlan = {
@@ -1969,56 +1408,6 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     await expect(
       cpStore.prepareOrLoadAsync({ jobId, renderFingerprint: 'fp-async', plan, encoder: 'libx264', chunks }, ac.signal)
     ).rejects.toThrow()
-
-    // JobStore normalizes missing progress, recovers cancelling -> cancelled, and flags read errors
-    const jobsDir = path.join(dir, 'jobs')
-    const exportsDir = path.join(dir, 'exports')
-    fs.mkdirSync(jobsDir, { recursive: true })
-    fs.mkdirSync(exportsDir, { recursive: true })
-    fs.writeFileSync(
-      path.join(jobsDir, 'exp_no_progress1.json'),
-      JSON.stringify({
-        recordVersion: DURABLE_JOB_RECORD_VERSION,
-        phase: 'terminal',
-        job: { id: 'exp_no_progress1', status: 'completed', createdAt: '2026-12-16T10:00:00.000Z' },
-      })
-    )
-    fs.writeFileSync(
-      path.join(jobsDir, 'exp_cancelling01.json'),
-      JSON.stringify({
-        recordVersion: DURABLE_JOB_RECORD_VERSION,
-        targetKind: 'movement',
-        phase: 'rendering',
-        members: [
-          {
-            movementId: 'm1',
-            sessionId: 'ses_cancel_123456',
-            checkpointId: 'exp_cancelling01',
-            plan: makePlan({ durationSec: 2, fps: 30 }),
-            chapterTitle: 'I. Test',
-          },
-        ],
-        filename: 'cancel.mp4',
-        job: {
-          id: 'exp_cancelling01',
-          targetKind: 'movement',
-          status: 'cancelling',
-          createdAt: '2026-12-16T11:00:00.000Z',
-          progress: { totalFrames: 60, capturedFrames: 10, submittedFrames: 10, percentage: 16 },
-        },
-      })
-    )
-    fs.writeFileSync(path.join(jobsDir, 'exp_corrupt_0001.json'), '{not-json')
-
-    const store = new JobStore(jobsDir, exportsDir)
-    const { records, expiredSessionIds, hadReadErrors } = store.loadAndRecoverRecords()
-    expect(hadReadErrors).toBe(true)
-    const noProg = records.find((r) => r.job.id === 'exp_no_progress1')
-    expect(noProg?.job.progress.totalFrames).toBe(0)
-    const cancelling = records.find((r) => r.job.id === 'exp_cancelling01')
-    expect(cancelling?.job.status).toBe('cancelled')
-    expect(cancelling?.job.resumable).toBe(false)
-    expect(expiredSessionIds).toContain('ses_cancel_123456')
   })
 
   it('reuses static opaque title/outro hold PNGs per chunk while firing onFrameCaptured and progress for every frame', async () => {

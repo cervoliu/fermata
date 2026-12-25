@@ -6,7 +6,6 @@ import type {
   RecordingSlot,
   ScoreEdition,
   ScoreScrollMode,
-  WorkAudioRef,
 } from '../core/types'
 import type { LocaleCode } from '../i18n/types'
 import {
@@ -186,45 +185,6 @@ export interface PreparedRecording {
   syncState?: RecordingSlot['syncState']
 }
 
-export async function prepareRecordingFromSlot(
-  activeRecording: RecordingSlot
-): Promise<{ recording: PreparedRecording; audioFile?: File; workAudioRef?: WorkAudioRef }> {
-  const hasWorkAudio = Boolean(!activeRecording.isDemoClock && activeRecording.workAudioRef)
-  const hasAudioFile = Boolean(!activeRecording.isDemoClock && activeRecording.sourceFile)
-  let audio: FrozenAudio = { kind: 'silence' }
-  if (hasWorkAudio && activeRecording.workAudioRef) {
-    const sha256 = activeRecording.audioSha256
-    if (!sha256 || !/^[0-9a-f]{64}$/i.test(sha256)) {
-      throw new Error('Missing verified SHA-256 digest for local work audio recording')
-    }
-    audio = { kind: 'uploaded', sha256: sha256.toLowerCase() }
-  } else if (hasAudioFile && activeRecording.sourceFile) {
-    let sha256 = activeRecording.audioSha256
-    if (!sha256) {
-      const buf = await activeRecording.sourceFile.arrayBuffer()
-      sha256 = await sha256Bytes(new Uint8Array(buf))
-    }
-    audio = { kind: 'uploaded', sha256: sha256.toLowerCase() }
-  }
-
-  return {
-    recording: {
-      id: activeRecording.id,
-      label: activeRecording.label,
-      durationSec: activeRecording.durationSec,
-      alignment: activeRecording.alignment,
-      ...(activeRecording.segments && activeRecording.segments.length > 0
-        ? { segments: activeRecording.segments }
-        : {}),
-      globalDelayMs: activeRecording.globalDelayMs,
-      audio,
-      syncState: activeRecording.syncState,
-    },
-    audioFile: !hasWorkAudio && hasAudioFile ? activeRecording.sourceFile : undefined,
-    workAudioRef: hasWorkAudio ? activeRecording.workAudioRef : undefined,
-  }
-}
-
 export interface BuildSnapshotFromPreparedParams {
   bundle: MovementBundle
   locale: LocaleCode
@@ -326,46 +286,5 @@ export async function buildRenderSessionSnapshotFromPrepared(
   return {
     snapshot,
     displayXml: resolved.xml,
-  }
-}
-
-export interface BuildSnapshotParams {
-  bundle: MovementBundle
-  ui: AppUIState
-  locale: LocaleCode
-  activeRecording: RecordingSlot
-  scrollFraming?: ScrollFramingMode
-  editorial?: ExportEditorialSettings
-  signal?: AbortSignal
-}
-
-export interface BuiltRenderSession extends BuiltPreparedSession {
-  audioFile?: File
-  workAudioRef?: WorkAudioRef
-}
-
-/**
- * Workbench adapter: freezes live UI state and browser-uploaded or work-bundled `RecordingSlot` into a RenderSessionSnapshot.
- */
-export async function buildRenderSessionSnapshot(
-  params: BuildSnapshotParams
-): Promise<BuiltRenderSession> {
-  const { bundle, ui, locale, activeRecording, scrollFraming, editorial, signal } = params
-  const { recording, audioFile, workAudioRef } = await prepareRecordingFromSlot(activeRecording)
-  const built = await buildRenderSessionSnapshotFromPrepared({
-    bundle,
-    locale,
-    mode: ui.scrollMode,
-    requestedEdition: ui.scoreEditionByMode[ui.scrollMode],
-    recording,
-    visualSettings: ui,
-    scrollFraming: scrollFraming ?? (ui.scrollMode === 'scroll' ? ui.scrollFraming : 'overview'),
-    editorial,
-    signal,
-  })
-  return {
-    ...built,
-    audioFile,
-    workAudioRef,
   }
 }

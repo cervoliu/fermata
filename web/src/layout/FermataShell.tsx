@@ -21,12 +21,9 @@ import { formatTime } from '../core/tickMapper'
 import { projectFormToPerformance } from '../core/performanceTimeline'
 import { AlignProgress } from './AlignProgress'
 import { CalibratorDrawer } from './CalibratorDrawer'
-import { ExportIndicator } from './ExportIndicator'
-import { ExportPanel } from './ExportPanel'
 import { FermataMark } from './FermataMark'
 import { MotifLegend } from './MotifLegend'
 import { SettingsPanel } from './SettingsPanel'
-import { useExportJobs } from '../export/useExportJobs'
 
 /**
  * Quiet editorial measure readout in the masthead (Page mode only).
@@ -133,10 +130,8 @@ export const FermataShell: React.FC = () => {
   const audioInputRef = useRef<HTMLInputElement | null>(null)
   const scoreInputRef = useRef<HTMLInputElement | null>(null)
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null)
-  const exportBtnRef = useRef<HTMLButtonElement | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [exportOpen, setExportOpen] = useState(false)
   const [commentaryOverride, setCommentaryOverride] =
     useState<CommentaryInteractiveOverride | null>(null)
   const [commentaryStatus, setCommentaryStatus] = useState<CommentaryLiveStatus>({
@@ -144,13 +139,11 @@ export const FermataShell: React.FC = () => {
     visible: false,
   })
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), [])
-  const handleCloseExport = useCallback(() => setExportOpen(false), [])
   const reportCommentaryStatus = useCallback((next: CommentaryLiveStatus) => {
     setCommentaryStatus((prev) =>
       prev.occKey === next.occKey && prev.visible === next.visible ? prev : next
     )
   }, [])
-  const exportState = useExportJobs(!isCapture)
 
   const mainPlugins = useMemo(
     () => resolvePluginsForSlot(bundle.enabledPlugins, 'stage-main'),
@@ -182,7 +175,7 @@ export const FermataShell: React.FC = () => {
   const showSidebar = hasCommentary && ui.sidebarOpen
   const useOverlaySidebar = showSidebar && ui.commentaryAutoHide && ui.scrollMode === 'scroll'
   const guideVisibleNow = showSidebar && (!useOverlaySidebar || commentaryStatus.visible)
-  const anyPopoverOpen = settingsOpen || exportOpen
+  const anyPopoverOpen = settingsOpen
 
   const commentaryInteractiveValue = useMemo(
     () =>
@@ -230,7 +223,6 @@ export const FermataShell: React.FC = () => {
   useEffect(() => {
     if (isBroadcast) {
       setSettingsOpen(false)
-      setExportOpen(false)
       setDragOver(false)
       setCommentaryOverride(null)
     }
@@ -468,7 +460,7 @@ export const FermataShell: React.FC = () => {
         <CalibratorDrawer shortcutsSuspended={anyPopoverOpen} />
       )}
 
-      {/* Workbench-only Studio Bar (transport, production actions, Settings, Export & Broadcast) */}
+      {/* Workbench-only Studio Bar (transport, production actions, Settings & Broadcast) */}
       {!isBroadcast && !isCapture && (
         <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 bg-[var(--fm-paper-subtle)] px-6 py-2 text-[12px] [contain:layout_style]">
           <div className="flex items-center gap-3">
@@ -684,10 +676,7 @@ export const FermataShell: React.FC = () => {
               aria-expanded={settingsOpen}
               aria-controls="fermata-settings-panel"
               title={t('transport.settingsTitle')}
-              onClick={() => {
-                setExportOpen(false)
-                setSettingsOpen((o) => !o)
-              }}
+              onClick={() => setSettingsOpen((o) => !o)}
               className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-[11px] transition-colors ${
                 settingsOpen
                   ? 'border-[var(--fm-accent)] bg-[var(--fm-accent-soft)] text-[var(--fm-accent)]'
@@ -696,17 +685,6 @@ export const FermataShell: React.FC = () => {
             >
               <Settings2 className="h-3 w-3" /> {t('transport.settings')}
             </button>
-
-            <ExportIndicator
-              open={exportOpen}
-              onToggle={() => {
-                setSettingsOpen(false)
-                setExportOpen((o) => !o)
-              }}
-              activeJob={exportState.activeJob}
-              recentCompleted={exportState.recentCompleted}
-              triggerRef={exportBtnRef}
-            />
 
             <button
               type="button"
@@ -720,9 +698,8 @@ export const FermataShell: React.FC = () => {
         </footer>
       )}
 
-      {/* Unified Urtext Settings & Export Popovers (mounted strictly outside footer containment & stage capture root) */}
+      {/* Settings popover (mounted outside footer containment & stage capture root) */}
       {!isBroadcast && !isCapture && (
-        <>
           <SettingsPanel
             open={settingsOpen}
             onClose={handleCloseSettings}
@@ -731,13 +708,6 @@ export const FermataShell: React.FC = () => {
             hasBeatmapPlugin={auxPlugins.some((p) => p.id === 'orchestra-beatmap')}
             hasLyricsPlugin={auxPlugins.some((p) => p.id === 'vocal-lyrics')}
           />
-          <ExportPanel
-            open={exportOpen}
-            onClose={handleCloseExport}
-            triggerRef={exportBtnRef}
-            exportState={exportState}
-          />
-        </>
       )}
     </div>
     </CommentaryInteractiveContext.Provider>

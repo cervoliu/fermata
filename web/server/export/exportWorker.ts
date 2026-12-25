@@ -1097,7 +1097,6 @@ export async function runExportWorker(
       filename,
       bytes: partStat.size,
       durationSec: Number(validation.durationSec.toFixed(3)),
-      downloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/download`,
     }
     // Persist pending artifact metadata & staged SHA-256 BEFORE atomic publish so a crash
     // after publication can verify ownership and reconcile the exact staged MP4 on restart.

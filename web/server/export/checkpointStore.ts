@@ -8,7 +8,7 @@ import {
   type FramePlan,
 } from '../../src/export/contracts'
 import type { FrameChunk } from '../../src/export/framePlan'
-import { isValidJobId } from './jobStore'
+import { isValidJobId } from './exportLock'
 
 export const CHECKPOINT_MANIFEST_VERSION = 2 as const
 export const SAFE_CHUNK_FILENAME_RE = /^chunk-\d{4}\.mp4$/

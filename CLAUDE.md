@@ -11,7 +11,7 @@ Local-first framework for interactive classical music score synchronization, rea
 | `cd web && npm ci` | Install dependencies (`playwright-core` is optional, used for video export) |
 | `cd web && npm run dev` | Start Vite dev server on strict port `5173` (matches `.claude/launch.json`) |
 | `cd web && npm run typecheck` | Typecheck both browser (`tsconfig.json`) and server (`tsconfig.server.json`) |
-| `cd web && npm test` | Run Vitest unit/integration suite (`jsdom`, `web/src/__tests__/`; set `FERMATA_RUN_E2E=1` to run real-browser export E2E) |
+| `cd web && npm test` | Run Vitest unit/integration suite (`jsdom`, `web/src/__tests__/`) |
 | `cd web && npm run build` | Production build (`tsc -b && vite build`) |
 
 ### Offline Pipeline (`pipeline/`, Python 3.12 via `uv`)
@@ -38,15 +38,14 @@ web/
   src/
     core/         # 480 TPQ tickMapper, 60 fps PlaybackController (+ window.__renderAt), MusicXML parser/normalizer, shared full-score cache (scoreResources), workLoader, runtime invariants
     plugins/      # Composable movement plugins: score-verovio (ES Web Worker + continuous/paged views), orchestra-beatmap, multi-level-commentary, form-timeline, vocal-lyrics, locales/zh-CN.ts
-    layout/       # FermataShell, SettingsPanel, CalibratorDrawer, ExportPanel, ExportIndicator
+    layout/       # FermataShell, SettingsPanel, CalibratorDrawer
     i18n/         # Locale registry (registry.ts) & canonical English UI strings (en.ts)
-    export/       # Export V2 contracts, exact 48 kHz framePlan, allowlisted snapshot builder, API client & useExportJobs hook
+    export/       # Export V2 contracts, exact 48 kHz framePlan, allowlisted snapshot builder (consumed by the CLI prep page)
     render/       # Deterministic capture runtime (/?renderSession=<id> -> RenderSessionApp + CaptureCoordinator + window.__fermataCapture)
   server/
     worksPlugin.ts    # Vite middleware mounting FERMATA_WORKS_DIR
     alignPlugin.ts    # Local cached SyncToolbox alignment endpoint (alignCache.ts)
-    exportPlugin.ts   # /api/export/* local video export endpoints + localRequest.ts security checks
-    export/           # Playwright browserDriver, ffmpeg pipe, capabilities probe, parallel chunked jobManager with resume, durable checkpointStore & atomic jobStore/sessionStore/outputStore
+    export/           # Playwright browserDriver, ffmpeg pipe, capabilities probe, standalone render server, parallel chunked batchRunner with resume, durable checkpointStore, exportLock & atomic sessionStore/outputStore
 pipeline/               # Offline uv Python toolchain + invariants.py & tests/
 schemas/                # Cross-language JSON Schemas (common, guide, alignment)
 assets/instruments/     # Orchestral SVG silhouettes (aliased as @assets)
@@ -66,7 +65,7 @@ assets/instruments/     # Orchestral SVG silhouettes (aliased as @assets)
 - **Canonical 480 TPQ integer ticks & pickup `m = 0`**: All alignment warp curves, Verovio timemaps, and export frame plans use exact integer ticks (`TICKS_PER_QUARTER = 480`); uncounted anacrusis is measure `0`. Strict tick/time monotonicity and bounds are enforced at runtime in `web/src/core/invariants.ts` and `pipeline/invariants.py`.
 - **Verovio WASM & full-score cache**: Verovio runs off-thread in `verovio.worker.ts` and is excluded from Vite `optimizeDeps`. Fetch/normalize full scores through `web/src/core/scoreResources.ts` so interactive playback and export snapshots share one single-flight cache without re-normalizing or aborting on locale changes.
 - **Deterministic capture surface**: `surface === 'capture'` (`/?renderSession=<id>`) disables animations/smooth-scroll via `.fm-capture-surface`, swaps to a virtual clock, and steps frames via `window.__fermataCapture`. Visual/plugin changes must preserve deterministic layout-commit acks and `window.__renderAt(t)`.
-- **Export server security & locking**: `/api/export/*` enforces loopback IP, exact `Host` + port, same-origin `Origin`, `HttpOnly; SameSite=Strict` CSRF (`x-fermata-csrf`), per-job worker tokens, and runtime Vite `server.fs.deny` blocking of export/state dirs. `.fermata-export-state/export.lock` uses an atomic hard-link PID lock whose `export.lock.reclaim` fails closed—do not casually unlink lockfiles.
+- **Export is CLI-only & locking**: video export runs solely through `fermata-export` (no in-app panel or `/api/export` dev API). Its standalone render server enforces loopback IP, exact `Host` + port, same-origin `Origin` and per-session worker tokens; `web/vite.config.ts` statically denies export/state dirs. `.fermata-export-state/export.lock` uses an atomic hard-link PID lock whose `export.lock.reclaim` fails closed—do not casually unlink lockfiles.
 - **Strict port 5173**: `web/vite.config.ts` sets `strictPort: true` on port `5173`.
 - **Pipeline `pyright` scope**: `pipeline/pyproject.toml` lists checked files explicitly under `[tool.pyright] include` (`inspect_score_facts.py` is currently omitted); add new pipeline modules there if they should be CI typechecked.
 - **i18n & Urtext tokens**: English (`web/src/i18n/en.ts`) is canonical; work locale overlays (`i18n/zh-CN.json`) are strict text-only allowlists verified by `xcheck_cards.py`. Design tokens (`--fm-paper`, `--fm-ink`, `--fm-accent`, `--fm-motif-1..5`) live in `web/src/index.css`.

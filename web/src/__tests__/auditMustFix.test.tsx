@@ -11,7 +11,6 @@ import { fermataAlignPlugin } from '../../server/alignPlugin'
 import { runCliMain } from '../../server/cli/fermata-export'
 import { buildRawWorkMovementAudioFilter } from '../../server/export/ffmpeg'
 import { SessionStore } from '../../server/export/sessionStore'
-import { fermataExportPlugin } from '../../server/exportPlugin'
 import { createLocalSecurityContext, isAuthorizedLocalRequest } from '../../server/localRequest'
 import { classifyWorkRelativePath, extractWorkPathFromRequestPathname } from '../../server/workPaths'
 import { fermataWorksPlugin, serveWorkFileWithRange } from '../../server/worksPlugin'
@@ -185,24 +184,19 @@ describe('Audit must-fix regressions (server, audio sync, i18n, capture fonts)',
     }
   })
 
-  it('enforces HTTP confinement, Sec-Fetch-Site, CSRF, and protected export dirs across all 3 Vite plugins', async () => {
+  it('enforces HTTP confinement and Sec-Fetch-Site across the Vite plugins', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fermata-http-mw-'))
     const prevWorks = process.env.FERMATA_WORKS_DIR
-    const prevExports = process.env.FERMATA_EXPORTS_DIR
     try {
       const webRoot = path.join(tmp, 'web')
       const worksDir = path.join(tmp, 'works')
-      const exportsDir = path.join(tmp, 'exports')
       fs.mkdirSync(path.join(webRoot, 'public', 'works'), { recursive: true })
       fs.mkdirSync(path.join(worksDir, 'sym1', 'sources'), { recursive: true })
       fs.mkdirSync(path.join(worksDir, 'sym1', 'movements', 'm1', 'audio'), { recursive: true })
-      fs.mkdirSync(exportsDir, { recursive: true })
       fs.writeFileSync(path.join(worksDir, 'sym1', 'work.json'), JSON.stringify({ workId: 'sym1', movements: [] }))
       fs.writeFileSync(path.join(worksDir, 'sym1', 'sources', 'master.flac'), 'secret')
       fs.writeFileSync(path.join(worksDir, 'sym1', 'movements', 'm1', 'audio', 'rec.flac'), 'audio-bytes')
-      fs.writeFileSync(path.join(exportsDir, 'secret.mp4'), 'mp4')
       process.env.FERMATA_WORKS_DIR = worksDir
-      process.env.FERMATA_EXPORTS_DIR = exportsDir
 
       const middlewares: Array<(req: IncomingMessage, res: ServerResponse, next: () => void) => void> = []
       const httpServer = http.createServer((req, res) => {
@@ -227,7 +221,7 @@ describe('Audit must-fix regressions (server, audio sync, i18n, capture fonts)',
         },
       } as unknown as ViteDevServer
 
-      for (const plug of [fermataWorksPlugin(), fermataAlignPlugin(), fermataExportPlugin()]) {
+      for (const plug of [fermataWorksPlugin(), fermataAlignPlugin()]) {
         const cfg = plug.configureServer
         if (typeof cfg === 'function') cfg(fakeVite)
       }
@@ -266,25 +260,12 @@ describe('Audit must-fix regressions (server, audio sync, i18n, capture fonts)',
           headers: { 'Sec-Fetch-Site': 'cross-site' },
         })
         expect(crossAlign.status).toBe(403)
-
-        // 3. Export POST without CSRF rejected; protected export storage path blocked
-        const noCsrf = await fetch(`${base}/api/export/jobs`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-        })
-        expect(noCsrf.status).toBe(403)
-
-        const rawExportFs = await fetch(`${base}/@fs${exportsDir}/secret.mp4`)
-        expect(rawExportFs.status).toBe(403)
       } finally {
         await new Promise<void>((resolve) => httpServer.close(() => resolve()))
       }
     } finally {
       if (prevWorks === undefined) delete process.env.FERMATA_WORKS_DIR
       else process.env.FERMATA_WORKS_DIR = prevWorks
-      if (prevExports === undefined) delete process.env.FERMATA_EXPORTS_DIR
-      else process.env.FERMATA_EXPORTS_DIR = prevExports
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })

@@ -4,7 +4,6 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { SessionStore } from '../../server/export/sessionStore'
 import { loadBatchManifest } from '../../server/export/batchRunner'
 import { runCliMain } from '../../server/cli/fermata-export'
 import {
@@ -20,13 +19,9 @@ import {
   classifyWorkRelativePath,
   extractWorkPathFromRequestPathname,
   isSafeWorkAudioFileName,
-  resolveSafeWorkAudioFile,
   resolveWritableExternalWorkDir,
 } from '../../server/workPaths'
 import { serveWorkFileWithRange } from '../../server/worksPlugin'
-import type { RecordingSlot } from '../core/types'
-import { EXPORT_SCHEMA_VERSION, type RenderSessionSnapshot } from '../export/contracts'
-import { prepareRecordingFromSlot } from '../export/snapshot'
 
 function sha256Buf(buf: Buffer | string): string {
   return crypto.createHash('sha256').update(buf).digest('hex')
@@ -96,66 +91,6 @@ function makeValidAlignment(params: {
       { tick: 0, m: 1, beat: 1, timeSec: 0 },
       { tick: 7680, m: 5, beat: 1, timeSec: params.durationSec ?? 12 },
     ],
-  }
-}
-
-function makeSnapshot(audioSha256: string | null, xmlBuf: Buffer): RenderSessionSnapshot {
-  return {
-    schemaVersion: EXPORT_SCHEMA_VERSION,
-    locale: 'en',
-    movement: {
-      work: { workId: 'test-work', title: 'Test Symphony', composer: 'Test Composer' },
-      movementId: 'm1',
-      title: 'I. Allegro',
-      tempoMarking: 'Allegro',
-      keySignature: 'C major',
-      timeSignature: '4/4',
-      meter: { numerator: 4, denominator: 4, totalMeasures: 4 },
-      enabledPlugins: ['score-verovio'],
-      scoreMeasureOffset: 0,
-      partLabels: { P1: 'Violin I' },
-      form: [],
-      motifs: [],
-      commentary: [],
-      beatmapFamilies: [],
-      beatmapEvents: [],
-      lyrics: [],
-    },
-    score: {
-      edition: 'study',
-      mode: 'scroll',
-      source: 'catalog',
-      xmlSha256: sha256Buf(xmlBuf),
-      xmlBytes: xmlBuf.byteLength,
-      normalizedForDisplay: true,
-    },
-    recording: {
-      id: 'abbado-1989',
-      label: 'Abbado / BPO (1989)',
-      durationSec: 12,
-      alignment: [
-        { tick: 0, m: 1, beat: 1, timeSec: 0 },
-        { tick: 7680, m: 5, beat: 1, timeSec: 12 },
-      ],
-      globalDelayMs: 0,
-      audio: audioSha256 ? { kind: 'uploaded', sha256: audioSha256 } : { kind: 'silence' },
-      syncState: 'bundled',
-    },
-    settings: {
-      overviewStaffPx: null,
-      commentaryLevel: 'beginner',
-      activeMotifId: null,
-      showMotifOverlay: true,
-      sidebarOpen: true,
-      sidebarWidth: 360,
-      beatmapOpen: false,
-      beatmapHeight: 68,
-      beatmapColorBy: 'family',
-      commentaryFontScale: 1,
-      lyricsOpen: false,
-      scrollFraming: 'overview',
-    },
-    createdAt: new Date().toISOString(),
   }
 }
 
@@ -602,64 +537,4 @@ describe('work-bundle audio single-owner alignment, security boundaries, Range &
     }
   })
 
-  it('prepares workAudioRef slots without File handles and attaches local audio into SessionStore via CoW', async () => {
-    const { mvtDir } = writeMinimalWork(externalWorksDir, 'brahms-sym3', 'm1')
-    const audioBytes = Buffer.from('WORK-BUNDLED-LOCAL-AUDIO-BYTES')
-    const audioSha = sha256Buf(audioBytes)
-    const audioPath = path.join(mvtDir, 'audio', 'abbado-1989.m4a')
-    fs.writeFileSync(audioPath, audioBytes)
-
-    // Symlinked audio file is rejected
-    const outsideFile = path.join(tmpRoot, 'outside.m4a')
-    fs.writeFileSync(outsideFile, 'outside')
-    fs.symlinkSync(outsideFile, path.join(mvtDir, 'audio', 'linked.m4a'))
-    expect(resolveSafeWorkAudioFile(webRoot, 'brahms-sym3', 'm1', 'linked.m4a')).toBeNull()
-
-    const slot: RecordingSlot = {
-      id: 'work:brahms-sym3:m1:abbado-1989.m4a',
-      label: 'Abbado / BPO (1989)',
-      fileName: 'abbado-1989.m4a',
-      objectUrl: '/works/brahms-sym3/movements/m1/audio/abbado-1989.m4a',
-      workAudioRef: { workId: 'brahms-sym3', movementId: 'm1', fileName: 'abbado-1989.m4a' },
-      audioSha256: audioSha,
-      durationSec: 12,
-      alignment: [
-        { tick: 0, m: 1, beat: 1, timeSec: 0 },
-        { tick: 7680, m: 5, beat: 1, timeSec: 12 },
-      ],
-      globalDelayMs: 0,
-      isDemoClock: false,
-      syncState: 'bundled',
-    }
-
-    const prepared = await prepareRecordingFromSlot(slot)
-    expect(prepared.audioFile).toBeUndefined()
-    expect(prepared.workAudioRef).toEqual(slot.workAudioRef)
-    expect(prepared.recording.audio).toEqual({ kind: 'uploaded', sha256: audioSha })
-
-    const sessions = new SessionStore(path.join(tmpRoot, 'sessions'))
-    const xmlBuf = Buffer.from('<score-partwise/>', 'utf-8')
-    const rec = sessions.create(makeSnapshot(audioSha, xmlBuf))
-    fs.writeFileSync(rec.scorePath, xmlBuf)
-    rec.hasScore = true
-
-    const attached = sessions.attachLocalAudio(rec.sessionId, audioPath)
-    expect(attached).toEqual({ ok: true, bytes: audioBytes.length, sha256: audioSha })
-    expect(sessions.seal(rec.sessionId).ok).toBe(true)
-    expect(fs.readFileSync(rec.audioPath)).toEqual(audioBytes)
-
-    // Mismatch SHA is rejected
-    const badRec = sessions.create(makeSnapshot('0'.repeat(64), xmlBuf))
-    expect(sessions.attachLocalAudio(badRec.sessionId, audioPath)).toMatchObject({
-      ok: false,
-      status: 422,
-    })
-
-    // Silence session rejects attachment
-    const silentRec = sessions.create(makeSnapshot(null, xmlBuf))
-    expect(sessions.attachLocalAudio(silentRec.sessionId, audioPath)).toMatchObject({
-      ok: false,
-      status: 409,
-    })
-  })
 })

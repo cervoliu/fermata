@@ -385,11 +385,9 @@ export async function executeChapteredWorkRender(
       filename,
       bytes: partStat.size,
       durationSec,
-      downloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/download`,
       chapters: chapterSummaries,
       chaptersText: synth.chaptersText,
       chaptersFilename,
-      chaptersDownloadUrl: `/api/export/jobs/${encodeURIComponent(jobId)}/chapters`,
       ...(synth.chapterWarnings.length > 0 ? { chapterWarnings: synth.chapterWarnings } : {}),
     }
 

@@ -14,7 +14,7 @@ import type {
   ScrollFramingMode,
 } from '../../src/export/contracts'
 import type { LocaleCode } from '../../src/i18n/types'
-import { acquireExportStoreLock, isValidJobId, type ExportStoreLock } from './jobStore'
+import { acquireExportStoreLock, isValidJobId, type ExportStoreLock } from './exportLock'
 import { isValidExportFilename } from './outputStore'
 import { isValidSessionId } from './sessionStore'
 

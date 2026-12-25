@@ -181,39 +181,6 @@ export type ExportScope =
   | { kind: 'measures'; firstMeasure: number; lastMeasure: number }
   | { kind: 'preview'; startSec: number }
 
-export interface WorkExportMemberTarget {
-  movementId: string
-  sessionId: string
-  chapterTitle?: string
-}
-
-export type ExportTarget =
-  | {
-      kind: 'movement'
-      sessionId: string
-      scope: ExportScope
-    }
-  | {
-      kind: 'work'
-      workId: string
-      workTitle?: string
-      artist?: string
-      movements: WorkExportMemberTarget[]
-    }
-
-export interface ExportRequest {
-  schemaVersion: 4
-  target: ExportTarget
-  resolution: ExportResolution
-  /** Optional 2x Retina supersampling for 1080p (captures 3840x2160 and Lanczos-downscales to 1920x1080). */
-  supersample?: boolean
-  fps: ExportFps
-  encoder: ExportEncoder
-  filenameLabel?: string
-  idempotencyKey: string
-  workers?: number
-}
-
 export type CapturePhase = 'title' | 'score' | 'outro'
 
 export interface FramePlan {
@@ -237,30 +204,6 @@ export interface FramePlan {
   sourceAudioSamples: number
   outputAudioSamples: number
   outputDurationSec: number
-}
-
-export type ExportJobStatus =
-  | 'queued'
-  | 'preparing'
-  | 'rendering'
-  | 'finalizing'
-  | 'cancelling'
-  | 'completed'
-  | 'cancelled'
-  | 'failed'
-  | 'interrupted'
-
-export function isExportJobRunning(status: ExportJobStatus): boolean {
-  return (
-    status === 'preparing' ||
-    status === 'rendering' ||
-    status === 'finalizing' ||
-    status === 'cancelling'
-  )
-}
-
-export function isExportJobActive(status: ExportJobStatus): boolean {
-  return status === 'queued' || isExportJobRunning(status)
 }
 
 export interface ExportProgress {
@@ -325,39 +268,14 @@ export interface ExportArtifact {
   filename: string
   bytes: number
   durationSec: number
-  downloadUrl: string
   chapters?: ExportChapterSummary[]
   chaptersText?: string
   chaptersFilename?: string
-  chaptersDownloadUrl?: string
   chapterWarnings?: string[]
-}
-
-export interface ExportJob {
-  id: string
-  status: ExportJobStatus
-  targetKind: 'work' | 'movement'
-  movementCount?: number
-  resolution: ExportResolution
-  fps: ExportFps
-  encoder: ExportEncoder
-  scope: ExportScope
-  workTitle: string
-  recordingLabel: string
-  createdAt: string
-  startedAt?: string
-  finishedAt?: string
-  queuePosition?: number
-  resumable?: boolean
-  checkpointBytes?: number
-  progress: ExportProgress
-  artifact?: ExportArtifact
-  error?: ExportFailure
 }
 
 export interface ExportHealth {
   available: boolean
-  csrfToken?: string
   node: {
     version: string
     supported: boolean

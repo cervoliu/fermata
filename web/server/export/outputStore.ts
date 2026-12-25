@@ -179,13 +179,6 @@ export async function resolveExportPathsAsync(webRoot: string): Promise<ExportPa
   })
 }
 
-export function ensureExportDirs(paths: ExportPaths): void {
-  fs.mkdirSync(paths.exportsDir, { recursive: true })
-  fs.mkdirSync(paths.jobsDir, { recursive: true })
-  fs.mkdirSync(paths.sessionsDir, { recursive: true })
-  fs.mkdirSync(paths.checkpointsDir, { recursive: true })
-}
-
 export function sanitizeSlugSegment(raw: string, fallback: string, maxLen = 48): string {
   const stripped = raw
     .normalize('NFKC')
@@ -224,35 +217,9 @@ export function buildExportFilename(params: {
   return `${baseTitle}_${scopeTag}_${params.resolution}${params.fps}_${shortId}.mp4`
 }
 
-export function buildContentDisposition(filename: string): string {
-  const asciiSafe =
-    filename
-      .replace(/[^\x20-\x7e]/g, '_')
-      .replace(/["\\;]/g, '_')
-      .replace(/_+/g, '_')
-      .replace(/^_+(?=\.mp4$)/, 'fermata-export') || 'fermata-export.mp4'
-  const fallback = asciiSafe.endsWith('.mp4') ? asciiSafe : `${asciiSafe}.mp4`
-  const encodedUtf8 = encodeURIComponent(filename).replace(
-    /['()*]/g,
-    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
-  )
-  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodedUtf8}`
-}
-
 export function getStagingPartPath(exportsDir: string, jobId: string): string {
   const safeId = sanitizeSlugSegment(jobId, 'job', 48)
   return path.join(exportsDir, `${FERMATA_STAGING_PREFIX}${safeId}.mp4.part`)
-}
-
-export function removeStagingPartForJob(exportsDir: string, jobId: string): void {
-  const partPath = getStagingPartPath(exportsDir, jobId)
-  try {
-    if (fs.existsSync(partPath)) {
-      fs.unlinkSync(partPath)
-    }
-  } catch {
-    // ignore cleanup failure
-  }
 }
 
 export function isValidExportFilename(filename: unknown): filename is string {
@@ -293,50 +260,5 @@ export function publishMp4Atomically(partPath: string, finalPath: string): void 
     fs.unlinkSync(resolvedPart)
   } catch {
     // Best-effort staging cleanup after atomic publication
-  }
-}
-
-export function isValidChaptersFilename(filename: unknown): filename is string {
-  return (
-    typeof filename === 'string' &&
-    filename.length > 0 &&
-    filename !== '.' &&
-    filename !== '..' &&
-    !/[/\\\u0000-\u001f\u007f]/.test(filename) &&
-    filename.toLowerCase().endsWith('.chapters.txt')
-  )
-}
-
-export function resolveSafeChaptersPath(exportsDir: string, filename: string): string | null {
-  if (!isValidChaptersFilename(filename)) {
-    return null
-  }
-  const candidate = path.resolve(exportsDir, filename)
-  try {
-    const realRoot = fs.realpathSync(exportsDir)
-    const realTarget = fs.realpathSync(candidate)
-    if (!realTarget.startsWith(realRoot + path.sep)) return null
-    const stat = fs.lstatSync(candidate)
-    if (stat.isSymbolicLink() || !stat.isFile()) return null
-    return realTarget
-  } catch {
-    return null
-  }
-}
-
-export function resolveSafeArtifactPath(exportsDir: string, filename: string): string | null {
-  if (!isValidExportFilename(filename)) {
-    return null
-  }
-  const candidate = path.resolve(exportsDir, filename)
-  try {
-    const realRoot = fs.realpathSync(exportsDir)
-    const realTarget = fs.realpathSync(candidate)
-    if (!realTarget.startsWith(realRoot + path.sep)) return null
-    const stat = fs.lstatSync(candidate)
-    if (stat.isSymbolicLink() || !stat.isFile()) return null
-    return realTarget
-  } catch {
-    return null
   }
 }

@@ -4,7 +4,6 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { fermataAlignPlugin } from './server/alignPlugin'
 import { resolveExportPaths } from './server/export/outputStore'
-import { fermataExportPlugin } from './server/exportPlugin'
 import { fermataWorksPlugin } from './server/worksPlugin'
 
 function buildFsDenyPatterns(webRoot: string): string[] {
@@ -29,7 +28,7 @@ function buildFsDenyPatterns(webRoot: string): string[] {
     deny.add(normalizedState)
     deny.add(`${normalizedState}/**`)
   } catch {
-    // Keep Vite bootable even if FERMATA_EXPORTS_DIR is misconfigured; /api/export/health reports the error.
+    // Keep Vite bootable even if FERMATA_EXPORTS_DIR is misconfigured; the export CLI reports the error.
   }
   return Array.from(deny)
 }
@@ -40,7 +39,6 @@ export default defineConfig({
     tailwindcss(),
     fermataWorksPlugin(),
     fermataAlignPlugin(),
-    fermataExportPlugin(),
   ],
   resolve: {
     alias: {

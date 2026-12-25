@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { parseEditorialFlagOverrides } from '../../server/cli/fermata-export'
 import {
   expandWorkMovementsToBatchItems,
@@ -17,32 +17,15 @@ import {
   synthesizeChapteredWorkMp4,
   writeChaptersSidecarAtomic,
 } from '../../server/export/ffmpeg'
-import { ExportJobManager } from '../../server/export/jobManager'
-import {
-  DURABLE_JOB_RECORD_VERSION,
-  JobStore,
-  type DurableJobRecord,
-} from '../../server/export/jobStore'
-import { resolveExportPaths } from '../../server/export/outputStore'
-import { SessionStore } from '../../server/export/sessionStore'
 import {
   ffprobeOutputMp4,
   ffprobeVideoChunk,
   validateRenderSessionSnapshot,
   verifyChapteredMp4Chapters,
 } from '../../server/export/validation'
-import { createLocalSecurityContext } from '../../server/localRequest'
 import type { MeterSpec } from '../core/types'
-import {
-  chaptersFilenameForMp4,
-  checkChapterPlatformWarnings,
-  formatChaptersText,
-} from '../export/chapters'
-import {
-  EXPORT_AUDIO_SAMPLE_RATE,
-  type FramePlan,
-  type RenderSessionSnapshot,
-} from '../export/contracts'
+import { chaptersFilenameForMp4 } from '../export/chapters'
+import { EXPORT_AUDIO_SAMPLE_RATE, type RenderSessionSnapshot } from '../export/contracts'
 import {
   computeWorkChapterFramePlans,
   partitionFramePlan,
@@ -55,7 +38,6 @@ import {
   resolveEditorialSettings,
   resolveSharedWorkRecordingCredit,
 } from '../export/presets'
-import { preflightWorkExport } from '../export/workExportPrep'
 
 const HAS_FFMPEG =
   spawnSync('ffmpeg', ['-version'], { timeout: 3000 }).status === 0 &&
@@ -588,261 +570,4 @@ describe('chaptered full-work default export architecture', () => {
     45_000
   )
 
-  it('reconciles multi-movement work publishing crash with SHA-256 + sidecar repair and cleans all member sessions/checkpoints on discard', async () => {
-    const tmp = makeTempDir('fermata-work-mgr-')
-    const webRoot = path.join(tmp, 'web')
-    const exportsDir = path.join(tmp, 'exports')
-    fs.mkdirSync(webRoot, { recursive: true })
-    fs.mkdirSync(exportsDir, { recursive: true })
-
-    // 1. JobStore publishing-crash reconciliation + chapters sidecar auto-repair
-    const jobsDir = path.join(tmp, 'jobs')
-    const mp4Bytes = Buffer.from('simulated-work-mp4-bytes')
-    const mp4Sha = crypto.createHash('sha256').update(mp4Bytes).digest('hex')
-    fs.writeFileSync(path.join(exportsDir, 'sym3_work.mp4'), mp4Bytes)
-
-    const chapters = [
-      { title: 'I. Allegro', startSec: 0, endSec: 300, youtubeTimestamp: '00:00' },
-      { title: 'II. Andante', startSec: 300, endSec: 600, youtubeTimestamp: '05:00' },
-      { title: 'III. Allegretto', startSec: 600, endSec: 900, youtubeTimestamp: '10:00' },
-    ]
-    const chaptersText = formatChaptersText(chapters)
-    expect(checkChapterPlatformWarnings(chapters)).toEqual([])
-
-    const store = new JobStore(jobsDir, exportsDir)
-    const dummyPlan: FramePlan = {
-      startSec: 0,
-      endSec: 10,
-      fps: 30,
-      introFrames: 0,
-      scoreFrames: 300,
-      outroFrames: 0,
-      introFadeOutFrames: 0,
-      outroFadeInFrames: 0,
-      frameCount: 300,
-      viewportWidth: 1920,
-      viewportHeight: 1080,
-      deviceScaleFactor: 1,
-      outputWidth: 1920,
-      outputHeight: 1080,
-      introAudioSamples: 0,
-      sourceAudioSamples: 480_000,
-      outputAudioSamples: 480_000,
-      outputDurationSec: 10,
-    }
-    const pubWorkRec: DurableJobRecord = {
-      recordVersion: DURABLE_JOB_RECORD_VERSION,
-      targetKind: 'work',
-      phase: 'publishing',
-      filename: 'sym3_work.mp4',
-      members: [
-        { movementId: 'm1', sessionId: 'ses_work_m1_0001', checkpointId: 'exp_work_pub_1_m00', plan: dummyPlan, chapterTitle: 'I. Allegro' },
-        { movementId: 'm2', sessionId: 'ses_work_m2_0002', checkpointId: 'exp_work_pub_1_m01', plan: dummyPlan, chapterTitle: 'II. Andante' },
-      ],
-      pendingArtifact: {
-        filename: 'sym3_work.mp4',
-        bytes: mp4Bytes.length,
-        sha256: mp4Sha,
-        durationSec: 900,
-        totalFrames: 27_000,
-        chapters,
-        chaptersText,
-        chaptersFilename: 'sym3_work.chapters.txt',
-      },
-      job: {
-        id: 'exp_work_pub_1',
-        targetKind: 'work',
-        movementCount: 2,
-        status: 'finalizing',
-        resolution: '1080p',
-        fps: 30,
-        encoder: 'libx264',
-        scope: { kind: 'full' },
-        workTitle: 'Symphony No. 3',
-        recordingLabel: 'Abbado',
-        createdAt: '2026-12-19T10:00:00.000Z',
-        progress: { totalFrames: 27_000, capturedFrames: 27_000, submittedFrames: 27_000, percentage: 99 },
-      },
-    }
-    store.saveRecordAtomic(pubWorkRec)
-
-    const recov = store.loadAndRecoverRecords()
-    const recoveredJob = recov.records.find((r) => r.job.id === 'exp_work_pub_1')
-    expect(recoveredJob?.job.status).toBe('completed')
-    expect(recoveredJob?.job.artifact?.chapters).toEqual(chapters)
-    expect(recoveredJob?.job.artifact?.chaptersText).toBe(chaptersText)
-    expect(recov.expiredSessionIds).toEqual(expect.arrayContaining(['ses_work_m1_0001', 'ses_work_m2_0002']))
-    expect(recov.expiredCheckpointIds).toEqual(expect.arrayContaining(['exp_work_pub_1_m00', 'exp_work_pub_1_m01']))
-    // Sidecar was missing before recovery and repaired automatically
-    const sidecarPath = path.join(exportsDir, 'sym3_work.chapters.txt')
-    expect(fs.existsSync(sidecarPath)).toBe(true)
-    expect(fs.readFileSync(sidecarPath, 'utf-8').trim()).toBe(chaptersText)
-
-    // 2. Multi-member discard cleans ALL member sessions & checkpoints in ExportJobManager
-    const prevExportsDir = process.env.FERMATA_EXPORTS_DIR
-    process.env.FERMATA_EXPORTS_DIR = exportsDir
-    let manager: ExportJobManager | null = null
-    try {
-      const paths = resolveExportPaths(webRoot)
-      const xml = '<score-partwise version="3.1"/>'
-      const sesStore = new SessionStore(paths.sessionsDir)
-      const s1 = sesStore.sealFromLocalFiles({
-        snapshot: makeWorkMovementSnapshot(xml, 'm1', 'I'),
-        displayXml: xml,
-      })
-      const s2 = sesStore.sealFromLocalFiles({
-        snapshot: makeWorkMovementSnapshot(xml, 'm2', 'II'),
-        displayXml: xml,
-      })
-      const jobId = 'exp_work_discard_1'
-      const cp1 = `${jobId}_m00`
-      const cp2 = `${jobId}_m01`
-      const cpStore = new CheckpointStore(paths.checkpointsDir)
-      for (const cp of [cp1, cp2]) {
-        const chunks = partitionFramePlan(dummyPlan)
-        cpStore.prepareOrLoad({ jobId: cp, renderFingerprint: `fp-${cp}`, plan: dummyPlan, encoder: 'libx264', chunks })
-        const tmpC = cpStore.chunkTempPath(cp, 0)
-        fs.writeFileSync(tmpC, Buffer.from('chunk-bytes'))
-        cpStore.commitChunk({ jobId: cp, chunk: chunks[0], tmpFilePath: tmpC })
-      }
-      new JobStore(paths.jobsDir, paths.exportsDir).saveRecordAtomic({
-        recordVersion: DURABLE_JOB_RECORD_VERSION,
-        targetKind: 'work',
-        phase: 'terminal',
-        filename: 'work-discard.mp4',
-        members: [
-          { movementId: 'm1', sessionId: s1.sessionId, checkpointId: cp1, plan: dummyPlan, chapterTitle: 'I' },
-          { movementId: 'm2', sessionId: s2.sessionId, checkpointId: cp2, plan: dummyPlan, chapterTitle: 'II' },
-        ],
-        request: {
-          schemaVersion: 4,
-          target: {
-            kind: 'work',
-            workId: 'brahms-sym3',
-            movements: [
-              { movementId: 'm1', sessionId: s1.sessionId },
-              { movementId: 'm2', sessionId: s2.sessionId },
-            ],
-          },
-          resolution: '1080p',
-          fps: 30,
-          encoder: 'libx264',
-          idempotencyKey: 'idem-work-discard',
-        },
-        job: {
-          id: jobId,
-          targetKind: 'work',
-          movementCount: 2,
-          status: 'interrupted',
-          resumable: true,
-          resolution: '1080p',
-          fps: 30,
-          encoder: 'libx264',
-          scope: { kind: 'full' },
-          workTitle: 'F 大调第三交响曲',
-          recordingLabel: '阿巴多',
-          createdAt: '2026-12-19T10:00:00.000Z',
-          finishedAt: '2026-12-19T10:05:00.000Z',
-          progress: { totalFrames: 600, capturedFrames: 300, submittedFrames: 300, percentage: 50 },
-        },
-      })
-
-      manager = new ExportJobManager({
-        webRoot,
-        security: createLocalSecurityContext(() => 5173),
-        getServerOrigin: () => 'http://127.0.0.1:5173',
-      })
-      expect(manager.getJob(jobId)?.resumable).toBe(true)
-      expect(manager.getJob(jobId)?.checkpointBytes).toBeGreaterThan(0)
-
-      const disc = manager.discard(jobId)
-      expect(disc.ok).toBe(true)
-      expect(fs.existsSync(s1.dir)).toBe(false)
-      expect(fs.existsSync(s2.dir)).toBe(false)
-      expect(fs.existsSync(path.join(paths.checkpointsDir, cp1))).toBe(false)
-      expect(fs.existsSync(path.join(paths.checkpointsDir, cp2))).toBe(false)
-    } finally {
-      manager?.shutdown()
-      if (prevExportsDir === undefined) delete process.env.FERMATA_EXPORTS_DIR
-      else process.env.FERMATA_EXPORTS_DIR = prevExportsDir
-    }
-  })
-
-  it('preflights multi-movement recordings cleanly (exact match, single-ready fallback, ambiguity, and unaligned block)', async () => {
-    const sha = 'a'.repeat(64)
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input.toString()
-      if (url.includes('/movements/m2/recordings')) {
-        return new Response(
-          JSON.stringify({
-            recordings: [
-              {
-                fileName: 'abbado.flac',
-                label: 'Abbado / BPO',
-                audioUrl: '/works/sym3/movements/m2/audio/abbado.flac',
-                audioSha256: sha,
-                baseSha256: sha,
-                alignment: { durationSec: 420, points: [{ tick: 0, m: 1, beat: 1, timeSec: 0 }] },
-              },
-            ],
-            warnings: [],
-          }),
-          { status: 200 }
-        )
-      }
-      if (url.includes('/movements/m3/recordings')) {
-        // Fallback to only ready recording (different stem)
-        return new Response(
-          JSON.stringify({
-            recordings: [
-              {
-                fileName: 'karajan.flac',
-                label: 'Karajan / BPO',
-                audioUrl: '/works/sym3/movements/m3/audio/karajan.flac',
-                audioSha256: sha,
-                baseSha256: sha,
-                alignment: { durationSec: 360, points: [{ tick: 0, m: 1, beat: 1, timeSec: 0 }] },
-              },
-            ],
-            warnings: [],
-          }),
-          { status: 200 }
-        )
-      }
-      return new Response(JSON.stringify({ recordings: [], warnings: [] }), { status: 200 })
-    })
-
-    try {
-      const res = await preflightWorkExport({
-        workId: 'sym3',
-        movements: [
-          { id: 'm1', index: 1, title: 'I', tempoMarking: 'Allegro', keySignature: 'F', timeSignature: '6/4', meter: { numerator: 6, denominator: 4, totalMeasures: 10 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
-          { id: 'm2', index: 2, title: 'II', tempoMarking: 'Andante', keySignature: 'C', timeSignature: '4/4', meter: { numerator: 4, denominator: 4, totalMeasures: 10 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
-          { id: 'm3', index: 3, title: 'III', tempoMarking: 'Poco allegretto', keySignature: 'c', timeSignature: '3/8', meter: { numerator: 3, denominator: 8, totalMeasures: 10 }, enabledPlugins: [], paths: { score: '', form: '', motifs: '', commentary: '', alignment: '' } },
-        ],
-        activeMovementId: 'm1',
-        activeRecording: {
-          id: 'abbado',
-          label: 'Abbado / BPO',
-          durationSec: 600,
-          alignment: [{ tick: 0, m: 1, beat: 1, timeSec: 0 }],
-          globalDelayMs: 0,
-          isDemoClock: false,
-          workAudioRef: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac' },
-          alignmentTarget: { kind: 'work', ref: { workId: 'sym3', movementId: 'm1', fileName: 'abbado.flac' }, baseSha256: sha },
-          audioSha256: sha,
-          syncState: 'synced',
-        },
-      })
-
-      expect(res.ready).toBe(true)
-      expect(res.hasFallback).toBe(true)
-      expect(res.totalDurationSec).toBe(600 + 420 + 360)
-      expect(res.sharedRecordingCredit).toBe('') // mixed Abbado + Karajan -> suppressed!
-      expect(res.movements[1].matchKind).toBe('exact')
-      expect(res.movements[2].matchKind).toBe('fallback')
-    } finally {
-      fetchMock.mockRestore()
-    }
-  })
 })

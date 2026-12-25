@@ -2,8 +2,6 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import {
   EXPORT_SCHEMA_VERSION,
-  isKnownExportEncoder,
-  type ExportRequest,
   type ExportVideoCodec,
   type RenderSessionSnapshot,
 } from '../../src/export/contracts'
@@ -12,7 +10,6 @@ import { isValidMeasureSegments } from '../../src/core/performanceTimeline'
 import type { MeterSpec } from '../../src/core/types'
 import { isExportPresetId } from '../../src/export/presets'
 import { isValidAlignmentPoints, isValidGlobalDelayMs, isValidSha256 } from '../alignCache'
-import { isValidSessionId } from './sessionStore'
 
 const execFileAsync = promisify(execFile)
 const DISALLOWED_FORMATS = new Set(['hls', 'applehttp', 'concat', 'm3u8', 'dash'])
@@ -236,126 +233,6 @@ export function validateRenderSessionSnapshot(
   }
 
   return { ok: true, snapshot: raw as unknown as RenderSessionSnapshot }
-}
-
-function validateScopeObject(rawScope: unknown): { ok: true } | { ok: false; message: string } {
-  if (!isRecord(rawScope)) {
-    return { ok: false, message: 'Missing export scope.' }
-  }
-  const kind = rawScope.kind
-  if (kind === 'measures') {
-    if (
-      !isIntInRange(rawScope.firstMeasure, -Number.MAX_SAFE_INTEGER) ||
-      !isIntInRange(rawScope.lastMeasure, -Number.MAX_SAFE_INTEGER) ||
-      rawScope.firstMeasure > rawScope.lastMeasure
-    ) {
-      return { ok: false, message: 'Invalid measure range scope.' }
-    }
-    return { ok: true }
-  }
-  if (kind === 'preview') {
-    if (!isFiniteInRange(rawScope.startSec, 0)) {
-      return { ok: false, message: 'Invalid preview startSec.' }
-    }
-    return { ok: true }
-  }
-  if (kind === 'full') {
-    return { ok: true }
-  }
-  return { ok: false, message: 'Unsupported scope kind.' }
-}
-
-export function validateExportRequest(
-  raw: unknown
-): { ok: true; request: ExportRequest } | { ok: false; message: string } {
-  if (!isRecord(raw) || raw.schemaVersion !== EXPORT_SCHEMA_VERSION) {
-    return {
-      ok: false,
-      message: `ExportRequest must have schemaVersion ${EXPORT_SCHEMA_VERSION}.`,
-    }
-  }
-  if (!isRecord(raw.target)) {
-    return { ok: false, message: 'Missing export target.' }
-  }
-  const target = raw.target
-  if (target.kind === 'movement') {
-    if (typeof target.sessionId !== 'string' || !isValidSessionId(target.sessionId)) {
-      return { ok: false, message: 'Invalid target.sessionId.' }
-    }
-    const scopeCheck = validateScopeObject(target.scope)
-    if (!scopeCheck.ok) return scopeCheck
-  } else if (target.kind === 'work') {
-    if (typeof target.workId !== 'string' || target.workId.trim().length === 0 || target.workId.length > 128) {
-      return { ok: false, message: 'Invalid target.workId.' }
-    }
-    if (target.workTitle !== undefined && (typeof target.workTitle !== 'string' || target.workTitle.length > 240)) {
-      return { ok: false, message: 'Invalid target.workTitle.' }
-    }
-    if (target.artist !== undefined && (typeof target.artist !== 'string' || target.artist.length > 240)) {
-      return { ok: false, message: 'Invalid target.artist.' }
-    }
-    if (!Array.isArray(target.movements) || target.movements.length === 0 || target.movements.length > 64) {
-      return { ok: false, message: 'Work export target requires between 1 and 64 movements.' }
-    }
-    const seenSessionIds = new Set<string>()
-    const seenMovementIds = new Set<string>()
-    for (let i = 0; i < target.movements.length; i++) {
-      const m = target.movements[i]
-      if (!isRecord(m)) {
-        return { ok: false, message: `Invalid target.movements[${i}].` }
-      }
-      if (typeof m.movementId !== 'string' || m.movementId.trim().length === 0 || m.movementId.length > 128) {
-        return { ok: false, message: `Invalid target.movements[${i}].movementId.` }
-      }
-      if (typeof m.sessionId !== 'string' || !isValidSessionId(m.sessionId)) {
-        return { ok: false, message: `Invalid target.movements[${i}].sessionId.` }
-      }
-      if (m.chapterTitle !== undefined && (typeof m.chapterTitle !== 'string' || m.chapterTitle.length > 240)) {
-        return { ok: false, message: `Invalid target.movements[${i}].chapterTitle.` }
-      }
-      if (seenSessionIds.has(m.sessionId)) {
-        return { ok: false, message: `Duplicate sessionId "${m.sessionId}" in work export target.` }
-      }
-      if (seenMovementIds.has(m.movementId)) {
-        return { ok: false, message: `Duplicate movementId "${m.movementId}" in work export target.` }
-      }
-      seenSessionIds.add(m.sessionId)
-      seenMovementIds.add(m.movementId)
-    }
-  } else {
-    return { ok: false, message: 'Unsupported target.kind (expected "movement" or "work").' }
-  }
-
-  if (raw.resolution !== '1080p' && raw.resolution !== '4k') {
-    return { ok: false, message: 'resolution must be 1080p or 4k.' }
-  }
-  if (raw.supersample !== undefined && typeof raw.supersample !== 'boolean') {
-    return { ok: false, message: 'supersample must be a boolean.' }
-  }
-  if (raw.fps !== 30 && raw.fps !== 60) {
-    return { ok: false, message: 'fps must be 30 or 60.' }
-  }
-  if (!isKnownExportEncoder(raw.encoder)) {
-    return { ok: false, message: 'Unsupported video encoder.' }
-  }
-  if (
-    typeof raw.idempotencyKey !== 'string' ||
-    raw.idempotencyKey.trim().length < 4 ||
-    raw.idempotencyKey.length > 128
-  ) {
-    return { ok: false, message: 'Invalid idempotencyKey.' }
-  }
-  if (
-    raw.filenameLabel !== undefined &&
-    (typeof raw.filenameLabel !== 'string' || raw.filenameLabel.length > 120)
-  ) {
-    return { ok: false, message: 'Invalid filenameLabel.' }
-  }
-  if (raw.workers !== undefined && !isIntInRange(raw.workers, 1, 16)) {
-    return { ok: false, message: 'workers must be an integer between 1 and 16.' }
-  }
-
-  return { ok: true, request: raw as unknown as ExportRequest }
 }
 
 export async function ffprobeAudioFile(
