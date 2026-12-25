@@ -1,0 +1,331 @@
+"""Exercise the command, then independently inspect MusicXML and both consumers."""
+
+import json
+import os
+import shutil
+import subprocess
+import warnings
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+import pytest
+from music21 import converter
+
+import prepare_score as ps
+
+ATTR = """<attributes><divisions>480</divisions><key><fifths>0</fifths></key>
+<time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>"""
+
+
+def rest(n=1920):
+    return f'<note><rest measure="yes"/><duration>{n}</duration><voice>1</voice></note>'
+
+
+def direction(content, extra="", placement="above"):
+    return f'<direction placement="{placement}"><direction-type>{content}</direction-type>{extra}</direction>'
+
+
+def score(*parts):
+    roster = ""
+    body = ""
+    for i, bars in enumerate(parts, 1):
+        roster += f'<score-part id="P{i}"><part-name>Violin {i}</part-name></score-part>'
+        body += f'<part id="P{i}">'
+        for j, bar in enumerate(bars, 1):
+            body += f'<measure number="{j}">{ATTR if j == 1 else ""}{bar}</measure>'
+        body += "</part>"
+    return f'<score-partwise version="4.0"><part-list>{roster}</part-list>{body}</score-partwise>'
+
+
+def invoke(capsys, source, output, *options, code=0):
+    args = ["--input", str(source), "--json", *options]
+    if output:
+        args += ["--output", str(output)]
+    result = ps.main(args)
+    report = json.loads(capsys.readouterr().out)
+    assert result == code, report
+    return report
+
+
+def process(tmp_path, capsys, xml, *options):
+    source = tmp_path / "source.musicxml"
+    source.write_text(xml)
+    out = tmp_path / "result.xml"
+    invoke(capsys, source, out, *options)
+    return ET.parse(out).getroot()
+
+
+def test_archive(tmp_path, capsys, monkeypatch):
+    src, out, again = [tmp_path / f"{i}.mxl" for i in range(3)]
+    with zipfile.ZipFile(src, "w") as z:
+        z.writestr("decoy.xml", "bad")
+        z.writestr(
+            ps.CONTAINER,
+            '<container xmlns="urn:test"><rootfiles><rootfile full-path="/Real.XML"/></rootfiles></container>',
+        )
+        z.writestr("real.xml", score([rest()]))
+    invoke(capsys, src, out)
+    invoke(capsys, out, again)
+    assert out.read_bytes() == again.read_bytes()
+    with zipfile.ZipFile(out) as z:
+        assert z.namelist() == [ps.CONTAINER, "score.xml"]
+        assert all(
+            e.date_time == (2026, 1, 1, 0, 0, 0) and e.compress_type == zipfile.ZIP_DEFLATED for e in z.infolist()
+        )
+    with pytest.warns(UserWarning, match="Duplicate"):
+        with zipfile.ZipFile(src, "a") as z:
+            z.writestr("real.xml", "duplicate")
+    invoke(capsys, src, out, code=2)
+    original = zipfile.ZipFile.open
+    monkeypatch.setattr(ps, "LIMIT", 20)
+    monkeypatch.setattr(
+        zipfile.ZipFile,
+        "open",
+        lambda z, e, *a, **kw: pytest.fail("inflated score") if e.filename == "score.xml" else original(z, e, *a, **kw),
+    )
+    invoke(capsys, out, again, code=2)
+
+
+def test_opening(tmp_path, capsys):
+    tempo = direction("<words>Andante</words>", '<sound tempo="80"/>')
+    bar = (
+        '<print new-page="yes" new-system="yes"/>'
+        + rest(480)
+        + direction("<words>dolce</words>", '<offset sound="no">120</offset><sound dynamics="45"/>')
+        + rest(240)
+    )
+    bar += "<backup><duration>720</duration></backup>" + rest(720)
+    xml = score([tempo + rest(), bar, rest()], [rest(), rest(720), rest()])
+    root = process(
+        tmp_path, capsys, xml, "--drop-leading-bars", "1", "--trim-opening-ticks", "480", "--pickup-ticks", "240"
+    )
+    for part in root.findall("part"):
+        m, later = part.findall("measure")
+        assert m.attrib == {"number": "0", "implicit": "yes"} and later.attrib == {"number": "1"}
+        assert [e.tag for e in m.findall("attributes/*")] == ["divisions", "key", "time", "clef"]
+        assert m.findall("note")[-1].findtext("type") == "eighth"
+    m = root.findall("part/measure")[0]
+    assert m.find("print[@new-system]") is None and m.find("print[@new-page]") is None
+    assert m.findtext("backup/duration") == "240"
+    assert m.find("direction/sound[@tempo='80']") is not None
+    (dolce,) = [d for d in m.iter("direction") if d.findtext("direction-type/words") == "dolce"]
+    assert dolce.findtext("offset") == "120" and dolce.find("offset[@sound]") is None
+    assert dolce.find("sound[@dynamics='45']") is not None
+    split = process(tmp_path, capsys, score([rest(1080)]), "--trim-opening-ticks", "480", "--pickup-ticks", "600")
+    assert [t.text for t in split.iter("type")] == ["quarter", "16th"]
+
+
+def test_opening_collapse(tmp_path, capsys):
+    pp = direction("<dynamics><pp/></dynamics>", placement="below")
+    slow = direction("<words>Andante</words>", '<sound tempo="20"/>')
+    real = direction("<words>Allegro</words>", '<sound tempo="120"/>')
+    # Marks on the trimmed beat survive; the bar without --pickup-ticks becomes m0.
+    root = process(tmp_path, capsys, score([slow + pp + rest(480) + rest(1440), rest()]), "--trim-opening-ticks", "480")
+    m = root.findall("part/measure")[0]
+    assert m.get("number") == "0" and m.findtext("direction/direction-type/words") == "Andante"
+    assert m.find("direction/direction-type/dynamics/pp") is not None and m.find("direction/offset") is None
+    # A superseded tempo is dropped; text and dynamics from dropped bars carry over; junk keeps its playback.
+    junk = direction("<words>.</words>", '<sound tempo="60"/>')
+    xml = score([direction("<words>Sehr ruhig</words>") + slow + pp + rest(), rest(480) + real + rest(1440), junk + rest()])
+    root = process(tmp_path, capsys, xml, "--drop-leading-bars", "1", "--trim-opening-ticks", "480")
+    m0, m1 = root.findall("part/measure")
+    assert [w.text for w in m0.iter("words")] == ["Sehr ruhig", "Allegro"]
+    assert [s.get("tempo") for s in m0.iter("sound")] == ["120"] and m0.find(".//pp") is not None
+    assert m1.find("sound[@tempo='60']") is not None and m1.find("direction") is None
+
+
+@pytest.mark.parametrize(
+    "flag,value,error", [("--trim-opening-ticks", "480", "Trim crosses"), ("--drop-leading-bars", "1", "Dropped bar")]
+)
+def test_no_grace_loss(tmp_path, capsys, flag, value, error):
+    src = tmp_path / "in.xml"
+    src.write_text(score(["<note><grace/><pitch><step>C</step><octave>4</octave></pitch></note>" + rest(), rest()]))
+    assert error in invoke(capsys, src, tmp_path / "out.xml", flag, value, code=3)["error"]
+
+
+def test_hygiene(tmp_path, capsys):
+    note = rest().replace(
+        "</note>",
+        """<lyric color="#FF000000"><text>sing</text></lyric>
+    <lyric color="red"><text>a</text></lyric><lyric><text color="red">b</text></lyric>
+    <lyric print-object="no"><text>c</text></lyric></note>""",
+    )
+    f = "<dynamics><f/></dynamics>"
+    bar = direction(f) + direction(f, '<sound dynamics="90"/>') + direction("<dynamics><fff/></dynamics>")
+    bar += (
+        direction("<words>..</words>")
+        + direction("<words>\ue002</words>")
+        + direction("<words>hidden</words>").replace("<direction ", '<direction print-object="no" ')
+    )
+    xml = score([bar + note, rest()]).replace(
+        "</attributes>", "<measure-style><multiple-rest>2</multiple-rest></measure-style></attributes>"
+    )
+    root = process(tmp_path, capsys, xml)
+    assert [t.text for t in root.iter("text")] == ["sing"]
+    assert [d.tag for d in root.findall(".//dynamics/*")] == ["f", "fff"]
+    assert root.find(".//sound[@dynamics='90']") is not None
+    assert not root.findall(".//words") and not root.findall(".//multiple-rest")
+
+
+def consumers(path):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        converter.parse(str(path), forceSource=True, storePickle=False)
+    assert not caught
+    package = Path(os.environ.get("VEROVIO_DIR", Path(__file__).resolve().parents[2] / "web/node_modules/verovio"))
+    if not package.exists() or not shutil.which("node"):
+        pytest.skip("Install web dependencies for Verovio WASM")
+    script = r"""
+import fs from 'node:fs'
+const {default:create}=await import(process.argv[1]+'/dist/verovio-module.mjs')
+const {VerovioToolkit}=await import(process.argv[1]+'/dist/verovio.mjs')
+const tk=new VerovioToolkit(await create())
+tk.setOptions({svgAdditionalAttribute:['tempo@staff'],breaks:'none',xmlIdSeed:1})
+if(!tk.loadData(fs.readFileSync(process.argv[2],'utf8')))throw Error('load')
+const svg=tk.renderToSVG(1)
+const timemap=tk.renderToTimemap({includeRests:true,includeMeasures:true})
+console.log(JSON.stringify({timemap,tempos:svg.match(/<g [^>]*class="tempo"[^>]*>/g),
+embedsLeipzig:/@font-face\s*\{\s*font-family: 'Leipzig';\s*src: url\(data:.*base64/.test(svg)
+  && /font-family="Leipzig"[^>]*>[\ue1d3-\ue1db]/.test(svg),
+pua:/[\ueca2-\ueca9\uecb7]/.test(svg)}))
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script, str(package), str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def test_metronomes(tmp_path, capsys):
+    numeric = direction("<words>Allegro (\ueca5\uecb7 = 80)</words>")
+    mixed = direction(
+        "".join(
+            f"<words>{s}</words>"
+            for s in ["Molto adagio subito ", "(", "\ueca7", " wie im letzten Takte die ", "\ueca5", ")"]
+        )
+    )
+    root = process(tmp_path, capsys, score([numeric + rest(), mixed + rest()]))
+    a, b = root.findall(".//metronome")
+    assert a.get("parentheses") == "yes" and a.findtext("per-minute") == "80" and a.find("beat-unit-dot") is not None
+    assert [e.text for e in b] == ["eighth", "quarter"]
+    assert [w.text for w in root.iter("words")] == ["Allegro ", "Molto adagio subito ", "wie im letzten Takte die "]
+    assert not ps.PUA.search(ET.tostring(root, encoding="unicode"))
+    render = consumers(tmp_path / "result.xml")
+    assert len(render["tempos"]) == 2 and render["embedsLeipzig"] and not render["pua"]
+
+
+def test_promote(tmp_path, capsys):
+    echo = direction('<words font-weight="bold">Lento</words>', "<offset>480</offset>")
+    # Stable note IDs allow an exact timemap comparison across different XML trees.
+    a, b, c = [rest().replace("<note>", f'<note id="rest{i}">') for i in range(3)]
+    xml = score([a], [echo + b], [echo + c])
+    src = tmp_path / "source.musicxml"
+    src.write_text(xml)
+    audit = invoke(capsys, src, None, "--check")
+    (candidate,) = audit["candidates"]
+    assert candidate["partIds"] == ["P2", "P3"] and candidate["bold"] and candidate["onset"] == "1"
+    assert candidate["partNames"] == ["Violin 2", "Violin 3"] and len(candidate["families"]) == 2
+    decisions = tmp_path / "decisions.json"
+    decisions.write_text('{"1":["Lento"]}')
+    root = process(tmp_path, capsys, xml, "--decisions", str(decisions))
+    (mark,) = root.findall(".//direction")
+    assert mark.findtext("staff") == "1" and mark.findtext("offset") == "480"
+    assert mark.find("direction-type/metronome[@print-object='no']/per-minute") is not None
+    before = consumers(src)
+    after = consumers(tmp_path / "result.xml")
+    assert len(after["tempos"]) == 1 and 'data-staff="1"' in after["tempos"][0]
+    assert before["timemap"] == after["timemap"]
+
+
+def test_authority(tmp_path, capsys):
+    words = "<words>Langsam</words>"
+    top = direction(words, '<sound tempo="60"/>')
+    xml = score([top + rest()], [direction(words) + direction(words, placement="below") + rest()])
+    root = process(tmp_path, capsys, xml)
+    assert [d.get("placement") for d in root.iter("direction")] == ["above", "below"]
+    src = tmp_path / "bad.xml"
+    src.write_text(score([top + rest()], [direction(words, '<sound tempo="80"/>') + rest()]))
+    invoke(capsys, src, None, "--check", code=4)
+
+
+def test_failures(tmp_path, capsys):
+    src = tmp_path / "bad.xml"
+    out = tmp_path / "out.xml"
+    src.write_text(score([rest(), rest()], [rest(400)]).replace("<divisions>480", "<divisions>7"))
+    report = invoke(capsys, src, out, code=3)
+    assert report["diagnostics"] == [
+        dict(partId="P2", measure=1, expectedTicks="921600/7", observedTicks="192000/7"),
+        dict(partId="P2", measure=2, expectedTicks="921600/7", observedTicks=None),
+    ]
+    assert not out.exists()
+    src.write_text(score([direction("<words>bad\ue123</words>") + rest()]))
+    assert invoke(capsys, src, out, code=3)["diagnostics"] == [
+        dict(partId="P1", measure="1", codepoint="U+E123", text="bad\ue123")
+    ]
+    invoke(capsys, src, None, code=2)
+    src.write_text(score([direction("<words>.</words>", '<offset sound="yes">480</offset><sound tempo="60"/>') + rest()]))
+    assert "offset" in invoke(capsys, src, out, code=3)["error"]
+
+
+@pytest.mark.parametrize("work,movement", [("beethoven-sym2", "m1"), ("brahms-sym3", "m1"), ("mahler-sym2", "m2")])
+def test_corpus(tmp_path, capsys, work, movement):
+    base = Path.home() / "Music/fermata-works" / work
+    src = base / "movements" / movement / "score/full.mxl"
+    if not src.exists():
+        pytest.skip("Private corpus unavailable")
+    local = shutil.copyfile(src, tmp_path / "source.mxl")
+    shutil.copyfile(base / "work.json", tmp_path / "work.json")
+    args = ["--work", str(tmp_path), "--movement-id", movement]
+    trim = (
+        ["--drop-leading-bars", "1", "--trim-opening-ticks", "480", "--pickup-ticks", "240"] if movement == "m2" else []
+    )
+    out = tmp_path / "prepared.mxl"
+    invoke(capsys, local, out, *args, *trim)
+    invoke(capsys, out, None, "--check", *args)
+
+
+def test_transfer_and_conflict(tmp_path, capsys):
+    metro = "<metronome><beat-unit>half</beat-unit><per-minute>40</per-minute></metronome>"
+    top = direction("<words>Ruhig</words>" + metro)
+    lower = direction("<words>Ruhig</words>", '<sound tempo="80"/>')
+    xml = score([top + rest()], [lower + rest()])
+    root = process(tmp_path, capsys, xml)
+    assert len(root.findall(".//direction")) == 1
+    assert root.find("part/measure/direction/sound[@tempo='80']") is not None
+    src = tmp_path / "conflict.xml"
+    src.write_text(xml.replace('tempo="80"', 'tempo="90"'))
+    invoke(capsys, src, None, "--check", code=4)
+
+
+def test_fractional_promotion_preserves_divisions(tmp_path, capsys):
+    echo = direction("<words>Breit</words>", "<offset>1</offset>")
+    xml = score([rest(), rest()], [echo + rest(28), rest(28)], [echo + rest(28), rest(28)])
+    xml = xml.replace("<divisions>480", "<divisions>7").replace("<divisions>7", "<divisions>480", 1)
+    decisions = tmp_path / "decisions.json"
+    decisions.write_text('{"1":["Breit"]}')
+    root = process(tmp_path, capsys, xml, "--decisions", str(decisions))
+    m = root.findall("part/measure")[0]
+    (mark,) = [
+        start + ps.Fraction(d.findtext("offset", "0")) / div
+        for d, start, _, div in ps.timeline(m, 1)
+        if d.tag == "direction"
+    ]
+    assert mark == ps.Fraction(1, 7)
+    assert ps.measure_span_quarters(m, 1)[:2] == (4, 480)
+
+
+def test_check_is_read_only(tmp_path, capsys):
+    src = tmp_path / "source.xml"
+    out = tmp_path / "untouched.xml"
+    src.write_text(score([direction("<words>.</words>") + rest()]))
+    out.write_text("unchanged")
+    invoke(capsys, src, out, "--check", code=1)
+    assert out.read_text() == "unchanged"
+    src.write_text(score([rest()]))
+    meter = dict(totalMeasures=1, numerator=3, denominator=4)
+    (tmp_path / "work.json").write_text(json.dumps(dict(movements=[dict(id="m1", meter=meter)])))
+    report = invoke(capsys, src, None, "--check", "--work", str(tmp_path), "--movement-id", "m1", code=3)
+    assert report["diagnostics"] == [dict(partId="P1", measure=1, expectedTicks=1440, observedTicks=1920)]

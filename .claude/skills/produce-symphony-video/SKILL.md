@@ -26,20 +26,24 @@ description: End-to-end production workflow for turning a complete symphony (or 
 
 ---
 
-## Stage 1：获取与核验权威总谱（按乐章）
+## Stage 1：获取、审定与离线规范化权威总谱（按乐章）
 
-按乐章调用 **`find-classical-score`** 获取机器可读总谱（`.mxl` / `.musicxml` / `.mscz` / `**kern` / MEI）并锁定 IMSLP 权威 PDF 参照版。
+按乐章调用 **`find-classical-score`** 获取最高可信度的机器可读总谱（严选学术校勘谱或经核验的 OpenScore 语料；仅在无开源校勘谱时例外准入社区总谱，拒收 MIDI 反导谱），将原始下载件留存于 `<work-id>/sources/`，并锁定 IMSLP 权威 PDF 参照版。
 
-**入库前硬核对（每个乐章必做）：**
-1. 若来源为 `.mscz` / `.mid`，通过 MuseScore CLI 转为 `.mxl`：
+**入库前硬核对与一次性转正（每个乐章必做，绝不留给渲染器兜底）：**
+1. 若来源为 `.mscz`，通过 MuseScore CLI 导出原始 `.mxl` 存入 `sources/`：
    ```bash
-   mscore -o <work>_<mvt>.mxl <input>.mscz
+   mscore -o <work_dir>/sources/<mvt>_raw.mxl <input>.mscz
    ```
-2. **原地规范化 `<part-list>`**：检查 `.mxl` 内 `<part-name>`、`<part-abbreviation>` 和 `<instrument-name>`，修正 MIDI 导入常见的串位或重复大写标签，避免后续 Verovio、BeatMap 与缩编脚本误判声部族。
-3. **对照 IMSLP 权威 PDF 核对**：
-   - 是否存在弱起小节（uncounted anacrusis 统一编号为 `m = 0`）；
-   - 拍号变化、调号变化与总小节数；
-   - **反复记号**（后续必须与所选录音的实际反复一致）。
+2. **对照 IMSLP 权威 PDF 核对并修正 `<part-list>` / 移调 / 反复 / 弱起**：确认是否存在弱起小节（`m = 0`）、全休止引导小节、拍号/调号变化、不规则小节（`irregularBars`）及反复记号。
+3. **运行 `prepare_score.py` 生成唯一权威正本 `score/full.mxl`**：
+   ```bash
+   uv --directory pipeline run --frozen python prepare_score.py \
+     --input <work_dir>/sources/<mvt>_raw.mxl \
+     --output <mvt_dir>/score/full.mxl \
+     --json
+   ```
+   根据 `--json` 输出的 `candidates` 对照 IMSLP 总谱确认全团级速度/表情词，在 decisions 文件中逐条批准原文（`{"<小节>": ["<原文>"]}`，演奏法如 `pizz.` 不得批准），再以 `--decisions <decisions.json>` 将其唯一落位到首行 `<tempo>`，确保 `prepare_score.py --check --input <mvt_dir>/score/full.mxl --json` 零错误通过（退出码 `0`）。
 
 ---
 

@@ -44,11 +44,11 @@ Best CC0/CC-BY coverage for full orchestral scores, string quartets, and Lieder:
    > **Never treat OpenScore or any symbolic corpus as zero-error Urtext — always run the Section 3 Audit Gate.**
 2. **PDMX (Public Domain MusicXML, Zenodo, CC-BY)** — `pnlong.github.io/PDMX.demo` or local metadata index; strictly filter to `no_license_conflict` + `valid_mxl_pdf` sorted by rating.
 
-### Tier 2: Community Symbolic Repositories (Variable Trust — Deep Audit Required)
+### Tier 2: Community Symbolic Repositories (Exceptional Admission Only — Full Adjudication Required)
 
-Use when Tier 1 has no match (common for Mahler, R. Strauss, Shostakovich, Rachmaninoff):
-1. **MuseScore.com**: Distinguish Full Score vs. Piano/Condensed arrangements; inspect part completeness, bar count, transpositions, and free vs. PRO access. Treat MIDI-imported uploads as high-risk.
-2. **Musicalion**: Optional paid MusicXML fallback.
+Use **only** when Tier 1A and Tier 1B have zero coverage (e.g., Mahler, R. Strauss, Shostakovich, Rachmaninoff):
+1. **MuseScore.com**: Compare all available Full Score candidates against the IMSLP critical-edition PDF before picking one. **Reject MIDI-imported or untraceable uploads outright.** Any accepted community transcription must keep its raw file under private `sources/` and pass full `pipeline/prepare_score.py` canonicalization + IMSLP adjudication before entering `score/full.mxl`.
+2. **Musicalion**: Optional paid MusicXML fallback when editorial provenance is verifiable.
 
 ### Tier 3: IMSLP (Always Lock as Authoritative Ground Truth)
 
@@ -78,10 +78,11 @@ Search `imslp.org` **regardless** of Tier 1–2 hits:
 - Audit `<transpose>` (`chromatic`, `octave-change`) on every transposing part (B♭/A clarinets, C basso vs. F/E♭/D horns, F/B♭/D trumpets, contrabass, contrabassoon).
 - Check for **mid-movement instrument switches** (e.g., *Mutano in A*, horn crook changes): verify whether written pitches after the marking still match the active `<transpose>` tag so `toSoundingPitch()` yields the true concert pitch.
 
-### Step 3.3: Measure-Duration Integrity & Mid-Movement Split Bars (CRITICAL)
-- Programmatically verify **every measure of every part**: sum voice-1 note/rest durations (excluding `<grace>` and `<chord>`) and compare against `divisions * 4 * beats / beat_type`.
-- **Opening pickup (`m = 0`)**: Ensure an uncounted anacrusis is encoded cleanly (`number="0" implicit="yes"` or clearly detected) and matches IMSLP.
-- **Mid-movement split bars** (e.g., `2/8 + 1/8` across a key-change double bar): `fermata`'s `MeterSpec` assumes every counted measure `m >= 1` has full nominal duration. **Never leave mid-movement split bars unmerged** — merge each split pair into one full-duration measure (moving the new `<key>` cleanly to the next bar's `<attributes>`), renumber measures sequentially to match Urtext, and complete any truncated final bar complementing an opening pickup so `expected_total_ticks == meter_total_ticks`.
+### Step 3.3: Measure-Duration Integrity, Mid-Movement Split Bars & Irregular Bars (CRITICAL)
+- Programmatically verify **every measure of every part**: sum rational note/rest durations (excluding `<grace>` and `<chord>`) and compare across all parts and against `MeterSpec`.
+- **Opening pickup (`m = 0`)**: Ensure an uncounted anacrusis is physically trimmed to its exact pickup length and encoded as `number="0" implicit="yes"`, matching IMSLP.
+- **Mid-movement split bars** (e.g., `2/8 + 1/8` across a key-change double bar): **Never leave unmerged mid-movement split bars** — merge each split pair into one full-duration measure (moving the new `<key>` cleanly to the next bar's `<attributes>`) and renumber measures sequentially to match Urtext.
+- **Genuine irregular bars** (e.g., a historically short closing measure complementing an opening pickup, or an authentic irregular bar in the critical edition): **Preserve the authentic bar duration** and declare it in `work.json` `meter.irregularBars` (`{ "m": <m>, "ticks": <ticks> }`) — never pad historically short closing bars with phantom rests.
 
 ### Step 3.4: Structure, Bar Numbering, Repeats, Meter & Key Changes
 - Cross-check against the IMSLP critical-edition PDF:
@@ -97,11 +98,18 @@ Search `imslp.org` **regardless** of Tier 1–2 hits:
   - **Every major thematic entrance & return** (exposition vs. reprise/recapitulation/coda): compare parallel statements of the same theme across the movement — a single divergent note on m.1 vs. m.5/m.24/recap immediately exposes a transcriber typo.
   - **Extreme MIDI range scan** across all parts (flag notes outside plausible instrument range, allowing legitimate extremes like contrabassoon B♭0 = MIDI 22).
 
-### Step 3.6: Post-Reduction Verification
-- Run `pipeline/reduce_study_score.py` and confirm:
-  - **Zero** `Bar duration sum differs from MeterSpec total` warnings.
-  - `study.musicxml` preserves clean pitches at m.1 and clean rhythmic continuity (no phantom rests) across every double bar, key change, meter change, and repeat/volta boundary.
-- If a movement bundle already exists, run `cd pipeline && uv run python xcheck_cards.py <movement_dir>`.
+### Step 3.6: Mandatory Canonicalization Gate (`pipeline/prepare_score.py`)
+- Store the untouched downloaded file under private `<work_dir>/sources/` and produce the canonical `<mvt_dir>/score/full.mxl` via `prepare_score.py` (**never** rely on the runtime renderer to repair dirty scores):
+  ```bash
+  uv --directory pipeline run --frozen python prepare_score.py \
+    --input <work_dir>/sources/<raw_score>.mxl \
+    --output <mvt_dir>/score/full.mxl \
+    --json
+  ```
+- Silent lead-in bars / leading rests: add `--drop-leading-bars N` / `--trim-opening-ticks T` (the trimmed first bar becomes pickup `m = 0`). Marks before the new start collapse onto it; of the tempos there, only the one in effect at the new start is kept.
+- Inspect `candidates` in the `--json` report against the IMSLP PDF. Approve whole-orchestra agogic/tempo words text by text in a decisions file (`{"<measure>": ["<exact text>", ...]}`; never approve player techniques such as `pizz.` or `mit Dämpfer`) and rerun with `--decisions <decisions.json>`, so every systemic tempo lives once on Part 1 as a native `<tempo>` and all SMuFL metronome PUA characters upgrade to native `<metronome>`. `prepare_score.py --check --input <mvt_dir>/score/full.mxl --json` (add `--work <work_dir> --movement-id <mvt>` once `work.json` exists, to check every bar against its meter) must exit `0` (`1` = needs canonicalization, `2` = bad flags/input, `3` = duration/PUA defects, `4` = conflicting tempos).
+- After `reduce_study_score.py`, confirm **zero** `Bar duration sum differs from MeterSpec total` warnings.
+- If a movement bundle already exists, run `uv --directory pipeline run --frozen python xcheck_cards.py <movement_dir>`.
 
 ## 4. Output Format
 
