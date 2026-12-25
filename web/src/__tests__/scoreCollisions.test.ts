@@ -11,11 +11,9 @@ import {
 import { solveNearestOutwardShift } from '../plugins/score-verovio/controlPlacement'
 import {
   applyCondensationToMeasure,
-  collectSuppressedSystemHeaderReplicas,
   indexMeasureCondenseBinding,
 } from '../plugins/score-verovio/staffSceneBindings'
 import {
-  buildIdentityFrameLayout,
   createPlacementSolver,
   type FrameLayout,
   type RigidBlock,
@@ -358,69 +356,6 @@ describe('scoreInkGeometry & obstruction-aware controlPlacement', () => {
 })
 
 describe('system-tempo deduplication & zero-drift 3-phase top-anchor motion', () => {
-  it('suppresses lower-staff system-tempo replicas in condensed mode and restores them in identity mode', () => {
-    const m = makeSvgEl('g', { class: 'measure', 'data-n': '43' })
-    const staff1 = makeSvgEl('g', { class: 'staff', 'data-n': '1' })
-    const staff2 = makeSvgEl('g', { class: 'staff', 'data-n': '2' })
-    const topTempo = makeSvgEl('g', { class: 'tempo', 'data-staff': '1', 'data-tstamp': '1' })
-    topTempo.appendChild(makeSvgEl('text')).textContent = 'Etwas (aber unmerklich) drängend'
-    const dupDir = makeSvgEl('g', { class: 'dir', 'data-staff': '2', 'data-place': 'above', 'data-tstamp': '1' })
-    dupDir.setAttribute('transform', 'translate(0, -12)')
-    dupDir.appendChild(makeSvgEl('text')).textContent = '  Etwas   (aber unmerklich) drängend '
-    const otherDir = makeSvgEl('g', { class: 'dir', 'data-staff': '2', 'data-place': 'above', 'data-tstamp': '3' })
-    otherDir.appendChild(makeSvgEl('text')).textContent = 'Etwas (aber unmerklich) drängend'
-    const promDir = makeSvgEl('g', { class: 'dir', 'data-staff': '2', 'data-place': 'above', 'data-tstamp': '1' })
-    promDir.appendChild(makeSvgEl('text')).textContent = 'stark hervortretend'
-    m.append(staff1, staff2, topTempo, dupDir, otherDir, promDir)
-
-    expect(collectSuppressedSystemHeaderReplicas(m)).toEqual([dupDir])
-
-    const staffGeoms: StaffGeom[] = [
-      { staffIdx: 0, label: 'Piccolo', topY: 1000, bottomY: 1720, centerY: 1360, height: 720, lineCount: 5 },
-      { staffIdx: 1, label: 'Violin I Solo', topY: 5000, bottomY: 5720, centerY: 5360, height: 720, lineCount: 5 },
-    ]
-    const binding = indexMeasureCondenseBinding(
-      m,
-      staffGeoms,
-      new Map(),
-      new Map(),
-      (_el, x, y) => ({ x, y }),
-      (el) => (el === topTempo ? { left: 100, right: 900, top: 620, bottom: 860, centerY: 740 } : null)
-    )
-    binding.staffUpperInkTopY = new Float32Array([1000, 4600])
-
-    expect(binding.attachedEls.map((a) => a.el)).toEqual([otherDir, promDir])
-
-    // Condensed Phase 3 fade-in (incoming staff 2 at opacity 0.25, retained lower staff would be 1.0):
-    // topTempo must sit at its exact final lifted Y (-160) with opacity 0.25, never drifting as opacity -> 1!
-    const fadeLayout: FrameLayout = {
-      isIdentity: false,
-      visible: new Uint8Array([0, 1]),
-      opacity: new Float32Array([0, 0.25]),
-      deltaY: new Float32Array([0, -4000]),
-      topAnchorDeltaY: 0,
-      topAnchorStaffIdx: 1,
-      topAnchorOpacity: 0.25,
-      worldTopY: 400,
-      worldBottomY: 2000,
-      inkWorldTopY: 400,
-      inkWorldBottomY: 2000,
-    }
-    applyCondensationToMeasure(binding, fadeLayout, 1)
-    expect(dupDir.style.display).toBe('none')
-    expect(topTempo.style.opacity).toBe('0.25')
-    expect(topTempo.getAttribute('transform')).toBe('translate(0, -420.0)')
-
-    applyCondensationToMeasure(binding, { ...fadeLayout, opacity: new Float32Array([0, 1]), topAnchorOpacity: 1 }, 2)
-    expect(topTempo.style.opacity).toBe('')
-    expect(topTempo.getAttribute('transform')).toBe('translate(0, -420.0)')
-
-    // Identity / Overview restores suppressed replica and resets topTempo transform
-    applyCondensationToMeasure(binding, buildIdentityFrameLayout(2, 500, 6000), 3)
-    expect(dupDir.style.display).toBe('')
-    expect(dupDir.getAttribute('transform')).toBe('translate(0, -12)')
-    expect(topTempo.getAttribute('transform')).toBeNull()
-  })
 
   it('hides top-pinned headers during retained-only Phase 2 glide when top owners change (no empty-air float)', () => {
     const staffGeoms: StaffGeom[] = [

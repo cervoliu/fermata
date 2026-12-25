@@ -100,7 +100,6 @@ import {
   applyCondensationToMeasure,
   applyCondensationToSystem,
   attachCrossMeasureBarlineTextGaps,
-  collectSuppressedSystemHeaderReplicas,
   indexMeasureCondenseBinding,
   indexSystemCondenseBinding,
   MeasureCondenseBinding,
@@ -1845,15 +1844,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       el.style.display = 'none'
     })
 
-    // Resolve g.dir label collisions BEFORE measuring final ink bounds, skipping lower-staff
-    // replicas of authoritative top-pinned system tempos so they never push condensed controls.
-    const suppressedReplicaSet = new Set<Element>()
-    for (const mEl of Array.from(worldEl.querySelectorAll<SVGGElement>('g.measure'))) {
-      for (const rep of collectSuppressedSystemHeaderReplicas(mEl)) {
-        suppressedReplicaSet.add(rep)
-      }
-    }
-    resolveDirCollisions(worldEl, suppressedReplicaSet)
+    // Resolve g.dir label collisions BEFORE measuring final ink bounds.
+    resolveDirCollisions(worldEl)
 
     const pageMarginEl = worldEl.querySelector('g.page-margin')
     const fallbackOffset = parsePageMarginOffset(pageMarginEl)

@@ -81,8 +81,6 @@ export interface MeasureCondenseBinding {
   staves: Array<{ staffIdx: number; el: SVGGElement; baseTransform: string; nativeScaleY: number }>
   attachedEls: AttachedElementBinding[]
   topPinnedEls: TopPinnedElementBinding[]
-  /** Lower-staff replicas of authoritative system-top tempos, hidden in condensed mode and restored in identity mode. */
-  suppressedEls?: Array<{ el: SVGGElement; baseTransform: string }>
   barLineSegments: BarLineSegmentBinding[]
   /** Per-staff upper ink top Y in this specific measure (populated only when topPinnedEls is non-empty). */
   staffUpperInkTopY?: Float32Array
@@ -99,72 +97,6 @@ export interface SystemCondenseBinding {
 }
 
 const TOP_PINNED_CLASSES = new Set(['mNum', 'tempo', 'reh'])
-const NON_TEXT_GRAPHIC_SELECTOR = 'path, line, rect, circle, ellipse, polygon, polyline, use'
-
-function extractPureTextSignature(el: Element): string | null {
-  if (el.querySelector('text') === null) return null
-  if (el.querySelector(NON_TEXT_GRAPHIC_SELECTOR) !== null) return null
-  const sig = (el.textContent ?? '').normalize('NFC').replace(/\s+/g, ' ').trim()
-  return sig.length > 0 ? sig : null
-}
-
-function sameOptionalTstamp(a: string | null, b: string | null): boolean {
-  const ta = a?.trim() ?? ''
-  const tb = b?.trim() ?? ''
-  if (!ta && !tb) return true
-  if (!ta || !tb) return false
-  const na = Number(ta)
-  const nb = Number(tb)
-  if (Number.isFinite(na) && Number.isFinite(nb)) return Math.abs(na - nb) <= 1e-6
-  return ta === tb
-}
-
-/**
- * Identify lower-staff `<g class="dir|tempo">` markings inside a measure that are exact
- * same-timestamp, above-placed text replicas of an authoritative top-pinned `<g class="tempo">`.
- * shortcut: matches only when an authoritative staff-1 g.tempo exists, upgrade if explicit system-dir schema is added.
- */
-export function collectSuppressedSystemHeaderReplicas(
-  mEl: Element,
-  staffCount?: number
-): SVGGElement[] {
-  const topTempos: Array<{ sig: string; tstamp: string | null }> = []
-  for (const child of Array.from(mEl.children)) {
-    if (child.tagName.toLowerCase() !== 'g') continue
-    const cls = (child.getAttribute('class') ?? '').trim().split(/\s+/)[0] ?? ''
-    if (cls !== 'tempo') continue
-    if ((child.getAttribute('data-place') ?? '').trim().toLowerCase() === 'below') continue
-    if (child.hasAttribute('data-endid')) continue
-    const rawStaff = (child.getAttribute('data-staff') ?? '').trim().split(/\s+/)[0] ?? ''
-    const staffNum = rawStaff ? Number.parseInt(rawStaff, 10) : 1
-    if (staffNum !== 1) continue
-    const sig = extractPureTextSignature(child)
-    if (sig) topTempos.push({ sig, tstamp: child.getAttribute('data-tstamp') })
-  }
-  if (topTempos.length === 0) return []
-
-  const replicas: SVGGElement[] = []
-  for (const child of Array.from(mEl.children)) {
-    if (child.tagName.toLowerCase() !== 'g') continue
-    const gEl = child as SVGGElement
-    const cls = (gEl.getAttribute('class') ?? '').trim().split(/\s+/)[0] ?? ''
-    if (cls !== 'dir' && cls !== 'tempo') continue
-    if ((gEl.getAttribute('data-place') ?? '').trim().toLowerCase() === 'below') continue
-    if (gEl.hasAttribute('data-endid')) continue
-    const rawStaff = (gEl.getAttribute('data-staff') ?? '').trim().split(/\s+/)[0] ?? ''
-    const staffNum = rawStaff ? Number.parseInt(rawStaff, 10) : Number.NaN
-    if (!Number.isInteger(staffNum) || staffNum <= 1) continue
-    if (staffCount !== undefined && staffNum > staffCount) continue
-    const sig = extractPureTextSignature(gEl)
-    if (!sig) continue
-    const tstamp = gEl.getAttribute('data-tstamp')
-    if (topTempos.some((t) => t.sig === sig && sameOptionalTstamp(t.tstamp, tstamp))) {
-      replicas.push(gEl)
-    }
-  }
-  return replicas
-}
-
 const VERTICAL_PATH_RE =
   /^\s*M\s*([+-]?[\d.]+)[,\s]+([+-]?[\d.]+)\s+L\s*([+-]?[\d.]+)[,\s]+([+-]?[\d.]+)\s*$/i
 
@@ -333,8 +265,6 @@ export function indexMeasureCondenseBinding(
   const staves: MeasureCondenseBinding['staves'] = []
   const attachedEls: AttachedElementBinding[] = []
   const topPinnedEls: TopPinnedElementBinding[] = []
-  const suppressedEls: Array<{ el: SVGGElement; baseTransform: string }> = []
-  const replicaSet = new Set<SVGGElement>(collectSuppressedSystemHeaderReplicas(mEl, staffCount))
   const barLineSegments: BarLineSegmentBinding[] = []
   const barLineMeta: Array<{ worldX: number; worldY1: number }> = []
   const textBoxes: Array<{
@@ -457,14 +387,6 @@ export function indexMeasureCondenseBinding(
       continue
     }
 
-    if (replicaSet.has(gEl)) {
-      suppressedEls.push({
-        el: gEl,
-        baseTransform: gEl.getAttribute('transform') ?? '',
-      })
-      continue
-    }
-
     // Staff-attached control events (dynam, dir, hairpin, slur, tie, fermata, pedal, octave, trill...)
     // H5 6-step ownership hierarchy:
     //  1) explicit data-staff
@@ -571,7 +493,6 @@ export function indexMeasureCondenseBinding(
     staves,
     attachedEls,
     topPinnedEls,
-    suppressedEls: suppressedEls.length > 0 ? suppressedEls : undefined,
     barLineSegments,
     textBoxes: textBoxes.length > 0 ? textBoxes : undefined,
     appliedVersion: -1,
@@ -945,17 +866,6 @@ export function applyCondensationToMeasure(
     applyVisibilityOpacity(att.el, op)
     if (op > 0.002) {
       applyTranslateY(att.el, att.baseTransform, layout.deltaY[att.staffIdx] * att.nativeScaleY)
-    }
-  }
-
-  if (binding.suppressedEls) {
-    for (const sup of binding.suppressedEls) {
-      if (layout.isIdentity) {
-        applyVisibilityOpacity(sup.el, 1)
-        applyTranslateY(sup.el, sup.baseTransform, 0)
-      } else {
-        applyVisibilityOpacity(sup.el, 0)
-      }
     }
   }
 
