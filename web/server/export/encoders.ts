@@ -5,7 +5,7 @@ import type {
   FramePlan,
 } from '../../src/export/contracts'
 
-export type VideoFilterPlan = Pick<
+type VideoFilterPlan = Pick<
   FramePlan,
   'viewportWidth' | 'viewportHeight' | 'deviceScaleFactor' | 'outputWidth' | 'outputHeight'
 >

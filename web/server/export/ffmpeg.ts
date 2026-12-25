@@ -23,7 +23,7 @@ export { formatYoutubeTimestamp }
 
 const execFileAsync = promisify(execFile)
 
-export interface FfmpegChunkPipeOptions {
+interface FfmpegChunkPipeOptions {
   plan: FramePlan
   chunk: FrameChunk
   encoder: ExportEncoder
@@ -31,7 +31,7 @@ export interface FfmpegChunkPipeOptions {
   onEncodedFrames?: (frames: number) => void
 }
 
-export interface MuxChunksOptions {
+interface MuxChunksOptions {
   plan: FramePlan
   concatListPath: string
   audioPath: string | null
@@ -683,7 +683,7 @@ export interface ChapteredWorkMovementInput {
   chunks: Array<{ path: string; frameCount: number; codecSignature?: string }>
 }
 
-export interface SynthesizeChapteredWorkOptions {
+interface SynthesizeChapteredWorkOptions {
   assemblyDir: string
   fps: ExportFps
   title: string
@@ -696,7 +696,7 @@ export interface SynthesizeChapteredWorkOptions {
   timeoutMs?: number
 }
 
-export interface SynthesizedChapterInfo {
+interface SynthesizedChapterInfo {
   title: string
   startFrame: number
   endFrame: number
@@ -705,7 +705,7 @@ export interface SynthesizedChapterInfo {
   youtubeTimestamp: string
 }
 
-export interface SynthesizedChapteredWorkResult {
+interface SynthesizedChapteredWorkResult {
   totalFrames: number
   totalDurationSec: number
   chapters: SynthesizedChapterInfo[]

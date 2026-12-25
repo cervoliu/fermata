@@ -91,7 +91,7 @@ function isInsideDir(targetPath: string, rootDir: string): boolean {
   return normTarget === normRoot || normTarget.startsWith(normRoot + path.sep)
 }
 
-export function getCanonicalBundledWorkRoots(webRoot: string): string[] {
+function getCanonicalBundledWorkRoots(webRoot: string): string[] {
   const out: string[] = []
   for (const raw of [
     path.resolve(webRoot, 'public', 'works'),

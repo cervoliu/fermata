@@ -12,9 +12,6 @@ import type { OmittedStaffGap } from './trajectorySampler'
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const XLINK_NS = 'http://www.w3.org/1999/xlink'
 
-/** Relative scale drift threshold for refitting gutter icon/label/signature metrics during interactive zoom ramps. */
-export const GUTTER_METRICS_DRIFT_THRESHOLD = 0.08
-
 export interface StaffGeom {
   staffIdx: number
   label: string
@@ -29,7 +26,7 @@ export interface StaffGeom {
   lineCount: number
 }
 
-export interface StaffLineSpan {
+interface StaffLineSpan {
   left: number
   right: number
   topY: number
@@ -53,7 +50,7 @@ export interface StaffSignatureEvent {
   keyAccidHref: string | null
 }
 
-export interface GutterRowHandle {
+interface GutterRowHandle {
   staffIdx: number
   geom: StaffGeom
   iconId: InstrumentIconId
@@ -155,12 +152,12 @@ export function resolveKeySignatureStaffPositions(
 }
 
 /** Read href / xlink:href compatibly across browsers and jsdom. */
-export function getSvgUseHref(el: Element): string | null {
+function getSvgUseHref(el: Element): string | null {
   return el.getAttribute('href') ?? el.getAttributeNS(XLINK_NS, 'href') ?? el.getAttribute('xlink:href')
 }
 
 /** Parse Verovio's translate(x, y) and scale(sx, sy) transform string. */
-export function parseUseTransform(transform: string | null): {
+function parseUseTransform(transform: string | null): {
   tx: number
   ty: number
   sx: number

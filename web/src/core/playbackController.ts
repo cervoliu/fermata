@@ -7,7 +7,7 @@ import {
   scoreTickToPerfTick,
 } from './performanceTimeline'
 
-export type FrameListener = (frame: RenderFrame) => void
+type FrameListener = (frame: RenderFrame) => void
 
 declare global {
   interface Window {

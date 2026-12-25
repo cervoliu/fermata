@@ -1,6 +1,6 @@
 import { AlignmentPoint, MeterSpec, TICKS_PER_QUARTER } from './types'
 
-export interface CompiledMeasureGrid {
+interface CompiledMeasureGrid {
   readonly minM: 0 | 1
   readonly maxM: number
   readonly startTicks: Float64Array

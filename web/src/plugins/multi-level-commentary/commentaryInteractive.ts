@@ -11,7 +11,7 @@ export interface CommentaryLiveStatus {
   readonly visible: boolean
 }
 
-export interface CommentaryInteractiveContextValue {
+interface CommentaryInteractiveContextValue {
   readonly override: CommentaryInteractiveOverride | null
   readonly setOverride: (next: CommentaryInteractiveOverride | null) => void
   readonly reportStatus: (status: CommentaryLiveStatus) => void

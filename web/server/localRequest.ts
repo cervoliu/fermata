@@ -16,7 +16,7 @@ export function createLocalSecurityContext(expectedPort: () => number | null): L
   }
 }
 
-export function timingSafeEqualStr(a: string, b: string): boolean {
+function timingSafeEqualStr(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf-8')
   const bufB = Buffer.from(b, 'utf-8')
   if (bufA.length !== bufB.length) return false

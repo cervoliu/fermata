@@ -106,7 +106,7 @@ const CONDENSED_FAMILY_PATTERNS: ReadonlyArray<[RegExp, OrchestralFamilyId]> = [
   [/^(ensemble|tutti|合奏声部)$/i, 'ensemble'],
 ]
 
-export function matchCondensedFamilyLabel(rawLabel: string): OrchestralFamilyId | null {
+function matchCondensedFamilyLabel(rawLabel: string): OrchestralFamilyId | null {
   const trimmed = rawLabel.trim()
   if (!trimmed) return null
   for (const [re, famId] of CONDENSED_FAMILY_PATTERNS) {
@@ -115,7 +115,7 @@ export function matchCondensedFamilyLabel(rawLabel: string): OrchestralFamilyId 
   return null
 }
 
-export interface StaffVisualSpec {
+interface StaffVisualSpec {
   iconId: InstrumentIconId
   familyId: OrchestralFamilyId
   color: string

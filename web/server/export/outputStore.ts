@@ -6,9 +6,9 @@ import { expandHome, readEnvLocalValue, readEnvLocalValueAsync } from '../envLoc
 import { resolveExternalWorksDir } from '../worksPlugin'
 
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
-export const FERMATA_STAGING_PREFIX = '.fermata-tmp-'
+const FERMATA_STAGING_PREFIX = '.fermata-tmp-'
 
-export interface ExportPaths {
+interface ExportPaths {
   exportsDir: string
   displayDirectory: string
   stateDir: string
@@ -20,7 +20,7 @@ export interface ExportPaths {
 /**
  * Resolve symlinks on the deepest existing ancestor so overlap checks cannot be bypassed via symlinks.
  */
-export function canonicalizePath(targetPath: string): string {
+function canonicalizePath(targetPath: string): string {
   const resolved = path.resolve(targetPath)
   const suffixParts: string[] = []
   let cur = resolved

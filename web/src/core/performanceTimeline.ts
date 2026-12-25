@@ -15,7 +15,7 @@ import type {
   MeterSpec,
 } from './types'
 
-export interface CompiledSegment {
+interface CompiledSegment {
   readonly index: number
   readonly startM: number
   readonly endM: number
@@ -32,7 +32,7 @@ export interface PerformanceTimeline {
   readonly totalScoreTicks: number
 }
 
-export interface ResolvedScorePosition {
+interface ResolvedScorePosition {
   readonly perfTick: number
   readonly scoreTick: number
   readonly m: number
@@ -45,7 +45,7 @@ export interface ResolvedScorePosition {
   readonly isTerminal: boolean
 }
 
-export function coalesceMeasureSegments(
+function coalesceMeasureSegments(
   segments: readonly MeasureSegment[]
 ): MeasureSegment[] {
   const out: MeasureSegment[] = []
@@ -133,7 +133,7 @@ export function buildPerformanceTimeline(
   }
 }
 
-export function countPassIndexForMeasure(
+function countPassIndexForMeasure(
   timeline: PerformanceTimeline,
   segmentIndex: number,
   m: number
@@ -285,11 +285,11 @@ export function formatPassBadge(passIndex: number): string {
   return PASS_CIRCLED[passIndex] ?? `(${passIndex})`
 }
 
-export interface ProjectedFormSubSection extends FormSubSection {
+interface ProjectedFormSubSection extends FormSubSection {
   readonly segmentIndex: number
 }
 
-export interface ProjectedFormSection extends Omit<FormSection, 'subs'> {
+interface ProjectedFormSection extends Omit<FormSection, 'subs'> {
   readonly segmentIndex: number
   readonly passIndex: number
   readonly subs: ProjectedFormSubSection[]

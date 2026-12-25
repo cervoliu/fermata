@@ -8,7 +8,6 @@ import {
 } from '../plugins/score-verovio/ContinuousScoreView'
 import {
   createStaffGutterController,
-  GUTTER_METRICS_DRIFT_THRESHOLD,
   StaffGeom,
   StaffSignatureEvent,
 } from '../plugins/score-verovio/staffGutter'
@@ -585,7 +584,7 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
     getTextLenSpy.mockClear()
 
     // Zoom down while row 1 stays hidden
-    const driftedScale = 0.06 * (1 - GUTTER_METRICS_DRIFT_THRESHOLD - 0.04)
+    const driftedScale = 0.06 * (1 - 0.12)
     gutter.updateScaleAndPlacement(
       driftedScale,
       110,

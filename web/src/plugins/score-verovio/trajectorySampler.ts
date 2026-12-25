@@ -14,7 +14,7 @@ export interface OmittedStaffGap {
   readonly opacity: number
 }
 
-export type PlannedTransitionKind = 'none' | 'move' | 'cut'
+type PlannedTransitionKind = 'none' | 'move' | 'cut'
 
 export interface PlannedTransition {
   readonly kind: PlannedTransitionKind
@@ -42,7 +42,7 @@ export interface PlannedShot {
   readonly transition: PlannedTransition
 }
 
-export type DirectionDiagnosticCode =
+type DirectionDiagnosticCode =
   | 'DIRECTION_ROSTER_HASH_MISMATCH'
   | 'DIRECTION_PRIMARY_BELOW_MIN'
   | 'DIRECTION_UNKNOWN_REF'
@@ -243,7 +243,7 @@ export function samplePresentationPlan(
   }
 }
 
-export interface PlanJumpEvent {
+interface PlanJumpEvent {
   readonly kind: 'pos-jump' | 'opacity-snap' | 'scale-jump' | 'collision' | 'clip'
   readonly startSec: number
   readonly endSec: number
@@ -252,7 +252,7 @@ export interface PlanJumpEvent {
   readonly detail: string
 }
 
-export interface PlanHotspot {
+interface PlanHotspot {
   readonly startSec: number
   readonly endSec: number
   readonly peakSec: number
@@ -262,7 +262,7 @@ export interface PlanHotspot {
   readonly removed: readonly string[]
 }
 
-export interface PlanAuditReport {
+interface PlanAuditReport {
   readonly durationSec: number
   readonly fps: number
   readonly totalFrames: number

@@ -3,9 +3,9 @@ import type { MeasureGeom } from './scrollCamera'
 import type { MeasureInkTable, RigidBlock } from './placementSolver'
 
 /** Horizontal bin resolution in native Verovio world units (~0.22 of a 720-unit staff height). */
-export const DEFAULT_INK_BIN_WIDTH = 160
+const DEFAULT_INK_BIN_WIDTH = 160
 /** Horizontal side-bearing expansion in native Verovio world units (prevents tight corner grazes). */
-export const INK_BIN_HORIZ_PAD = 25
+const INK_BIN_HORIZ_PAD = 25
 /** Vertical clearance in native Verovio world units between top-pinned headers and staff upper ink. */
 export const TOP_PINNED_CLEARANCE_WORLD = 160
 /** Cap bin count on ultra-long scores (~4000+ bars) to keep Float32 profile memory strictly bounded. */
@@ -16,7 +16,7 @@ const MAX_INK_BIN_COUNT = 32768
  * `top[k]` = upward excursion above `blockTopY` (>= 0).
  * `bottom[k]` = downward excursion below `blockBotY` (>= 0).
  */
-export interface BlockInkProfile {
+interface BlockInkProfile {
   readonly blockId: number
   readonly xOrigin: number
   readonly binWidth: number
@@ -64,7 +64,7 @@ export interface SceneInkGeometry {
   readonly blockSpanH: Float64Array
 }
 
-export interface WorldBox {
+interface WorldBox {
   readonly left: number
   readonly right: number
   readonly top: number

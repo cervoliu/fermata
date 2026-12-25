@@ -18,7 +18,7 @@ import { resolveExportPathsAsync } from './outputStore'
 
 const execFileAsync = promisify(execFile)
 
-export const EXPORT_LIMITS = {
+const EXPORT_LIMITS = {
   maxAudioBytes: 512 * 1024 * 1024, // 512 MiB
   maxScoreBytes: 32 * 1024 * 1024, // 32 MiB
   maxSnapshotBytes: 32 * 1024 * 1024, // 32 MiB
@@ -133,7 +133,7 @@ async function readBrowserVersion(executablePath: string): Promise<string | unde
 
 let playwrightLoadVerified = false
 
-export async function checkPlaywrightCoreLoadable(): Promise<{ ok: true } | { ok: false; reason: string }> {
+async function checkPlaywrightCoreLoadable(): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (playwrightLoadVerified) return { ok: true }
   try {
     const pw = await import('playwright-core')
@@ -150,7 +150,7 @@ export async function checkPlaywrightCoreLoadable(): Promise<{ ok: true } | { ok
   }
 }
 
-export async function discoverBrowser(): Promise<DiscoveredBrowser> {
+async function discoverBrowser(): Promise<DiscoveredBrowser> {
   // 1. Explicit env override
   const envPath = process.env.FERMATA_BROWSER_PATH?.trim()
   if (envPath && (await isExecutableFile(envPath))) {
@@ -378,7 +378,7 @@ export async function getFreeDiskBytes(dirPath: string): Promise<number | undefi
   }
 }
 
-export function isNodeSupportedForExport(): { version: string; supported: boolean } {
+function isNodeSupportedForExport(): { version: string; supported: boolean } {
   const version = process.versions.node
   const major = Number.parseInt(version.split('.')[0] ?? '0', 10)
   return { version, supported: Number.isFinite(major) && major >= 22 }
@@ -412,7 +412,7 @@ export function computeWorkerBudget(
   return { defaultWorkers, maxWorkers }
 }
 
-export interface ProbeExportHealthResult {
+interface ProbeExportHealthResult {
   health: ExportHealth
   browser: DiscoveredBrowser
 }

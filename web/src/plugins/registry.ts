@@ -5,7 +5,7 @@ import { BeatMapPlugin } from './orchestra-beatmap/BeatMapPlugin'
 import { FormTimelinePlugin } from './form-timeline/FormTimelinePlugin'
 import { VocalLyricsPlugin } from './vocal-lyrics/VocalLyricsPlugin'
 
-export const PLUGIN_REGISTRY: Record<string, FermataPlugin> = {
+const PLUGIN_REGISTRY: Record<string, FermataPlugin> = {
   'score-verovio': {
     id: 'score-verovio',
     name: 'Verovio Score Engraving',

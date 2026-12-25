@@ -85,7 +85,7 @@ import {
 // Reorienting attention has a fixed cost even at zero displacement.
 const EVENT_SHARE = 0.84
 
-export interface PlanDirectedPresentationInput {
+interface PlanDirectedPresentationInput {
   readonly model: OccurrencePassageModel
   readonly solver: PlacementSolver
   readonly meter: MeterSpec

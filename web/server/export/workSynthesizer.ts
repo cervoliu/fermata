@@ -28,7 +28,7 @@ import {
 import type { SessionRecord } from './sessionStore'
 import { ffprobeOutputMp4, verifyChapteredMp4Chapters } from './validation'
 
-export interface ChapteredWorkMemberInput {
+interface ChapteredWorkMemberInput {
   movementId: string
   checkpointId: string
   session: SessionRecord
@@ -36,7 +36,7 @@ export interface ChapteredWorkMemberInput {
   chapterTitle: string
 }
 
-export interface PendingChapteredWorkArtifact {
+interface PendingChapteredWorkArtifact {
   filename: string
   path: string
   bytes: number
@@ -49,7 +49,7 @@ export interface PendingChapteredWorkArtifact {
   chapterWarnings?: string[]
 }
 
-export interface ExecuteChapteredWorkParams {
+interface ExecuteChapteredWorkParams {
   jobId: string
   members: readonly ChapteredWorkMemberInput[]
   encoder: ExportEncoder
@@ -78,7 +78,7 @@ export interface ExecuteChapteredWorkParams {
   log?: (msg: string) => void
 }
 
-export type ExecuteChapteredWorkResult =
+type ExecuteChapteredWorkResult =
   | {
       ok: true
       artifact: ExportArtifact

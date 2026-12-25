@@ -30,11 +30,11 @@ import {
   sha256WorkFileCached,
 } from './workPaths'
 
-export interface WorkAlignmentOverride extends AlignmentOverride {
+interface WorkAlignmentOverride extends AlignmentOverride {
   baseSha256: string
 }
 
-export type WorkAlignmentResult =
+type WorkAlignmentResult =
   | { state: 'missing' }
   | {
       state: 'ready'
@@ -75,7 +75,7 @@ function safeUnlink(filePath: string): void {
  * Strict point validator shared across discovery, base publication, override writes, and CLI prep:
  * matches runtime/export invariants (integer ticks & measures, beat >= 1, strictly increasing ticks & times).
  */
-export function isStrictAlignmentPoints(
+function isStrictAlignmentPoints(
   points: unknown
 ): points is AlignmentPayload['points'] {
   if (!isValidAlignmentPoints(points)) return false

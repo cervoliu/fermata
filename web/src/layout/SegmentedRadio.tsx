@@ -1,12 +1,12 @@
 import React, { useRef } from 'react'
 
-export interface SegmentedRadioOption<T extends string> {
+interface SegmentedRadioOption<T extends string> {
   value: T
   label: string
   disabled?: boolean
 }
 
-export interface SegmentedRadioProps<T extends string> {
+interface SegmentedRadioProps<T extends string> {
   name: string
   value: T
   options: ReadonlyArray<SegmentedRadioOption<T>>

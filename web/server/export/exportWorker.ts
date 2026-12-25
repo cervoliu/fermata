@@ -51,9 +51,9 @@ import { ffprobeAudioFile, ffprobeOutputMp4, ffprobeVideoChunk } from './validat
 
 const MIN_FREE_DISK_BYTES = 50 * 1024 * 1024 // 50 MiB
 const WORKER_STAGGER_MS = 300
-export const RENDERER_PIPELINE_VERSION = 'phase3-v4'
+const RENDERER_PIPELINE_VERSION = 'phase3-v4'
 
-export interface ComputeRenderFingerprintParams {
+interface ComputeRenderFingerprintParams {
   snapshot: RenderSessionSnapshot
   plan: FramePlan
   chunks: readonly FrameChunk[]
@@ -64,7 +64,7 @@ export interface ComputeRenderFingerprintParams {
   rendererPipelineVersion?: string
 }
 
-export interface RunExportWorkerParams {
+interface RunExportWorkerParams {
   jobId: string
   session: SessionRecord
   plan: FramePlan
@@ -93,7 +93,7 @@ export interface RunExportWorkerParams {
   ) => void | Promise<void>
 }
 
-export type ExportWorkerResult =
+type ExportWorkerResult =
   | {
       ok: true
       kind: 'published'

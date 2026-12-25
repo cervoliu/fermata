@@ -28,13 +28,13 @@ export const MOTION_MAX_VEL_PX_SEC = 180
 /** Log-scale zoom rate ceiling in ln-units/s (ADR-4). */
 export const MOTION_MAX_ZOOM_RATE = 0.45
 /** Threshold below which retained vertical adjustments use a crisp 0.25 s micro-glide. */
-export const MOTION_MICRO_GLIDE_PX = 4.0
+const MOTION_MICRO_GLIDE_PX = 4.0
 /** Minimum duration for small non-zero retained adjustments (`1e-9 < dMax <= 4 px`). */
-export const MOTION_MICRO_GLIDE_SEC = 0.25
+const MOTION_MICRO_GLIDE_SEC = 0.25
 /** Strict literal zero-displacement threshold (CSS px) for zero-glide in-place swaps. */
-export const MOTION_ZERO_GLIDE_EPS_PX = 1e-9
+const MOTION_ZERO_GLIDE_EPS_PX = 1e-9
 
-export type ThreePhaseTransitionMode =
+type ThreePhaseTransitionMode =
   | 'hold'
   | 'inPlaceSwap'
   | 'fixedZoomGlide'
@@ -42,7 +42,7 @@ export type ThreePhaseTransitionMode =
   | 'cut'
 
 /** Pure structured-cloneable transition segment inside a `MotionRun` (Worker-transferable). */
-export interface CertifiedTransitionSegment {
+interface CertifiedTransitionSegment {
   readonly fromShotIndex: number
   readonly toShotIndex: number
   readonly mode: ThreePhaseTransitionMode
@@ -73,7 +73,7 @@ export interface MotionRun {
   readonly transitions: readonly CertifiedTransitionSegment[]
 }
 
-export interface CompileMotionRunsResult {
+interface CompileMotionRunsResult {
   readonly runs: MotionRun[]
   readonly promotedCutShotIndices: number[]
 }

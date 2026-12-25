@@ -1,6 +1,6 @@
 import React from 'react'
 
-export interface FermataMarkProps {
+interface FermataMarkProps {
   className?: string
   title?: string
 }

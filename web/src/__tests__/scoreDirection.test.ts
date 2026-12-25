@@ -12,7 +12,6 @@ import {
 } from '../plugins/score-verovio/placementSolver'
 import {
   buildOccurrencePassageModel,
-  computeStaffDoublingSimilarity,
   extractScoreRosterFromXml,
   rebindPassageModelTiming,
 } from '../plugins/score-verovio/occurrencePassageModel'
@@ -375,9 +374,6 @@ describe('Directed Score v3 four-layer architecture', () => {
     expect(model.roster.blocks[2]).toMatchObject({ topology: 'grand', startStaff: 2, endStaff: 3, canonicalRef: 'P3' })
     expect(model.roster.blocks[3]).toMatchObject({ topology: 'divisi', startStaff: 4, endStaff: 4, canonicalRef: 'P4#1' })
     expect(model.roster.blocks[4]).toMatchObject({ topology: 'divisi', startStaff: 5, endStaff: 5, canonicalRef: 'P4#2' })
-
-    const sim = computeStaffDoublingSimilarity(model, 2, 0, 1)
-    expect(sim).toBeGreaterThan(0.95)
 
     const fluteQ = model.melodicScore[3 * model.staffCount + 0]
     const harpOstinatoQ = model.melodicScore[3 * model.staffCount + 2]

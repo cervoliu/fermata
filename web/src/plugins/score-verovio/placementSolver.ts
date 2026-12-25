@@ -14,23 +14,23 @@ export const DIRECTED_MIN_STAFF_PX = 18
 export const DIRECTED_TIER_STAFF_PX = [18, 24, 32] as const
 export const DIRECTED_MAX_STAFF_PX = 44
 /** Minimum whitespace clearance between adjacent staves' local ink extents (tofucurd 142/720). */
-export const INK_CLEARANCE_RATIO = 142 / 720
+const INK_CLEARANCE_RATIO = 142 / 720
 /** Minimum edge-to-edge gap between bare adjacent staves (tofucurd 1296/720 = 1.80 center-to-center => 0.80 edge gap). */
-export const MIN_BLOCK_GAP_RATIO = 576 / 720
+const MIN_BLOCK_GAP_RATIO = 576 / 720
 /** Minimum vertical margin above top / below bottom staff edge (tofucurd (530-360)/720 ≈ 0.236). */
-export const EDGE_BREATHING_RATIO = 170 / 720
+const EDGE_BREATHING_RATIO = 170 / 720
 /** Vertical ink safety pad above top / below bottom extreme ink (tofucurd 85/720). */
-export const EDGE_INK_PAD_RATIO = 85 / 720
+const EDGE_INK_PAD_RATIO = 85 / 720
 /** Subtle extra vertical separation between differing orchestral families (tofucurd 110/720). */
-export const FAMILY_BREAK_GAP_RATIO = 110 / 720
+const FAMILY_BREAK_GAP_RATIO = 110 / 720
 /** Cap for median-based local row-gap regularity floor (tofucurd 1800/720 = 2.5 center-to-center). */
-export const REGULARITY_FLOOR_CAP_RATIO = 2.5
+const REGULARITY_FLOOR_CAP_RATIO = 2.5
 /** Fraction of median center-to-center separation used as local regularity floor (tofucurd 0.90). */
-export const REGULARITY_MEDIAN_FACTOR = 0.9
+const REGULARITY_MEDIAN_FACTOR = 0.9
 /** Natural inter-row breathing padding when returning spare headroom (tofucurd 240/720). */
-export const PREFERRED_GAP_PAD_RATIO = 240 / 720
+const PREFERRED_GAP_PAD_RATIO = 240 / 720
 /** Default conservative per-staff natural margin floor (tofucurd 450/720). */
-export const NATURAL_MARGIN_FLOOR_RATIO = 450 / 720
+const NATURAL_MARGIN_FLOOR_RATIO = 450 / 720
 
 /**
  * Minimal 9-field per-frame vertical layout consumed identically by SVG bindings,
@@ -90,7 +90,7 @@ export interface Placement {
   readonly isOverviewIdentity: boolean
 }
 
-export interface PlacementSolverInput {
+interface PlacementSolverInput {
   readonly staffGeoms: readonly StaffGeom[]
   readonly blocks: readonly RigidBlock[]
   readonly measureGeoms: readonly MeasureGeom[]
@@ -110,7 +110,7 @@ export interface PlacementSolverInput {
   readonly openingHeaderUnits: number
 }
 
-export interface FitPlacementOptions {
+interface FitPlacementOptions {
   /** Desired readability size in CSS px (typically 18, 34, or 44). */
   readonly targetStaffPx?: number
   /** Maximum permitted scale (defaults to MAX_STAFF_PX / medianStaffHeight). */
@@ -123,7 +123,7 @@ export interface FitPlacementOptions {
   readonly extraWorldWindow?: readonly [number, number]
 }
 
-export interface WindowGapContext {
+interface WindowGapContext {
   readonly worldWindow: readonly [number, number]
   readonly hasActiveDeps: boolean
   readonly blockSpanH: Float64Array
@@ -215,7 +215,7 @@ export interface PlacementSolver {
 
 const clamp = (v: number, lo: number, hi: number): number => (v <= lo ? lo : v >= hi ? hi : v)
 
-export function quantizeScaleFloor(s: number): number {
+function quantizeScaleFloor(s: number): number {
   return Number((Math.floor(Math.max(0.001, s) * 1e6 + 1e-9) / 1e6).toFixed(6))
 }
 

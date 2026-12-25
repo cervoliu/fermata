@@ -103,7 +103,7 @@ export function computeRendererBuildId(distDir: string): string {
   return crypto.createHash('sha256').update(content).digest('hex').slice(0, 16)
 }
 
-export interface StandaloneRenderServer {
+interface StandaloneRenderServer {
   readonly origin: string
   readonly port: number
   readonly security: LocalSecurityContext

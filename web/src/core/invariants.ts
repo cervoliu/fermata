@@ -2,9 +2,9 @@ import { AlignmentPoint, MeasureSegment, MeterSpec, TICKS_PER_QUARTER } from './
 import { totalMovementTicks } from './tickMapper'
 import { buildPerformanceTimeline } from './performanceTimeline'
 
-export const VALID_METER_DENOMINATORS = new Set([1, 2, 4, 8, 16, 32])
+const VALID_METER_DENOMINATORS = new Set([1, 2, 4, 8, 16, 32])
 export const MAX_TOTAL_MEASURES = 100_000
-export const MAX_IRREGULAR_BAR_TICKS = 1_000_000
+const MAX_IRREGULAR_BAR_TICKS = 1_000_000
 
 export class FermataInvariantError extends Error {
   constructor(message: string) {

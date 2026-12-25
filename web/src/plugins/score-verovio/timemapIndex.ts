@@ -66,7 +66,7 @@ export interface SoundingStateEntry {
   notesOn: string[]
 }
 
-export interface OnsetAnchorEntry {
+interface OnsetAnchorEntry {
   tick: number
   mNum: number
   attackIds: string[]
@@ -153,56 +153,6 @@ export function buildPartStaffMap(musicXml: string, parsedDoc?: Document): PartS
     // Graceful fallback if external XML has quirks
   }
   return { byInstrument, byFamily }
-}
-
-const GRAND_STAFF_PART_RE =
-  /\b(harp|harfe|arpa|hp\.?|piano|pianoforte|klavier|pno\.?|celest[ae]|organ|orgel|harpsichord|clavicembalo|cembalo|marimba|vibraphone|accordion)\b/i
-
-/**
- * Extract 0-based staff index groups per MusicXML `<score-part>`.
- * Rigidly couples multi-staff grand-staff instruments (Harp, Piano, Organ, Celesta, etc.) so
- * left/right hands expand and collapse together, while keeping multi-staff orchestral section
- * parts (e.g. Horns 1–4, Clarinets 1–3, divisi Violas/Cellos) independent so resting sibling
- * staves can condense away cleanly. Cross-staff slurs/ties/beams are still coupled automatically
- * via `extraCoupledPairs` in `buildStaffActivityIndex`.
- */
-export function extractStaffGroups(musicXml: string, parsedDoc?: Document): number[][] {
-  const groups: number[][] = []
-  try {
-    const doc = parsedDoc ?? new DOMParser().parseFromString(musicXml, 'application/xml')
-    const partsById = indexPartsById(doc)
-    const scoreParts = Array.from(doc.querySelectorAll('part-list > score-part'))
-    let staffCursor = 0
-    for (const sp of scoreParts) {
-      const id = sp.getAttribute('id') ?? ''
-      const partEl = id ? partsById.get(id) ?? null : null
-      const stavesText = partEl?.querySelector('attributes > staves')?.textContent
-      const parsedStaves = stavesText ? Number.parseInt(stavesText, 10) : 1
-      const stavesCount =
-        Number.isFinite(parsedStaves) && parsedStaves > 0 ? Math.min(16, parsedStaves) : 1
-      const label = [
-        sp.querySelector('part-name')?.textContent ?? '',
-        sp.querySelector('part-abbreviation')?.textContent ?? '',
-        sp.querySelector('score-instrument > instrument-name')?.textContent ?? '',
-      ].join(' ')
-      const isGrandStaff = stavesCount > 1 && GRAND_STAFF_PART_RE.test(label)
-      if (isGrandStaff) {
-        const group: number[] = []
-        for (let s = 0; s < stavesCount; s++) {
-          group.push(staffCursor + s)
-        }
-        groups.push(group)
-      } else {
-        for (let s = 0; s < stavesCount; s++) {
-          groups.push([staffCursor + s])
-        }
-      }
-      staffCursor += stavesCount
-    }
-  } catch {
-    // Graceful fallback
-  }
-  return groups
 }
 
 /**

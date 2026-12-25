@@ -10,15 +10,15 @@ import {
 import type { FrameChunk } from '../../src/export/framePlan'
 import { isValidJobId } from './exportLock'
 
-export const CHECKPOINT_MANIFEST_VERSION = 2 as const
-export const SAFE_CHUNK_FILENAME_RE = /^chunk-\d{4}\.mp4$/
+const CHECKPOINT_MANIFEST_VERSION = 2 as const
+const SAFE_CHUNK_FILENAME_RE = /^chunk-\d{4}\.mp4$/
 const SAFE_TEMP_NONCE_RE = /^[a-z0-9_-]{1,32}$/i
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 const MANIFEST_FILENAME = 'manifest.json'
 const CONCAT_FILENAME = 'concat.txt'
 const MAX_CHUNK_INDEX = 9999
 
-export interface CompletedChunkRecord {
+interface CompletedChunkRecord {
   index: number
   filename: string
   startFrame: number
@@ -30,7 +30,7 @@ export interface CompletedChunkRecord {
   completedAt: string
 }
 
-export interface CheckpointManifest {
+interface CheckpointManifest {
   manifestVersion: 2
   jobId: string
   renderFingerprint: string
@@ -44,13 +44,13 @@ export interface CheckpointManifest {
   updatedAt: string
 }
 
-export interface ValidatedCheckpointState {
+interface ValidatedCheckpointState {
   manifest: CheckpointManifest
   completedChunks: Map<number, CompletedChunkRecord>
   invalidatedReason?: string
 }
 
-export interface PrepareCheckpointParams {
+interface PrepareCheckpointParams {
   jobId: string
   renderFingerprint: string
   plan: FramePlan
@@ -58,7 +58,7 @@ export interface PrepareCheckpointParams {
   chunks: readonly FrameChunk[]
 }
 
-export interface CommitChunkParams {
+interface CommitChunkParams {
   jobId: string
   chunk: FrameChunk
   tmpFilePath: string
@@ -66,7 +66,7 @@ export interface CommitChunkParams {
   precomputedSha256?: string
 }
 
-export function isValidChunkFilename(filename: unknown): filename is string {
+function isValidChunkFilename(filename: unknown): filename is string {
   return typeof filename === 'string' && SAFE_CHUNK_FILENAME_RE.test(filename)
 }
 

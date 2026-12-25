@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-export const SAFE_JOB_ID_RE = /^exp_[a-z0-9_]{6,48}$/i
+const SAFE_JOB_ID_RE = /^exp_[a-z0-9_]{6,48}$/i
 
 export interface ExportStoreLock {
   readonly lockPath: string

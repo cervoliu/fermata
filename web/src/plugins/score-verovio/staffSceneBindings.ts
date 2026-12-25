@@ -2,7 +2,7 @@ import type { StaffGeom } from './staffGutter'
 import type { FrameLayout } from './placementSolver'
 import { TOP_PINNED_CLEARANCE_WORLD } from './staffInkProfiles'
 
-export interface AttachedElementBinding {
+interface AttachedElementBinding {
   el: SVGGElement
   staffIdx: number
   /** Post-collision transform baseline captured AFTER resolveDirCollisions() (M9) */
@@ -11,13 +11,13 @@ export interface AttachedElementBinding {
   nativeScaleY: number
 }
 
-export interface GrpSymBinding extends AttachedElementBinding {
+interface GrpSymBinding extends AttachedElementBinding {
   endStaffIdx: number
   /** True only when [staffIdx..endStaffIdx] belongs to a single rigid grand-staff block (e.g. Harp/Piano). */
   isRigidGrandBrace: boolean
 }
 
-export interface TopPinnedElementBinding {
+interface TopPinnedElementBinding {
   el: SVGGElement
   baseTransform: string
   nativeScaleY: number
@@ -34,7 +34,7 @@ export interface TopPinnedElementBinding {
   staffUpperInkTopY?: Float32Array
 }
 
-export interface BarLineBlockSpan {
+interface BarLineBlockSpan {
   readonly start: number
   readonly end: number
   readonly topBaseNative: number
@@ -42,14 +42,14 @@ export interface BarLineBlockSpan {
 }
 
 /** Inter-staff expression/dynamic text box intersecting a vertical barline column (in native Y). */
-export interface BarLineTextGap {
+interface BarLineTextGap {
   readonly staffIdx: number
   readonly topNative: number
   readonly botNative: number
 }
 
 /** World-space single-staff text box collected during indexing for cross-measure barline gap checks. */
-export interface MeasureTextBox {
+interface MeasureTextBox {
   readonly staffIdx: number
   readonly left: number
   readonly right: number
@@ -57,7 +57,7 @@ export interface MeasureTextBox {
   readonly bottom: number
 }
 
-export interface BarLineSegmentBinding {
+interface BarLineSegmentBinding {
   pathEl: SVGPathElement
   origD: string
   x: number

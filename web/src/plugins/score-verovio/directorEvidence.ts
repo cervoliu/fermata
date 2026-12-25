@@ -26,7 +26,7 @@ export interface Mask {
 
 export const EMPTY_MASK: Mask = { lo: 0, hi: 0 }
 
-export const MAX_DIRECTOR_MASK_BLOCKS = 64
+const MAX_DIRECTOR_MASK_BLOCKS = 64
 
 export function maskHas(m: Mask, b: number): boolean {
   if (b < 0 || b >= MAX_DIRECTOR_MASK_BLOCKS) return false
@@ -53,7 +53,7 @@ export function maskIsSubset(sub: Mask, sup: Mask): boolean {
 export function maskKey(m: Mask): string {
   return `${(m.hi >>> 0).toString(16)}:${(m.lo >>> 0).toString(16)}`
 }
-export function maskBig(m: Mask): bigint {
+function maskBig(m: Mask): bigint {
   return (BigInt(m.hi >>> 0) << 32n) | BigInt(m.lo >>> 0)
 }
 /** Collision-free packed `(tierPx, mask)` key across all 64 supported block bits. */
@@ -1192,7 +1192,7 @@ export function satisfiesClauses(mask: Mask, clauses: readonly HardClause[]): bo
   return true
 }
 
-export interface CoreSearchResult {
+interface CoreSearchResult {
   readonly status: 'ok' | 'infeasible' | 'search_limit'
   readonly cores: Mask[]
   readonly muc?: HardClause[]
@@ -1381,7 +1381,7 @@ function extractMonotoneMUC(
   return { complete, muc: cur, nodesVisited: spent }
 }
 
-export function buildCanonicalBlockOrder(
+function buildCanonicalBlockOrder(
   model: OccurrencePassageModel,
   tl: KnotTimeline,
   a0: number,

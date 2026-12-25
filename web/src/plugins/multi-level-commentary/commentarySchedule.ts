@@ -13,13 +13,13 @@ import type {
 
 export const COMMENTARY_AUTOHIDE_SEC_MIN = 6
 export const COMMENTARY_AUTOHIDE_SEC_MAX = 30
-export const COMMENTARY_AUTOHIDE_AUTO_MIN_SEC = 8
-export const COMMENTARY_AUTOHIDE_AUTO_MAX_SEC = 22
+const COMMENTARY_AUTOHIDE_AUTO_MIN_SEC = 8
+const COMMENTARY_AUTOHIDE_AUTO_MAX_SEC = 22
 export const COMMENTARY_AUTOHIDE_FADE_IN_SEC = 0.35
 export const COMMENTARY_AUTOHIDE_FADE_OUT_SEC = 0.65
-export const COMMENTARY_AUTOHIDE_MIN_GAP_SEC = 3.0
+const COMMENTARY_AUTOHIDE_MIN_GAP_SEC = 3.0
 
-export interface CommentaryOccurrence {
+interface CommentaryOccurrence {
   readonly key: string
   readonly entryIndex: number
   readonly entry: CommentaryEntry
@@ -34,9 +34,9 @@ export interface CommentaryOccurrence {
   readonly prevWasHidden: boolean
 }
 
-export type CommentaryVisibilityPhase = 'fading-in' | 'visible' | 'fading-out' | 'hidden'
+type CommentaryVisibilityPhase = 'fading-in' | 'visible' | 'fading-out' | 'hidden'
 
-export interface CommentarySample {
+interface CommentarySample {
   readonly occurrenceIndex: number
   readonly occurrence: CommentaryOccurrence
   /** Smooth visual visibility in [0, 1]. */
@@ -88,7 +88,7 @@ function smoothstep01(t: number): number {
   return x * x * (3 - 2 * x)
 }
 
-export interface BuildCommentaryScheduleParams {
+interface BuildCommentaryScheduleParams {
   readonly entries: readonly CommentaryEntry[]
   readonly timeline: PerformanceTimeline
   readonly meter: MeterSpec

@@ -21,7 +21,7 @@ import { resolveTargetStaffIndices } from './timemapIndex'
 import type { MeasureInkTable, RigidBlock, StaffTopology } from './placementSolver'
 
 /** 1-based General MIDI programs for true grand-staff instruments (matches pipeline/score_roster.py). */
-export const GRAND_STAFF_MIDI_PROGRAMS = new Set<number>([
+const GRAND_STAFF_MIDI_PROGRAMS = new Set<number>([
   1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 18, 19, 20, 21, 22, 23, 24, 47,
 ])
 
@@ -64,7 +64,7 @@ export const NOTE_FLAG_PROMINENCE = 32
 export const NOTE_FLAG_EXPRESSIVE = 64
 export const NOTE_FLAG_SOLO = 128
 
-export interface PartRosterInfo {
+interface PartRosterInfo {
   readonly partId: string
   readonly label: string
   readonly staffCount: number
@@ -74,7 +74,7 @@ export interface PartRosterInfo {
   readonly firstStaffIndex: number
 }
 
-export interface StaffIdentity {
+interface StaffIdentity {
   readonly flatIndex: number
   readonly partId: string
   readonly staffInPart: number // 1-based
@@ -95,7 +95,7 @@ export interface ExtractedScoreRoster {
   readonly familyByBlock: readonly (string | null)[]
 }
 
-export interface ProjectedCue {
+interface ProjectedCue {
   readonly id: string
   readonly kind: 'motif' | 'commentary'
   readonly seqStart: number
@@ -113,7 +113,7 @@ export interface ProjectedCue {
 }
 
 /** Compact, structured-cloneable Struct-of-Arrays table of ALL exact 480-TPQ note events across all occurrences. */
-export interface SerializableNoteTable {
+interface SerializableNoteTable {
   readonly count: number
   readonly blockIdx: Uint16Array
   readonly seq: Uint32Array
@@ -199,7 +199,7 @@ export interface OccurrencePassageModel {
   readonly resolveStaffRefToBlocks: (ref: StaffRef) => readonly number[] | null
 }
 
-export interface BuildOccurrencePassageModelInput {
+interface BuildOccurrencePassageModelInput {
   readonly projection: ContinuousScoreProjection
   readonly staffGeoms: readonly StaffGeom[]
   readonly measureGeoms: readonly MeasureGeom[]
@@ -483,7 +483,7 @@ export function extractScoreRosterFromXml(
   return extractScoreRosterFromDoc(parseScorePartwiseDoc(musicXml), staffGeoms)
 }
 
-export function resolveStaffRefToBlockIds(
+function resolveStaffRefToBlockIds(
   ref: StaffRef,
   roster: ExtractedScoreRoster
 ): readonly number[] | null {
@@ -509,42 +509,6 @@ export function resolveStaffRefToBlockIds(
     }
   }
   return ids.size > 0 ? Array.from(ids).sort((a, b) => a - b) : null
-}
-
-function sortedArrayDice(a: readonly number[], b: readonly number[]): number {
-  if (a.length === 0 || b.length === 0) return 0
-  let i = 0
-  let j = 0
-  let shared = 0
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      shared++
-      i++
-      j++
-    } else if (a[i] < b[j]) {
-      i++
-    } else {
-      j++
-    }
-  }
-  return (2 * shared) / (a.length + b.length)
-}
-
-/**
- * Unison/octave doubling similarity between two staves in measure `seq` (includes tie-continuations).
- */
-export function computeStaffDoublingSimilarity(
-  model: OccurrencePassageModel,
-  seq: number,
-  sA: number,
-  sB: number
-): number {
-  if (sA === sB) return 1
-  const idxA = seq * model.staffCount + sA
-  const idxB = seq * model.staffCount + sB
-  if (!model.soundingFlag[idxA] || !model.soundingFlag[idxB]) return 0
-  if (model.unpitchedFlag[idxA] || model.unpitchedFlag[idxB]) return 0
-  return sortedArrayDice(model.concertOnsetPcs[idxA] ?? [], model.concertOnsetPcs[idxB] ?? [])
 }
 
 function mergeTickIntervals(raw: Array<[number, number]>): Array<[number, number]> {
