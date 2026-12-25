@@ -62,6 +62,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
   const captureCoordinator = useCaptureCoordinator()
   const { t } = useLocale()
   const canvasRef = useRef<PulseCanvas>(null)
+  const lastSeenFrameHostWRef = useRef(0)
   const playheadRef = useRef<HTMLDivElement>(null)
   const [preferredMode, setPreferredMode] = useState<BeatMapViewMode>('follow')
   const isBroadcast = ui.mode === 'broadcast' || surface === 'capture'
@@ -103,7 +104,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
   const pagedScene = useMemo(() => pagedXml === null ? null :
     buildXmlOverviewScene(pagedXml, bundle.meter, segments, edition), [pagedXml, bundle.meter, segments, edition])
   const seekRef = useRef<(x: number) => void>(() => {})
-  const drawingRef = useRef<{ paint: () => void, resize: () => void } | null>(null)
+  const drawingRef = useRef<{ paint: () => void, repaint: () => void, syncLayout: () => void } | null>(null)
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current
@@ -135,7 +136,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
       const nextW = canvas.clientWidth
       const nextH = canvas.clientHeight
       const dpr = window.devicePixelRatio || 1
-      if (nextW === width && nextH === h && dpr === lastDpr) return
+      if (nextW === width && nextH === h && dpr === lastDpr) return false
       width = nextW
       h = nextH
       lastDpr = dpr
@@ -145,11 +146,20 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
         canvas.height = Math.round(h * dpr)
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       }
+      return true
     }
 
-    const paint = (resizing = false) => {
-      // Capture can publish between a layout change and its ResizeObserver delivery.
-      if (resizing || captureCoordinator || width === 0 || h === 0) syncCanvasDimensions()
+    const paint = (reason: 'frame' | 'resize' | 'layout' = 'frame') => {
+      // The score can publish in an earlier layout effect, before our own resize or observer.
+      const frame = bridge?.isActive() ? bridge.getFrame() : null
+      // A persistent score scrollbar can make the host narrower than the canvas.
+      const hostWidthChanged = !captureCoordinator && frame && frame.hostW > 0 &&
+        frame.hostW !== lastSeenFrameHostWRef.current
+      if (hostWidthChanged) lastSeenFrameHostWRef.current = frame.hostW
+      if (reason !== 'frame' || captureCoordinator || hostWidthChanged || width <= 0 || h <= 0) {
+        const changed = syncCanvasDimensions()
+        if (!changed && reason === 'layout' && width > 0 && h > 0) return
+      }
       if (width <= 0 || h <= 0) {
         // Keep the score ack so the coordinator can settle layout and retry the paint.
         captureCoordinator?.notifyLayoutInvalidated()
@@ -165,7 +175,6 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
       }
       const scrollScene = cachedScrollScene
       const scene = scrollScene ?? overviewScene
-      const frame = bridge?.isActive() ? bridge.getFrame() : null
       const follow = preferredMode === 'follow' && !!scrollScene && !!frame
       if (!strip || preparedScene !== scene || preparedFollow !== follow) {
         preparedScene = scene
@@ -219,13 +228,12 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
         actions.seekPerfTick(Math.round(ratio * totalTicks))
       }
     }
-    const resize = () => {
-      // Font loads also trigger resize without changing the canvas dimensions.
+    const onFontsLoaded = () => {
       staticLayerReady = false
-      paint(true)
+      paint('resize')
     }
-    drawingRef.current = { paint, resize }
-    resize()
+    drawingRef.current = { paint, repaint: onFontsLoaded, syncLayout: () => paint('layout') }
+    onFontsLoaded()
     // The coordinator's own font timeout starts only after this view reports ready.
     let fontTimer: number | undefined
     if (captureCoordinator && fonts) {
@@ -247,33 +255,40 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
         if (cancelled) return
         // Canvas text keeps its original pixels when a web font replaces the fallback.
         fontsReady = true
-        resize()
+        onFontsLoaded()
       }
       void paintWithFonts().catch(error => {
         if (!cancelled) captureCoordinator.reportScoreError(error instanceof Error ? error.message : String(error))
       })
     } else {
-      fonts?.addEventListener?.('loadingdone', resize)
+      fonts?.addEventListener?.('loadingdone', onFontsLoaded)
     }
     return () => {
       cancelled = true
       window.clearTimeout(fontTimer)
       drawingRef.current = null
-      if (!captureCoordinator) fonts?.removeEventListener?.('loadingdone', resize)
+      if (!captureCoordinator) fonts?.removeEventListener?.('loadingdone', onFontsLoaded)
     }
-  }, [actions, bridge, captureCoordinator, controller, height, overview, pagedScene, palette, preferredMode,
+  }, [actions, bridge, captureCoordinator, controller, overview, pagedScene, palette, preferredMode,
     activeFullMusicXml, published, rosterPending, roster, scroll, t, timeline])
+
+  // Also handle height-only changes and paused views without a fresh camera frame.
+  useLayoutEffect(() => {
+    drawingRef.current?.syncLayout()
+  }, [ui.sidebarOpen, ui.sidebarWidth, ui.commentaryAutoHide, ui.beatmapHeight,
+    ui.lyricsOpen, ui.calibratorOpen, ui.mode, bundle.enabledPlugins])
 
   // Keep the layout subscription ahead of PagedScoreView's passive listener when the roster resolves.
   useLayoutEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
     const paint = () => drawingRef.current?.paint()
-    const resize = () => drawingRef.current?.resize()
-    const observer = new ResizeObserver(() => {
+    const observerResize = () => {
       captureCoordinator?.notifyLayoutInvalidated()
-      resize()
-    })
+      // The layout effect may already have painted this size and device pixel ratio.
+      drawingRef.current?.syncLayout()
+    }
+    const observer = new ResizeObserver(observerResize)
     observer.observe(canvas)
     const unsubscribe = bridge?.subscribe(paint)
     const stop = controller.subscribe(() => {
@@ -286,7 +301,7 @@ export const BeatMapPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) 
         captureCoordinator.reportScoreError('BeatMap canvas collapsed to zero dimensions during capture')
         return
       }
-      resize()
+      drawingRef.current?.repaint()
     })
     return () => {
       unregister?.()

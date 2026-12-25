@@ -1,5 +1,5 @@
 import { createHash, webcrypto } from 'node:crypto'
-import { act, Profiler, useMemo, useState } from 'react'
+import { act, Profiler, useLayoutEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FermataContext, type FermataActions } from '../core/context'
@@ -22,14 +22,20 @@ import {
 } from '../plugins/orchestra-beatmap/pulseStripModel'
 import { ContinuousScoreView } from '../plugins/score-verovio/ContinuousScoreView'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
+import * as directorClient from '../plugins/score-verovio/directorClient'
+import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
 import * as motifBindings from '../plugins/score-verovio/motifNoteBindings'
 import * as passageModel from '../plugins/score-verovio/occurrencePassageModel'
 import { ScoreVerovioPlugin } from '../plugins/score-verovio/ScoreVerovioPlugin'
 import {
   buildOccurrencePassageModel, NOTE_FLAG_PIZZ, NOTE_FLAG_TIE_STOP, NOTE_FLAG_TREMOLO, NOTE_FLAG_UNPITCHED,
 } from '../plugins/score-verovio/occurrencePassageModel'
-import { buildDefaultMeasureInkTable } from '../plugins/score-verovio/placementSolver'
-import { createPchipScrollCamera } from '../plugins/score-verovio/scrollCamera'
+import {
+  buildDefaultMeasureInkTable, computePlayheadXForScale, createPlacementSolver,
+} from '../plugins/score-verovio/placementSolver'
+import * as scrollCamera from '../plugins/score-verovio/scrollCamera'
+import * as staffGutter from '../plugins/score-verovio/staffGutter'
+import * as trajectory from '../plugins/score-verovio/trajectorySampler'
 import { engraveContinuousScore } from '../plugins/score-verovio/verovioToolkit'
 import { CaptureCoordinator } from '../render/CaptureCoordinator'
 import { CaptureProvider } from '../render/CaptureProvider'
@@ -52,7 +58,7 @@ vi.mock('react', async importOriginal => {
   }
 })
 
-const camera = createPchipScrollCamera([
+const camera = scrollCamera.createPchipScrollCamera([
   { tick: 0, x: 0, mNum: 1 }, { tick: 480, x: 180, mNum: 1 },
   { tick: 960, x: 330, mNum: 1 }, { tick: 3840, x: 1130, mNum: 2 },
 ])
@@ -1283,7 +1289,21 @@ describe('BeatMap score integration', () => {
     await expect(coordinator.buildBridge(controller).ready()).rejects.toThrow(error)
   })
 
+  it.each([[0, 0], [0, 39], [522, 0]])('paints the first interactive frame after mounting at %i × %i', (w, h) => {
+    const width = vi.spyOn(HTMLCanvasElement.prototype, 'clientWidth', 'get').mockReturnValue(w)
+    const height = vi.spyOn(HTMLCanvasElement.prototype, 'clientHeight', 'get').mockReturnValue(h)
+    renderPaged()
+    expect(stats()).toBeUndefined()
+    width.mockReturnValue(522)
+    height.mockReturnValue(39)
+    act(() => { window.__renderAt!(6) })
+    expect(stats()).toMatchObject({ mode: 'overview', timeSec: 6 })
+    expect(canvas().width).toBe(522 * window.devicePixelRatio)
+    expect(ctx.fillRect).toHaveBeenCalledWith(0, 0, 522, 39)
+  })
+
   it('keeps capture pending until both measured canvas dimensions are positive', () => {
+    const rect = vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect')
     let resize!: () => void
     vi.stubGlobal('ResizeObserver', class {
       constructor(callback: () => void) { resize = callback }
@@ -1304,6 +1324,7 @@ describe('BeatMap score integration', () => {
     resize()
     expect(ctx.fillRect).toHaveBeenCalledWith(0, 0, 1200, 39)
     expect(coordinator.getDiagnostics().pendingViews).not.toContain('beatmap')
+    expect(rect).not.toHaveBeenCalled()
   })
 
   it('reads Urtext colors once per strip and reuses them across frames', () => {
@@ -1735,23 +1756,1653 @@ describe('BeatMap score integration', () => {
 
   function scoreOnlyHarness(scrollFraming = ui.scrollFraming, slot = recording) {
     let getBridge: () => ScoreShellBridge | null = () => null
-    function Harness({ beatmapOpen, movement }: { beatmapOpen?: boolean, movement: MovementBundle }) {
+    let layoutFrame: PulseStripFrameSnapshot | null = null
+    function Harness({ beatmapOpen, movement, controls }: {
+      beatmapOpen?: boolean, movement: MovementBundle, controls: Partial<AppUIState>
+    }) {
       const [scoreBridge, reportScoreShellBridge] = useState<ScoreShellBridge | null>(null)
       getBridge = () => scoreBridge
+      // Sample after the score's layout effects, before its passive viewport effect.
+      useLayoutEffect(() => { layoutFrame = scoreBridge?.pulseStrip?.getFrame() ?? null })
       const actions = useMemo(() => ({
-        getActiveRecording: () => slot, reportScoreShellBridge, seekPerfTick: vi.fn(),
+        getActiveRecording: () => slot, reportScoreShellBridge, seekPerfTick: controller.seekPerfTick.bind(controller),
       }) as unknown as FermataActions, [])
-      const state = { ...ui, scrollFraming, ...(beatmapOpen === undefined ? {} : { beatmapOpen }), recordings: [slot],
+      const state = { ...ui, scrollFraming, ...controls, ...(beatmapOpen === undefined ? {} : { beatmapOpen }), recordings: [slot],
         scoreEditionByMode: { ...ui.scoreEditionByMode, scroll: 'full' as const } }
       return <FermataContext.Provider value={{ controller, bundle: movement, ui: state, actions, catalog: [], scoreBridge }}>
         <ScoreVerovioPlugin bundle={movement} ui={state} />
       </FermataContext.Provider>
     }
-    const render = (open: boolean | undefined, movement = bundle) => root.render(<LocaleProvider fixedLocale="en">
-      <Harness beatmapOpen={open} movement={movement} />
+    const render = (open: boolean | undefined, movement = bundle, controls: Partial<AppUIState> = {}) => root.render(<LocaleProvider fixedLocale="en">
+      <Harness beatmapOpen={open} movement={movement} controls={controls} />
     </LocaleProvider>)
-    return { render, pulseBridge: () => getBridge()!.pulseStrip!, edition: () => getBridge()?.displayedEdition }
+    return { render, pulseBridge: () => getBridge()!.pulseStrip!, edition: () => getBridge()?.displayedEdition,
+      getLayoutFrame: () => layoutFrame }
   }
+
+  async function scoreViewport({
+    deferInitialPlan = false, scrollFraming = 'directed' as AppUIState['scrollFraming'],
+    movement = bundle, overviewStaffPx = null as number | null, slot = recording, initiallyCollapsed = false,
+  } = {}) {
+    await engraveContinuousScore(movement.musicXml, meter)
+    let resize!: () => void
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { this.callback = callback }
+      callback: () => void
+      observe(element: Element) {
+        if (element.classList.contains('fermata-verovio-host')) resize = this.callback
+      }
+      disconnect() {}
+    })
+    // Run the real planner, but control when each result reaches the view.
+    const pending: Array<(error?: Error) => void> = []
+    vi.spyOn(directorClient, 'canUseDirectorWorker').mockReturnValue(true)
+    const worker = vi.spyOn(directorClient, 'planDirectedInWorker').mockImplementation((scene, params) =>
+      new Promise((resolve, reject) => pending.push(error => {
+        if (error) return reject(error)
+        const model = passageModel.hydratePassageModel(
+          scene.modelData, params.alignment, params.durationSec, params.globalDelayMs
+        )
+        const solver = createPlacementSolver({
+          ...scene, ...params, blocks: model.roster.blocks, familyByBlock: model.roster.familyByBlock,
+          inkTable: scene.modelData.inkTable,
+        })
+        resolve(planDirectedPresentation({ ...scene, ...params, model, solver }))
+      }))
+    )
+    const finish = async (error?: Error) => {
+      const reply = pending.shift()
+      if (!reply) throw new Error('Expected a pending director request')
+      await act(async () => { reply(error) })
+    }
+    const { render, pulseBridge, getLayoutFrame } = scoreOnlyHarness(scrollFraming, slot)
+    const renderUi = (open: boolean, controls: Partial<AppUIState> = {}) =>
+      render(open, movement, { overviewStaffPx, ...controls })
+    if (initiallyCollapsed) {
+      vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(0)
+      vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(0)
+    }
+    await act(async () => renderUi(false))
+    const initialRequest = scrollFraming === 'directed' && slot.alignment.length >= 2 && !initiallyCollapsed
+    expect(worker).toHaveBeenCalledTimes(initialRequest ? 1 : 0)
+    if (initialRequest && !deferInitialPlan) await finish()
+    const stage = host.querySelector<HTMLElement>('.fm-score-stage')!
+    const strip = stage.querySelector<SVGSVGElement>('.fm-score-strip')!
+    const viewport = stage.closest('.fermata-verovio-host')!
+    const height = vi.spyOn(viewport, 'clientHeight', 'get')
+    const width = vi.spyOn(viewport, 'clientWidth', 'get')
+    const pointer = (type: string, clientX: number) =>
+      stage.dispatchEvent(new PointerEvent(type, { pointerId: 1, clientX }))
+    const geometry = () => {
+      const [, y, , h] = strip.getAttribute('viewBox')!.split(' ').map(Number)
+      const scale = Number(strip.getAttribute('height')) / h
+      return { height: stage.style.height, y, scale, offsetY: -y * scale }
+    }
+    const toggle = (open: boolean) => {
+      height.mockReturnValue(open ? 560 : 600)
+      act(() => renderUi(open))
+      return geometry()
+    }
+    const slide = (beatmapHeight: number, sidebarWidth: number) => {
+      height.mockReturnValue(600 - beatmapHeight)
+      width.mockReturnValue(1200 - sidebarWidth)
+      act(() => renderUi(true, { beatmapHeight, sidebarWidth }))
+    }
+    const resizeTo = (h: number, w?: number) => {
+      height.mockReturnValue(h)
+      if (w !== undefined) width.mockReturnValue(w)
+      act(() => resize())
+    }
+    return { stage, worker, finish, toggle, slide, geometry, resize: resizeTo, pointer, pulseBridge, render, width, height,
+      getLayoutFrame }
+  }
+
+  // Enough staves for fit-all to be height-limited even in the 600px viewport.
+  const part = musicXml.slice(musicXml.indexOf('<part id='), musicXml.indexOf('</score-partwise>'))
+  const instruments = ['Flute', 'Oboe', 'Clarinet', 'Horn', 'Trumpet', 'Cello']
+  function scoreWithParts(names: string[]) {
+    return {
+      ...bundle,
+      musicXml: `<score-partwise version="4.0"><part-list>
+        ${names.map((name, i) => `<score-part id="P${i + 1}"><part-name>${name}</part-name></score-part>`).join('')}
+        </part-list>${names.map((_, i) => part.replace('P1', `P${i + 1}`)).join('')}</score-partwise>`,
+    }
+  }
+  const tallScore = scoreWithParts(instruments)
+
+  it.each([
+    ['directed', 'pointerup'], ['overview', 'pointercancel'], ['overview', 'seek'],
+  ] as const)('resizes the %s drag before any plan and refits on %s', async (scrollFraming, end) => {
+    const { stage, geometry, toggle, pointer, worker } = await scoreViewport({
+      scrollFraming, movement: tallScore, deferInitialPlan: true,
+    })
+    vi.useFakeTimers()
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    const initial = geometry()
+    const preview = toggle(true)
+    expect(preview.height).toBe('560px')
+    expect(stage.querySelector<HTMLElement>('.fm-playhead-line')!.style.height).toBe('560px')
+    expect(preview.scale).toBeCloseTo(initial.scale, 6)
+    if (end === 'seek') act(() => controller.seekTime(4))
+    else pointer(end, 720)
+    expect(geometry().height).toBe('560px')
+    expect(geometry().scale).toBeCloseTo(initial.scale * 540 / 580, 5)
+    expect(worker).toHaveBeenCalledTimes(scrollFraming === 'overview' ? 0 : 2)
+  }, 15000)
+
+  it.each([0, 1])('uses persisted Overview zoom in Directed with %i alignment points', async count => {
+    const { stage, geometry, render, height, worker } = await scoreViewport({
+      movement: tallScore, overviewStaffPx: 48, slot: { ...recording, alignment: recording.alignment.slice(0, count) },
+    })
+    const viewport = stage.closest<HTMLElement>('.fermata-verovio-host')!
+    height.mockReturnValue(500)
+    act(() => render(true, tallScore, { overviewStaffPx: 48 }))
+    const fallback = geometry()
+    expect(fallback.height).toBe('858px')
+    expect(viewport.style.overflowY).toBe('auto')
+    act(() => render(true, tallScore, { scrollFraming: 'overview', overviewStaffPx: 48 }))
+    expect(geometry()).toEqual(fallback)
+    expect(worker).not.toHaveBeenCalled()
+  }, 15000)
+
+  it('ignores persisted Overview zoom until the first directed plan arrives', async () => {
+    const { geometry, toggle } = await scoreViewport({
+      movement: tallScore, overviewStaffPx: 56, deferInitialPlan: true,
+    })
+    const initial = geometry()
+    expect(initial.height).toBe('600px')
+    const preview = toggle(true)
+    expect(preview.height).toBe('560px')
+    expect(preview.scale).toBeCloseTo(initial.scale * 540 / 580, 5)
+  }, 15000)
+
+  it('refits the deferred preview on cancel without disturbing the slider debounce', async () => {
+    const { geometry, toggle, slide, pointer, worker, finish } = await scoreViewport({
+      movement: tallScore, deferInitialPlan: true,
+    })
+    vi.useFakeTimers()
+    const initial = geometry()
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    toggle(true)
+    slide(80, 240)
+    act(() => vi.advanceTimersByTime(100))
+    pointer('pointercancel', 720)
+    expect(geometry().height).toBe('520px')
+    expect(geometry().scale).toBeCloseTo(initial.scale * 500 / 580, 5)
+    expect(window.__fermataScoreReady).toBe(false)
+    act(() => vi.advanceTimersByTime(79))
+    expect(worker).toHaveBeenCalledTimes(2)
+    act(() => vi.advanceTimersByTime(1))
+    expect(worker).toHaveBeenCalledTimes(3)
+    expect(worker.mock.calls[2][1]).toMatchObject({ hostW: 960, hostH: 520 })
+    await finish()
+    await finish()
+    expect(window.__fermataScoreReady).toBe(false)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+  }, 15000)
+
+  it('reuses the fallback camera across width changes and rebuilds it for scale or timing changes', async () => {
+    const slot = { ...recording }
+    const { stage, resize, render } = await scoreViewport({ scrollFraming: 'overview', movement: tallScore, slot })
+    const rebuild = vi.spyOn(scrollCamera, 'createTimeScrollCamera')
+    resize(600, 522)
+    expect(stage.style.width).toBe('522px')
+    expect(rebuild).not.toHaveBeenCalled()
+    resize(560, 522)
+    expect(rebuild).toHaveBeenCalledTimes(1)
+    resize(560, 490)
+    expect(rebuild).toHaveBeenCalledTimes(1)
+    for (const change of [{ globalDelayMs: 250 }, { durationSec: 17 }, { alignment: [...slot.alignment] }]) {
+      rebuild.mockClear()
+      Object.assign(slot, change)
+      act(() => render(false, tallScore))
+      expect(rebuild).toHaveBeenCalledTimes(1)
+      expect(rebuild.mock.calls[0][0]).toMatchObject(change)
+    }
+  }, 15000)
+
+  it('keeps the initial directed camera through 12 width-only resizes until the latest Worker reply', async () => {
+    const rebuild = vi.spyOn(scrollCamera, 'createTimeScrollCamera')
+    const { resize, worker, finish, geometry } = await scoreViewport({ movement: tallScore, deferInitialPlan: true })
+    vi.useFakeTimers()
+    expect(rebuild).toHaveBeenCalledTimes(1)
+    const initial = geometry()
+    rebuild.mockClear()
+    for (let i = 1; i <= 12; i++) resize(600, 1200 - i * 20)
+    expect(geometry().scale).toBeCloseTo(initial.scale, 6)
+    expect(worker).toHaveBeenCalledTimes(1)
+    act(() => vi.advanceTimersByTime(180))
+    expect(worker.mock.calls[1][1]).toMatchObject({ hostW: 960, hostH: 600 })
+    await finish()
+    expect(rebuild).not.toHaveBeenCalled()
+    await finish()
+    expect(rebuild).toHaveBeenCalledTimes(1)
+  }, 15000)
+
+  it('keeps one directed preview camera within 9.5px of the playhead across 100 height resizes', async () => {
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(260)
+    // A sudden spacing change just after the second bar puts the smoother near its drift limit.
+    vi.spyOn(scrollCamera, 'buildCameraKnots').mockReturnValue([
+      { tick: 0, x: 0, mNum: 1 }, { tick: 1920, x: 1000, mNum: 2 },
+      { tick: 1980, x: 2500, mNum: 2 }, { tick: 3840, x: 3500, mNum: 2 },
+    ])
+    const rebuild = vi.spyOn(scrollCamera, 'createTimeScrollCamera')
+    const { resize, render, pulseBridge, worker } = await scoreViewport({ movement: tallScore, deferInitialPlan: true })
+    vi.useFakeTimers()
+    act(() => render(true, tallScore))
+    const initialScale = pulseBridge().getFrame()!.scale
+    const maxScale = Number((56 / worker.mock.calls[0][0].medianStaffHeight).toFixed(6))
+    expect(maxScale).toBeGreaterThan(initialScale)
+    for (let i = 1; i <= 100; i++) {
+      resize(260 + i * 10)
+      act(() => { controller.renderAtDeterministic(8) })
+      const { scale, tx, playheadX } = pulseBridge().getFrame()!
+      expect(scale).toBeLessThanOrEqual(maxScale)
+      expect(Math.abs(1000 * scale + tx - playheadX)).toBeLessThanOrEqual(9.5)
+    }
+    expect(pulseBridge().getFrame()!.scale).toBe(maxScale)
+    expect(rebuild).toHaveBeenCalledTimes(1)
+    expect(rebuild.mock.calls[0][0].scaleAtTimeSec(8)).toBe(maxScale)
+    expect(worker).toHaveBeenCalledTimes(1)
+  }, 15000)
+
+  it('evicts the least recently used time camera after six distinct Overview scales', async () => {
+    const { render } = await scoreViewport({ scrollFraming: 'overview', overviewStaffPx: 24 })
+    const rebuild = vi.spyOn(scrollCamera, 'createTimeScrollCamera')
+    const zoom = (overviewStaffPx: number) => act(() => render(false, bundle, { overviewStaffPx }))
+    for (const px of [25, 26, 27, 28, 29, 24]) zoom(px)
+    expect(rebuild).toHaveBeenCalledTimes(5)
+    zoom(30)
+    zoom(24)
+    expect(rebuild).toHaveBeenCalledTimes(6)
+    zoom(25)
+    expect(rebuild).toHaveBeenCalledTimes(7)
+  }, 15000)
+
+  it('builds one time camera when a directed plan settles during drag and is replayed on release', async () => {
+    const { pointer, toggle, finish } = await scoreViewport()
+    const rebuild = vi.spyOn(scrollCamera, 'createTimeScrollCamera')
+    pointer('pointerdown', 400)
+    pointer('pointermove', 380)
+    toggle(true)
+    await finish()
+    expect(rebuild).toHaveBeenCalledTimes(1)
+    pointer('pointerup', 380)
+    expect(rebuild).toHaveBeenCalledTimes(1)
+    toggle(false)
+    expect(rebuild).toHaveBeenCalledTimes(1)
+  }, 15000)
+
+  it('reuses warm cameras and publishes once before paint for each framing or zoom change', async () => {
+    const { render, pulseBridge, geometry, getLayoutFrame } = await scoreViewport()
+    act(() => render(true))
+    const rebuild = vi.spyOn(scrollCamera, 'createTimeScrollCamera')
+    const disconnect = vi.spyOn(ResizeObserver.prototype, 'disconnect')
+    const bridge = pulseBridge()
+    const directed = bridge.getFrame()!.scale
+    const frames: PulseStripFrameSnapshot[] = []
+    const unsubscribe = bridge.subscribe(() => {
+      const frame = bridge.getFrame()
+      if (frame) frames.push(frame)
+    })
+    const change = (scrollFraming: AppUIState['scrollFraming'], overviewStaffPx: number | null, builds: number) => {
+      frames.length = 0
+      rebuild.mockClear()
+      act(() => render(true, bundle, { scrollFraming, overviewStaffPx }))
+      const scale = geometry().scale
+      expect(rebuild).toHaveBeenCalledTimes(builds)
+      expect(disconnect).not.toHaveBeenCalled()
+      expect(frames).toHaveLength(1)
+      expect(getLayoutFrame()).toBe(frames[0])
+      expect(frames[0].scrollFraming).toBe(scrollFraming)
+      expect(frames[0].scale).toBeCloseTo(scale, 6)
+      return scale
+    }
+    const small = change('overview', 24, 1)
+    expect(change('overview', 32, 1)).toBeCloseTo(small * 32 / 24, 5)
+    // Fit-all reuses the initial directed preview's camera at the same scale.
+    expect(change('overview', null, 0)).toBeGreaterThan(small * 32 / 24)
+    expect(change('overview', 24, 0)).toBeCloseTo(small, 6)
+    expect(change('directed', 24, 0)).toBeCloseTo(directed, 6)
+    unsubscribe()
+  }, 15000)
+
+  it('applies hidden Overview zoom on the first frame of a same-size keep-alive return', async () => {
+    const { render, pulseBridge, geometry, stage } = await scoreViewport({
+      scrollFraming: 'overview', overviewStaffPx: 24,
+    })
+    act(() => render(true, bundle, { overviewStaffPx: 24 }))
+    const bridge = pulseBridge()
+    const before = geometry().scale
+    const rebuild = vi.spyOn(scrollCamera, 'createTimeScrollCamera')
+    act(() => render(true, bundle, { scrollMode: 'paged', overviewStaffPx: 24 }))
+    act(() => render(true, bundle, { scrollMode: 'paged', overviewStaffPx: 32 }))
+    expect(bridge.isActive()).toBe(false)
+    expect(rebuild).not.toHaveBeenCalled()
+    const scales: number[] = []
+    const unsubscribe = bridge.subscribe(() => {
+      const frame = bridge.getFrame()
+      if (frame) scales.push(frame.scale)
+    })
+    act(() => render(true, bundle, { overviewStaffPx: 32 }))
+    expect(host.querySelector('.fm-score-stage')).toBe(stage)
+    expect(rebuild).toHaveBeenCalledTimes(1)
+    expect(scales[0]).toBeCloseTo(before * 32 / 24, 5)
+    expect(geometry().scale).toBeCloseTo(scales[0], 6)
+    unsubscribe()
+  }, 15000)
+
+  it('restores readiness from the settled Scroll plan when leaving an unfinished Paged render', async () => {
+    const { render, worker, stage } = await scoreViewport()
+    expect(window.__fermataScoreReady).toBe(true)
+    act(() => render(false, bundle, { scrollMode: 'paged' }))
+    expect(window.__fermataScoreReady).toBe(false)
+    act(() => render(false))
+    expect(host.querySelector('.fm-score-stage')).toBe(stage)
+    expect(window.__fermataScoreReady).toBe(true)
+    expect(worker).toHaveBeenCalledTimes(1)
+  }, 15000)
+
+  it('dispatches the director immediately when Scroll was resized while hidden', async () => {
+    const { render, worker, width, finish } = await scoreViewport()
+    vi.useFakeTimers()
+    act(() => render(false, bundle, { scrollMode: 'paged' }))
+    width.mockReturnValue(920)
+    act(() => render(false))
+    expect(worker.mock.calls.map(([, params]) => params.hostW)).toEqual([1200, 920])
+    expect(window.__fermataScoreReady).toBe(false)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+  }, 15000)
+
+  it('applies a hidden seek on the first keep-alive frame while the resize plan is uncached', async () => {
+    const { render, toggle, pulseBridge, worker, finish } = await scoreViewport()
+    toggle(true)
+    const bridge = pulseBridge()
+    const before = bridge.getFrame()!
+    act(() => render(true, bundle, { scrollMode: 'paged' }))
+    act(() => controller.seekTime(4))
+    // The passive playback subscription can correct a stale first frame before act returns.
+    const frames: PulseStripFrameSnapshot[] = []
+    const unsubscribe = bridge.subscribe(() => {
+      const frame = bridge.getFrame()
+      if (frame) frames.push(frame)
+    })
+    act(() => render(true))
+    unsubscribe()
+    const [opening] = frames
+    expect(worker).toHaveBeenCalledTimes(2)
+    expect(window.__fermataScoreReady).toBe(false)
+    expect(opening.timeSec).toBe(4)
+    expect(opening.tx).not.toBe(before.tx)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+    expect(bridge.getFrame()!.tx).toBeCloseTo(opening.tx, 6)
+  }, 15000)
+
+  it('reattaches to a pending director plan when its keep-alive slot returns', async () => {
+    const { render, finish, worker } = await scoreViewport({ deferInitialPlan: true })
+    act(() => render(false, bundle, { scrollMode: 'paged' }))
+    act(() => render(false))
+    expect(worker).toHaveBeenCalledTimes(1)
+    expect(window.__fermataScoreReady).toBe(false)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+  }, 15000)
+
+  it('keeps an active Overview drag at 24px until releasing into the new 32px zoom', async () => {
+    const { stage, pointer, geometry, render, pulseBridge } = await scoreViewport({
+      scrollFraming: 'overview', overviewStaffPx: 24,
+    })
+    act(() => render(true, bundle, { overviewStaffPx: 24 }))
+    pointer('pointerdown', 800)
+    pointer('pointermove', 780)
+    const before = pulseBridge().getFrame()!
+    act(() => render(true, bundle, { overviewStaffPx: 32 }))
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(true)
+    expect(geometry().scale).toBeCloseTo(before.scale, 6)
+    pointer('pointermove', 760)
+    expect(pulseBridge().getFrame()!.perfTick).toBeGreaterThan(before.perfTick)
+    pointer('pointerup', 760)
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(false)
+    expect(geometry().scale).toBeCloseTo(before.scale * 32 / 24, 5)
+  }, 15000)
+
+  it.each(['overview', 'directed'] as const)('scrolls the last 27px in %s framing at minimum scale on a 45px host', async scrollFraming => {
+    const movement = scoreWithParts(Array(4).fill(instruments).flat())
+    const slot = scrollFraming === 'directed' ? { ...recording, alignment: [] } : recording
+    const { stage, render, width, height, geometry, getLayoutFrame } = await scoreViewport({
+      scrollFraming, movement, slot,
+    })
+    const viewport = stage.closest<HTMLElement>('.fermata-verovio-host')!
+    height.mockReturnValue(45)
+    width.mockImplementation(() => viewport.style.overflowY === 'auto' &&
+      parseFloat(stage.style.height) > viewport.clientHeight ? 516 : 522)
+    width.mockClear()
+    act(() => render(true, movement))
+    expect(geometry().scale).toBeCloseTo(0.001, 6)
+    expect(stage.style.height).toBe('72px')
+    expect(viewport.style.overflowY).toBe('auto')
+    expect(width.mock.results.map(result => result.value)).toEqual([516])
+    expect(getLayoutFrame()).toMatchObject({ hostW: 516, gutterWidth: 84 })
+    act(() => { controller.renderAtDeterministic(1) })
+    expect(stage.style.height).toBe('72px')
+    expect(stage.querySelector('.fm-score-strip')!.getAttribute('height')).toBe('72')
+    viewport.scrollTop = 27
+    act(() => render(false, movement))
+    expect(viewport.scrollTop).toBe(27)
+    height.mockReturnValue(72)
+    act(() => render(true, movement))
+    expect(viewport.style.overflowY).toBe('hidden')
+    expect(viewport.scrollTop).toBe(0)
+    expect(stage.style.width).toBe('522px')
+  }, 15000)
+
+  it.each([
+    ['directed', 56], ['overview', null], ['overview', 24],
+  ] as const)('keeps all 522px on vertical shrink in %s at %s staff px', async (scrollFraming, overviewStaffPx) => {
+    const { stage, render, resize, width, height, pulseBridge } = await scoreViewport({ scrollFraming, overviewStaffPx })
+    resize(625, 522)
+    expect(stage.style.height).toBe('625px')
+    const viewport = stage.closest<HTMLElement>('.fermata-verovio-host')!
+    vi.spyOn(stage, 'offsetHeight', 'get').mockImplementation(() => parseFloat(stage.style.height))
+    // Chrome reserves a 6px scrollbar before clientWidth is read if the old stage still overflows.
+    width.mockImplementation(() => viewport.style.overflowY !== 'hidden' && stage.offsetHeight > viewport.clientHeight
+      ? 516 : 522)
+    height.mockReturnValue(585)
+    width.mockClear()
+    act(() => render(true, bundle, { overviewStaffPx }))
+    expect(width.mock.results.map(result => result.value)).toEqual([522])
+    expect(viewport.className).not.toMatch(/\boverflow-y-/)
+    expect(viewport.style.overflowY).toBe('hidden')
+    expect([stage.style.width, stage.style.height]).toEqual(['522px', '585px'])
+    expect(pulseBridge().getFrame()!.hostW).toBe(522)
+  }, 15000)
+
+  async function overviewWithScrollbar(initialZoom: number) {
+    const { stage, render, pointer, width, height, pulseBridge } = await scoreViewport({
+      scrollFraming: 'overview', movement: tallScore, overviewStaffPx: initialZoom,
+    })
+    const viewport = stage.closest<HTMLElement>('.fermata-verovio-host')!
+    // This score fits at 24px and overflows at 32px. A 6px scrollbar crosses the gutter breakpoint.
+    height.mockReturnValue(500)
+    vi.spyOn(stage, 'offsetHeight', 'get').mockImplementation(() => parseFloat(stage.style.height))
+    width.mockImplementation(() => stage.offsetHeight > viewport.clientHeight ? 516 : 522)
+    const zoom = (overviewStaffPx: number | null) => act(() => render(true, tallScore, { overviewStaffPx }))
+    zoom(initialZoom)
+    return { stage, viewport, pointer, width, pulseBridge, zoom }
+  }
+
+  it('measures the fixed Overview scrollbar before publishing a zoom change', async () => {
+    const { stage, viewport, width, pulseBridge, zoom } = await overviewWithScrollbar(24)
+    expect(stage.style.width).toBe('522px')
+    width.mockClear()
+    zoom(32)
+    expect(width.mock.results.map(result => result.value)).toEqual([516])
+    expect(pulseBridge().getFrame()).toMatchObject({ hostW: 516, gutterWidth: 84 })
+    viewport.scrollTop = 50
+    zoom(24)
+    expect(viewport.scrollTop).toBe(0)
+    expect(stage.style.width).toBe('522px')
+  }, 15000)
+
+  it.each([[24, 32, 522, 516], [32, 24, 516, 522], [32, null, 516, 522]] as const)(
+    'preserves scrollbar state at %ipx during drag and publishes once on release into %s',
+    async (from, to, dragW, releaseW) => {
+      const { stage, viewport, pointer, width, pulseBridge, zoom } = await overviewWithScrollbar(from)
+      width.mockImplementation(() => {
+        // A layout read clamps scrollTop if the stage was temporarily shrunk.
+        if (viewport.style.overflowY === 'auto' && stage.offsetHeight > viewport.clientHeight) return 516
+        viewport.scrollTop = 0
+        return 522
+      })
+      expect(stage.style.width).toBe(`${dragW}px`)
+      const dragH = stage.style.height
+      if (from === 32) expect(dragH).toBe('579px')
+      const scrollTop = dragW === 516 ? 50 : 0
+      viewport.scrollTop = scrollTop
+      pointer('pointerdown', 400)
+      pointer('pointermove', 380)
+      width.mockClear()
+      zoom(to)
+      pointer('pointermove', 370)
+      expect(viewport.style.overflowY).toBe(dragW === 516 ? 'auto' : 'hidden')
+      expect(viewport.classList.contains('overflow-y-hidden')).toBe(false)
+      expect(width.mock.results.map(result => result.value)).not.toContain(releaseW)
+      expect(stage.style.height).toBe(dragH)
+      expect(viewport.scrollTop).toBe(scrollTop)
+      const before = pulseBridge().getFrame()!
+      expect(before.hostW).toBe(dragW)
+      width.mockClear()
+      pointer('pointerup', 365)
+      expect(width.mock.results.map(result => result.value)).toEqual([releaseW])
+      expect(viewport.style.overflowY).toBe(releaseW === 516 ? 'auto' : 'hidden')
+      expect(viewport.scrollTop).toBe(0)
+      expect(stage.style.width).toBe(`${releaseW}px`)
+      expect(viewport.clientWidth).toBe(releaseW)
+      const frame = pulseBridge().getFrame()!
+      expect(frame.revision).toBe(before.revision + 1)
+      expect(frame.hostW).toBe(releaseW)
+      if (releaseW === 516) expect(frame.gutterWidth).toBe(84)
+      else expect(frame.gutterWidth).toBeGreaterThan(84)
+    }, 15000
+  )
+
+  it('releases the frozen Overview scrollbar after an interactive __renderAt', async () => {
+    const { stage, viewport, pointer, pulseBridge, zoom } = await overviewWithScrollbar(32)
+    vi.useFakeTimers()
+    act(() => { window.__renderAt!(1) })
+    pointer('pointerdown', 400)
+    pointer('pointermove', 380)
+    expect(controller.isDeterministic()).toBe(true)
+    const anchor = pulseBridge().getFrame()!
+    zoom(24)
+    expect(pulseBridge().getFrame()).toMatchObject({ hostW: 516, scale: anchor.scale })
+    expect(stage.style.height).toBe('579px')
+    const before = pulseBridge().getFrame()!
+    pointer('pointerup', 365)
+    expect(stage.style.width).toBe('522px')
+    expect(viewport.clientWidth).toBe(522)
+    const released = pulseBridge().getFrame()!
+    expect(released).toMatchObject({ revision: before.revision + 1, hostW: 522, perfTick: controller.getFrame().perfTick })
+    expect(released.gutterWidth).toBeGreaterThan(84)
+    expect(released.scale).toBeCloseTo(anchor.scale * 24 / 32, 5)
+  }, 15000)
+
+  it('retains scrollable height while dragging an explicitly zoomed Overview', async () => {
+    const { stage, geometry, toggle, pointer } = await scoreViewport({
+      scrollFraming: 'overview', movement: tallScore, overviewStaffPx: 56,
+    })
+    expect(stage.closest<HTMLElement>('.fermata-verovio-host')!.style.overflowY).toBe('auto')
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    const before = geometry()
+    expect(parseFloat(before.height)).toBeGreaterThan(600)
+    expect(toggle(true)).toEqual(before)
+    pointer('pointercancel', 720)
+    expect(geometry()).toEqual(before)
+  }, 15000)
+
+  it.each(['jump', 'release'])('publishes the controller frame on %s with a deferred drag and collapsed host', async end => {
+    const { render, pointer, width, resize, geometry, pulseBridge } = await scoreViewport({
+      scrollFraming: 'overview', overviewStaffPx: 24,
+    })
+    vi.useFakeTimers()
+    pointer('pointerdown', 400)
+    pointer('pointermove', 380)
+    act(() => render(true, bundle, { overviewStaffPx: 32 }))
+    const before = pulseBridge().getFrame()!
+    width.mockReturnValue(0)
+    if (end === 'jump') act(() => { window.__renderAt!(4) })
+    else pointer('pointerup', 365)
+    const { timeSec, perfTick } = controller.getFrame()
+    if (end === 'jump') expect(perfTick).toBe(960)
+    expect(pulseBridge().getFrame()).toMatchObject({ revision: before.revision + 1, timeSec, perfTick })
+    resize(600, 1200)
+    expect(geometry().scale).toBeCloseTo(before.scale * 32 / 24, 5)
+  }, 15000)
+
+  it('lays out an initially collapsed score on the first visible toggle before the observer fires', async () => {
+    const { worker, toggle, width, getLayoutFrame, finish, resize } = await scoreViewport({ initiallyCollapsed: true })
+    vi.useFakeTimers()
+    width.mockReturnValue(522)
+    expect(toggle(true).height).toBe('560px')
+    expect(getLayoutFrame()).toMatchObject({ hostW: 522, timeSec: 0 })
+    expect(worker).toHaveBeenCalledTimes(1)
+    expect(worker.mock.calls[0][1]).toMatchObject({ hostW: 522, hostH: 560 })
+    resize(560, 522)
+    act(() => vi.advanceTimersByTime(200))
+    expect(worker).toHaveBeenCalledTimes(1)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+  }, 15000)
+
+  it('lays out a collapsed keep-alive scene before paint on returning from Paged', async () => {
+    const { render, worker, width, height, getLayoutFrame, finish } = await scoreViewport({ initiallyCollapsed: true })
+    act(() => render(false, bundle, { scrollMode: 'paged' }))
+    width.mockReturnValue(522)
+    height.mockReturnValue(560)
+    act(() => render(true))
+    expect(getLayoutFrame()).toMatchObject({ hostW: 522, timeSec: 0 })
+    expect(worker).toHaveBeenCalledTimes(1)
+    await finish()
+  }, 15000)
+
+  it.each([true, false])('dispatches immediately after collapse and debounces subsequent resizes (initially collapsed = %s)', async initiallyCollapsed => {
+    const { resize, worker, finish } = await scoreViewport({ initiallyCollapsed })
+    vi.useFakeTimers()
+    worker.mockClear()
+    if (!initiallyCollapsed) resize(0, 0)
+    expect(worker).not.toHaveBeenCalled()
+    resize(560, 522)
+    expect(worker).toHaveBeenCalledTimes(1)
+    expect(worker.mock.calls[0][1]).toMatchObject({ hostW: 522, hostH: 560 })
+    await finish()
+    resize(550, 522)
+    act(() => vi.advanceTimersByTime(179))
+    expect(worker).toHaveBeenCalledTimes(1)
+    act(() => vi.advanceTimersByTime(1))
+    expect(worker).toHaveBeenCalledTimes(2)
+    await finish()
+  }, 15000)
+
+  it('dispatches immediately when a BeatMap height reset restores a collapsed score before the observer', async () => {
+    const { toggle, slide, worker, resize, finish } = await scoreViewport()
+    vi.useFakeTimers()
+    toggle(true)
+    await finish()
+    worker.mockClear()
+    resize(0, 0)
+    slide(60, 0)
+    expect(worker).toHaveBeenCalledTimes(1)
+    expect(worker.mock.calls[0][1]).toMatchObject({ hostW: 1200, hostH: 540 })
+    resize(540, 1200)
+    act(() => vi.advanceTimersByTime(180))
+    expect(worker).toHaveBeenCalledTimes(1)
+    await finish()
+  }, 15000)
+
+  it('preserves the directed stage through a zero-width collapse and same-size restore', async () => {
+    const { stage, toggle, finish, resize, worker } = await scoreViewport()
+    toggle(true)
+    await finish()
+    expect(stage.style.height).toBe('560px')
+    resize(500, 0)
+    expect(stage.style.height).toBe('560px')
+    resize(560, 1200)
+    expect(stage.style.height).toBe('560px')
+    expect(worker).toHaveBeenCalledTimes(2)
+  }, 15000)
+
+  it.each(['resolve', 'reject', 'still pending'])('restores Directed after collapse and retries only failed plans (Worker %s)', async outcome => {
+    const { resize, render, worker, finish, width, height } = await scoreViewport({ deferInitialPlan: true })
+    resize(500, 0)
+    act(() => render(false, bundle, { scrollFraming: 'overview' }))
+    if (outcome !== 'still pending') await finish(outcome === 'reject' ? new Error('discarded plan') : undefined)
+
+    width.mockReturnValue(1200)
+    height.mockReturnValue(600)
+    act(() => render(false, bundle, { scrollFraming: 'directed' }))
+    const expectedRequests = outcome === 'reject' ? 2 : 1
+    expect(worker).toHaveBeenCalledTimes(expectedRequests)
+    if (outcome !== 'resolve') {
+      expect(window.__fermataScoreReady).toBe(false)
+      act(() => render(false, bundle, { overviewStaffPx: 24 }))
+      expect(worker).toHaveBeenCalledTimes(expectedRequests)
+      await finish()
+    }
+    expect(window.__fermataScoreReady).toBe(true)
+  }, 15000)
+
+  it.each([[500, 0], [1, 1200]])('applies an Overview zoom change after restoring from %ipx high by %ipx wide', async (h, w) => {
+    const { geometry, resize, render } = await scoreViewport({ scrollFraming: 'overview', overviewStaffPx: 24 })
+    const before = geometry()
+    resize(h, w)
+    act(() => render(false, bundle, { overviewStaffPx: 32 }))
+    expect(geometry()).toEqual(before)
+    resize(600, 1200)
+    expect(geometry().scale).toBeCloseTo(before.scale * 32 / 24, 5)
+  }, 15000)
+
+  it('repairs a stale stage height even when the directed projection height is unchanged', async () => {
+    const { stage, toggle, finish } = await scoreViewport()
+    toggle(true)
+    await finish()
+    stage.style.height = '500px'
+    act(() => controller.seekTime(1))
+    expect(stage.style.height).toBe('560px')
+  }, 15000)
+
+  it('keeps a newer slider preview on release after a cached drag commit', async () => {
+    const { stage, worker, finish, toggle, slide, pointer } = await scoreViewport()
+    toggle(true)
+    await finish()
+    vi.useFakeTimers()
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    toggle(false)
+    toggle(true)
+    slide(80, 240)
+    pointer('pointerup', 720)
+    expect(stage.style.width).toBe('960px')
+    expect(stage.style.height).toBe('520px')
+    act(() => vi.advanceTimersByTime(179))
+    expect(worker).toHaveBeenCalledTimes(2)
+    act(() => vi.advanceTimersByTime(1))
+    expect(worker).toHaveBeenCalledTimes(3)
+    await finish()
+    expect(stage.style.height).toBe('520px')
+  }, 15000)
+
+  it.each([true, false])('refits an open sidebar immediately when commentaryAutoHide becomes %s', async commentaryAutoHide => {
+    const movement = { ...bundle, enabledPlugins: ['score-verovio', 'multi-level-commentary'] }
+    const { stage, worker, render, width } = await scoreViewport({ movement })
+    const sidebar = { sidebarOpen: true, sidebarWidth: 240 }
+    act(() => render(false, movement, { ...sidebar, commentaryAutoHide: !commentaryAutoHide }))
+
+    // The overlay frees the sidebar column. No ResizeObserver delivery or debounce should be needed.
+    const hostW = 1200 + (commentaryAutoHide ? sidebar.sidebarWidth : -sidebar.sidebarWidth)
+    width.mockReturnValue(hostW)
+    act(() => render(false, movement, { ...sidebar, commentaryAutoHide }))
+    expect(stage.style.width).toBe(`${hostW}px`)
+    expect(worker.mock.calls.map(([, params]) => params.hostW)).toEqual([1200, hostW])
+  }, 15000)
+
+  it('refits immediately when enabling the commentary plugin adds a sidebar column', async () => {
+    const movement = { ...bundle, enabledPlugins: ['score-verovio'] }
+    const { stage, worker, render, width } = await scoreViewport({ movement })
+    const sidebar = { sidebarOpen: true, sidebarWidth: 240, commentaryAutoHide: false }
+    act(() => render(false, movement, sidebar))
+    width.mockReturnValue(960)
+    act(() => render(false, { ...movement, enabledPlugins: ['score-verovio', 'multi-level-commentary'] }, sidebar))
+    expect(stage.style.width).toBe('960px')
+    expect(worker.mock.calls.map(([, params]) => params.hostW)).toEqual([1200, 960])
+  }, 15000)
+
+  it('previews both sliders synchronously and debounces only the Worker dispatch', async () => {
+    const { stage, worker, finish, toggle, slide, resize } = await scoreViewport()
+    vi.useFakeTimers()
+    toggle(true)
+    expect(worker).toHaveBeenCalledTimes(2)
+    await finish()
+    slide(60, 0)
+    expect(window.__fermataScoreReady).toBe(false)
+    expect(stage.style.height).toBe('540px')
+    expect(worker).toHaveBeenCalledTimes(2)
+    act(() => vi.advanceTimersByTime(100))
+    slide(60, 240)
+    expect(stage.style.width).toBe('960px')
+    resize(540, 960)
+    act(() => vi.advanceTimersByTime(179))
+    expect(worker).toHaveBeenCalledTimes(2)
+    act(() => vi.advanceTimersByTime(1))
+    expect(worker).toHaveBeenCalledTimes(3)
+    expect(worker.mock.calls[2][1]).toMatchObject({ hostW: 960, hostH: 540 })
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+  }, 15000)
+
+  it('resizes the preview before the first director reply and ignores superseded plans', async () => {
+    const { stage, worker, finish, toggle, resize, geometry } = await scoreViewport({ deferInitialPlan: true })
+    expect(geometry().height).toBe('600px')
+    expect(toggle(true).height).toBe('560px')
+    vi.useFakeTimers()
+    resize(560, 500)
+    expect(stage.style.width).toBe('500px')
+    expect(worker).toHaveBeenCalledTimes(2)
+    const preview = geometry()
+    await finish()
+    await finish()
+    expect(geometry()).toEqual(preview)
+    expect(stage.style.width).toBe('500px')
+    act(() => vi.advanceTimersByTime(180))
+    expect(worker.mock.calls[2][1]).toMatchObject({ hostW: 500, hostH: 560, gutterWidth: 84 })
+    await finish()
+    expect(geometry().height).toBe('560px')
+  }, 15000)
+
+  it('keeps interactive __renderAt on the resized viewport until the director replies', async () => {
+    const { stage, finish, toggle, geometry, pulseBridge, resize } = await scoreViewport()
+    expect(window.__fermataScoreReady).toBe(true)
+    const preview = toggle(true)
+    act(() => { window.__renderAt!(1) })
+    expect(stage.style.height).toBe('560px')
+    expect(geometry().offsetY).toBeCloseTo(preview.offsetY, 2)
+    expect(window.__fermataScoreReady).toBe(false)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+    expect(pulseBridge().getFrame()!.timeSec).toBe(1)
+    // The controller remains deterministic across subsequent resizes.
+    vi.useFakeTimers()
+    resize(520, 516)
+    act(() => { window.__renderAt!(2) })
+    expect(stage.style.height).toBe('520px')
+    expect(pulseBridge().getFrame()).toMatchObject({ hostW: 516, gutterWidth: 84, timeSec: 2 })
+    expect(window.__fermataScoreReady).toBe(false)
+    act(() => vi.advanceTimersByTime(180))
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+  }, 15000)
+
+  it('publishes one frame when opening BeatMap resizes the score and the first subscriber joins', async () => {
+    const { toggle, pulseBridge, getLayoutFrame, width, finish } = await scoreViewport()
+    const bridge = pulseBridge()
+    expect(bridge.getFrame()).toBeNull()
+    width.mockReturnValue(920)
+    toggle(true)
+    const opening = getLayoutFrame()
+    expect(opening).toMatchObject({ revision: 1, hostW: 920 })
+    const unsubscribe = bridge.subscribe(vi.fn())
+    expect(bridge.getFrame()).toBe(opening)
+    unsubscribe()
+    expect(bridge.getFrame()).toBe(opening)
+    await finish()
+    expect(bridge.getFrame()!.revision).toBe(2)
+  }, 15000)
+
+  function useWideOpeningHeader() {
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(500)
+    // Make the opening header determine the directed anchor instead of the 30% default.
+    vi.spyOn(scrollCamera, 'buildCameraKnots').mockImplementation(([first]) => [
+      { tick: 0, x: first.left + 5348.3, mNum: 1 }, { tick: 3840, x: first.left + 10000, mNum: 2 },
+    ])
+  }
+
+  it.each([
+    { pending: 'first plan', hostW: 1200 },
+    { pending: 'width change', hostW: 900 }, // The narrower viewport caps the old plan's anchor.
+  ])('matches the settled playheadX on the toggle frame during a pending $pending', async ({ pending, hostW }) => {
+    useWideOpeningHeader()
+    const { worker, resize, height, render, getLayoutFrame, pulseBridge, finish } = await scoreViewport({
+      movement: tallScore, deferInitialPlan: pending === 'first plan',
+    })
+    if (pending === 'width change') {
+      vi.useFakeTimers()
+      resize(500, hostW)
+      act(() => vi.advanceTimersByTime(180))
+    }
+    expect(worker.mock.lastCall![1]).toMatchObject({ hostW, hostH: 500 })
+    height.mockReturnValue(460)
+    act(() => render(true, tallScore))
+    const opening = getLayoutFrame()!
+    expect(opening.hostW).toBe(hostW)
+    expect(worker.mock.lastCall![1]).toMatchObject({ hostW, hostH: 460, gutterWidth: opening.gutterWidth })
+
+    await finish() // Superseded request for the closed BeatMap.
+    expect(window.__fermataScoreReady).toBe(false)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+    const committed = pulseBridge().getFrame()!
+    expect(committed.revision).toBeGreaterThan(opening.revision)
+    expect(committed.playheadX).toBe(opening.playheadX)
+  }, 15000)
+
+  it('matches the settled playhead after a gutter-only change in live and deterministic frames', async () => {
+    const createGutter = vi.spyOn(staffGutter, 'createStaffGutterController')
+    const { worker, render, getLayoutFrame, pulseBridge, finish } = await scoreViewport()
+    const { hostW, hostH, gutterWidth } = worker.mock.calls[0][1]
+    const gutter = createGutter.mock.results.at(-1)!.value
+    vi.spyOn(gutter, 'computePreferredWidth').mockReturnValue(gutterWidth - 12)
+    // A zoom preference change remeasures the directed viewport at the same host size.
+    act(() => render(true, bundle, { overviewStaffPx: 24 }))
+    expect(worker.mock.lastCall![1]).toMatchObject({ hostW, hostH, gutterWidth: gutterWidth - 12 })
+    const opening = getLayoutFrame()!
+    act(() => { window.__renderAt!(2) })
+    const deterministic = pulseBridge().getFrame()!
+    await finish()
+    const settled = pulseBridge().getFrame()!
+    expect(opening.playheadX).toBe(settled.playheadX)
+    expect(deterministic.playheadX).toBe(settled.playheadX)
+    expect(deterministic.tx).toBeCloseTo(settled.tx, 6)
+  }, 15000)
+
+  it('keeps playheadX fixed when a height-only BeatMap toggle shrinks the pending shot', async () => {
+    useWideOpeningHeader()
+    const samples = vi.spyOn(trajectory, 'samplePresentationPlan')
+    const { stage, height, render, getLayoutFrame, pulseBridge, finish } = await scoreViewport({ movement: tallScore })
+    const line = stage.querySelector<HTMLElement>('.fm-playhead-line')!
+    const before = line.style.transform
+    const { scale, playheadX } = samples.mock.results.at(-1)!.value
+
+    height.mockReturnValue(460)
+    act(() => render(true, tallScore))
+    const opening = getLayoutFrame()!
+    expect(opening.scale).toBeLessThan(scale)
+    expect(opening.playheadX).toBe(playheadX)
+    expect(line.style.transform).toBe(before)
+
+    await finish()
+    const committed = pulseBridge().getFrame()!
+    expect(committed.revision).toBeGreaterThan(opening.revision)
+    expect(committed.playheadX).toBe(opening.playheadX)
+    expect(line.style.transform).toBe(before)
+  }, 15000)
+
+  it('recenters on the toggle commit before the worker replies and reuses both directed plans', async () => {
+    const { worker, finish, toggle, geometry, resize } = await scoreViewport()
+    const closed = geometry()
+    expect(closed.height).toBe('600px')
+    vi.useFakeTimers()
+    const opening = toggle(true)
+    expect(opening.height).toBe('560px')
+    expect(opening.y).toBeGreaterThan(closed.y)
+    expect(opening.scale).toBeCloseTo(closed.scale, 6)
+    expect(opening.offsetY).toBeCloseTo(closed.offsetY - 20, 2)
+    expect(worker.mock.calls.map(([, params]) => params.hostH)).toEqual([600, 560])
+    resize(560)
+    act(() => vi.advanceTimersByTime(200))
+    expect(worker).toHaveBeenCalledTimes(2)
+    await finish()
+    const opened = geometry()
+    const rebuild = vi.spyOn(scrollCamera, 'createTimeScrollCamera')
+    for (let i = 0; i < 6; i++) {
+      expect(toggle(false)).toEqual(closed)
+      expect(toggle(true)).toEqual(opened)
+    }
+    expect(rebuild).not.toHaveBeenCalled()
+    expect(worker).toHaveBeenCalledTimes(2)
+  }, 15000)
+
+  it.each(['before', 'after'])('reuses the open plan when BeatMap reopens %s Worker settlement', async when => {
+    vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(522)
+    const { worker, finish, toggle, geometry } = await scoreViewport()
+    const closed = geometry()
+    toggle(true)
+    expect(worker.mock.calls[1][1]).toMatchObject({ hostW: 522, hostH: 560 })
+    expect(toggle(false)).toEqual(closed)
+    if (when === 'after') {
+      await finish()
+      expect(geometry()).toEqual(closed)
+      expect(window.__fermataScoreReady).toBe(true)
+    }
+    expect(toggle(true).height).toBe('560px')
+    expect(worker).toHaveBeenCalledTimes(2)
+    if (when === 'before') {
+      expect(window.__fermataScoreReady).toBe(false)
+      await finish()
+    }
+    expect(window.__fermataScoreReady).toBe(true)
+    expect(geometry().height).toBe('560px')
+  }, 15000)
+
+  it('fits during a live resize and ignores stale worker results after a cached toggle', async () => {
+    const { worker, finish, toggle, geometry, resize } = await scoreViewport()
+    const closed = geometry()
+    toggle(true)
+    await finish()
+    vi.useFakeTimers()
+    resize(40)
+    expect(geometry().height).toBe('40px')
+    expect(geometry().scale).toBeLessThan(closed.scale)
+    expect(worker).toHaveBeenCalledTimes(2)
+    act(() => vi.advanceTimersByTime(180))
+    expect(worker).toHaveBeenCalledTimes(3)
+    expect(toggle(false)).toEqual(closed)
+    await finish()
+    expect(geometry()).toEqual(closed)
+    expect(worker).toHaveBeenCalledTimes(3)
+  }, 15000)
+
+  it('reuses a worker plan that settles during the resize debounce for the same height', async () => {
+    const { worker, finish, toggle, resize, geometry } = await scoreViewport()
+    vi.useFakeTimers()
+    toggle(true)
+    resize(540)
+    resize(560)
+    await finish()
+    act(() => vi.advanceTimersByTime(179))
+    expect(window.__fermataScoreReady).toBe(false)
+    act(() => vi.advanceTimersByTime(1))
+    expect(worker.mock.calls.map(([, params]) => params.hostH)).toEqual([600, 560])
+    expect(window.__fermataScoreReady).toBe(true)
+    expect(geometry().height).toBe('560px')
+  }, 15000)
+
+  it('keeps the last six viewport plans in order of use and cancels superseded resizes', async () => {
+    const { worker, finish, resize } = await scoreViewport()
+    vi.useFakeTimers()
+    const settleResize = async (h: number) => {
+      resize(h)
+      act(() => vi.advanceTimersByTime(180))
+      await finish()
+    }
+    for (const h of [590, 580, 570, 560, 550]) await settleResize(h)
+    resize(600) // Refresh the oldest plan so that 590 is evicted next.
+    await settleResize(540)
+    resize(530)
+    resize(600)
+    act(() => vi.advanceTimersByTime(180))
+    expect(worker).toHaveBeenCalledTimes(7)
+    await settleResize(590)
+    expect(worker.mock.calls.map(([, params]) => params.hostH)).toEqual([600, 590, 580, 570, 560, 550, 540, 590])
+  }, 15000)
+
+  it.each(['directed', 'overview'] as const)('keeps the directed playhead fixed after a 490px to 270px drag from %s', async scrollFraming => {
+    // At 270px the header sets the directed anchor while the frozen shot still fits at 30%.
+    vi.spyOn(scrollCamera, 'buildCameraKnots').mockImplementation(([first]) => [
+      { tick: 0, x: first.left + 810.8, mNum: 1 }, { tick: 3840, x: first.left + 10000, mNum: 2 },
+    ])
+    const { width, toggle, finish, resize, pointer, pulseBridge, render } = await scoreViewport({
+      movement: tallScore, scrollFraming,
+    })
+    width.mockReturnValue(490)
+    toggle(true)
+    if (scrollFraming === 'directed') await finish()
+    vi.useFakeTimers()
+    pointer('pointerdown', 240)
+    pointer('pointermove', 220)
+    expect(pulseBridge().getFrame()!.hostW).toBe(490)
+    if (scrollFraming === 'overview') {
+      act(() => render(true, tallScore, { scrollFraming: 'directed' }))
+      await finish()
+    }
+    resize(560, 270)
+    const preview = pulseBridge().getFrame()!
+    expect(preview.hostW).toBe(270)
+    act(() => vi.advanceTimersByTime(180))
+    await finish()
+    expect(pulseBridge().getFrame()!.playheadX).toBe(preview.playheadX)
+    pointer('pointerup', 220)
+    const released = pulseBridge().getFrame()!
+    expect(released.playheadX).toBeCloseTo(147.55, 2)
+    expect(preview.playheadX).toBe(released.playheadX)
+  }, 15000)
+
+  it('refits the directed playhead on a gutter-only drag resize', async () => {
+    const createGutter = vi.spyOn(staffGutter, 'createStaffGutterController')
+    const { pointer, render, finish, pulseBridge } = await scoreViewport()
+    act(() => render(true))
+    pointer('pointerdown', 400)
+    pointer('pointermove', 380)
+    const before = pulseBridge().getFrame()!
+    const gutter = createGutter.mock.results.at(-1)!.value
+    vi.spyOn(gutter, 'computePreferredWidth').mockReturnValue(before.gutterWidth - 12)
+    act(() => render(true, bundle, { overviewStaffPx: 24 }))
+    const preview = pulseBridge().getFrame()!
+    expect(preview.hostW).toBe(before.hostW)
+    expect(preview.gutterWidth).toBe(before.gutterWidth - 12)
+    expect(preview.playheadX).not.toBe(before.playheadX)
+    await finish()
+    pointer('pointerup', 380)
+    expect(pulseBridge().getFrame()!.playheadX).toBe(preview.playheadX)
+  }, 15000)
+
+  it('uses the same drag playhead for pending and cached widths and restores the original shot', async () => {
+    const sample = trajectory.samplePresentationPlan
+    vi.spyOn(trajectory, 'samplePresentationPlan').mockImplementation((plan, time) => {
+      const frame = sample(plan, time)
+      return { ...frame, playheadX: frame.playheadX + 37 }
+    })
+    const { stage, worker, finish, resize, pointer, pulseBridge, toggle, geometry } = await scoreViewport()
+    toggle(true)
+    await finish()
+    vi.useFakeTimers()
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    const line = stage.querySelector<HTMLElement>('.fm-playhead-line')!
+    const frame = () => {
+      const { playheadX, tx, perfTick, scale } = pulseBridge().getFrame()!
+      const lineX = parseFloat(line.style.transform.slice('translate3d('.length))
+      return { ...geometry(), pulseScale: scale, playheadX, tx, perfTick, lineX }
+    }
+    const wide = frame()
+    resize(560, 400)
+    const narrow = frame()
+    const { openingHeaderUnits } = worker.mock.calls[0][0]
+    const expectedX = computePlayheadXForScale(84, 400 - 84, openingHeaderUnits, wide.pulseScale)
+    expect(narrow.playheadX).toBe(expectedX)
+    expect(narrow.lineX).toBeCloseTo(expectedX - 1, 2)
+    act(() => vi.advanceTimersByTime(180))
+    await finish()
+    expect(frame()).toEqual(narrow)
+    resize(560, 1200)
+    expect(frame()).toEqual(wide)
+    resize(560, 400)
+    expect(frame()).toEqual(narrow)
+    pointer('pointerup', 720)
+    expect(worker).toHaveBeenCalledTimes(3)
+  }, 15000)
+
+  it.each([
+    [522, false], [490, false], [522, true], [490, true],
+  ] as const)('publishes one %ipx release before the BeatMap Worker replies (coast = %s)', async (releaseW, coast) => {
+    const { stage, toggle, finish, resize, pointer, width, worker, pulseBridge } = await scoreViewport()
+    vi.useFakeTimers()
+    pointer('pointerdown', 400)
+    pointer('pointermove', 385)
+    width.mockReturnValue(522)
+    toggle(true)
+    if (coast) vi.advanceTimersByTime(16)
+    pointer('pointermove', 375)
+    const before = pulseBridge().getFrame()!
+    expect(before.hostW).toBe(522)
+    expect(worker).toHaveBeenCalledTimes(2)
+    // The new width is visible to layout before ResizeObserver delivers it.
+    width.mockReturnValue(releaseW)
+    pointer('pointerup', 360)
+    const released = pulseBridge().getFrame()!
+    expect(released).toMatchObject({ hostW: releaseW, revision: before.revision + 1 })
+    expect(released.perfTick).toBeGreaterThan(before.perfTick)
+    if (coast) expect(controller.getFrame().perfTick).toBe(0)
+    else expect(released.perfTick).toBe(controller.getFrame().perfTick)
+    expect(stage.style.width).toBe(`${releaseW}px`)
+    if (releaseW === 490) expect(released.gutterWidth).toBe(84)
+    resize(560, releaseW)
+    expect(pulseBridge().getFrame()!.revision).toBe(released.revision)
+    expect(worker.mock.calls.map(([, params]) => params.hostW)).toEqual(
+      releaseW === 522 ? [1200, 522] : [1200, 522, 490]
+    )
+    await finish()
+    if (releaseW === 490) {
+      expect(window.__fermataScoreReady).toBe(false)
+      expect(pulseBridge().getFrame()!.revision).toBe(released.revision)
+      await finish()
+    }
+    expect(window.__fermataScoreReady).toBe(true)
+    expect(pulseBridge().getFrame()!.hostW).toBe(releaseW)
+  }, 15000)
+
+  it('publishes one drag release with a cached resize when demo playback resumes', async () => {
+    const { pointer, toggle, finish, pulseBridge, resize, stage } = await scoreViewport()
+    toggle(true)
+    await finish()
+    vi.useFakeTimers()
+    await act(async () => { await controller.play() })
+    pointer('pointerdown', 400)
+    pointer('pointermove', 385)
+    expect(controller.getFrame().isPlaying).toBe(false)
+    resize(600)
+    const before = pulseBridge().getFrame()!
+    pointer('pointerup', 365)
+    const released = pulseBridge().getFrame()!
+    expect(controller.getFrame().isPlaying).toBe(true)
+    expect(stage.style.height).toBe('600px')
+    expect(released.revision).toBe(before.revision + 1)
+    expect(released.perfTick).toBe(controller.getFrame().perfTick)
+    act(() => vi.advanceTimersByTime(32))
+    expect(pulseBridge().getFrame()!.timeSec).toBeGreaterThan(released.timeSec)
+  }, 15000)
+
+  async function playingMediaViewport() {
+    const slot = { ...recording, isDemoClock: false, objectUrl: 'blob:test' }
+    controller.setRecording(slot, false)
+    vi.spyOn(HTMLMediaElement.prototype, 'readyState', 'get').mockReturnValue(4)
+    let audio!: HTMLMediaElement
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(async function(this: HTMLMediaElement) {
+      audio = this
+    })
+    const view = await scoreViewport({ slot })
+    view.toggle(true)
+    await view.finish()
+    vi.useFakeTimers()
+    await act(async () => { await controller.play() })
+    return { ...view, audio, play }
+  }
+
+  it.each([0, 0.025])('publishes the drag release and the later media frame (advance = %ss)', async (advance) => {
+    const { pointer, pulseBridge, audio, width, finish } = await playingMediaViewport()
+    pointer('pointerdown', 400)
+    pointer('pointermove', 385)
+    expect(controller.getFrame().isPlaying).toBe(false)
+    const before = pulseBridge().getFrame()!
+    // Release sees the narrower host before ResizeObserver or the new plan arrives.
+    width.mockReturnValue(490)
+    pointer('pointerup', 365)
+    const released = pulseBridge().getFrame()!
+    expect(released).toMatchObject({ revision: before.revision + 1, hostW: 490, gutterWidth: 84 })
+    expect(released.perfTick).toBe(controller.getFrame().perfTick)
+    // The media clock can advance before the awaited play() resolves.
+    audio.currentTime += advance
+    await act(async () => {})
+    expect(controller.getFrame().isPlaying).toBe(true)
+    expect(pulseBridge().getFrame()!.revision).toBe(released.revision + 1)
+    expect(pulseBridge().getFrame()!.timeSec).toBeCloseTo(released.timeSec + advance, 6)
+    await finish()
+    expect(pulseBridge().getFrame()!.revision).toBe(released.revision + 2)
+    audio.currentTime += 0.05
+    act(() => vi.advanceTimersToNextFrame())
+    expect(pulseBridge().getFrame()!.timeSec).toBeCloseTo(audio.currentTime, 6)
+  }, 15000)
+
+  it('publishes the drag release immediately and the paused frame when media rejects play', async () => {
+    const { pointer, pulseBridge, play } = await playingMediaViewport()
+    play.mockRejectedValueOnce(new Error('play blocked'))
+    pointer('pointerdown', 400)
+    pointer('pointermove', 385)
+    const before = pulseBridge().getFrame()!
+    pointer('pointerup', 365)
+    expect(pulseBridge().getFrame()!.revision).toBe(before.revision + 1)
+    await act(async () => {})
+    expect(play).toHaveBeenCalledTimes(2)
+    expect(controller.getFrame().isPlaying).toBe(false)
+    expect(pulseBridge().getFrame()).toMatchObject({
+      revision: before.revision + 2, perfTick: controller.getFrame().perfTick,
+    })
+  }, 15000)
+
+  it.each([0.125, 60])('ignores a %spx wheel delta during a drag with deferred zoom', async deltaX => {
+    const { stage, pointer, render, pulseBridge } = await scoreViewport({
+      scrollFraming: 'overview', overviewStaffPx: 24,
+    })
+    vi.useFakeTimers()
+    act(() => render(true, bundle, { overviewStaffPx: 24 }))
+    pointer('pointerdown', 800)
+    pointer('pointermove', 780)
+    act(() => render(true, bundle, { overviewStaffPx: 32 }))
+    const before = pulseBridge().getFrame()!
+    const playback = controller.getFrame()
+    stage.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaX }))
+    act(() => vi.advanceTimersByTime(200))
+    expect(controller.getFrame()).toBe(playback)
+    expect(pulseBridge().getFrame()).toBe(before)
+    pointer('pointermove', 760)
+    expect(pulseBridge().getFrame()!.perfTick).toBeGreaterThan(before.perfTick)
+    expect(pulseBridge().getFrame()!.scale).toBe(before.scale)
+    pointer('pointerup', 760)
+    expect(pulseBridge().getFrame()!.scale).toBeCloseTo(before.scale * 32 / 24, 5)
+  }, 15000)
+
+  it('restores zero on pointercancel during a wheel scrub and applies the rejected play frame', async () => {
+    const { stage, pointer, pulseBridge, play } = await playingMediaViewport()
+    play.mockRejectedValueOnce(new Error('play blocked'))
+    stage.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaX: 60 }))
+    act(() => vi.advanceTimersToNextFrame())
+    const scrub = pulseBridge().getFrame()!
+    expect(scrub.timeSec).toBeGreaterThan(0)
+    expect(controller.getFrame()).toMatchObject({ timeSec: 0, isPlaying: false })
+    pointer('pointerdown', 400)
+    pointer('pointercancel', 400)
+    expect(play).toHaveBeenCalledTimes(2)
+    expect(pulseBridge().getFrame()).toMatchObject({ revision: scrub.revision + 1, timeSec: 0, perfTick: 0 })
+    await act(async () => {})
+    expect(controller.getFrame()).toMatchObject({ timeSec: 0, isPlaying: false })
+    expect(pulseBridge().getFrame()).toMatchObject({ revision: scrub.revision + 2, timeSec: 0, perfTick: 0 })
+  }, 15000)
+
+  async function pendingMediaResume() {
+    const view = await playingMediaViewport()
+    const { pointer, play } = view
+    let resolvePlay!: () => void
+    let rejectPlay!: (error: Error) => void
+    play.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      resolvePlay = resolve
+      rejectPlay = reject
+    }))
+    pointer('pointerdown', 400)
+    pointer('pointermove', 385)
+    pointer('pointerup', 365)
+    expect(play).toHaveBeenCalledTimes(2)
+    return { ...view, resolvePlay, rejectPlay }
+  }
+
+  it.each(['Spacebar', 'seek', '__renderAt'])('cancels a held pointer on %s at the pending media release time', async event => {
+    const { pointer, stage, pulseBridge, resolvePlay } = await pendingMediaResume()
+    const released = pulseBridge().getFrame()!
+    pointer('pointerdown', 400)
+    if (event === 'Spacebar') controller.togglePlay()
+    else if (event === 'seek') controller.seekTime(released.timeSec)
+    else window.__renderAt!(released.timeSec)
+    pointer('pointermove', 380)
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(false)
+    pointer('pointerup', 380)
+    expect(pulseBridge().getFrame()).toMatchObject({
+      revision: released.revision + 1, perfTick: released.perfTick, timeSec: released.timeSec,
+    })
+    await act(async () => { resolvePlay() })
+    expect(controller.isDeterministic()).toBe(event === '__renderAt')
+    expect(controller.getFrame().isPlaying).toBe(event === 'seek')
+  }, 15000)
+
+  it.each(['seek', 'Spacebar', '__renderAt'])('publishes once when %s interrupts a resized drag', async event => {
+    const { toggle, resize, pointer, pulseBridge, stage, geometry } = await scoreViewport({
+      scrollFraming: 'overview', movement: tallScore,
+    })
+    vi.useFakeTimers()
+    const initial = toggle(true)
+    pointer('pointerdown', 400)
+    pointer('pointermove', 380)
+    resize(480, 490)
+    expect(geometry().scale).toBeCloseTo(initial.scale, 5)
+    expect(pulseBridge().getFrame()!.revision).toBe(3)
+    if (event === 'seek') controller.seekTime(4)
+    else if (event === 'Spacebar') controller.togglePlay()
+    else window.__renderAt!(4)
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(false)
+    const { timeSec, perfTick } = controller.getFrame()
+    expect(pulseBridge().getFrame()).toMatchObject({ revision: 4, timeSec, perfTick, hostW: 490, gutterWidth: 84 })
+    expect(geometry().scale).toBeCloseTo(initial.scale * 460 / 540, 5)
+    pointer('pointerup', 360)
+    expect(pulseBridge().getFrame()!.revision).toBe(4)
+  }, 15000)
+
+  it.each(['deterministic jump', 'pause', 'paused seek'])('drops pending resume ownership on external %s before the next drag', async event => {
+    const { pointer, play, resolvePlay } = await pendingMediaResume()
+    if (event === 'deterministic jump') window.__renderAt!(4)
+    else {
+      controller.pause()
+      if (event === 'paused seek') controller.seekTime(4)
+    }
+    expect(controller.getFrame().isPlaying).toBe(false)
+    pointer('pointerdown', 400)
+    pointer('pointermove', 385)
+    pointer('pointerup', 365)
+    await act(async () => { resolvePlay() })
+    expect(play).toHaveBeenCalledTimes(2)
+    expect(controller.getFrame().isPlaying).toBe(false)
+  }, 15000)
+
+  it('cancels a held pointer as soon as media playback resumes at the same time', async () => {
+    const { pointer, stage, pulseBridge, audio, resolvePlay } = await pendingMediaResume()
+    const released = pulseBridge().getFrame()!
+    pointer('pointerdown', 400)
+    await act(async () => { resolvePlay() })
+    expect(controller.getFrame().isPlaying).toBe(true)
+    expect(pulseBridge().getFrame()!.revision).toBe(released.revision + 1)
+    pointer('pointermove', 385)
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(false)
+    audio.currentTime += 1
+    act(() => vi.advanceTimersToNextFrame())
+    const playing = pulseBridge().getFrame()!
+    expect(playing.timeSec).toBeGreaterThan(released.timeSec)
+    expect(playing.tx).not.toBeCloseTo(released.tx)
+    pointer('pointermove', 385)
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(false)
+    pointer('pointerup', 365)
+    expect(pulseBridge().getFrame()).toBe(playing)
+    expect(controller.getFrame().isPlaying).toBe(true)
+  }, 15000)
+
+  it('cancels a held click on an external seek during playback', async () => {
+    const { pointer, pulseBridge } = await playingMediaViewport()
+    controller.seekTime(1)
+    const x = pulseBridge().getFrame()!.playheadX
+    pointer('pointerdown', x)
+    controller.seekTime(4)
+    expect(pulseBridge().getFrame()).toMatchObject({ timeSec: 4, perfTick: 960 })
+    pointer('pointerup', x)
+    expect(controller.getFrame()).toMatchObject({ timeSec: 4, isPlaying: true })
+  }, 15000)
+
+  it('lets external play cancel a drag that paused playback and applies the playing frame', async () => {
+    const { pointer, stage, pulseBridge } = await playingMediaViewport()
+    pointer('pointerdown', 400)
+    pointer('pointermove', 385)
+    expect(controller.getFrame().isPlaying).toBe(false)
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(true)
+    const before = pulseBridge().getFrame()!
+    await act(async () => { await controller.play() })
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(false)
+    const { timeSec, perfTick, isPlaying } = controller.getFrame()
+    expect(isPlaying).toBe(true)
+    expect(pulseBridge().getFrame()).toMatchObject({ revision: before.revision + 1, timeSec, perfTick })
+    pointer('pointerup', 365)
+    expect(controller.getFrame()).toMatchObject({ timeSec, perfTick, isPlaying: true })
+  }, 15000)
+
+  it.each(['paused seek', 'deterministic jump'])('cancels a held pointer on a %s', async event => {
+    const { pointer, stage, pulseBridge, toggle } = await scoreViewport({ scrollFraming: 'overview' })
+    toggle(true)
+    pointer('pointerdown', 400)
+    if (event === 'paused seek') controller.seekTime(4)
+    else window.__renderAt!(4)
+    pointer('pointermove', 380)
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(false)
+    expect(pulseBridge().getFrame()!.timeSec).toBe(4)
+  }, 15000)
+
+  it.each([
+    ['drag', 'resolves'], ['drag', 'rejects'], ['wheel', 'resolves'], ['wheel', 'rejects'],
+  ])('keeps a new %s in control when an earlier play %s', async (gesture, outcome) => {
+    const { stage, pointer, pulseBridge, play, audio, resolvePlay, rejectPlay } = await pendingMediaResume()
+    const released = pulseBridge().getFrame()!
+    vi.mocked(audio.pause).mockClear()
+    if (gesture === 'wheel') {
+      stage.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaX: 30 }))
+    } else {
+      pointer('pointerdown', 400)
+      expect(audio.pause).not.toHaveBeenCalled()
+      pointer('pointermove', 385)
+    }
+    expect(audio.pause).toHaveBeenCalledTimes(1)
+    const before = pulseBridge().getFrame()!
+    const onFrame = vi.fn()
+    const unsubscribe = controller.subscribe(onFrame)
+    onFrame.mockClear()
+    await act(async () => {
+      if (outcome === 'rejects') rejectPlay(new Error('superseded'))
+      else resolvePlay()
+    })
+    expect(onFrame).not.toHaveBeenCalled()
+    unsubscribe()
+    expect(controller.getFrame().isPlaying).toBe(false)
+    expect(pulseBridge().getFrame()!.revision).toBe(before.revision)
+
+    if (gesture === 'wheel') {
+      await act(async () => { vi.advanceTimersByTime(700) })
+    } else {
+      pointer('pointermove', 370)
+      expect(stage.classList.contains('fm-score-stage--dragging')).toBe(true)
+      await act(async () => { pointer('pointerup', 350) })
+    }
+    expect(controller.getFrame().perfTick).toBeGreaterThan(released.perfTick)
+    expect(controller.getFrame().isPlaying).toBe(true)
+    expect(play).toHaveBeenCalledTimes(3)
+  }, 15000)
+
+  it('publishes only the newer playback frame when an older resume finishes first', async () => {
+    const { pointer, pulseBridge, play, resolvePlay: finishOlder } = await pendingMediaResume()
+    let finishNewer!: () => void
+    play.mockImplementationOnce(() => new Promise<void>(resolve => { finishNewer = resolve }))
+    pointer('pointerdown', 400)
+    pointer('pointermove', 385)
+    pointer('pointerup', 365)
+    const released = pulseBridge().getFrame()!
+    await act(async () => { finishOlder() })
+    expect(pulseBridge().getFrame()).toBe(released)
+    await act(async () => { finishNewer() })
+    expect(controller.getFrame().isPlaying).toBe(true)
+    expect(pulseBridge().getFrame()!.revision).toBe(released.revision + 1)
+  }, 15000)
+
+  it('keeps readiness pending when a same-size form change supersedes a deferred drag plan', async () => {
+    const { pointer, toggle, finish, render, worker } = await scoreViewport()
+    vi.useFakeTimers()
+    pointer('pointerdown', 400)
+    pointer('pointermove', 380)
+    toggle(true)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+    const form = [...bundle.form]
+    act(() => render(true, { ...bundle, form }))
+    expect(worker).toHaveBeenCalledTimes(3)
+    expect(worker.mock.calls[2][1].form).toBe(form)
+    expect(window.__fermataScoreReady).toBe(false)
+    pointer('pointerup', 365)
+    expect(window.__fermataScoreReady).toBe(false)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+  }, 15000)
+
+  it('reuses an in-flight directed plan when the viewport effect reruns during a drag', async () => {
+    const { toggle, render, finish, pointer, worker, pulseBridge } = await scoreViewport()
+    vi.useFakeTimers()
+    pointer('pointerdown', 400)
+    pointer('pointermove', 380)
+    toggle(true)
+    // Persisting Overview zoom reruns viewport setup without changing the directed plan key.
+    act(() => render(true, bundle, { overviewStaffPx: 24 }))
+    const before = pulseBridge().getFrame()!
+    pointer('pointerup', 365)
+    expect(pulseBridge().getFrame()!.revision).toBe(before.revision + 1)
+    expect(worker).toHaveBeenCalledTimes(2)
+    await finish()
+    expect(window.__fermataScoreReady).toBe(true)
+  }, 15000)
+
+  it('publishes only the matching cached plan when the host changes before the release observer fires', async () => {
+    const { toggle, finish, resize, pointer, width, worker, pulseBridge } = await scoreViewport()
+    toggle(true)
+    await finish()
+    vi.useFakeTimers()
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    resize(560, 400)
+    act(() => vi.advanceTimersByTime(180))
+    await finish()
+    const narrow = pulseBridge().getFrame()!
+    expect(narrow.hostW).toBe(400)
+    // The DOM has returned to a cached width, but the deferred plan still targets 400px.
+    width.mockReturnValue(1200)
+    pointer('pointerup', 710)
+    expect(pulseBridge().getFrame()).toMatchObject({ hostW: 1200, revision: narrow.revision + 1 })
+    resize(560, 1200)
+    act(() => vi.advanceTimersByTime(180))
+    expect(pulseBridge().getFrame()!.revision).toBe(narrow.revision + 1)
+    expect(worker).toHaveBeenCalledTimes(3)
+  }, 15000)
+
+  it('moves the strip and playhead together without changing drag scale on a toggle', async () => {
+    const { stage, toggle, geometry, finish, pointer } = await scoreViewport()
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    expect(stage.classList.contains('fm-score-stage--dragging')).toBe(true)
+    const dragging = geometry()
+    const opening = toggle(true)
+    expect(opening.height).toBe('560px')
+    expect(opening.scale).toBeCloseTo(dragging.scale, 6)
+    expect(opening.offsetY).toBeCloseTo(dragging.offsetY - 20, 2)
+    expect(stage.querySelector<HTMLElement>('.fm-playhead-line')!.style.height).toBe('560px')
+    pointer('pointercancel', 720)
+    expect(toggle(false)).toEqual(dragging)
+    await finish()
+    expect(geometry()).toEqual(dragging)
+  }, 15000)
+
+  function belowStaffOmissions(...labels: string[]): trajectory.OmittedStaffGap[] {
+    return [{
+      position: 'below', prevVisibleStaffIdx: 0, nextVisibleStaffIdx: -1,
+      hiddenStaffIndices: labels.map((_, i) => i + 1), soundingCount: labels.length, soundingLabels: labels, opacity: 1,
+    }]
+  }
+
+  it('positions omissions in the narrower gutter before the resize worker replies', async () => {
+    const sample = trajectory.samplePresentationPlan
+    vi.spyOn(trajectory, 'samplePresentationPlan').mockImplementation((plan, time) => ({
+      ...sample(plan, time), omissions: belowStaffOmissions('Horn'),
+    }))
+    const { resize, worker } = await scoreViewport()
+    const tickEnd = () => host.querySelector('.fm-gutter-omissions line')!.getAttribute('x2')
+    expect(Number(tickEnd())).toBeGreaterThan(84)
+    resize(600, 500)
+    expect(worker).toHaveBeenCalledTimes(1)
+    expect(tickEnd()).toBe('82') // 84px gutter, 2px inset
+    expect(host.querySelector('.fm-gutter-omissions text')!.getAttribute('x')).toBe('74')
+  }, 15000)
+
+  it('keeps the last displayed shot’s omissions when dragging across a cut and resizing', async () => {
+    const sample = trajectory.samplePresentationPlan
+    vi.spyOn(trajectory, 'samplePresentationPlan').mockImplementation((plan, time) => ({
+      ...sample(plan, time), omissions: time < 2 ? [] : belowStaffOmissions('Horn'),
+    }))
+    const { pointer, toggle, pulseBridge } = await scoreViewport()
+    const marker = () => host.querySelector('.fm-gutter-omissions text')?.textContent
+    expect(marker()).toBeUndefined()
+    act(() => controller.seekTime(4))
+    expect(marker()).toBe('⋮ +1')
+    pointer('pointerdown', 800)
+    pointer('pointermove', 1200)
+    toggle(true)
+    expect(pulseBridge().getFrame()!.timeSec).toBeLessThan(2)
+    expect(marker()).toBe('⋮ +1')
+    pointer('pointercancel', 1200)
+  }, 15000)
+
+  it('freezes the pointer tick and shot across worker and cached commits until drag release', async () => {
+    vi.spyOn(scrollCamera, 'buildCameraKnots').mockReturnValue([
+      { tick: 0, x: 0, mNum: 1 }, { tick: 3840, x: 10000, mNum: 2 },
+    ])
+    const sample = trajectory.samplePresentationPlan
+    vi.spyOn(trajectory, 'samplePresentationPlan').mockImplementation((plan, time) => {
+      const frame = sample(plan, time)
+      return plan.hostH === 560 ? {
+        ...frame, scale: frame.scale / 2, playheadX: frame.playheadX + 30,
+        layout: { ...frame.layout, opacity: Float32Array.of(0.5) },
+        omissions: belowStaffOmissions('Horn', 'Flute'),
+      } : { ...frame, omissions: belowStaffOmissions('Horn') }
+    })
+    const { pointer, toggle, finish, resize, pulseBridge, worker } = await scoreViewport()
+    toggle(true)
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    const current = () => pulseBridge().getFrame()!
+    const { perfTick, scale, playheadX, tx, staffOpacity } = current()
+    expect(perfTick).toBeGreaterThan(0)
+    expect(perfTick).toBeLessThan(3840)
+    const expectFrozen = () => {
+      expect(current()).toMatchObject({ perfTick, scale, playheadX, tx, staffOpacity })
+      expect(host.querySelector('.fm-gutter-omissions text')?.textContent).toBe('⋮ +1')
+      pointer('pointermove', 720)
+      expect(current().perfTick).toBe(perfTick)
+    }
+    await finish()
+    expectFrozen()
+    resize(600)
+    expectFrozen()
+    resize(560)
+    expectFrozen()
+    expect(worker).toHaveBeenCalledTimes(2)
+    const revision = current().revision
+    pointer('pointercancel', 720)
+    expect(current().revision).toBe(revision + 1)
+    expect(worker).toHaveBeenCalledTimes(2)
+    expect(current().scale).toBeLessThan(scale)
+    expect(current().staffOpacity[0]).toBe(0.5)
+    expect(host.querySelector('.fm-gutter-omissions text')?.textContent).toBe('⋮ +2')
+  }, 15000)
+
+  it('clamps drag framing to the ink and moves the gutter omission with the staff', async () => {
+    const sample = trajectory.samplePresentationPlan
+    vi.spyOn(trajectory, 'samplePresentationPlan').mockImplementation((plan, time) => {
+      const frame = sample(plan, time)
+      const { layout, scale } = frame
+      // Top ink sits 10px above the staff bounds, with only 10px to spare above the ink.
+      return {
+        ...frame,
+        layout: { ...layout, inkWorldTopY: layout.worldTopY - 10 / scale },
+        offsetY: 28 - layout.worldTopY * scale,
+        omissions: belowStaffOmissions('Horn'),
+      }
+    })
+    const { pointer, geometry, resize, finish } = await scoreViewport()
+    vi.useFakeTimers()
+    resize(660)
+    act(() => vi.advanceTimersByTime(180))
+    await finish()
+    const markerY = () => {
+      const marker = host.querySelector('.fm-gutter-omissions > g')!
+      expect(marker.textContent).toContain('⋮ +1')
+      return Number(marker.getAttribute('transform')!.match(/translate\(0, (.+)\)/)![1])
+    }
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    const before = geometry()
+    const initialY = markerY()
+    resize(620)
+    expect(geometry().offsetY).toBeCloseTo(before.offsetY - 10, 2)
+    expect(markerY()).toBeCloseTo(initialY - 10, 1)
+    act(() => vi.advanceTimersByTime(180))
+    await finish()
+    resize(660)
+    expect(geometry()).toEqual(before)
+    expect(markerY()).toBe(initialY)
+    // Uncached previews must use the same original anchor as cached commits.
+    resize(610)
+    resize(670)
+    expect(geometry().offsetY).toBeCloseTo(before.offsetY + 5, 2)
+    // Even the staff bounds no longer fit. Keep the drag scale and anchor at the top pad.
+    resize(40)
+    expect(geometry().scale).toBeCloseTo(before.scale, 6)
+    expect(geometry().offsetY).toBeCloseTo(before.offsetY - 20, 2)
+    pointer('pointercancel', 720)
+  }, 15000)
+
+  it('keeps the later tick of a camera plateau on toggle and director commit during a drag', async () => {
+    vi.spyOn(scrollCamera, 'buildCameraKnots').mockReturnValue([
+      { tick: 0, x: 0, mNum: 1 }, { tick: 960, x: 100, mNum: 1 }, { tick: 3840, x: 100, mNum: 2 },
+    ])
+    const { pointer, toggle, finish, pulseBridge } = await scoreViewport()
+    pointer('pointerdown', 800)
+    pointer('pointermove', 720)
+    expect(host.querySelector('[data-playhead-measure-badge]')?.textContent).toBe('2')
+    toggle(true)
+    expect(pulseBridge().getFrame()).toMatchObject({ perfTick: 3840, timeSec: 16 })
+    await finish()
+    expect(pulseBridge().getFrame()).toMatchObject({ perfTick: 3840, timeSec: 16 })
+    pointer('pointercancel', 720)
+  }, 15000)
 
   it.each([false, true])('skips full-score pulse XML and hashing when closed or excluded (open = %s)', async open => {
     await engraveContinuousScore(musicXml, meter)
@@ -1802,11 +3453,16 @@ describe('BeatMap score integration', () => {
     expect(bridge.getScene()?.events.count).toBe(2)
     const enabledBundle = { ...bundle, enabledPlugins: ['score-verovio', 'orchestra-beatmap'] }
     act(() => render(true, enabledBundle))
-    expect(bridge.getScene()?.events.offSec[1]).toBe(16)
+    const snapshot = bridge.getScene()
+    expect(snapshot?.events.offSec[1]).toBe(16)
     expect(bridge.getFrame()).toMatchObject({ perfTick: 2400, timeSec: 10, scrollFraming })
     act(() => render(false, enabledBundle))
     expect(bridge.getScene()).toBeNull()
     expect(bridge.getFrame()).toBeNull()
+    act(() => render(true, enabledBundle))
+    expect(buildStrip).toHaveBeenCalledTimes(1)
+    expect(bridge.getScene()).toBe(snapshot)
+    expect(bridge.getFrame()).toMatchObject({ perfTick: 2400, timeSec: 10, scrollFraming })
     expect(buildPassage).toHaveBeenCalledTimes(directed ? 1 : 0)
   }, 15000)
 
@@ -1877,6 +3533,133 @@ describe('BeatMap score integration', () => {
     expect(bridge?.getScene()?.events.onsetSec[0]).toBe(0)
     expect(bridge?.getScene()?.events.offSec[1]).toBe(15.75)
   }, 15000)
+
+  it('measures only on host width changes while a 6px score scrollbar persists', () => {
+    const hub = createPulseStripHub()
+    hub.setScene(makeScene(), true)
+    const publish = (time: number, hostW: number) =>
+      hub.publish({ ...frame(time), scrollFraming: 'overview', hostW, gutterWidth: 84 })
+    publish(0, 516)
+    const scoreBridge = { pulseStrip: hub.bridge, displayedEdition: 'study' } as ScoreShellBridge
+    const rect = vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect')
+    const width = vi.spyOn(HTMLCanvasElement.prototype, 'clientWidth', 'get').mockReturnValue(522)
+    act(() => root.render(<LocaleProvider fixedLocale="en">
+      <FermataContext.Provider value={{ controller, bundle, ui, actions: {} as FermataActions, catalog: [], scoreBridge }}>
+        <BeatMapPlugin bundle={bundle} ui={ui} />
+      </FermataContext.Provider>
+    </LocaleProvider>))
+    expect(canvas().width).toBe(522 * window.devicePixelRatio)
+    width.mockClear()
+    for (let i = 1; i <= 60; i++) publish(i / 60, 516)
+    expect(stats().revision).toBe(hub.bridge.getFrame()!.revision)
+    expect(width).not.toHaveBeenCalled()
+    width.mockReturnValue(506)
+    publish(2, 500)
+    expect(canvas().width).toBe(506 * window.devicePixelRatio)
+    publish(3, 500)
+    expect(width).toHaveBeenCalledTimes(1)
+    expect(rect).not.toHaveBeenCalled()
+  })
+
+  it('skips a duplicate Overview paint after layout but repaints on observer-only size and DPR changes', () => {
+    let resize!: () => void
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: () => void) {}
+      observe(target: Element) { if (target instanceof HTMLCanvasElement) resize = this.callback }
+      disconnect() {}
+    })
+    vi.stubGlobal('devicePixelRatio', 1)
+    const draw = vi.spyOn(pulseCanvas, 'drawOverview')
+    const actions = {} as FermataActions
+    const render = (beatmapHeight: number) => {
+      const state = { ...ui, scrollMode: 'paged' as const, beatmapHeight }
+      act(() => root.render(<LocaleProvider fixedLocale="en">
+        <FermataContext.Provider value={{ controller, bundle, ui: state, actions, catalog: [], scoreBridge: null }}>
+          <BeatMapPlugin bundle={bundle} ui={state} />
+        </FermataContext.Provider>
+      </LocaleProvider>))
+    }
+    render(40)
+    const height = vi.spyOn(canvas(), 'clientHeight', 'get').mockReturnValue(59)
+    draw.mockClear()
+    render(60)
+    expect(canvas().height).toBe(59)
+    expect(draw).toHaveBeenCalledTimes(1)
+    act(resize)
+    expect(draw).toHaveBeenCalledTimes(1)
+    height.mockReturnValue(49)
+    act(resize)
+    expect(canvas().height).toBe(49)
+    expect(draw).toHaveBeenCalledTimes(2)
+    vi.stubGlobal('devicePixelRatio', 2)
+    act(resize)
+    expect(canvas().height).toBe(98)
+    expect(draw).toHaveBeenCalledTimes(3)
+  })
+
+  it('resizes the backing store on sidebar, auto-hide, lyrics and calibrator commits before ResizeObserver fires', () => {
+    vi.stubGlobal('devicePixelRatio', 2)
+    const hub = createPulseStripHub()
+    hub.setScene(makeScene(), true)
+    hub.publish(frame(1))
+    const actions = {} as FermataActions
+    const scoreBridge = { pulseStrip: hub.bridge, displayedEdition: 'study' } as ScoreShellBridge
+    const render = (controls: Partial<AppUIState> = {}) => {
+      const state = { ...ui, sidebarOpen: false, commentaryAutoHide: false, lyricsOpen: false, calibratorOpen: false,
+        ...controls }
+      act(() => root.render(<LocaleProvider fixedLocale="en">
+        <FermataContext.Provider value={{ controller, bundle, ui: state, actions, catalog: [], scoreBridge }}>
+          <BeatMapPlugin bundle={bundle} ui={state} />
+        </FermataContext.Provider>
+      </LocaleProvider>))
+    }
+    render()
+    expect(canvas().width).toBe(2400)
+    const width = vi.spyOn(canvas(), 'clientWidth', 'get')
+    const height = vi.spyOn(canvas(), 'clientHeight', 'get')
+    const resizeCanvas = (w: number, h: number) => {
+      width.mockReturnValue(w)
+      height.mockReturnValue(h)
+      ctx.setTransform.mockClear()
+      ctx.fillRect.mockClear()
+    }
+    const expectPaint = (w: number, h: number) => {
+      expect([canvas().width, canvas().height]).toEqual([w * 2, h * 2])
+      expect(ctx.setTransform).toHaveBeenLastCalledWith(2, 0, 0, 2, 0, 0)
+      expect(ctx.fillRect).toHaveBeenNthCalledWith(1, 0, 0, w, h)
+      expect(stats().revision).toBe(hub.bridge.getFrame()!.revision)
+    }
+    // The score's layout effect publishes before the strip's layout effect.
+    resizeCanvas(960, 39)
+    act(() => hub.publish({ ...frame(2), hostW: 960 }))
+    expectPaint(960, 39)
+    render({ sidebarOpen: true })
+    // A paused camera may publish nothing during the UI commit.
+    resizeCanvas(1200, 39)
+    render({ sidebarOpen: true, commentaryAutoHide: true })
+    expectPaint(1200, 39)
+    resizeCanvas(960, 39)
+    render({ sidebarOpen: true })
+    expectPaint(960, 39)
+    resizeCanvas(1200, 39)
+    render()
+    expectPaint(1200, 39)
+    resizeCanvas(1200, 40)
+    render({ lyricsOpen: true })
+    expectPaint(1200, 40)
+    resizeCanvas(1200, 39)
+    render()
+    expectPaint(1200, 39)
+    resizeCanvas(960, 39)
+    render({ calibratorOpen: true })
+    expectPaint(960, 39)
+    resizeCanvas(1200, 39)
+    render()
+    expectPaint(1200, 39)
+    resizeCanvas(1200, 59)
+    render({ beatmapHeight: 60 })
+    expectPaint(1200, 59)
+  })
 
   it('switches modes without resizing, seeks through the right inverse, and keeps broadcast pure', async () => {
     vi.spyOn(pulseModel, 'computeCanonicalRosterHash').mockResolvedValue(undefined)
@@ -2499,6 +4282,7 @@ describe('BeatMap score integration', () => {
   }, 15000)
 
   it('resizes the capture backing store before scroll ack when ResizeObserver has not fired', async () => {
+    const rect = vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect')
     let height = 67
     vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(function(this: Element) {
       return this instanceof HTMLCanvasElement ? height : 600
@@ -2521,6 +4305,7 @@ describe('BeatMap score integration', () => {
       await capture.renderFrame({ sequence: 1, outputFrame: 0, timeSec: 3, phase: 'score', overlayOpacity: 0 })
       expectResizedFrame()
       expect(observed.mock.lastCall?.[0].sequence).toBe(1)
+      expect(rect).not.toHaveBeenCalled()
     })
     capture.dispose()
   }, 15000)
