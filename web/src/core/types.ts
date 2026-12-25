@@ -10,7 +10,88 @@ export type ScrollFramingMode = 'overview' | 'directed'
 export type ScoreEdition = 'study' | 'full'
 export type BeatMapColorBy = 'family' | 'motif'
 
+export type BeatMapViewMode = 'follow' | 'overview'
+
+export interface PulseStripBlockMeta {
+  blockIdx: number
+  startStaff: number
+  endStaff: number
+  partId: string
+  canonicalRef: StaffRef
+  label: string
+  /** Name used by score_roster.py for authored family matching, excluding abbreviations. */
+  authoredLabel?: string
+  shortTag: string
+  familyId: OrchestralFamilyId
+  instrumentId: InstrumentId | null
+  isUnpitched: boolean
+}
+
+/** One row per attack, ordered by performance onset. All arrays are read-only to subscribers. */
+export interface PulseStripEventTable {
+  count: number
+  blockIdx: Uint16Array
+  staffIdx: Uint16Array
+  voices: readonly string[]
+  familyIdx: Uint8Array
+  onsetTick: Int32Array
+  offTick: Int32Array
+  onsetSec: Float64Array
+  offSec: Float64Array
+  worldXStart: Float64Array
+  worldXEnd: Float64Array
+  /** Row with the furthest release in each start-ordered range of length 2^level. */
+  maxEndIndex: readonly Uint32Array[]
+  concertMidi: Int16Array
+  dynamicLevel: Float32Array
+  flags: Uint8Array
+}
+
+export interface PulseStripSceneSnapshot {
+  sceneKey: string
+  /** Original score before repeat projection, used for physical staff verification. */
+  sourceMusicXml: string
+  edition: ScoreEdition
+  rosterHash?: string
+  staffRefs: readonly StaffRef[]
+  /** Source staff index to rendered staffOpacity index, omitted for an identity mapping. */
+  opacityStaffIdx?: Uint16Array
+  staffCount: number
+  blockCount: number
+  totalPerfTicks: number
+  durationSec: number
+  blocks: readonly PulseStripBlockMeta[]
+  events: PulseStripEventTable
+  tickAtWorldX: (worldX: number) => number
+  worldXAtTick: (perfTick: number) => number
+}
+
+export interface PulseStripFrameSnapshot {
+  revision: number
+  perfTick: number
+  timeSec: number
+  isTerminal: boolean
+  scrollFraming: ScrollFramingMode
+  hostW: number
+  gutterWidth: number
+  playheadX: number
+  /** CSS pixels, measured from the stage origin. screenX = tx + worldX * scale. */
+  tx: number
+  scale: number
+  visWorldLeft: number
+  visWorldRight: number
+  staffOpacity: Float32Array
+}
+
+export interface ScorePulseStripBridge {
+  isActive: () => boolean
+  getScene: () => PulseStripSceneSnapshot | null
+  getFrame: () => PulseStripFrameSnapshot | null
+  subscribe: (listener: () => void) => () => void
+}
+
 export interface ScoreShellBridge {
+  pulseStrip?: ScorePulseStripBridge
   currentPage: number
   pageCount: number
   paginationReady: boolean

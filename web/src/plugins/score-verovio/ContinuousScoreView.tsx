@@ -4,9 +4,11 @@ import {
   CommentaryEntry,
   MotifDef,
   PluginProps,
+  type PulseStripSceneSnapshot,
   ScoreEdition,
   RenderFrame,
 } from '../../core/types'
+import { buildPulseScene, createPulseStripHub, pulseTiming } from '../orchestra-beatmap/pulseStripModel'
 import { useFermata } from '../../core/context'
 import type { ScrollFramingMode } from '../../export/contracts'
 import { useCaptureCoordinator, useCaptureSettings } from '../../render/CaptureProvider'
@@ -64,9 +66,11 @@ import {
   computeCenteredOffsetY,
   computePlayheadXForScale,
   createPlacementSolver,
+  DIRECTED_MAX_STAFF_PX,
   FrameLayout,
   frameLayoutsDiffer,
   MeasureInkTable,
+  quantizeScaleFloor,
 } from './placementSolver'
 import {
   allocateBlockInkProfiles,
@@ -92,6 +96,7 @@ import {
   releaseDirectorWorkerScene,
 } from './directorClient'
 import {
+  type DirectedFrame,
   OmittedStaffGap,
   PresentationPlan,
   samplePresentationPlan,
@@ -118,6 +123,7 @@ import {
 } from './motifNoteBindings'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
+const NO_ALIGNMENT: readonly AlignmentPoint[] = []
 
 interface EngravedScore {
   sourceMusicXml: string
@@ -361,6 +367,21 @@ interface ViewportLayout {
   lastTx: number
 }
 
+interface ViewportDims {
+  hostW: number
+  hostH: number
+  gutterWidth: number
+  scoreAreaW: number
+  fitAllScale: number
+  maxScale: number
+  fixedScale: number | null
+  targetSvgH: number
+}
+
+type DragFrameAnchor = Pick<ViewportLayout, 'hostW' | 'gutterWidth' | 'playheadX' | 'scale' | 'offsetY' | 'svgH'> & {
+  scrollable: boolean
+}
+
 interface WorldScene {
   projection: ContinuousScoreProjection
   sourceMusicXml: string
@@ -376,15 +397,26 @@ interface WorldScene {
   measureByNum: Map<number, MeasureGeom>
   measureStaffNoteIds: Map<number, string[][]>
   staffGeoms: StaffGeom[]
+  projectedRoster: OccurrencePassageModel['roster']
+  pulseSceneCache: {
+    key: string
+    snapshot: PulseStripSceneSnapshot
+    secAtTick: (tick: number) => number
+  } | null
+  pulseSecAtTick?: (tick: number) => number
+  lastVisualTick?: number
   inkTable: MeasureInkTable
   inkGeometry: SceneInkGeometry
   staffRosterLookup: StaffRosterLookup | null
   systemBinding: SystemCondenseBinding
   condenseLayout: FrameLayout
+  lastDirectedOmissions?: readonly OmittedStaffGap[]
   condenseVersion: number
   directedPlan: PresentationPlan | null
   directorSessionKey: string
   appliedPlanKey: string | null
+  planCache: Map<string, PresentationPlan>
+  inFlightPlans: Map<string, Promise<PresentationPlan>>
   passageModelCache: {
     motifs: readonly MotifDef[] | undefined
     motifStaffRosterHash: string | undefined
@@ -404,6 +436,7 @@ interface WorldScene {
   openingHeaderUnits: number
   exactCamera: ScrollCamera
   timeCamera: TimeScrollCamera | null
+  timeCameraCache: Map<string, TimeScrollCamera>
   timemap: TimemapTables
   noteIndex: MotifPaintIndex
   motifPainted: MotifPaintedState
@@ -412,6 +445,13 @@ interface WorldScene {
   lastBadgeText: string | null
   lastWorldX: number
   layout: ViewportLayout
+  dragFrameAnchor: DragFrameAnchor | null
+  dragDeferredCommit: {
+    dims: ViewportDims
+    directedPlan: PresentationPlan | null
+    planKey: string | null
+    markScoreReady: boolean
+  } | null
   bakedStrip: BakedStripState
 }
 
@@ -421,7 +461,83 @@ const PLAYHEAD_BOTTOM_PAD_PX = 12
 const PLAYHEAD_LINE_TOP_PX = 0
 const PLAYHEAD_BOTTOM_INSET_PX = 0
 const DIRECTOR_RESIZE_DEBOUNCE_MS = 180
+const DIRECTOR_PLAN_CACHE_SIZE = 6
 let nextDirectorSessionSeq = 1
+
+function cacheViewportEntry<T>(cache: Map<string, T>, key: string, value: T) {
+  // Reinsert hits to keep the least recently used entry first.
+  cache.delete(key)
+  cache.set(key, value)
+  if (cache.size > DIRECTOR_PLAN_CACHE_SIZE) {
+    cache.delete(cache.keys().next().value!)
+  }
+}
+
+function dragSvgHeight(anchor: DragFrameAnchor, hostH: number, fullWorldH: number) {
+  const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
+  return anchor.scrollable ? Math.max(hostH, Math.ceil(fullWorldH * anchor.scale + verticalPadPx)) : hostH
+}
+
+function fitViewportHeight(
+  bounds: FrameLayout,
+  current: Pick<DirectedFrame, 'scale' | 'offsetY' | 'svgH'>,
+  hostH: number,
+  scaleMode: 'fixed' | 'shrink'
+) {
+  const svgH = Math.max(1, hostH)
+  const availH = Math.max(1, svgH - PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BOTTOM_PAD_PX)
+  const minWorldY = Math.min(bounds.worldTopY, bounds.inkWorldTopY)
+  const maxWorldY = Math.max(bounds.worldBottomY, bounds.inkWorldBottomY)
+  const reqWorldH = Math.max(1, maxWorldY - minWorldY, bounds.worldBottomY - bounds.worldTopY)
+  let scale = current.scale
+  let offsetY: number
+  if (reqWorldH * scale <= availH) {
+    const rawOffsetY = current.offsetY + (svgH - current.svgH) * 0.5
+    const minY = PLAYHEAD_TOP_PAD_PX - minWorldY * scale
+    const maxY = svgH - PLAYHEAD_BOTTOM_PAD_PX - maxWorldY * scale
+    offsetY = minY <= maxY
+      ? Math.max(minY, Math.min(maxY, rawOffsetY))
+      : computeCenteredOffsetY(bounds, scale, svgH, PLAYHEAD_TOP_PAD_PX, PLAYHEAD_BOTTOM_PAD_PX)
+  } else {
+    if (scaleMode === 'shrink') {
+      scale = Number(Math.max(0.001, availH / reqWorldH).toFixed(6))
+    }
+    offsetY = computeCenteredOffsetY(bounds, scale, svgH, PLAYHEAD_TOP_PAD_PX, PLAYHEAD_BOTTOM_PAD_PX)
+  }
+  return { scale, svgH, offsetY }
+}
+
+// Pending previews and committed plans must fit from the same original drag frame.
+function fitDragViewport(
+  scene: WorldScene,
+  anchor: DragFrameAnchor,
+  { hostW, hostH, gutterWidth }: Pick<ViewportDims, 'hostW' | 'hostH' | 'gutterWidth'>,
+  directed: boolean
+) {
+  const playheadX = hostW === anchor.hostW && gutterWidth === anchor.gutterWidth
+    ? anchor.playheadX
+    : directed
+      ? computeDirectedPlayheadX(scene, hostW, gutterWidth)
+      : computePlayheadXForScale(gutterWidth, Math.max(80, hostW - gutterWidth), scene.openingHeaderUnits, anchor.scale)
+  const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
+  const svgH = dragSvgHeight(anchor, hostH, fullWorldH)
+  const { offsetY } = fitViewportHeight(scene.condenseLayout, anchor, svgH, 'fixed')
+  return { scale: anchor.scale, playheadX, svgH, offsetY }
+}
+
+// Match the placement solver's fixed anchor even when the preview uses a smaller scale.
+function computeDirectedPlayheadX(scene: WorldScene, hostW: number, gutterWidth: number): number {
+  const maxFocusScale = quantizeScaleFloor(DIRECTED_MAX_STAFF_PX / Math.max(1, scene.medianStaffHeight))
+  return computePlayheadXForScale(gutterWidth, Math.max(80, hostW - gutterWidth), scene.openingHeaderUnits, maxFocusScale)
+}
+
+// Keep sampling the current shot while a plan for the new viewport is pending.
+function fitPendingViewport(sampled: DirectedFrame, scene: WorldScene) {
+  const { hostW, hostH, gutterWidth } = scene.layout
+  const { scale, svgH, offsetY } = fitViewportHeight(sampled.layout, sampled, hostH, 'shrink')
+  const playheadX = computeDirectedPlayheadX(scene, hostW, gutterWidth)
+  return { scale, svgH, offsetY, playheadX }
+}
 
 function syncFixedPlayheadEl(
   playheadLineEl: HTMLDivElement,
@@ -554,7 +670,7 @@ export interface ContinuousScoreViewProps extends PluginProps {
   onEngraveError?: (failedMusicXml: string, message: string) => void
 }
 
-const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.memo(({ bundle }) => {
+const RulerSectionMarking = React.memo(({ bundle, active }: Pick<ContinuousScoreViewProps, 'bundle' | 'active'>) => {
   const { controller } = useFermata()
   const resolveMarking = useCallback(
     (m: number) => {
@@ -584,14 +700,21 @@ const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.m
   )
 
   const [marking, setMarking] = useState(() => resolveMarking(controller.getFrame().m))
+  const lastTextRef = useRef(marking)
 
   useEffect(() => {
-    setMarking(resolveMarking(controller.getFrame().m))
-    return controller.subscribe((frame) => {
-      const next = resolveMarking(frame.m)
-      setMarking((prev) => (prev === next ? prev : next))
+    if (!active) return
+    // subscribe synchronously supplies the current bar, including on reactivation.
+    let lastM: number | undefined
+    return controller.subscribe(({ m }) => {
+      if (m === lastM) return
+      lastM = m
+      const next = resolveMarking(m)
+      if (next === lastTextRef.current) return
+      lastTextRef.current = next
+      setMarking(next)
     })
-  }, [controller, resolveMarking])
+  }, [active, controller, resolveMarking])
 
   if (!marking) return null
   return (
@@ -609,7 +732,25 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   active,
   onEngraveError,
 }) => {
-  const { controller, actions, surface } = useFermata()
+  const { controller, actions, surface, scoreBridge } = useFermata()
+  const hubRef = useRef<ReturnType<typeof createPulseStripHub> | null>(null)
+  const hub = hubRef.current ??= createPulseStripHub()
+  const pulseStripBridge = hub.bridge
+  useLayoutEffect(() => {
+    if (active && scoreBridge && scoreBridge.pulseStrip !== pulseStripBridge) {
+      actions.reportScoreShellBridge({ ...scoreBridge, pulseStrip: pulseStripBridge })
+    }
+  }, [active, actions, scoreBridge, pulseStripBridge])
+  const canPublishPulse = (!Array.isArray(bundle.enabledPlugins) || bundle.enabledPlugins.includes('orchestra-beatmap')) &&
+    ui.beatmapOpen !== false
+  // Read subscriber demand at notification time, including while paused between renders.
+  const pulseDemandRef = useRef({ canPublishPulse, open: ui.beatmapOpen })
+  pulseDemandRef.current = { canPublishPulse, open: ui.beatmapOpen }
+  const hasPulseDemand = useCallback(() => {
+    const { canPublishPulse, open } = pulseDemandRef.current
+    return canPublishPulse && (Boolean(open) || hub.hasSubscribers())
+  }, [hub])
+  useLayoutEffect(() => () => hub.setScene(null, false), [active, hub])
   const captureCoordinator = useCaptureCoordinator()
   const captureSettings = useCaptureSettings()
   const isCaptureSurface = surface === 'capture'
@@ -634,23 +775,38 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       return { projection: null, error: err instanceof Error ? err.message : 'SCORE_RENDER_FAILED' }
     }
   }, [musicXml, bundle.meter, effectiveSegments])
-  const effectiveAlignment = activeRecording?.alignment ?? bundle.defaultAlignment?.points ?? []
+  const effectiveAlignment = activeRecording?.alignment ?? bundle.defaultAlignment?.points ?? NO_ALIGNMENT
+  const isDirectedActive = scrollFraming === 'directed' && effectiveAlignment.length >= 2
+  const hasFixedOverviewScale = !isDirectedActive && overviewStaffPx !== null && Number.isFinite(overviewStaffPx)
   const effectiveDurationSec = activeRecording?.durationSec ?? bundle.defaultAlignment?.durationSec ?? 0
   const effectiveGlobalDelayMs = activeRecording?.globalDelayMs ?? ui.globalDelayMs ?? 0
   const { t } = useLocale()
   const geometryRevisionRef = useRef(0)
   const directorPlanGenRef = useRef(0)
   const directorPlanPendingRef = useRef(false)
+  const pendingWorkerKeyRef = useRef<string | null>(null)
   const directorResizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastObservedViewportRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 })
+  const appliedFramingRef = useRef<{
+    scene: WorldScene | null
+    scrollFraming: ScrollFramingMode
+    overviewStaffPx: number | null
+  }>({ scene: null, scrollFraming, overviewStaffPx })
   const scrollFramingRef = useRef<ScrollFramingMode>(scrollFraming)
   scrollFramingRef.current = scrollFraming
-  const clearDirectorResizeTimer = useCallback(() => {
+  const cancelDirectorPlan = useCallback(() => {
     if (directorResizeTimerRef.current !== null) {
       clearTimeout(directorResizeTimerRef.current)
       directorResizeTimerRef.current = null
     }
+    pendingWorkerKeyRef.current = null
+    directorPlanPendingRef.current = false
+    directorPlanGenRef.current += 1
   }, [])
+  // A collapsed host skips viewport measurement, even when leaving Directed.
+  useLayoutEffect(() => {
+    if (scrollFraming !== 'directed') cancelDirectorPlan()
+  }, [scrollFraming, cancelDirectorPlan])
   const tRef = useRef(t)
   tRef.current = t
   const onEngraveErrorRef = useRef(onEngraveError)
@@ -663,15 +819,17 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const engravedRef = useRef<EngravedScore | null>(null)
   const mountedVersionRef = useRef(0)
   const sceneRef = useRef<WorldScene | null>(null)
+  const stage4MountedSceneRef = useRef<WorldScene | null>(null)
   const playheadBadgeRef = useRef<HTMLDivElement | null>(null)
   const engraveGenRef = useRef(0)
   const zoomSettleTimerRef = useRef<number | null>(null)
   const activeRef = useRef(active)
   activeRef.current = active
   const interactionStateRef = useRef<InteractionState>('idle')
+  const syncSubscriberDeliveriesRef = useRef(0)
   const gestureControlRef = useRef<{
     isInternalSeek: boolean
-    cancel: () => void
+    cancel: (renderNow?: boolean) => void
     getVisualWorldX: () => number | null
   }>({
     isInternalSeek: false,
@@ -855,6 +1013,42 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     [clearZoomSettleTimer, controller, isCaptureSurface, syncStripWindow]
   )
 
+  // Only opacity follows the engraving. Physical motif references belong to the source.
+  const ensurePulseScene = useCallback((scene: WorldScene) => {
+    if (!activeRef.current || !hasPulseDemand()) {
+      scene.pulseSecAtTick = undefined
+      hub.setScene(null, false)
+      return
+    }
+    const key = [scene.directorSessionKey, edition, getPlanInputId(effectiveAlignment),
+      effectiveDurationSec, effectiveGlobalDelayMs].join('|')
+    if (scene.pulseSceneCache?.key !== key) {
+      const timing = pulseTiming(effectiveAlignment, effectiveDurationSec, effectiveGlobalDelayMs, scene.projection.totalPerfTicks)
+      const snapshot = buildPulseScene({
+        projection: scene.projection, roster: scene.projectedRoster, staffGeoms: scene.staffGeoms,
+        ...timing,
+      }, scene.exactCamera, edition, key, scene.sourceMusicXml, bundle.meter)
+      scene.pulseSceneCache = { key, snapshot, secAtTick: timing.secAtPerfTick }
+    }
+    const { snapshot, secAtTick } = scene.pulseSceneCache
+    scene.pulseSecAtTick = secAtTick
+    if (hub.bridge.getScene() !== snapshot || !hub.bridge.isActive()) {
+      hub.setScene(snapshot, true)
+    }
+    return scene.pulseSecAtTick
+  }, [hub, hasPulseDemand, edition, effectiveAlignment, effectiveDurationSec, effectiveGlobalDelayMs, bundle.meter])
+
+  const publishPulseFrame = useCallback((scene: WorldScene, perfTick: number, timeSec: number, isTerminal: boolean) => {
+    const { hostW, gutterWidth, playheadX, lastTx: tx, scale } = scene.layout
+    hub.publish({
+      perfTick, timeSec, isTerminal, scrollFraming: scrollFramingRef.current,
+      hostW, gutterWidth, playheadX, tx, scale,
+      visWorldLeft: (gutterWidth - tx) / scale,
+      visWorldRight: (hostW - tx) / scale,
+      staffOpacity: scene.condenseLayout.opacity,
+    })
+  }, [hub])
+
   const renderVisualState = useCallback(
     (
       worldX: number,
@@ -869,9 +1063,15 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     ) => {
       const scene = sceneRef.current
       if (!scene) return
+      const dragFrameAnchor = interactionStateRef.current === 'drag' ? scene.dragFrameAnchor : null
       const { layout, timemap, noteIndex, gutter } = scene
       if (layout.hostW <= 0 || layout.scale <= 0) return
 
+      // A gesture may have chosen the later tick on a camera plateau. Preserve that choice on opening.
+      scene.lastVisualTick = tick
+      const effectiveTimeSec = timeSec ?? scene.pulseSecAtTick?.(tick)
+        ?? (scene.directedPlan ? scene.passageModelCache?.model.secAtPerfTick(tick) : undefined)
+        ?? controller.getFrame().timeSec
       if (deterministic || isCaptureSurface) {
         // Strict canonical deterministic commit order for capture frames:
         // 1. Sample condensation weights & CompactedVerticalLayout
@@ -880,7 +1080,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         // 4. Update gutter via scale-aware placement & sync fixed playhead, set host.scrollTop = projection.scrollTop
         clearZoomSettleTimer()
         scene.bakedStrip.initialized = false
-        const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
         let directedOmissions: readonly OmittedStaffGap[] | undefined
         let projection: {
           scale: number
@@ -893,7 +1092,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           visRightPx: number
         }
 
-        if (scrollFraming === 'directed' && scene.directedPlan) {
+        if (scrollFramingRef.current === 'directed' && scene.directedPlan) {
           const sampled = samplePresentationPlan(scene.directedPlan, effectiveTimeSec)
           // Exact reference check preserves 100% history-independent determinism on transition frames
           // while skipping redundant vertical re-application across stationary shot bodies.
@@ -902,13 +1101,18 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
             scene.condenseLayout = sampled.layout
           }
           directedOmissions = sampled.omissions
-          const tx = sampled.playheadX - worldX * sampled.scale
+          const { scale, svgH, offsetY, playheadX } =
+            !isCaptureSurface && (scene.directedPlan.hostW !== layout.hostW || scene.directedPlan.hostH !== layout.hostH ||
+              Math.abs(scene.directedPlan.playheadX - computeDirectedPlayheadX(scene, layout.hostW, layout.gutterWidth)) > 1e-6)
+              ? fitPendingViewport(sampled, scene)
+              : sampled
+          const tx = playheadX - worldX * scale
           projection = {
-            scale: sampled.scale,
-            svgH: sampled.svgH,
-            offsetY: sampled.offsetY,
+            scale,
+            svgH,
+            offsetY,
             scrollTop: 0,
-            playheadX: sampled.playheadX,
+            playheadX,
             tx,
             visLeftPx: layout.gutterWidth - tx,
             visRightPx: layout.hostW - tx,
@@ -926,7 +1130,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           const playheadX = scene.basePlayheadX
           const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
           const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
-          const svgH = Math.max(layout.hostH, Math.ceil(fullWorldH * scale + verticalPadPx))
+          const svgH = scrollFramingRef.current === 'directed' && effectiveAlignment.length >= 2 ? layout.hostH
+            : Math.max(layout.hostH, Math.ceil(fullWorldH * scale + verticalPadPx))
           const offsetY = computeCenteredOffsetY(
             scene.condenseLayout,
             scale,
@@ -947,6 +1152,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           }
         }
 
+        scene.lastDirectedOmissions = directedOmissions
         layout.scale = projection.scale
         layout.svgH = projection.svgH
         layout.offsetY = projection.offsetY
@@ -1014,9 +1220,22 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         if (hostRef.current) {
           hostRef.current.scrollTop = projection.scrollTop
         }
-      } else if (scrollFraming === 'directed' && scene.directedPlan) {
-        if (interactionStateRef.current === 'drag') {
-          // Freeze scale, vertical framing, and condensation mid-drag so pointer-locked scrubbing stays steady
+      } else if (scrollFramingRef.current === 'directed' && scene.directedPlan) {
+        if (dragFrameAnchor) {
+          const { playheadX, offsetY, svgH } = fitDragViewport(scene, dragFrameAnchor, layout, effectiveAlignment.length >= 2)
+          if (playheadX !== layout.playheadX || offsetY !== layout.offsetY || svgH !== layout.svgH) {
+            layout.playheadX = playheadX
+            layout.offsetY = offsetY
+            layout.svgH = svgH
+            scene.stageEl.style.height = `${layout.svgH}px`
+            syncFixedPlayheadEl(scene.playheadLineEl, playheadBadgeRef.current, layout.playheadX, layout.svgH)
+            gutter.updateScaleAndPlacement(layout.scale, layout.offsetY, layout.svgH, scene.condenseLayout)
+            gutter.updateOmissions(
+              scene.lastDirectedOmissions,
+              layout.scale, layout.offsetY, layout.svgH, scene.condenseLayout
+            )
+            layout.lastGutterOffsetY = layout.offsetY
+          }
           const tx = layout.playheadX - worldX * layout.scale
           layout.lastTx = tx
           syncStripWindow(
@@ -1026,22 +1245,27 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           )
           scene.lastWorldX = worldX
         } else {
-          const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
           let condenseChanged = false
           const sampled = samplePresentationPlan(scene.directedPlan, effectiveTimeSec)
+          const { scale, svgH, offsetY, playheadX } =
+            scene.directedPlan.hostW !== layout.hostW || scene.directedPlan.hostH !== layout.hostH ||
+            Math.abs(scene.directedPlan.playheadX - computeDirectedPlayheadX(scene, layout.hostW, layout.gutterWidth)) > 1e-6
+              ? fitPendingViewport(sampled, scene)
+              : sampled
           const directedOmissions = sampled.omissions
+          scene.lastDirectedOmissions = directedOmissions
           if (frameLayoutsDiffer(sampled.layout, scene.condenseLayout)) {
             scene.condenseVersion += 1
             scene.condenseLayout = sampled.layout
             condenseChanged = true
           }
-          const tx = sampled.playheadX - worldX * sampled.scale
+          const tx = playheadX - worldX * scale
           const projection = {
-            scale: sampled.scale,
-            svgH: sampled.svgH,
-            offsetY: sampled.offsetY,
+            scale,
+            svgH,
+            offsetY,
             scrollTop: 0,
-            playheadX: sampled.playheadX,
+            playheadX,
             tx,
             visLeftPx: layout.gutterWidth - tx,
             visRightPx: layout.hostW - tx,
@@ -1062,7 +1286,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           layout.lastTx = projection.tx
           scene.lastWorldX = worldX
 
-          if (svgHChanged) {
+          if (svgHChanged || scene.stageEl.style.height !== `${projection.svgH}px`) {
             scene.stageEl.style.height = `${projection.svgH}px`
           }
 
@@ -1122,7 +1346,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         }
       } else {
         // Interactive Overview mode: all staves preserved at fixed focal length or fit-all panorama
-        gutter.updateOmissions(undefined, layout.scale, layout.offsetY, layout.svgH, scene.condenseLayout)
+        gutter.updateOmissions(scene.lastDirectedOmissions, layout.scale, layout.offsetY, layout.svgH, scene.condenseLayout)
         const tx = layout.playheadX - worldX * layout.scale
         layout.lastTx = tx
         scene.lastWorldX = worldX
@@ -1154,24 +1378,45 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (badgeEl) {
         const occ = explicitMeasure === undefined ? findOccurrenceAtPerfTick(scene.projection, tick) : null
         const nextM = explicitMeasure ?? occ?.urtextM
-        if (nextM === undefined) return
         const passSuffix = formatPassBadge(occ?.passIndex ?? passIndex)
         const nextText = passSuffix ? `${nextM} · ${passSuffix}` : String(nextM)
-        if (scene.lastBadgeText !== nextText) {
+        if (nextM !== undefined && scene.lastBadgeText !== nextText) {
           scene.lastBadgeText = nextText
           badgeEl.textContent = nextText
         }
       }
+
+      // Commit the strip synchronously, including gesture-only frames, before the score ack.
+      if (activeRef.current && hasPulseDemand() && hub.bridge.isActive()) {
+        publishPulseFrame(scene, tick, effectiveTimeSec, isTerminal)
+      }
     },
     [
+      hub,
+      hasPulseDemand,
+      publishPulseFrame,
       clearZoomSettleTimer,
       controller,
+      effectiveAlignment.length,
       isCaptureSurface,
       scheduleZoomSettle,
-      scrollFraming,
       syncStripWindow,
     ]
   )
+
+  const acknowledgeFrame = useCallback((frame: RenderFrame) => {
+    if (!captureCoordinator || !activeRef.current || geometryRevisionRef.current <= 0 ||
+        directorPlanPendingRef.current) return
+    // A collapsed strip invalidates layout during publish. Settlement needs this ack to reapply it.
+    captureCoordinator.reportScoreAck({
+      sequence: captureCoordinator.getCurrentSequence(),
+      generation: engraveGenRef.current,
+      mode: 'scroll',
+      tick: frame.perfTick,
+      measure: frame.m,
+      geometryRevision: geometryRevisionRef.current,
+    })
+  }, [captureCoordinator])
 
   // Stage 5: Synchronous, stateless 60-120fps frame application
   const applyFrameToDom = useCallback(
@@ -1208,59 +1453,57 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         frame.passIndex,
         Boolean(frame.isTerminal)
       )
-      if (
-        activeRef.current &&
-        captureCoordinator &&
-        geometryRevisionRef.current > 0 &&
-        !directorPlanPendingRef.current
-      ) {
-        captureCoordinator.reportScoreAck({
-          sequence: captureCoordinator.getCurrentSequence(),
-          generation: engraveGenRef.current,
-          mode: 'scroll',
-          tick: frame.perfTick,
-          measure: frame.m,
-          geometryRevision: geometryRevisionRef.current,
-        })
-      }
+      acknowledgeFrame(frame)
     },
-    [bundle.meter, captureCoordinator, clearZoomSettleTimer, controller, musicXml, renderVisualState]
+    [bundle.meter, acknowledgeFrame, clearZoomSettleTimer, controller, musicXml, renderVisualState]
   )
+
+  const renderViewportFrame = useCallback((scene: WorldScene, refreshHighlights: boolean) => {
+    const gx = gestureControlRef.current.getVisualWorldX()
+    if (gx !== null && interactionStateRef.current !== 'idle') {
+      const { lastVisualTick, exactCamera } = scene
+      const perfTick = lastVisualTick !== undefined && Math.abs(exactCamera.xAtTick(lastVisualTick) - gx) <= 1e-6
+        ? lastVisualTick
+        : exactCamera.tickAtX(gx)
+      const occ = findOccurrenceAtPerfTick(scene.projection, perfTick)
+      renderVisualState(gx, perfTick, refreshHighlights, false, true, occ?.urtextM, undefined, occ?.passIndex ?? 1)
+    } else {
+      applyFrameToDom(controller.getFrame(), refreshHighlights, true)
+    }
+  }, [applyFrameToDom, controller, renderVisualState])
 
   const commitViewportLayout = useCallback(
     (
       scene: WorldScene,
-      dims: {
-        hostW: number
-        hostH: number
-        gutterWidth: number
-        scoreAreaW: number
-        fitAllScale: number
-        maxScale: number
-        fullWorldH: number
-        safeMedianH: number
-        verticalPadPx: number
-      },
+      dims: ViewportDims,
       directedPlan: PresentationPlan | null,
       planKey: string | null,
-      markScoreReady: boolean
+      markScoreReady: boolean,
+      renderNow = true
     ) => {
       const {
         hostW, hostH, gutterWidth, scoreAreaW, fitAllScale,
-        maxScale, fullWorldH, safeMedianH, verticalPadPx,
+        maxScale, fixedScale, targetSvgH,
       } = dims
 
-      let scale = fitAllScale
-      let playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
-      let svgH = hostH
-      let offsetY = 0
+      scene.appliedPlanKey = planKey
+      if (directedPlan && planKey !== null) cacheViewportEntry(scene.planCache, planKey, directedPlan)
 
-      if (directedPlan) {
+      let scale: number
+      let playheadX: number
+      let svgH: number
+      let offsetY: number
+      const dragFrameAnchor = interactionStateRef.current === 'drag' ? scene.dragFrameAnchor : null
+      const freezeDrag = !isCaptureSurface && dragFrameAnchor !== null && dragFrameAnchor.scale > 0
+      scene.dragDeferredCommit = freezeDrag ? { dims, directedPlan, planKey, markScoreReady } : null
+      if (freezeDrag) {
+        // Accept the plan now, but keep the pointer's pixel-to-world mapping until release.
+        ({ scale, playheadX, svgH, offsetY } = fitDragViewport(scene, dragFrameAnchor, dims, isDirectedActive))
+      } else if (directedPlan) {
         const initialSample = samplePresentationPlan(directedPlan, controller.getFrame().timeSec)
-        scene.directedPlan = directedPlan
-        scene.appliedPlanKey = planKey
         scene.condenseVersion += 1
         scene.condenseLayout = initialSample.layout
+        scene.lastDirectedOmissions = initialSample.omissions
         scale = initialSample.scale
         playheadX = directedPlan.playheadX
         svgH = initialSample.svgH
@@ -1268,8 +1511,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         scene.baseScale = scale
         scene.basePlayheadX = playheadX
       } else {
-        scene.directedPlan = null
-        scene.appliedPlanKey = planKey
+        scene.lastDirectedOmissions = undefined
         if (!scene.condenseLayout.isIdentity) {
           scene.condenseVersion += 1
           scene.condenseLayout = buildIdentityFrameLayout(
@@ -1278,16 +1520,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
             scene.origWorldBottomY
           )
         }
-        if (overviewStaffPx !== null && Number.isFinite(overviewStaffPx)) {
-          const fixedScale = Math.max(0.001, Math.min(maxScale, overviewStaffPx / safeMedianH))
-          scale = isCaptureSurface
-            ? Math.min(fixedScale, fitAllScale)
-            : Number(fixedScale.toFixed(6))
-        } else {
-          scale = fitAllScale
-        }
-        playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
-        svgH = Math.max(hostH, Math.ceil(fullWorldH * scale + verticalPadPx))
+        scale = hasFixedOverviewScale && fixedScale !== null ? fixedScale : fitAllScale
+        playheadX = isDirectedActive
+          ? computeDirectedPlayheadX(scene, hostW, gutterWidth)
+          : computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
+        svgH = targetSvgH
         offsetY = computeCenteredOffsetY(
           scene.condenseLayout,
           scale,
@@ -1299,19 +1536,26 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         scene.basePlayheadX = playheadX
       }
 
+      scene.directedPlan = directedPlan
       if (effectiveAlignment.length >= 2 && effectiveDurationSec > 0) {
-        const planForCamera = scene.directedPlan
         const fallbackScale = scene.baseScale
-        scene.timeCamera = createTimeScrollCamera({
+        // Bound drift at the largest preview scale so every smaller viewport can reuse this camera.
+        const previewCameraScale = isDirectedActive && directedPlan === null && !isCaptureSurface
+          ? Math.max(fallbackScale, maxScale)
+          : fallbackScale
+        const framingKey = directedPlan ? `p:${getPlanInputId(directedPlan)}` : `s:${previewCameraScale}`
+        const cameraKey = `${getPlanInputId(effectiveAlignment)}|${effectiveDurationSec}|${effectiveGlobalDelayMs}|${framingKey}`
+        scene.timeCamera = scene.timeCameraCache.get(cameraKey) ?? createTimeScrollCamera({
           exactCamera: scene.exactCamera,
           alignment: effectiveAlignment,
           durationSec: effectiveDurationSec,
           globalDelayMs: effectiveGlobalDelayMs,
-          scaleAtTimeSec: planForCamera
-            ? (tSec) => samplePresentationPlan(planForCamera, tSec).scale
-            : () => fallbackScale,
+          scaleAtTimeSec: directedPlan
+            ? (tSec) => samplePresentationPlan(directedPlan, tSec).scale
+            : () => previewCameraScale,
           maxDriftPx: FIXED_PLAYHEAD_MAX_DRIFT_PX,
         })
+        cacheViewportEntry(scene.timeCameraCache, cameraKey, scene.timeCamera)
       } else {
         scene.timeCamera = null
       }
@@ -1328,6 +1572,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         ? Math.max(1, Math.round(scoreAreaW))
         : computeStripWidth(scoreAreaW, window.devicePixelRatio || 1)
       const topLineY = PLAYHEAD_LINE_TOP_PX
+      const gutterWidthChanged = scene.layout.gutterWidth !== gutterWidth
 
       clearZoomSettleTimer()
       scene.bakedStrip.initialized = false
@@ -1356,25 +1601,27 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
       syncFixedPlayheadEl(scene.playheadLineEl, playheadBadgeRef.current, playheadX, svgH)
 
-      scene.gutter.updateLayout(gutterWidth, svgH, scale, offsetY, scene.condenseLayout)
+      if (!freezeDrag || gutterWidthChanged) {
+        scene.gutter.updateLayout(gutterWidth, svgH, scale, offsetY, scene.condenseLayout)
+      }
+      if (freezeDrag) {
+        scene.gutter.updateScaleAndPlacement(scale, offsetY, svgH, scene.condenseLayout)
+        scene.gutter.updateOmissions(scene.lastDirectedOmissions, scale, offsetY, svgH, scene.condenseLayout)
+      }
 
       geometryRevisionRef.current += 1
       captureCoordinator?.notifyLayoutInvalidated()
 
-      const gx = gestureControlRef.current.getVisualWorldX()
-      if (gx !== null && interactionStateRef.current !== 'idle') {
-        const perfTick = scene.exactCamera.tickAtX(gx)
-        const occ = findOccurrenceAtPerfTick(scene.projection, perfTick)
-        renderVisualState(gx, perfTick, true, false, true, occ?.urtextM, undefined, occ?.passIndex ?? 1)
-      } else {
-        applyFrameToDom(controller.getFrame(), true, true)
+      if (markScoreReady) {
+        directorPlanPendingRef.current = false
+        pendingWorkerKeyRef.current = null
       }
+      if (renderNow) renderViewportFrame(scene, true)
       if (activeRef.current && markScoreReady) {
         window.__fermataScoreReady = true
       }
     },
     [
-      applyFrameToDom,
       captureCoordinator,
       clearZoomSettleTimer,
       controller,
@@ -1382,48 +1629,96 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       effectiveDurationSec,
       effectiveGlobalDelayMs,
       isCaptureSurface,
-      overviewStaffPx,
-      renderVisualState,
+      isDirectedActive,
+      renderViewportFrame,
+      hasFixedOverviewScale,
     ]
+  )
+  const prepareHostForMeasure = useCallback(
+    (host: HTMLDivElement, scene: WorldScene) => {
+      // Horizontal overflow is hidden, so the vertical scrollbar cannot affect clientHeight.
+      const hostH = Math.floor(host.clientHeight)
+      if (hostH <= 1) {
+        // Refit on same-size restore even if the engraving or zoom changed while collapsed.
+        lastObservedViewportRef.current = { w: 0, h: 0 }
+        return
+      }
+      const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
+      const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
+      const safeMedianH = Math.max(1, scene.medianStaffHeight)
+      const maxScale = Number((56 / safeMedianH).toFixed(6))
+      const availH = Math.max(1, hostH - verticalPadPx)
+      const fitAllScale = Number(
+        (Math.floor(Math.max(0.001, Math.min(maxScale, availH / fullWorldH)) * 1e6) / 1e6).toFixed(6)
+      )
+      let fixedScale: number | null = null
+      if (hasFixedOverviewScale) {
+        const requestedScale = Math.max(0.001, Math.min(maxScale, overviewStaffPx / safeMedianH))
+        fixedScale = isCaptureSurface ? Math.min(requestedScale, fitAllScale) : Number(requestedScale.toFixed(6))
+      }
+      // Even fit-all can overflow at the minimum scale. Resolve the scrollbar before measuring width.
+      const anchor = !isCaptureSurface && interactionStateRef.current === 'drag' ? scene.dragFrameAnchor : null
+      const targetSvgH = anchor ? dragSvgHeight(anchor, hostH, fullWorldH)
+        : isDirectedActive ? hostH
+        : Math.max(hostH, Math.ceil(fullWorldH * (fixedScale ?? fitAllScale) + verticalPadPx))
+      const savedScrollTop = host.scrollTop
+      const previousHeight = scene.stageEl.style.height
+      const previousOverflow = host.style.overflowY
+      scene.stageEl.style.height = `${targetSvgH}px`
+      host.style.overflowY = (anchor ? anchor.scrollable : !isDirectedActive && targetSvgH > hostH)
+        ? 'auto' : 'hidden'
+      const hostW = Math.floor(host.clientWidth)
+      if (hostW <= 1) {
+        // Preserve the last visible stage during a width-only collapse.
+        scene.stageEl.style.height = previousHeight
+        host.style.overflowY = previousOverflow
+        host.scrollTop = savedScrollTop
+        lastObservedViewportRef.current = { w: 0, h: 0 }
+        return
+      }
+      host.scrollTop = anchor ? savedScrollTop : Math.min(savedScrollTop, targetSvgH - hostH)
+      return { hostW, hostH, fitAllScale, maxScale, fixedScale, targetSvgH }
+    }, [isCaptureSurface, isDirectedActive, overviewStaffPx, hasFixedOverviewScale]
   )
 
   // Stage 4 helper: Recompute viewport layout (with async Web Worker offload & resize debounce for Directed mode)
   const updateViewportLayout = useCallback(
-    (trigger: 'immediate' | 'resize' = 'immediate') => {
+    (
+      trigger: 'immediate' | 'discrete' | 'resize' = 'immediate',
+      released?: ReturnType<typeof prepareHostForMeasure>,
+      renderNow = true
+    ) => {
       const host = hostRef.current
       const scene = sceneRef.current
       if (!host || !scene) return
-
-      const hostW = Math.max(1, Math.floor(host.clientWidth))
-      const hostH = Math.max(1, Math.floor(host.clientHeight))
-      if (hostW <= 1 || hostH <= 1) return
+      const measured = released ?? prepareHostForMeasure(host, scene)
+      if (!measured) return
+      appliedFramingRef.current = { scene, scrollFraming, overviewStaffPx }
+      const { hostW, hostH, fitAllScale } = measured
+      const prev = lastObservedViewportRef.current
+      const effectiveTrigger = (prev.w <= 1 || prev.h <= 1) ? 'immediate' : trigger
+      if (effectiveTrigger !== 'immediate' && hostW === prev.w && hostH === prev.h) return
+      if (!released) lastObservedViewportRef.current = { w: hostW, h: hostH }
 
       const baseGutterW = hostW < 520 ? 84 : hostW < 760 ? 152 : 192
       const maxGutterW =
         hostW < 520 ? baseGutterW : baseGutterW + scene.gutter.extraSignatureWidth
 
-      const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
-      const availH = Math.max(1, hostH - verticalPadPx)
-      const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
-      const safeMedianH = Math.max(1, scene.medianStaffHeight)
-      const maxScale = Number((56 / safeMedianH).toFixed(6))
-      const fitAllScale = Number(
-        (Math.floor(Math.max(0.001, Math.min(maxScale, availH / fullWorldH)) * 1e6) / 1e6).toFixed(6)
-      )
-
       const gutterWidth =
         hostW < 520 ? baseGutterW : scene.gutter.computePreferredWidth(fitAllScale, maxGutterW)
       const scoreAreaW = Math.max(80, hostW - gutterWidth)
-      const dims = {
-        hostW, hostH, gutterWidth, scoreAreaW, fitAllScale,
-        maxScale, fullWorldH, safeMedianH, verticalPadPx,
-      }
+      const dims = { ...measured, gutterWidth, scoreAreaW }
 
-      if (scrollFraming !== 'directed' || effectiveAlignment.length < 2) {
-        clearDirectorResizeTimer()
-        directorPlanGenRef.current += 1
-        directorPlanPendingRef.current = false
-        commitViewportLayout(scene, dims, null, null, true)
+      ensurePulseScene(scene)
+      if (!isDirectedActive) {
+        cancelDirectorPlan()
+        commitViewportLayout(scene, dims, null, null, true, renderNow)
+        return
+      }
+      // Refit the first preview without restarting a pending Worker or its slider debounce.
+      if (released && !scene.directedPlan && directorPlanPendingRef.current &&
+          scene.layout.hostW === hostW && scene.layout.hostH === hostH) {
+        commitViewportLayout(scene, dims, null, null, false, renderNow)
         return
       }
 
@@ -1505,15 +1800,17 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
       // Synchronous reuse if identical plan is already committed: invalidate any in-flight
       // Worker job first so an A->B->A resize sequence can never commit stale response B!
-      if (scene.appliedPlanKey === planKey && scene.directedPlan) {
-        clearDirectorResizeTimer()
-        directorPlanGenRef.current += 1
-        directorPlanPendingRef.current = false
-        commitViewportLayout(scene, dims, scene.directedPlan, planKey, true)
+      const cachedPlan = scene.appliedPlanKey === planKey && scene.directedPlan
+        ? scene.directedPlan
+        : scene.planCache.get(planKey)
+      if (cachedPlan) {
+        cancelDirectorPlan()
+        commitViewportLayout(scene, dims, cachedPlan, planKey, true, renderNow)
         return
       }
 
-      const runSyncFallback = () => {
+      // A later Worker result or failure always needs its own render.
+      const runSyncFallback = (renderPlan = true) => {
         const solver = createPlacementSolver({
           staffGeoms: scene.staffGeoms,
           blocks: passageModel.roster.blocks,
@@ -1548,83 +1845,100 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         for (const diag of directedPlan.diagnostics) {
           console.warn(`[ScoreDirector:${diag.code}] ${diag.message}`)
         }
-        directorPlanPendingRef.current = false
-        commitViewportLayout(scene, dims, directedPlan, planKey, true)
+        commitViewportLayout(scene, dims, directedPlan, planKey, true, renderPlan)
       }
 
       // Synchronous path when Worker is unavailable (jsdom / Vitest tests, or after Worker infra failure)
       if (!canUseDirectorWorker()) {
-        clearDirectorResizeTimer()
-        directorPlanGenRef.current += 1
-        runSyncFallback()
+        cancelDirectorPlan()
+        runSyncFallback(renderNow)
         return
       }
 
       // Asynchronous off-thread Web Worker path (ADR-5 item 3):
-      clearDirectorResizeTimer()
-      const reqGen = ++directorPlanGenRef.current
+      const sameWorkerPending = directorPlanPendingRef.current && directorResizeTimerRef.current === null &&
+        pendingWorkerKeyRef.current === planKey
+      if (!sameWorkerPending) {
+        cancelDirectorPlan()
+        // A new plan can supersede the drag commit even at the same viewport size.
+        scene.dragDeferredCommit = null
+        directorPlanPendingRef.current = true
+        pendingWorkerKeyRef.current = planKey
+        if (activeRef.current) window.__fermataScoreReady = false
+      }
+      const reqGen = directorPlanGenRef.current
+
+      const finishWorkerJob = () => {
+        if (directorPlanGenRef.current !== reqGen) return false
+        pendingWorkerKeyRef.current = null
+        directorPlanPendingRef.current = false
+        return sceneRef.current === scene && activeRef.current && scrollFramingRef.current === 'directed'
+      }
 
       const dispatchWorkerJob = () => {
         if (directorPlanGenRef.current !== reqGen || sceneRef.current !== scene || !activeRef.current) {
           return
         }
-        planDirectedInWorker(
-          {
-            sessionKey: scene.directorSessionKey,
-            modelData: passageModel.serializableData,
-            inkGeometry: scene.inkGeometry,
-            staffGeoms: scene.staffGeoms,
-            measureGeoms: scene.measureGeoms,
-            cameraKnots: scene.exactCamera.knots,
-            medianStaffHeight: scene.medianStaffHeight,
-            origWorldTopY: scene.origWorldTopY,
-            origWorldBottomY: scene.origWorldBottomY,
-            openingHeaderUnits: scene.openingHeaderUnits,
-          },
-          {
-            sessionKey: scene.directorSessionKey,
-            alignment: effectiveAlignment,
-            durationSec: effectiveDurationSec,
-            globalDelayMs: effectiveGlobalDelayMs,
-            meter: bundle.meter,
-            hostW,
-            hostH,
-            gutterWidth,
-            topPadPx: PLAYHEAD_TOP_PAD_PX,
-            bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
-            form: bundle.form,
-            direction: bundle.direction,
-          }
-        )
-          .then((directedPlan) => {
-            if (
-              directorPlanGenRef.current !== reqGen ||
-              sceneRef.current !== scene ||
-              !activeRef.current ||
-              scrollFramingRef.current !== 'directed'
-            ) {
-              return
+        // A superseded request may have settled during the resize debounce.
+        const cached = scene.planCache.get(planKey)
+        if (cached) {
+          pendingWorkerKeyRef.current = null
+          directorPlanPendingRef.current = false
+          commitViewportLayout(scene, dims, cached, planKey, true)
+          return
+        }
+        let inflight = scene.inFlightPlans.get(planKey)
+        if (!inflight) {
+          inflight = planDirectedInWorker(
+            {
+              sessionKey: scene.directorSessionKey,
+              modelData: passageModel.serializableData,
+              inkGeometry: scene.inkGeometry,
+              staffGeoms: scene.staffGeoms,
+              measureGeoms: scene.measureGeoms,
+              cameraKnots: scene.exactCamera.knots,
+              medianStaffHeight: scene.medianStaffHeight,
+              origWorldTopY: scene.origWorldTopY,
+              origWorldBottomY: scene.origWorldBottomY,
+              openingHeaderUnits: scene.openingHeaderUnits,
+            },
+            {
+              sessionKey: scene.directorSessionKey,
+              alignment: effectiveAlignment,
+              durationSec: effectiveDurationSec,
+              globalDelayMs: effectiveGlobalDelayMs,
+              meter: bundle.meter,
+              hostW,
+              hostH,
+              gutterWidth,
+              topPadPx: PLAYHEAD_TOP_PAD_PX,
+              bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+              form: bundle.form,
+              direction: bundle.direction,
             }
+          ).then((plan) => {
+            // A superseded viewport can still use this result when it returns.
+            if (sceneRef.current === scene) cacheViewportEntry(scene.planCache, planKey, plan)
+            return plan
+          }).finally(() => {
+            if (scene.inFlightPlans.get(planKey) === inflight) scene.inFlightPlans.delete(planKey)
+          })
+          scene.inFlightPlans.set(planKey, inflight)
+        }
+        inflight
+          .then((directedPlan) => {
+            if (!finishWorkerJob()) return
             for (const diag of directedPlan.diagnostics) {
               console.warn(`[ScoreDirector:${diag.code}] ${diag.message}`)
             }
-            directorPlanPendingRef.current = false
             commitViewportLayout(scene, dims, directedPlan, planKey, true)
           })
           .catch((err) => {
-            if (
-              directorPlanGenRef.current !== reqGen ||
-              sceneRef.current !== scene ||
-              !activeRef.current ||
-              scrollFramingRef.current !== 'directed'
-            ) {
-              return
-            }
+            if (!finishWorkerJob()) return
             console.warn('[ScoreDirector:worker-fallback]', err)
             try {
               runSyncFallback()
             } catch (syncErr) {
-              directorPlanPendingRef.current = false
               if (isCaptureSurface && captureCoordinator) {
                 captureCoordinator.reportScoreError(
                   syncErr instanceof Error ? syncErr.message : 'DIRECTOR_PLAN_FAILED'
@@ -1634,26 +1948,45 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           })
       }
 
+      if (!isCaptureSurface) {
+        // Keep the preview current even when the first plan is still in flight.
+        const viewportChanged = scene.layout.hostW !== hostW || scene.layout.hostH !== hostH ||
+          scene.layout.gutterWidth !== gutterWidth
+        if (!scene.directedPlan && (viewportChanged || (!sameWorkerPending && effectiveTrigger !== 'resize'))) {
+          commitViewportLayout(scene, dims, null, null, false, renderNow)
+        } else if (scene.directedPlan && viewportChanged) {
+          const { layout } = scene
+          const gutterChanged = layout.gutterWidth !== gutterWidth
+          // This preview supersedes the frozen commit's dimensions. Release will fit the current plan here.
+          scene.dragDeferredCommit = null
+          scene.bakedStrip.initialized = false
+          layout.hostW = hostW
+          layout.hostH = hostH
+          layout.gutterWidth = gutterWidth
+          layout.stripW = computeStripWidth(scoreAreaW, window.devicePixelRatio || 1)
+          layout.windowInitialized = false
+          scene.stageEl.style.width = `${hostW}px`
+          scene.clipEl.style.left = `${gutterWidth}px`
+          scene.stripSvg.setAttribute('width', String(layout.stripW))
+          if (gutterChanged) {
+            scene.gutter.updateLayout(gutterWidth, layout.svgH, layout.scale, layout.offsetY, scene.condenseLayout)
+          }
+          if (renderNow) renderViewportFrame(scene, false)
+        } else if (renderNow && (released || (scene.directedPlan && effectiveTrigger === 'immediate'))) {
+          renderViewportFrame(scene, false)
+        }
+      }
+      if (sameWorkerPending) return
       if (isCaptureSurface) {
-        // Deterministic capture surface: zero debounce, gate reportScoreAck until Worker finishes!
-        directorPlanPendingRef.current = true
-        if (activeRef.current) window.__fermataScoreReady = false
         captureCoordinator?.reportScorePending()
         dispatchWorkerJob()
-      } else {
-        // Interactive playback: render immediate lightweight preview on first mount (zero UI freeze!),
-        // and debounce viewport resize drags so stale intermediate sizes are cancelled before planning.
-        if (!scene.directedPlan && scene.layout.hostW === 0) {
-          commitViewportLayout(scene, dims, null, null, false)
-        }
-        if (trigger === 'resize') {
-          directorResizeTimerRef.current = setTimeout(() => {
-            directorResizeTimerRef.current = null
-            dispatchWorkerJob()
-          }, DIRECTOR_RESIZE_DEBOUNCE_MS)
-        } else {
+      } else if (effectiveTrigger === 'resize') {
+        directorResizeTimerRef.current = setTimeout(() => {
+          directorResizeTimerRef.current = null
           dispatchWorkerJob()
-        }
+        }, DIRECTOR_RESIZE_DEBOUNCE_MS)
+      } else {
+        dispatchWorkerJob()
       }
     },
     [
@@ -1661,15 +1994,24 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       bundle.form,
       bundle.meter,
       captureCoordinator,
-      clearDirectorResizeTimer,
+      cancelDirectorPlan,
       commitViewportLayout,
+      ensurePulseScene,
       effectiveAlignment,
       effectiveDurationSec,
       effectiveGlobalDelayMs,
       isCaptureSurface,
+      isDirectedActive,
+      overviewStaffPx,
+      prepareHostForMeasure,
+      renderViewportFrame,
       scrollFraming,
     ]
   )
+
+  // Keep gesture listeners mounted while release uses the latest Overview zoom.
+  const viewportCallbacksRef = useRef({ prepareHostForMeasure, commitViewportLayout, updateViewportLayout })
+  viewportCallbacksRef.current = { prepareHostForMeasure, commitViewportLayout, updateViewportLayout }
 
   // Stage 1: Engrave MusicXML into single continuous Verovio system off the main thread (Web Worker)
   useLayoutEffect(() => {
@@ -1695,8 +2037,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     setLoading(Boolean(projection))
     setError(projectionState.error)
     engravedRef.current = null
-    if (sceneRef.current) releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
+    hub.setScene(null, false)
+    if (sceneRef.current) {
+      sceneRef.current.inFlightPlans.clear()
+      releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
+    }
+    stage4MountedSceneRef.current = null
     sceneRef.current = null
+    appliedFramingRef.current.scene = null
     mountedVersionRef.current = 0
     mountRef.current?.replaceChildren()
     if (!projection) return
@@ -1708,7 +2056,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         if (!result || cancelled || engraveGenRef.current !== gen) return
         const binding = await prepareScoreRoster(projection.musicXml, verifyRoster)
         if (cancelled || engraveGenRef.current !== gen) return
-        engravedRef.current = { ...result, sourceMusicXml: musicXml, sourceMeterKey, verifyRoster, projection, binding }
+        engravedRef.current = {
+          ...result, sourceMusicXml: musicXml, sourceMeterKey, verifyRoster, projection, binding,
+        }
         setLoading(false)
         setEngraveVersion((v) => v + 1)
       } catch (err) {
@@ -1726,7 +2076,82 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     return () => {
       cancelled = true
     }
-  }, [active, musicXml, verifyRoster, sourceMeterKey, projectionState, clearZoomSettleTimer])
+  }, [active, musicXml, verifyRoster, sourceMeterKey, projectionState, clearZoomSettleTimer, hub])
+
+  // Preview every UI resize before paint. Only discrete changes bypass the Worker debounce.
+  const { beatmapOpen, lyricsOpen, calibratorOpen, sidebarOpen, commentaryAutoHide, mode } = ui
+  const { enabledPlugins } = bundle
+  const wasActiveRef = useRef(false)
+  const lastDiscreteUiRef = useRef({
+    beatmapOpen, lyricsOpen, calibratorOpen, sidebarOpen, commentaryAutoHide, mode, enabledPlugins,
+    updateViewportLayout,
+  })
+  useLayoutEffect(() => {
+    const last = lastDiscreteUiRef.current
+    const discreteChanged = last.beatmapOpen !== beatmapOpen || last.lyricsOpen !== lyricsOpen ||
+      last.calibratorOpen !== calibratorOpen || last.sidebarOpen !== sidebarOpen ||
+      last.commentaryAutoHide !== commentaryAutoHide || last.mode !== mode || last.enabledPlugins !== enabledPlugins
+    lastDiscreteUiRef.current = {
+      beatmapOpen, lyricsOpen, calibratorOpen, sidebarOpen, commentaryAutoHide, mode, enabledPlugins,
+      updateViewportLayout,
+    }
+    if (!active) {
+      wasActiveRef.current = false
+      return
+    }
+    const reactivated = !wasActiveRef.current
+    wasActiveRef.current = true
+    const scene = sceneRef.current
+    // Stage 4 owns initial layout. A later toggle can reveal a scene first measured at zero.
+    if (!scene || (stage4MountedSceneRef.current !== scene && scene.layout.hostW <= 0)) return
+    // Hidden slots can receive a new zoom without ever applying it to the scene.
+    const applied = appliedFramingRef.current
+    const framingNeedsSync = applied.scene === scene &&
+      (applied.scrollFraming !== scrollFraming || applied.overviewStaffPx !== overviewStaffPx)
+    // Paged can invalidate readiness even when the Scroll viewport stayed the same size.
+    const immediate = reactivated || applied.scene !== scene || framingNeedsSync ||
+      last.updateViewportLayout !== updateViewportLayout
+    updateViewportLayout(immediate ? 'immediate' : discreteChanged ? 'discrete' : 'resize')
+  }, [
+    active, sceneVersion, beatmapOpen, ui.beatmapHeight, lyricsOpen, calibratorOpen,
+    sidebarOpen, ui.sidebarWidth, commentaryAutoHide, mode, enabledPlugins, scrollFraming, overviewStaffPx,
+    updateViewportLayout,
+  ])
+
+  // A paused score may have no future frame or resize. Publish its current geometry on demand
+  // without rerunning layout, rescheduling the director or issuing a capture acknowledgement.
+  useLayoutEffect(() => {
+    if (!active) return
+    const sync = () => {
+      const scene = sceneRef.current
+      if (!scene) return
+      if (!hasPulseDemand()) {
+        ensurePulseScene(scene)
+        return
+      }
+      const wasActiveWithScene = hub.bridge.isActive() && hub.bridge.getFrame() !== null
+      const prevScene = hub.bridge.getScene()
+      const secAtTick = ensurePulseScene(scene)
+      if (!secAtTick || scene.layout.hostW <= 0) return
+      // The layout effect may already have published this scene's opening frame.
+      if (wasActiveWithScene && hub.bridge.getScene() === prevScene) return
+      const gx = gestureControlRef.current.getVisualWorldX()
+      if (gx !== null) {
+        const tick = scene.lastVisualTick ?? scene.exactCamera.tickAtX(gx)
+        publishPulseFrame(scene, tick, secAtTick(tick), false)
+      } else {
+        const frame = controller.getFrame()
+        publishPulseFrame(scene, frame.perfTick, frame.timeSec, Boolean(frame.isTerminal))
+      }
+    }
+    hub.onFirstSubscriber = sync
+    hub.onLastSubscriber = sync
+    sync()
+    return () => {
+      hub.onFirstSubscriber = null
+      hub.onLastSubscriber = null
+    }
+  }, [active, canPublishPulse, ui.beatmapOpen, controller, hub, hasPulseDemand, ensurePulseScene, publishPulseFrame])
 
   useEffect(() => {
     if (!active) {
@@ -1738,16 +2163,22 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   useEffect(() => {
     return () => {
       clearZoomSettleTimer()
-      clearDirectorResizeTimer()
-      directorPlanGenRef.current += 1
-      if (sceneRef.current) releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
+      cancelDirectorPlan()
+      if (sceneRef.current) {
+        sceneRef.current.planCache.clear()
+        sceneRef.current.timeCameraCache.clear()
+        sceneRef.current.inFlightPlans.clear()
+        sceneRef.current.pulseSceneCache = null
+        releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
+      }
+      stage4MountedSceneRef.current = null
       sceneRef.current = null
       engravedRef.current = null
       mountedVersionRef.current = 0
       if (activeRef.current) window.__fermataScoreReady = false
       mountRef.current?.replaceChildren()
     }
-  }, [clearZoomSettleTimer])
+  }, [cancelDirectorPlan, clearZoomSettleTimer])
 
   // Stage 2: Imperatively mount SVG once while visible & index all invariant world-space geometry
   useEffect(() => {
@@ -1759,7 +2190,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     if (mountedVersionRef.current === engraveVersion && sceneRef.current) return
 
     mount.replaceChildren()
-    if (sceneRef.current) releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
+    if (sceneRef.current) {
+      sceneRef.current.inFlightPlans.clear()
+      releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
+    }
+    stage4MountedSceneRef.current = null
     sceneRef.current = null
     window.__fermataScoreReady = false
 
@@ -2583,6 +3018,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       measureByNum,
       measureStaffNoteIds,
       staffGeoms,
+      projectedRoster: binding.roster,
+      pulseSceneCache: null,
       inkTable,
       inkGeometry,
       staffRosterLookup: matchesRoster ? binding.lookup : null,
@@ -2592,6 +3029,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       directedPlan: null,
       directorSessionKey: `${instanceId}:s${nextDirectorSessionSeq++}`,
       appliedPlanKey: null,
+      planCache: new Map(),
+      inFlightPlans: new Map(),
       passageModelCache: null,
       noteToStaffIdx,
       baseScale: 0.055,
@@ -2602,6 +3041,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       openingHeaderUnits,
       exactCamera,
       timeCamera: null,
+      timeCameraCache: new Map(),
       timemap: engraved.timemap,
       noteIndex: { noteMap, noteToChord, chordToNoteIds, noteToBeam, beamToNoteIds, noteToVoice },
       motifPainted: createEmptyMotifPaintedState(),
@@ -2609,6 +3049,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       lastStateIdx: -1,
       lastBadgeText: null,
       lastWorldX: Number.NaN,
+      dragFrameAnchor: null,
+      dragDeferredCommit: null,
       layout: {
         hostW: 0,
         hostH: 0,
@@ -2695,50 +3137,43 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   // Stage 4: Viewport sync + debounced ResizeObserver (consolidated to avoid redundant mount dispatches)
   useEffect(() => {
     if (!active) {
-      clearDirectorResizeTimer()
-      directorPlanGenRef.current += 1
+      cancelDirectorPlan()
       return
     }
     const host = hostRef.current
-    if (!host || !sceneRef.current) return
-
-    lastObservedViewportRef.current = {
-      w: Math.floor(host.clientWidth),
-      h: Math.floor(host.clientHeight),
-    }
-    updateViewportLayout('immediate')
+    const scene = sceneRef.current
+    if (!host || !scene) return
+    stage4MountedSceneRef.current = scene
+    viewportCallbacksRef.current.updateViewportLayout(appliedFramingRef.current.scene === scene ? 'discrete' : 'immediate')
 
     const ro = new ResizeObserver(() => {
-      const nextW = Math.floor(host.clientWidth)
-      const nextH = Math.floor(host.clientHeight)
-      const prev = lastObservedViewportRef.current
-      if (nextW === prev.w && nextH === prev.h) return
-      lastObservedViewportRef.current = { w: nextW, h: nextH }
-      updateViewportLayout('resize')
+      const wasCollapsed = lastObservedViewportRef.current.w <= 1 || lastObservedViewportRef.current.h <= 1 ||
+        (sceneRef.current?.layout.hostW ?? 0) <= 0
+      viewportCallbacksRef.current.updateViewportLayout(wasCollapsed ? 'immediate' : 'resize')
     })
     ro.observe(host)
     return () => {
       ro.disconnect()
-      clearDirectorResizeTimer()
+      if (directorResizeTimerRef.current !== null) cancelDirectorPlan()
     }
-  }, [active, sceneVersion, scrollFraming, overviewStaffPx, clearDirectorResizeTimer, updateViewportLayout])
+  }, [active, sceneVersion, cancelDirectorPlan])
 
   // Release Worker LRU scene cache cleanly on component unmount
   useEffect(() => {
     return () => {
-      clearDirectorResizeTimer()
-      directorPlanGenRef.current += 1
+      cancelDirectorPlan()
       const s = sceneRef.current
       if (s) releaseDirectorWorkerScene(s.directorSessionKey)
     }
-  }, [clearDirectorResizeTimer])
+  }, [cancelDirectorPlan])
 
   // Stage 5: 60-120fps imperative playback subscription (suspended while hidden)
   useEffect(() => {
     if (!active) return
     return controller.subscribe((frame) => {
       if (gestureControlRef.current.isInternalSeek) return
-      gestureControlRef.current.cancel()
+      syncSubscriberDeliveriesRef.current += 1
+      gestureControlRef.current.cancel(false)
       applyFrameToDom(frame, false)
     })
   }, [active, controller, applyFrameToDom])
@@ -2758,7 +3193,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     }
   }, [active, error, captureCoordinator])
 
-  const isBroadcast = ui.mode === 'broadcast'
+  const isBroadcast = ui.mode === 'broadcast' || isCaptureSurface
 
   // Toggle passive cursor class on stage in Broadcast mode
   useEffect(() => {
@@ -2827,7 +3262,31 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       lastAudioSeekMs = performance.now()
     }
 
+    const flushDeferredDragCommit = (renderNow = true) => {
+      if (dragging || interactionStateRef.current === 'drag') return false
+      const deferred = scene.dragDeferredCommit
+      scene.dragDeferredCommit = null
+      scene.dragFrameAnchor = null
+      if (sceneRef.current !== scene) return false
+
+      // The host may have resized before ResizeObserver or the director Worker could reply.
+      const { prepareHostForMeasure, commitViewportLayout, updateViewportLayout } = viewportCallbacksRef.current
+      const released = prepareHostForMeasure(host, scene)
+      // Measurement resets the observed size on collapse. Let the caller apply the controller frame.
+      if (!released) return false
+      const { hostW, hostH } = released
+      if (!deferred && hostW === scene.layout.hostW && hostH === scene.layout.hostH) return false
+      if (deferred?.directedPlan && hostW === deferred.dims.hostW && hostH === deferred.dims.hostH) {
+        commitViewportLayout(scene, deferred.dims, deferred.directedPlan, deferred.planKey, deferred.markScoreReady, renderNow)
+      } else {
+        lastObservedViewportRef.current = { w: hostW, h: hostH }
+        updateViewportLayout('immediate', released, renderNow)
+      }
+      return true
+    }
+
     const reconcileWithController = () => {
+      if (scene.dragFrameAnchor && flushDeferredDragCommit()) return
       // Re-sync displayed score with clamped controller frame (e.g., when globalDelayMs > 0 clamps timeSec to 0)
       applyFrameToDom(controller.getFrame(), false)
     }
@@ -2902,26 +3361,36 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     }
 
     // Full abort for external seeks, keyboard shortcuts, recording switches, or window.__renderAt(t)
-    const cancelAllGestures = () => {
-      abortPointerOnly()
-      clearWheelResumeTimer()
-      wheelActive = false
-      coastActive = false
-      coastVelocityWorldPerSec = 0
+    const cancelAllGestures = (renderNow = true) => {
       pausedByActiveGesture = false
-      syncInteractionState()
-      stopGestureLoop()
+      abortPointerOnly()
+      cancelAnimationsKeepOwnership()
+      // Normal playback also calls cancel on every frame. Only a drag needs a release measurement.
+      if (scene.dragFrameAnchor) flushDeferredDragCommit(renderNow)
     }
 
     gestureControlRef.current.cancel = cancelAllGestures
 
     const pauseForGesture = () => {
+      const before = controller.getFrame()
+      // Only media can have a pending play() while the last frame still says paused.
+      if (!before.isPlaying && !actions.getActiveRecording()?.objectUrl) return
       gestureControlRef.current.isInternalSeek = true
       try {
         controller.pause()
+        // pause() emits a new frame only if it actually stopped playback.
+        if (controller.getFrame() !== before) pausedByActiveGesture = true
       } finally {
         gestureControlRef.current.isInternalSeek = false
       }
+    }
+
+    const resumeAfterGesture = () => {
+      pausedByActiveGesture = false
+      const prevDeliveries = syncSubscriberDeliveriesRef.current
+      void controller.play()
+      // The demo clock publishes synchronously. Media waits for audio.play().
+      if (syncSubscriberDeliveriesRef.current === prevDeliveries) applyFrameToDom(controller.getFrame(), false)
     }
 
     const startGestureLoop = () => {
@@ -2949,12 +3418,13 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
             syncInteractionState()
             renderGestureWorldX(cur, wheelTargetWorldX, bias, null)
             commitAudioSeek(cur, wheelTargetWorldX, bias)
-            reconcileWithController()
+            if (!dragging) reconcileWithController()
             if (pausedByActiveGesture) {
               clearWheelResumeTimer()
               wheelResumeTimer = window.setTimeout(() => {
                 wheelResumeTimer = null
                 if (pausedByActiveGesture && !wheelActive && !dragging) {
+                  // The wheel already reconciled its final frame before the delay.
                   pausedByActiveGesture = false
                   void controller.play()
                 }
@@ -3015,34 +3485,36 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const cur = sceneRef.current
       if (wasDragging) {
         if (cur && cur.layout.scale > 0) {
-          // Process final pointer-up coordinates so short coalesced drags never drop their end delta
-          if (e && allowInertia) {
-            const finalDeltaX = e.clientX - startClientX
-            const finalTargetX = startWorldX - finalDeltaX / cur.layout.scale
-            const finalBias = finalDeltaX < 0 ? 'latest' : 'earliest'
-            renderGestureWorldX(cur, finalTargetX, finalBias, null)
-          }
-
-          const bias = dragVelocityWorldPerSec >= 0 ? 'latest' : 'earliest'
           const releaseSpeedPx = Math.abs(dragVelocityWorldPerSec) * cur.layout.scale
           const isRecentMove = performance.now() - lastDragTimeMs < 80
+          const willCoast = Boolean(allowInertia && !shouldResume && isRecentMove && releaseSpeedPx > 140)
+          const bias = dragVelocityWorldPerSec >= 0 ? 'latest' : 'earliest'
+          // Keep the final coalesced delta, but publish only after resolving the released viewport.
+          let finalBias: 'earliest' | 'latest' = bias
+          if (e && allowInertia) {
+            const finalDeltaX = e.clientX - startClientX
+            finalBias = finalDeltaX < 0 ? 'latest' : 'earliest'
+            visualWorldX = clampWorldX(cur, startWorldX - finalDeltaX / cur.layout.scale)
+            cur.lastVisualTick = cur.exactCamera.tickAtX(visualWorldX, finalBias)
+          }
 
-          if (allowInertia && !shouldResume && isRecentMove && releaseSpeedPx > 140) {
+          if (willCoast) {
             coastActive = true
             coastVelocityWorldPerSec = dragVelocityWorldPerSec
             syncInteractionState()
+            if (!flushDeferredDragCommit() && e) renderGestureWorldX(cur, visualWorldX, finalBias, null)
             startGestureLoop()
           } else {
             commitAudioSeek(cur, visualWorldX, bias)
-            reconcileWithController()
             if (shouldResume) {
-              pausedByActiveGesture = false
-              void controller.play()
+              flushDeferredDragCommit(false)
+              resumeAfterGesture()
+            } else {
+              reconcileWithController()
             }
           }
         } else if (shouldResume) {
-          pausedByActiveGesture = false
-          void controller.play()
+          resumeAfterGesture()
         }
         return
       }
@@ -3051,22 +3523,16 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (allowClickSeek && e && cur && cur.layout.scale > 0) {
         const rect = stage.getBoundingClientRect()
         const localX = e.clientX - rect.left
-        if (localX < cur.layout.gutterWidth) return
-        const worldX = (localX - cur.layout.lastTx) / cur.layout.scale
-        const targetMeasure = findMeasureAtMusicalX(cur.measureGeoms, worldX)
-        if (targetMeasure) {
-          const resumeAfterClick = pausedByActiveGesture
-          pausedByActiveGesture = false
-          const occ = findOccurrenceByLinearM(cur.projection, targetMeasure.mNum)
-          if (occ) actions.seekPerfTick(occ.perfTickStart)
-          if (resumeAfterClick) {
-            void controller.play()
+        if (localX >= cur.layout.gutterWidth) {
+          const worldX = (localX - cur.layout.lastTx) / cur.layout.scale
+          const targetMeasure = findMeasureAtMusicalX(cur.measureGeoms, worldX)
+          if (targetMeasure) {
+            const occ = findOccurrenceByLinearM(cur.projection, targetMeasure.mNum)
+            if (occ) actions.seekPerfTick(occ.perfTickStart)
           }
         }
-      } else if (shouldResume) {
-        pausedByActiveGesture = false
-        void controller.play()
       }
+      if (shouldResume) resumeAfterGesture()
     }
 
     const onPointerDown = (e: PointerEvent) => {
@@ -3107,6 +3573,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         if (Math.abs(rawDelta) <= 6) return
         dragging = true
         syncInteractionState()
+        // Freeze the scrollbar and scale, but follow framing changes when the width changes.
+        const { hostW, hostH, gutterWidth, playheadX, scale, offsetY, svgH } = cur.layout
+        cur.dragFrameAnchor = {
+          hostW, gutterWidth, playheadX, scale, offsetY, svgH,
+          scrollable: svgH > hostH || host.style.overflowY === 'auto',
+        }
         // Freeze any pending zoom settle while pointer dragging so gestures stay calm
         clearZoomSettleTimer()
         // Subtract only the 6px deadzone so coalesced fast drags preserve their real movement
@@ -3114,10 +3586,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         lastDragClientX = startClientX
         lastDragTimeMs = performance.now()
         dragVelocityWorldPerSec = 0
-        if (controller.getFrame().isPlaying) {
-          pausedByActiveGesture = true
-          pauseForGesture()
-        }
+        pauseForGesture()
         stage.classList.add('fm-score-stage--dragging')
       }
 
@@ -3141,6 +3610,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     const onLostPointerCapture = (e: PointerEvent) => finalizePointer(e, false, false)
 
     const onWheel = (e: WheelEvent) => {
+      if (dragging) return
       // Never hijack browser pinch-zoom gestures
       if (e.ctrlKey || e.metaKey) return
       const cur = sceneRef.current
@@ -3168,10 +3638,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         coastVelocityWorldPerSec = 0
         wheelActive = true
         syncInteractionState()
-      }
-
-      if (controller.getFrame().isPlaying) {
-        pausedByActiveGesture = true
         pauseForGesture()
       }
 
@@ -3217,7 +3683,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       <div
         className={`fm-playhead-ruler ${loading || displayError ? 'hidden' : ''}`}
       >
-        <RulerSectionMarking bundle={bundle} />
+        <RulerSectionMarking bundle={bundle} active={active} />
         <div
           ref={playheadBadgeRef}
           aria-hidden="true"
@@ -3232,7 +3698,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       <div
         ref={hostRef}
         title={!isBroadcast ? t('score.scrubHint') : undefined}
-        className="fermata-verovio-host relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+        className="fermata-verovio-host relative min-h-0 flex-1 overflow-x-hidden"
+        style={{ overflowY: 'hidden' }}
       >
         {loading && (
           <div className="flex h-full items-center justify-center text-sm text-[var(--fm-ink-muted)]">
