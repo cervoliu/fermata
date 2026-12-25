@@ -281,14 +281,18 @@ export function publishMp4Atomically(partPath: string, finalPath: string): void 
   }
   try {
     fs.linkSync(resolvedPart, resolvedFinal)
-    fs.unlinkSync(resolvedPart)
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code
     if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOSYS') {
-      fs.renameSync(resolvedPart, resolvedFinal)
-      return
+      fs.copyFileSync(resolvedPart, resolvedFinal, fs.constants.COPYFILE_EXCL)
+    } else {
+      throw err
     }
-    throw err
+  }
+  try {
+    fs.unlinkSync(resolvedPart)
+  } catch {
+    // Best-effort staging cleanup after atomic publication
   }
 }
 

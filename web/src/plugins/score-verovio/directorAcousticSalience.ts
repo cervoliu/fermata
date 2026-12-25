@@ -1,48 +1,4 @@
 // Weinzierl et al. (2018), doi:10.1121/1.5053113, depositonce-5861.2.
-// Table I descriptive columns: ff max, pp min, ff mean, pp mean (null = unreported).
-export const TABLE_I = {
-  Violin_historical: [95,56,90,62],
-  Violin_modern: [95,52,91,56],
-  Viola_historical: [94,57,91,62],
-  Viola_modern: [97,53,93,62],
-  Cello_historical: [102,57,96,62],
-  Cello_modern: [97,63,93,70],
-  Double_bass_historical: [100,66,96,73],
-  Double_bass_modern: [100,56,96,70],
-  Baroque_traverse_flute_historical: [101,69,null,null],
-  Keyed_flute_historical: [106,68,101,84],
-  Transverse_flute_modern: [105,77,101,89],
-  Romantic_oboe_historical: [99,78,94,83],
-  Classic_oboe_historical: [100,81,97,86],
-  Oboe_modern: [101,80,99,84],
-  English_horn_modern: [101,79,null,null],
-  Basset_horn_historical: [102,59,null,null],
-  Clarinet_historical: [105,57,97,65],
-  Clarinet_modern: [110,53,102,69],
-  Bass_clarinet_modern: [102,65,null,null],
-  Baroque_bassoon_historical: [98,77,null,null],
-  Classic_bassoon_historical: [101,82,99,86],
-  Bassoon_modern: [104,82,101,86],
-  Contrabassoon_modern: [98,80,94,85],
-  Dulcian_historical: [98,77,null,null],
-  Natural_horn_historical: [111,74,107,86],
-  French_horn_modern: [114,71,112,85],
-  Natural_trumpet_historical: [107,81,104,83],
-  Trumpet_modern: [112,74,107,83],
-  Alto_trombone_historical: [104,67,null,null],
-  Tenor_trombone_historical: [106,79,106,78],
-  Tenor_trombone_modern: [113,68,112,82],
-  Bass_trombone_historical: [109,78,null,null],
-  Bass_trombone_modern: [112,72,null,null],
-  Tuba_modern: [122,71,null,null],
-  Alto_saxophone_modern: [111,82,null,null],
-  Tenor_saxophone_modern: [113,82,null,null],
-  Timpani: [108,60,null,null],
-  Pedal_timpani: [108,58,null,null],
-  Double_action_harp_modern: [91,54,null,null],
-  Acoustic_guitar_modern: [88,59,null,null],
-} as const
-
 // Modern grids incl. Soprano. Each endpoint: first MIDI, consecutive 12-bit
 // pairs (power * 32, alpha440 * 100 + 1500), sparse ordinary (offset, power).
 // Independent source grids interpolated at integer MIDI before quantization.

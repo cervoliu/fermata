@@ -7,7 +7,9 @@ Console logs are written to stderr so machine-readable JSON output on stdout
 from __future__ import annotations
 
 import logging
+import os
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
@@ -67,3 +69,20 @@ def log_stage(logger: logging.Logger, stage_name: str) -> Iterator[None]:
     else:
         elapsed = time.perf_counter() - t0
         logger.info("Stage done:  %s (%.2fs)", stage_name, elapsed)
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a same-directory temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+

@@ -13,6 +13,7 @@ Single source of truth for:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 from itertools import groupby
 import math
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,8 @@ import xml.etree.ElementTree as ET
 from meter import (
     TICKS_PER_QUARTER,
     CompiledMeasureGrid,
+    _round_half_up,
+    _round_half_up_fraction,
     bar_beat_to_tick,
     measure_span_quarters,
     measure_ticks,
@@ -243,39 +246,36 @@ def extract_score_events(
         transpose_semitones = 0
 
         for idx, m_el in enumerate(p_el.findall("./measure")):
-            # Track attributes even during trimmed lead-in bars so divisions & transposition stay exact
-            for attr_el in m_el.findall("./attributes"):
-                div_txt = attr_el.findtext("divisions")
-                if div_txt is not None:
-                    try:
-                        parsed = int(round(float(div_txt.strip())))
-                        if parsed > 0:
-                            divisions = parsed
-                    except ValueError:
-                        pass
-                tr_el = attr_el.find("transpose")
-                if tr_el is not None:
-                    chrom_txt = tr_el.findtext("chromatic")
-                    oct_chg_txt = tr_el.findtext("octave-change")
-                    chrom = 0
-                    oct_chg = 0
-                    if chrom_txt is not None:
-                        try:
-                            chrom = int(round(float(chrom_txt.strip())))
-                        except ValueError:
-                            chrom = 0
-                    if oct_chg_txt is not None:
-                        try:
-                            oct_chg = int(round(float(oct_chg_txt.strip())))
-                        except ValueError:
-                            oct_chg = 0
-                    transpose_semitones = chrom + 12 * oct_chg
-
-            if idx < lead_in_bars:
-                continue
             rel = idx - lead_in_bars
             cm = rel if has_pickup else (rel + 1)
-            if cm < min_m or cm > max_m:
+            if idx < lead_in_bars or cm < min_m or cm > max_m:
+                # Track attributes across skipped bars so divisions & transposition carry forward
+                for attr_el in m_el.findall("./attributes"):
+                    div_txt = attr_el.findtext("divisions")
+                    if div_txt is not None:
+                        try:
+                            parsed = int(round(float(div_txt.strip())))
+                            if parsed > 0:
+                                divisions = parsed
+                        except ValueError:
+                            pass
+                    tr_el = attr_el.find("transpose")
+                    if tr_el is not None:
+                        chrom_txt = tr_el.findtext("chromatic")
+                        oct_chg_txt = tr_el.findtext("octave-change")
+                        chrom = 0
+                        oct_chg = 0
+                        if chrom_txt is not None:
+                            try:
+                                chrom = int(round(float(chrom_txt.strip())))
+                            except ValueError:
+                                chrom = 0
+                        if oct_chg_txt is not None:
+                            try:
+                                oct_chg = int(round(float(oct_chg_txt.strip())))
+                            except ValueError:
+                                oct_chg = 0
+                        transpose_semitones = chrom + 12 * oct_chg
                 continue
 
             m_start_tick = bar_beat_to_tick(cm, 1.0, grid)
@@ -286,12 +286,12 @@ def extract_score_events(
                 # Some full scores retain a rest-padded opening bar. A native
                 # short pickup already spans the canonical duration.
                 span_ql, _, _ = measure_span_quarters(m_el, divisions)
-                trim_ticks = round(pickup_trim_ql * TICKS_PER_QUARTER)
-                if round(span_ql * TICKS_PER_QUARTER) == m_dur_ticks + trim_ticks:
+                trim_ticks = _round_half_up(pickup_trim_ql * TICKS_PER_QUARTER)
+                if _round_half_up_fraction(span_ql * TICKS_PER_QUARTER) == m_dur_ticks + trim_ticks:
                     source_start_tick -= trim_ticks
 
-            cursor_div = 0
-            last_onset_div = 0
+            cursor_q = Fraction(0)
+            last_onset_q = Fraction(0)
             note_seq_in_bar = 0
 
             for child in m_el:
@@ -307,25 +307,31 @@ def extract_score_events(
                             pass
                     tr_el = child.find("transpose")
                     if tr_el is not None:
-                        chrom = int(round(float(tr_el.findtext("chromatic") or "0")))
-                        oct_chg = int(round(float(tr_el.findtext("octave-change") or "0")))
+                        try:
+                            chrom = int(round(float((tr_el.findtext("chromatic") or "0").strip())))
+                        except ValueError:
+                            chrom = 0
+                        try:
+                            oct_chg = int(round(float((tr_el.findtext("octave-change") or "0").strip())))
+                        except ValueError:
+                            oct_chg = 0
                         transpose_semitones = chrom + 12 * oct_chg
                 elif tag == "backup":
                     d_txt = child.findtext("duration")
                     if d_txt:
                         try:
-                            cursor_div = max(0, cursor_div - int(round(float(d_txt))))
+                            cursor_q = max(Fraction(0), cursor_q - Fraction(max(0, int(round(float(d_txt)))), divisions))
                         except ValueError:
                             pass
-                    last_onset_div = cursor_div
+                    last_onset_q = cursor_q
                 elif tag == "forward":
                     d_txt = child.findtext("duration")
                     if d_txt:
                         try:
-                            cursor_div += max(0, int(round(float(d_txt))))
+                            cursor_q += Fraction(max(0, int(round(float(d_txt)))), divisions)
                         except ValueError:
                             pass
-                    last_onset_div = cursor_div
+                    last_onset_q = cursor_q
                 elif tag == "note":
                     is_grace = child.find("grace") is not None
                     is_chord = child.find("chord") is not None
@@ -338,11 +344,12 @@ def extract_score_events(
                             dur_div = max(0, int(round(float(d_txt))))
                         except ValueError:
                             dur_div = 0
+                    dur_q = Fraction(dur_div, divisions)
 
-                    onset_div = last_onset_div if is_chord else cursor_div
+                    onset_q = last_onset_q if is_chord else cursor_q
                     if not is_chord and not is_grace:
-                        last_onset_div = cursor_div
-                        cursor_div += dur_div
+                        last_onset_q = cursor_q
+                        cursor_q += dur_q
 
                     st_txt = child.findtext("staff")
                     st_num = 1
@@ -357,8 +364,8 @@ def extract_score_events(
                     voice_txt = (child.findtext("voice") or "").strip()
                     voice = voice_txt if voice_txt else "1"
 
-                    on_tick = source_start_tick + round((onset_div / divisions) * TICKS_PER_QUARTER)
-                    off_tick = source_start_tick + round(((onset_div + dur_div) / divisions) * TICKS_PER_QUARTER)
+                    on_tick = source_start_tick + _round_half_up_fraction(onset_q * TICKS_PER_QUARTER)
+                    off_tick = source_start_tick + _round_half_up_fraction((onset_q + dur_q) * TICKS_PER_QUARTER)
                     on_tick = max(m_start_tick, min(m_end_tick, on_tick))
                     off_tick = max(on_tick, min(m_end_tick, off_tick))
 

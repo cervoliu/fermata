@@ -131,6 +131,10 @@ function isLocalRequest(req: IncomingMessage): boolean {
       return false
     }
   }
+  const fetchSite = req.headers['sec-fetch-site']
+  if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return false
+  }
   return true
 }
 
@@ -250,10 +254,14 @@ export function serveWorkFileWithRange(
   } else {
     res.statusCode = 200
   }
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
   res.setHeader('Content-Length', String(contentLength))
 
   if (method === 'HEAD' || contentLength === 0) {
     res.end()
+    return
+  }
+  if (res.destroyed || res.writableEnded) {
     return
   }
 
@@ -261,6 +269,8 @@ export function serveWorkFileWithRange(
   stream.on('error', () => {
     stream.destroy()
     if (!res.headersSent) {
+      res.removeHeader('Content-Length')
+      res.removeHeader('Content-Range')
       res.statusCode = 500
       res.end('Failed to read file')
     } else if (!res.destroyed) {
@@ -293,6 +303,9 @@ function checkBundledAliasConfinement(
   const workRoot = path.resolve(rootDir, workId)
   const target = path.resolve(rootDir, relPath)
   try {
+    if (fs.existsSync(workRoot) && fs.lstatSync(workRoot).isSymbolicLink()) {
+      return { allowed: false, status: 403, message: 'Forbidden' }
+    }
     const realWorkRoot = fs.realpathSync(workRoot)
     if (fs.existsSync(target)) {
       const lstat = fs.lstatSync(target)
@@ -398,7 +411,8 @@ export function fermataWorksPlugin(): Plugin {
             return
           }
           if (!firstSeg || !isSafeWorkId(firstSeg)) {
-            next()
+            res.statusCode = 403
+            res.end('Forbidden')
             return
           }
           const workRoot = path.resolve(externalDir, firstSeg)
@@ -544,19 +558,7 @@ export function fermataWorksPlugin(): Plugin {
             sendJson(res, 403, { error: 'Local access only' })
             return
           }
-          const externalDir = resolveExternalWorksDir(webRoot)
-          const bundledDir = path.resolve(webRoot, 'public', 'works')
-          const byId = new Map<string, WorkCatalogEntry>()
-          for (const item of scanWorksRoot(bundledDir, 'bundled')) {
-            byId.set(item.workId, item)
-          }
-          if (externalDir) {
-            for (const item of scanWorksRoot(externalDir, 'external')) {
-              byId.set(item.workId, item)
-            }
-          }
-          const works = Array.from(byId.values()).sort((a, b) => a.workId.localeCompare(b.workId))
-          sendJson(res, 200, { externalWorksDir: externalDir, works })
+          sendJson(res, 200, listWorksCatalog(webRoot))
           return
         }
 

@@ -15,11 +15,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from invariants import validate_against_schema
+from invariants import InvariantError, assert_alignment_invariants, validate_against_schema
 from meter import (
     CompiledMeasureGrid,
     compile_measure_grid,
@@ -106,7 +105,16 @@ INSTRUMENT_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"\b(trombone|posaune|tbn)\b", re.I), "trombone", "brass"),
     (re.compile(r"\btuba\b", re.I), "tuba", "brass"),
     (re.compile(r"\b(timp(ani)?|pauken?)\b", re.I), "timpani", "percussion"),
-    (re.compile(r"\b(perc(ussion)?|drum|cymbal|triangle|becken|schlagwerk|glockenspiel)\b", re.I), "percussion", "percussion"),
+    (
+        re.compile(
+            r"\b(perc(ussion)?|drum|cymbals?|triangle|triangel|becken|schlagwerk|glockenspiel|"
+            r"tam[- ]?tam|gong|tubular\s+bells?|chimes?|campan[ae]|xylophone|vibraphone|marimba|"
+            r"snare|tambourine|castanets?|wood\s*block|rute|ruthe|hammer|anvil|cowbell|herdenglocken)\b",
+            re.I,
+        ),
+        "percussion",
+        "percussion",
+    ),
     (re.compile(r"\b(harp|harfe|arpa|hp\.?)\b", re.I), "harp", "harp_keys"),
     (re.compile(r"\b(piano|klavier|pianoforte)\b", re.I), "piano", "harp_keys"),
     (re.compile(r"\bcelest[ae]\b", re.I), "celesta", "harp_keys"),
@@ -119,18 +127,16 @@ INSTRUMENT_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"\bsoprano\b", re.I), "soprano", "vocal"),
     (re.compile(r"\b(alto|alt|contralto|mezzo)\b", re.I), "alto", "vocal"),
     (re.compile(r"\btenor\b", re.I), "tenor", "vocal"),
-    (re.compile(r"\b(bass\s*voice|baritone)\b", re.I), "bass_voice", "vocal"),
+    (re.compile(r"\b(bass\s*voice|basso|baritone|bass)\b", re.I), "bass_voice", "vocal"),
     (re.compile(r"\b(choir|chorus|chor)\b", re.I), "choir", "vocal"),
 ]
-
-INSTRUMENT_TO_FAMILY: dict[str, str] = {inst: fam for _, inst, fam in INSTRUMENT_PATTERNS}
 
 FAMILY_FALLBACK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bwoodwinds?\b|\bww\.?", re.I), "woodwinds"),
     (re.compile(r"\bbrass\b|\bbr\.?", re.I), "brass"),
     (re.compile(r"strings?\s*\(high\)|\bhigh\s*str|\bvln\.?", re.I), "strings_high"),
     (re.compile(r"strings?\s*\(low\)|\blow\s*str", re.I), "strings_low"),
-    (re.compile(r"\bharp|\bkeys?\b", re.I), "harp_keys"),
+    (re.compile(r"\bharp|\bkeys?\b|\b(harmonium|harpsichord|cembalo|mandolin)\b", re.I), "harp_keys"),
     (re.compile(r"\bperc|\btimp", re.I), "percussion"),
     (re.compile(r"\bvocal|\bvoice|\bchoir", re.I), "vocal"),
 ]
@@ -144,45 +150,6 @@ def classify_part(part_name: str) -> tuple[str | None, str]:
         if pat.search(part_name):
             return None, fam
     return None, "ensemble"
-
-
-def extract_score_activity(
-    score_path: Path,
-    lead_in_bars: int = 0,
-    has_pickup: bool = False,
-) -> tuple[dict[str, set[int]], dict[str, set[int]], set[str]]:
-    """Return (active_bars_by_instrument, active_bars_by_family, present_instruments) in canonical measure numbers.
-
-    Mirrors reduce_study_score.py: uses 0-based measure index, skips discarded lead-in bars,
-    and numbers from 0 when has_pickup else 1.
-    """
-    root = parse_musicxml_root(score_path)
-    part_meta: dict[str, tuple[str | None, str]] = {}
-    present_instruments: set[str] = set()
-    for sp in root.findall("./part-list/score-part"):
-        pid = sp.attrib.get("id", "")
-        pname = sp.findtext("part-name", "").strip()
-        inst, fam = classify_part(pname)
-        part_meta[pid] = (inst, fam)
-        if inst:
-            present_instruments.add(inst)
-
-    by_inst: dict[str, set[int]] = {}
-    by_fam: dict[str, set[int]] = {}
-    for part_el in root.findall("./part"):
-        pid = part_el.attrib.get("id", "")
-        inst, fam = part_meta.get(pid, (None, "ensemble"))
-        for idx, m_el in enumerate(part_el.findall("./measure")):
-            if idx < lead_in_bars:
-                continue
-            rel = idx - lead_in_bars
-            canonical_m = rel if has_pickup else (rel + 1)
-            has_note = any(n.find("rest") is None for n in m_el.findall("./note"))
-            if has_note:
-                if inst:
-                    by_inst.setdefault(inst, set()).add(canonical_m)
-                by_fam.setdefault(fam, set()).add(canonical_m)
-    return by_inst, by_fam, present_instruments
 
 
 WORK_OVERLAY_KEYS = {"title", "subtitle", "composer", "edition"}
@@ -395,8 +362,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
     work_dir = mvt_dir.parent.parent
     work_manifest_path = work_dir / "work.json"
 
-    tree = ET.parse(score_path)
-    root = tree.getroot()
+    root = parse_musicxml_root(score_path)
 
     part_ids = {sp.attrib.get("id", "") for sp in root.findall("./part-list/score-part")}
     first_part = root.find("./part")
@@ -422,35 +388,49 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
         for err in validate_against_schema(doc, sfile, def_name=sdef):
             issues.append(f"schema {label}: {err}")
 
-    demo_align_path = mvt_dir / "alignments/demo.alignment.json"
-    align_doc: dict[str, Any] | None = None
-    if demo_align_path.exists():
-        align_doc = json.loads(demo_align_path.read_text(encoding="utf-8"))
-        for err in validate_against_schema(align_doc, "alignment.schema.json"):
-            issues.append(f"schema demo.alignment.json: {err}")
+    align_dir = mvt_dir / "alignments"
+    align_paths: list[Path] = []
+    if align_dir.exists():
+        for ap in sorted(align_dir.glob("*.json")):
+            if not ap.name.endswith(".override.json"):
+                align_paths.append(ap)
 
-    form = form_doc["sections"]
+    raw_form = form_doc.get("sections") if isinstance(form_doc, dict) else None
+    form: list[Any] = raw_form if isinstance(raw_form, list) else []
     form_ids: set[str] = set()
     sub_ids: set[str] = set()
     sec_spans: list[tuple[str, int, int]] = []
-    for sec in form:
-        check_unique(sec.get("id", ""), form_ids, "form section", issues)
-        if sec["mStart"] > sec["mEnd"]:
-            issues.append(f"form section {sec['id']}: inverted range m.{sec['mStart']}-{sec['mEnd']}")
-        if sec["mStart"] < min_m or sec["mEnd"] > max_m:
-            issues.append(f"form section {sec['id']}: m.{sec['mStart']}-{sec['mEnd']} outside [{min_m}, {max_m}]")
-        sec_spans.append((sec["id"], sec["mStart"], sec["mEnd"]))
-        sub_spans: list[tuple[str, int, int]] = []
-        for sub in sec.get("subs", []):
-            check_unique(sub.get("id", ""), sub_ids, f"form {sec['id']} sub", issues)
-            if sub["mStart"] > sub["mEnd"]:
-                issues.append(f"form sub {sub['id']}: inverted range m.{sub['mStart']}-{sub['mEnd']}")
-            if sub["mStart"] < sec["mStart"] or sub["mEnd"] > sec["mEnd"]:
-                issues.append(f"form sub {sub['id']} exceeds parent {sec['id']}")
-            sub_spans.append((sub["id"], sub["mStart"], sub["mEnd"]))
-        if sub_spans:
-            check_contiguous(sub_spans, sec["mStart"], sec["mEnd"], f"form {sec['id']} subs", issues)
-    check_contiguous(sec_spans, min_m, max_m, "form sections", issues)
+    if isinstance(raw_form, list):
+        for sec in form:
+            if not isinstance(sec, dict):
+                continue
+            check_unique(sec.get("id", ""), form_ids, "form section", issues)
+            m_s = sec.get("mStart")
+            m_e = sec.get("mEnd")
+            if not isinstance(m_s, int) or not isinstance(m_e, int):
+                continue
+            if m_s > m_e:
+                issues.append(f"form section {sec.get('id')}: inverted range m.{m_s}-{m_e}")
+            if m_s < min_m or m_e > max_m:
+                issues.append(f"form section {sec.get('id')}: m.{m_s}-{m_e} outside [{min_m}, {max_m}]")
+            sec_spans.append((str(sec.get("id", "")), m_s, m_e))
+            sub_spans: list[tuple[str, int, int]] = []
+            for sub in sec.get("subs", []):
+                if not isinstance(sub, dict):
+                    continue
+                check_unique(sub.get("id", ""), sub_ids, f"form {sec.get('id')} sub", issues)
+                sm_s = sub.get("mStart")
+                sm_e = sub.get("mEnd")
+                if not isinstance(sm_s, int) or not isinstance(sm_e, int):
+                    continue
+                if sm_s > sm_e:
+                    issues.append(f"form sub {sub.get('id')}: inverted range m.{sm_s}-{sm_e}")
+                if sm_s < m_s or sm_e > m_e:
+                    issues.append(f"form sub {sub.get('id')} exceeds parent {sec.get('id')}")
+                sub_spans.append((str(sub.get("id", "")), sm_s, sm_e))
+            if sub_spans:
+                check_contiguous(sub_spans, m_s, m_e, f"form {sec.get('id')} subs", issues)
+        check_contiguous(sec_spans, min_m, max_m, "form sections", issues)
 
     # Resolve authoritative score for ground-truth note-presence verification (prefer full featureScore)
     truth_score_path = score_path
@@ -506,23 +486,33 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
     active_grid: CompiledMeasureGrid | None = (
         compile_measure_grid(active_meter) if not validate_meter_spec(active_meter) else None
     )
-    if align_doc is not None and active_grid is not None:
-        align_segs = align_doc.get("segments")
-        if align_segs is not None:
-            seg_issues = validate_segments(align_segs, min_m, max_m, context="demo.alignment.json segments")
-            issues.extend(seg_issues)
-            expected_end_tick = (
-                total_segments_ticks(align_segs, active_grid) if not seg_issues else None
-            )
-        else:
-            expected_end_tick = total_movement_ticks(active_grid)
-        align_pts = align_doc.get("points", [])
-        if align_pts and expected_end_tick is not None:
-            last_tick = align_pts[-1].get("tick")
-            if last_tick != expected_end_tick:
-                issues.append(
-                    f"demo.alignment.json: terminal tick={last_tick} != expected total ticks={expected_end_tick}"
-                )
+    align_doc: dict[str, Any] | None = None
+    for ap in align_paths:
+        try:
+            adoc = json.loads(ap.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            issues.append(f"{ap.name}: invalid JSON ({exc})")
+            continue
+        if isinstance(adoc, dict) and (align_doc is None or ap.name == "demo.alignment.json"):
+            align_doc = adoc
+        schema_errs = validate_against_schema(adoc, "alignment.schema.json")
+        if schema_errs:
+            for err in schema_errs:
+                issues.append(f"schema {ap.name}: {err}")
+            continue
+        expected_end_tick: int | None = None
+        if active_grid is not None:
+            align_segs = adoc.get("segments")
+            if align_segs is not None:
+                seg_issues = validate_segments(align_segs, min_m, max_m, context=f"{ap.name} segments")
+                issues.extend(seg_issues)
+                expected_end_tick = total_segments_ticks(align_segs, active_grid) if not seg_issues else None
+            else:
+                expected_end_tick = total_movement_ticks(active_grid)
+        try:
+            assert_alignment_invariants(adoc, expected_total_ticks=expected_end_tick, min_m=min_m, max_m=max_m)
+        except InvariantError as exc:
+            issues.append(f"{ap.name}: {exc}")
 
     truth_root = parse_musicxml_root(truth_score_path)
     truth_roster = extract_score_roster(truth_root, classify_part)
@@ -781,33 +771,45 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
         for fam in bm.get("families", []):
             check_unique(fam.get("id", ""), family_ids, "beatmap family", issues)
         for ev in bm.get("events", []):
+            if not isinstance(ev, dict):
+                continue
             if ev.get("familyId") not in family_ids:
                 issues.append(f"beatmap event: unknown familyId '{ev.get('familyId')}'")
             if ev.get("motifId") and ev["motifId"] not in motif_ids:
                 issues.append(f"beatmap event: unknown motifId '{ev.get('motifId')}'")
-            if ev["mStart"] > ev["mEnd"] or ev["mStart"] < min_m or ev["mEnd"] > max_m:
-                issues.append(f"beatmap event: invalid range m.{ev['mStart']}-{ev['mEnd']}")
+            ev_s = ev.get("mStart")
+            ev_e = ev.get("mEnd")
+            if not isinstance(ev_s, int) or not isinstance(ev_e, int) or ev_s > ev_e or ev_s < min_m or ev_e > max_m:
+                issues.append(f"beatmap event: invalid range m.{ev_s}-{ev_e}")
 
-    entries = commentary_doc["entries"]
+    raw_entries = commentary_doc.get("entries") if isinstance(commentary_doc, dict) else None
+    entries: list[Any] = raw_entries if isinstance(raw_entries, list) else []
     commentary_ids: set[str] = set()
-    for entry in entries:
-        check_unique(entry.get("id", ""), commentary_ids, "commentary", issues)
-        if entry["mStart"] > entry["mEnd"]:
-            issues.append(f"commentary {entry['id']}: inverted range m.{entry['mStart']}-{entry['mEnd']}")
-        if entry["mStart"] < min_m or entry["mEnd"] > max_m:
-            issues.append(f"commentary {entry['id']}: m.{entry['mStart']}-{entry['mEnd']} out of range")
-        if entry.get("sectionId") not in form_ids:
-            issues.append(f"commentary {entry['id']}: unknown sectionId '{entry.get('sectionId')}'")
-        for mid in entry.get("motifIds", []):
-            if mid not in motif_ids:
-                issues.append(f"commentary {entry['id']}: unknown motifId '{mid}'")
-        focus = entry.get("focus", {})
-        for fam in focus.get("families", []):
-            if fam not in CANONICAL_FAMILIES:
-                issues.append(f"commentary {entry['id']}: unknown focus family '{fam}'")
-        for inst in focus.get("instruments", []):
-            if inst not in CANONICAL_INSTRUMENTS:
-                issues.append(f"commentary {entry['id']}: unknown focus instrument '{inst}'")
+    if isinstance(raw_entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            check_unique(entry.get("id", ""), commentary_ids, "commentary", issues)
+            em_s = entry.get("mStart")
+            em_e = entry.get("mEnd")
+            if isinstance(em_s, int) and isinstance(em_e, int):
+                if em_s > em_e:
+                    issues.append(f"commentary {entry.get('id')}: inverted range m.{em_s}-{em_e}")
+                if em_s < min_m or em_e > max_m:
+                    issues.append(f"commentary {entry.get('id')}: m.{em_s}-{em_e} out of range")
+            if entry.get("sectionId") not in form_ids:
+                issues.append(f"commentary {entry.get('id')}: unknown sectionId '{entry.get('sectionId')}'")
+            for mid in entry.get("motifIds", []):
+                if mid not in motif_ids:
+                    issues.append(f"commentary {entry.get('id')}: unknown motifId '{mid}'")
+            focus = entry.get("focus", {})
+            if isinstance(focus, dict):
+                for fam in focus.get("families", []):
+                    if fam not in CANONICAL_FAMILIES:
+                        issues.append(f"commentary {entry.get('id')}: unknown focus family '{fam}'")
+                for inst in focus.get("instruments", []):
+                    if inst not in CANONICAL_INSTRUMENTS:
+                        issues.append(f"commentary {entry.get('id')}: unknown focus instrument '{inst}'")
 
     # Validate work & movement i18n sidecar overlays using strict text-only allowlists
     overlays_checked = 0
@@ -818,10 +820,11 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
 
     work_i18n_dir = work_dir / "i18n"
     mvt_i18n_dir = mvt_dir / "i18n"
-    discovered_locales: set[str] = set()
+    work_locales: set[str] = set()
+    mvt_locales: set[str] = set()
     if work_i18n_dir.exists():
         for ov_file in sorted(work_i18n_dir.glob("*.json")):
-            discovered_locales.add(ov_file.stem)
+            work_locales.add(ov_file.stem)
             data = json.loads(ov_file.read_text(encoding="utf-8"))
             check_str_dict(data, WORK_OVERLAY_KEYS, f"work overlay {ov_file.name}", issues)
             overlays_checked += 1
@@ -833,7 +836,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
 
     if mvt_i18n_dir.exists():
         for ov_file in sorted(mvt_i18n_dir.glob("*.json")):
-            discovered_locales.add(ov_file.stem)
+            mvt_locales.add(ov_file.stem)
             validate_mvt_overlay(
                 ov_file,
                 part_ids,
@@ -847,10 +850,21 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
             )
             overlays_checked += 1
 
-    if declared_locales and discovered_locales != declared_locales:
-        issues.append(
-            f"work.json locales {sorted(declared_locales)} do not match discovered i18n overlays {sorted(discovered_locales)}"
-        )
+    if work_manifest_path.exists():
+        if declared_locales:
+            if mvt_locales != declared_locales:
+                issues.append(
+                    f"work.json locales {sorted(declared_locales)} do not match movement i18n overlays {sorted(mvt_locales)}"
+                )
+            extra_work_locales = work_locales - declared_locales
+            if extra_work_locales:
+                issues.append(
+                    f"work i18n overlays {sorted(extra_work_locales)} are not declared in work.json locales {sorted(declared_locales)}"
+                )
+        elif work_locales or mvt_locales:
+            issues.append(
+                f"discovered i18n overlays {sorted(work_locales | mvt_locales)} on disk, but work.json omits locales"
+            )
 
     # Optional curated / agent-authored score direction (`guide/direction.json`, schemaVersion 2)
     direction_warnings: list[str] = []

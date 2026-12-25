@@ -17,10 +17,10 @@ export interface CaptureCommitPayload {
 }
 
 export const REQUIRED_CAPTURE_FONT_SPECS = [
-  '400 16px "Cormorant Garamond"',
-  '500 16px "Cormorant Garamond"',
-  '600 16px "Cormorant Garamond"',
-  'italic 400 16px "Cormorant Garamond"',
+  '400 16px "Newsreader"',
+  '500 16px "Newsreader"',
+  '600 16px "Newsreader"',
+  'italic 400 16px "Newsreader"',
   '400 14px "JetBrains Mono"',
   '500 14px "JetBrains Mono"',
 ] as const

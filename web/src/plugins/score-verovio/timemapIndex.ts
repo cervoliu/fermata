@@ -82,19 +82,51 @@ export interface TimemapTables {
  * Parse <part-list> from any MusicXML (built-in, reduced Study Score, or full orchestral .mxl)
  * into canonical InstrumentId and OrchestralFamilyId staff index maps.
  */
-export function buildPartStaffMap(musicXml: string): PartStaffMap {
+const UNSAFE_SVG_FAST_RE =
+  /(?:<\s*(?:script|foreignobject)\b|\bon[a-z]+\s*=|\b(?:xlink:)?href\s*=\s*["']\s*(?!#))/i
+
+/**
+ * Strip executable tags, event handlers, and non-fragment href/xlink:href attributes
+ * from Verovio SVG strings before innerHTML mounting (fast-path O(1) regex precheck).
+ */
+export function sanitizeVerovioSvg(svg: string): string {
+  if (!svg || !UNSAFE_SVG_FAST_RE.test(svg)) return svg
+  return svg
+    .replace(/<\s*script\b[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, '')
+    .replace(/<\s*script\b[^>]*\/\s*>/gi, '')
+    .replace(/<\s*foreignObject\b[^>]*>[\s\S]*?<\s*\/\s*foreignObject\s*>/gi, '')
+    .replace(/<\s*foreignObject\b[^>]*\/\s*>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\s+(?:xlink:)?href\s*=\s*(?:"\s*(?!#)[^"]*"|'\s*(?!#)[^']*')/gi, '')
+}
+
+function indexPartsById(doc: Document): Map<string, Element> {
+  const byId = new Map<string, Element>()
+  const root = doc.documentElement
+  if (!root) return byId
+  for (let i = 0; i < root.children.length; i++) {
+    const ch = root.children[i]
+    if (ch.localName === 'part') {
+      const id = ch.getAttribute('id')
+      if (id) byId.set(id, ch)
+    }
+  }
+  return byId
+}
+
+export function buildPartStaffMap(musicXml: string, parsedDoc?: Document): PartStaffMap {
   const byInstrument = new Map<InstrumentId, number[]>()
   const byFamily = new Map<OrchestralFamilyId, number[]>()
 
   try {
-    const parser = new DOMParser()
-    const doc = parser.parseFromString(musicXml, 'application/xml')
+    const doc = parsedDoc ?? new DOMParser().parseFromString(musicXml, 'application/xml')
+    const partsById = indexPartsById(doc)
     const scoreParts = Array.from(doc.querySelectorAll('part-list > score-part'))
     let staffCursor = 0
     scoreParts.forEach((sp) => {
       const id = sp.getAttribute('id') ?? ''
       const name = sp.querySelector('part-name')?.textContent?.trim() ?? ''
-      const partEl = id ? doc.querySelector(`part[id="${id}"]`) : null
+      const partEl = id ? partsById.get(id) ?? null : null
       const stavesText = partEl?.querySelector('attributes > staves')?.textContent
       const parsedStaves = stavesText ? Number.parseInt(stavesText, 10) : 1
       const stavesCount =
@@ -134,16 +166,16 @@ const GRAND_STAFF_PART_RE =
  * staves can condense away cleanly. Cross-staff slurs/ties/beams are still coupled automatically
  * via `extraCoupledPairs` in `buildStaffActivityIndex`.
  */
-export function extractStaffGroups(musicXml: string): number[][] {
+export function extractStaffGroups(musicXml: string, parsedDoc?: Document): number[][] {
   const groups: number[][] = []
   try {
-    const parser = new DOMParser()
-    const doc = parser.parseFromString(musicXml, 'application/xml')
+    const doc = parsedDoc ?? new DOMParser().parseFromString(musicXml, 'application/xml')
+    const partsById = indexPartsById(doc)
     const scoreParts = Array.from(doc.querySelectorAll('part-list > score-part'))
     let staffCursor = 0
     for (const sp of scoreParts) {
       const id = sp.getAttribute('id') ?? ''
-      const partEl = id ? doc.querySelector(`part[id="${id}"]`) : null
+      const partEl = id ? partsById.get(id) ?? null : null
       const stavesText = partEl?.querySelector('attributes > staves')?.textContent
       const parsedStaves = stavesText ? Number.parseInt(stavesText, 10) : 1
       const stavesCount =
@@ -214,22 +246,6 @@ export function resolveTargetStaffIndices(
   }
 
   return Array.from(matched).sort((a, b) => a - b)
-}
-
-/**
- * Translate Verovio SVG data-n to canonical measure number using sequential order + pickup spec.
- */
-export function parseMeasureLabel(
-  nAttr: string,
-  seqIndex: number,
-  hasPickup: boolean
-): number {
-  const numeric = Number.parseInt(nAttr, 10)
-  if (Number.isFinite(numeric) && String(numeric) === nAttr.trim()) {
-    if (seqIndex === 0 && hasPickup && numeric === 1) return 0
-    return numeric
-  }
-  return hasPickup ? seqIndex : seqIndex + 1
 }
 
 /**

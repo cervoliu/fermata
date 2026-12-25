@@ -73,6 +73,10 @@ export function isAuthorizedLocalRequest(
       return { ok: false, reason: 'Cross-origin request rejected' }
     }
   }
+  const fetchSite = req.headers['sec-fetch-site']
+  if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return { ok: false, reason: 'Cross-site request rejected' }
+  }
   return { ok: true }
 }
 

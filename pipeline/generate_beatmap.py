@@ -18,11 +18,11 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-import re
 import sys
 from typing import Any
 import xml.etree.ElementTree as ET
 
+from log_utils import atomic_write_text
 from meter import has_pickup_measure
 from score_roster import extract_score_roster
 from xcheck_cards import classify_part, parse_musicxml_root
@@ -49,16 +49,6 @@ FAMILY_META: dict[str, tuple[str, str]] = {
     "strings_low": ("Strings (Low)", "#b6543d"),
     "ensemble": ("Ensemble", "#6b7280"),
 }
-
-# Supplementary percussion / keyboard patterns for rare orchestral part names that
-# fall through generic classification as 'ensemble' (e.g., Tam-tam, Tubular Bells).
-EXTRA_PERCUSSION_RE = re.compile(
-    r"\b(tam[- ]?tam|gong|tubular\s+bells?|chimes?|campan[ae]|glockenspiel|xylophone|"
-    r"vibraphone|marimba|cymbals?|becken|triangle|triangel|snare|tambourine|castanets?|"
-    r"wood\s*block|rute|ruthe|hammer|anvil|cowbell|herdenglocken)\b",
-    re.I,
-)
-EXTRA_HARP_KEYS_RE = re.compile(r"\b(celest[ae]|harmonium|harpsichord|cembalo|mandolin)\b", re.I)
 
 # Dynamic marking -> normalized loudness score in [0.18, 0.98]
 DYNAMICS_LEVELS: dict[str, float] = {
@@ -106,16 +96,6 @@ def _local_tag(tag: str) -> str:
     if "}" in tag:
         return tag.rsplit("}", 1)[1]
     return tag
-
-
-def _resolve_beatmap_family(label: str, raw_family: str) -> str:
-    if raw_family != "ensemble":
-        return raw_family
-    if EXTRA_PERCUSSION_RE.search(label):
-        return "percussion"
-    if EXTRA_HARP_KEYS_RE.search(label):
-        return "harp_keys"
-    return raw_family
 
 
 def _extract_measure_dynamics(m_el: ET.Element) -> tuple[float | None, bool]:
@@ -188,6 +168,7 @@ def generate_beatmap(
     *,
     total_measures: int | None = None,
     has_pickup: bool | None = None,
+    lead_in_bars: int = 0,
     root: ET.Element | None = None,
 ) -> dict[str, Any]:
     """Generate a schema-valid `BeatMapFile` dict from a MusicXML / MXL score."""
@@ -206,22 +187,23 @@ def generate_beatmap(
     if first_part_el is None:
         raise ValueError(f"Missing <part> element for {roster.parts[0].part_id} in {score_path}")
     first_measures = first_part_el.findall("./measure")
-    if not first_measures:
+    kept_first = first_measures[max(0, lead_in_bars) :]
+    if not kept_first:
         raise ValueError(f"Score contains no measures: {score_path}")
 
     # Determine pickup and canonical measure bounds
     if has_pickup is None:
-        m0 = first_measures[0]
+        m0 = kept_first[0]
         m0_num = (m0.attrib.get("number") or "").strip()
         has_pickup = m0.attrib.get("implicit") == "yes" or m0_num == "0"
     if total_measures is None:
-        total_measures = max(1, len(first_measures) - (1 if has_pickup else 0))
+        total_measures = max(1, len(kept_first) - (1 if has_pickup else 0))
 
     # Map each part to its resolved BeatMap family and count parts per family
     part_family: dict[str, str] = {}
     fam_part_counts: dict[str, int] = {}
     for pinfo in roster.parts:
-        fam = _resolve_beatmap_family(pinfo.label, pinfo.family)
+        fam = pinfo.family
         part_family[pinfo.part_id] = fam
         fam_part_counts[fam] = fam_part_counts.get(fam, 0) + 1
 
@@ -240,20 +222,26 @@ def generate_beatmap(
         in_pizz = False
         current_dyn = DEFAULT_DYNAMIC
         for seq_idx, m_el in enumerate(p_el.findall("./measure")):
-            canonical_m = seq_idx if has_pickup else seq_idx + 1
-            if canonical_m < 0 or canonical_m > total_measures:
-                continue
-
             in_pizz = _measure_pizz_transition(m_el, in_pizz)
             m_dyn, m_sfz = _extract_measure_dynamics(m_el)
             if m_dyn is not None:
                 current_dyn = m_dyn
+            if seq_idx < lead_in_bars:
+                continue
+            rel_idx = seq_idx - lead_in_bars
+            canonical_m = rel_idx if has_pickup else rel_idx + 1
+            if canonical_m < 0 or canonical_m > total_measures:
+                continue
 
             active_notes = 0
             stacc_notes = 0
             accent_notes = 0
             for n_el in m_el.findall("./note"):
-                if n_el.find("rest") is not None or n_el.find("grace") is not None:
+                if (
+                    n_el.find("rest") is not None
+                    or n_el.find("grace") is not None
+                    or n_el.find("cue") is not None
+                ):
                     continue
                 active_notes += 1
                 art_el = n_el.find("./notations/articulations")
@@ -365,7 +353,8 @@ def _process_work(work_dir: Path, *, dry_run: bool = False) -> list[dict[str, An
         mvt_id = mvt["id"]
         mvt_dir = work_dir / "movements" / mvt_id
         paths = mvt.get("paths", {})
-        score_rel = paths.get("featureScore") or paths.get("score")
+        feat_rel = paths.get("featureScore")
+        score_rel = feat_rel or paths.get("score")
         beatmap_rel = paths.get("beatmap") or "guide/beatmap.json"
         if not score_rel:
             raise ValueError(f"{work_dir.name}/{mvt_id}: missing featureScore/score path in work.json")
@@ -375,18 +364,22 @@ def _process_work(work_dir: Path, *, dry_run: bool = False) -> list[dict[str, An
         meter = mvt.get("meter", {})
         total_measures = int(meter["totalMeasures"]) if "totalMeasures" in meter else None
         pickup = has_pickup_measure(meter)
+        lead_in_bars = 0
+        rmap_rel = paths.get("reductionMap")
+        if rmap_rel and (mvt_dir / rmap_rel).exists():
+            rmap = json.loads((mvt_dir / rmap_rel).read_text(encoding="utf-8"))
+            if feat_rel:
+                lead_in_bars = int(rmap.get("trimmedLeadInBars", 0))
+            pickup = bool(rmap.get("hasPickup", pickup))
 
         bm = generate_beatmap(
             score_path,
             total_measures=total_measures,
             has_pickup=pickup,
+            lead_in_bars=lead_in_bars,
         )
         if not dry_run:
-            beatmap_path.parent.mkdir(parents=True, exist_ok=True)
-            beatmap_path.write_text(
-                json.dumps(bm, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+            atomic_write_text(beatmap_path, json.dumps(bm, indent=2, ensure_ascii=False) + "\n")
 
         arts: dict[str, int] = {}
         for ev in bm["events"]:
@@ -436,11 +429,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not args.dry_run and args.output is not None:
             out_path = args.output.expanduser()
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(
-                json.dumps(bm, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+            atomic_write_text(out_path, json.dumps(bm, indent=2, ensure_ascii=False) + "\n")
         arts: dict[str, int] = {}
         for ev in bm["events"]:
             a = ev["articulation"]

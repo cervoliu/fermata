@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import * as evidence from '../plugins/score-verovio/directorEvidence'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import {
-  createAcousticPrior, endpoint, exp2, log2Positive, RADIATION, resolveRadiation, TABLE_I,
+  createAcousticPrior, endpoint, exp2, log2Positive, RADIATION, resolveRadiation,
   type AcousticGroup, type AcousticNote,
 } from '../plugins/score-verovio/directorAcousticSalience'
 import {
@@ -27,7 +27,7 @@ function stage(lines: string[], hostH = 480, seconds = 4, tied = false) {
   const bars = lines[0].length
   const meter = { numerator: 4, denominator: 4, totalMeasures: bars }
   const parts = lines.map((_,i) => `<score-part id="P${i}"><part-name>Player</part-name>
-    <score-instrument id="I${i}"><instrument-sound>${sounds[i]}</instrument-sound></score-instrument></score-part>`)
+    <score-instrument id="I${i}"><instrument-sound>${sounds[i % sounds.length]}</instrument-sound></score-instrument></score-part>`)
   const body = lines.map((line,i) => '<part id="P'+i+'">'+Array.from(line,(c,m) => {
     const pitch = c === '-' ? '<rest/>' : `<pitch><step>${c}</step><octave>${i === 3 ? 2 : 4}</octave></pitch>`
     const attrs = '<attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>'
@@ -63,10 +63,8 @@ describe('Inline radiation and auditory excitation', () => {
   it('covers the full descriptive table and modern ordinary and articulated grids under 15 KB', () => {
     const source = readFileSync('src/plugins/score-verovio/directorAcousticSalience.ts','utf8')
     expect(Buffer.byteLength(source.split('// End of compact source tables.')[0])).toBeLessThan(15000)
-    expect(Object.keys(TABLE_I)).toHaveLength(40)
     expect(Object.keys(RADIATION)).toHaveLength(22)
     expect(RADIATION['voice.soprano']).toBeDefined()
-    expect(TABLE_I.Trumpet_modern).toEqual([112,74,107,83])
     expect(endpoint(RADIATION['strings.violin'][1],55,true).db).toBeCloseTo(64.968,1)
     let differences = 0
     for (const [,pp,ff] of Object.values(RADIATION)) for (const grid of [pp,ff]) {
@@ -1174,3 +1172,46 @@ describe('Position and window reuse', () => {
     expect(prepare).toHaveBeenCalledTimes(4)
   })
 })
+
+describe('Audit must-fix regressions', () => {
+  it('smoothly transitions into a below-min authored shot after an opening motif and syncs transition bounds', () => {
+    const scene = stage(['CCCCCCCCCCCC', 'C-----------', 'E-----------', 'GGGGGGGGGGGG', 'AAAAAAAAAAAA'], 155, 4)
+    const rosterHash = createHash('sha256').update(scene.model.roster.canonicalText).digest('hex').slice(0, 16)
+    const model = buildOccurrencePassageModel({
+      ...scene.modelInput, rosterHash, motifStaffRosterHash: rosterHash,
+      motifs: [{ id: 'm', code: 'a', name: 'cue', color: '#aaaaaa', description: 'Opening trumpet', prototypeId: 'c',
+        occurrences: [{ id: 'c', staves: ['P2'], start: { m: 1 }, end: { m: 2 }, tickStart: 0, tickEnd: 1920,
+          role: 'exposition', target: { families: ['brass'] } }] }],
+    })
+    const geometry = { ...scene.modelInput, blocks: model.roster.blocks, medianStaffHeight: 720, familyByBlock: model.roster.familyByBlock }
+    const inkGeometry = buildSyntheticSceneInkGeometry({ ...geometry, coarse: scene.inkTable })
+    const solver = createPlacementSolver({ ...scene, ...geometry, inkGeometry, gutterWidth: 160, openingHeaderUnits: 200 })
+    const plan = planDirectedPresentation({
+      ...scene, model, solver,
+      direction: { schemaVersion: 2, staffRosterHash: rosterHash,
+        shots: [{ id: 'next', start: { m: 2 }, end: { m: 13 }, primary: ['P0', 'P1', 'P3', 'P4'], fill: 'none' }] },
+    })
+    expect(plan.diagnostics.map(d => d.code)).toEqual(['DIRECTION_PRIMARY_BELOW_MIN'])
+    expect(plan.shots[1].transition.kind).toBe('move')
+    const tr = plan.motion![0].transitions[0]
+    expect(plan.shots[1].transition.startSec).toBe(tr.t0)
+    expect(plan.shots[1].transition.endSec).toBe(tr.t3)
+    expect(tr.t3).toBeGreaterThan(tr.t0)
+  })
+
+  it('polishes resting staves out of coalesced holds longer than maxLookbackSec', () => {
+    const scene = stage([
+      'C'.repeat(30),
+      'E'.repeat(9) + '-'.repeat(21),
+      '-'.repeat(16) + 'A'.repeat(14),
+      ...Array.from({ length: 8 }, () => '-'.repeat(30)),
+    ], 145, 4)
+    const nt = scene.model.noteTable
+    for (let i = 0; i < nt.count; i++) if (nt.blockIdx[i] === 0) nt.flags[i] |= NOTE_FLAG_PROMINENCE
+    const plan60 = planDirectedPresentation({ ...scene, params: { maxLookbackSec: 60, tauEvent: 500 } })
+    const plan150 = planDirectedPresentation({ ...scene, params: { maxLookbackSec: 150, tauEvent: 500 } })
+    expect(plan60.shots.map(s => s.placement.blocks)).toEqual(plan150.shots.map(s => s.placement.blocks))
+    expect(plan60.shots[0].placement.blocks).toEqual([0, 2])
+  })
+})
+

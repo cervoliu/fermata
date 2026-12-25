@@ -252,23 +252,32 @@ export function extractWorkPathFromRequestPathname(
     return null
   }
   const normalized = decoded.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
-  if (normalized.startsWith('/works/')) {
-    return { kind: 'works-route', relPath: normalized.slice('/works/'.length) }
-  }
-  if (normalized.startsWith('/public/works/')) {
-    return {
-      kind: 'bundled-alias',
-      relPath: normalized.slice('/public/works/'.length),
-      rootDir: path.resolve(webRoot, 'public', 'works'),
+  const matchPrefix = (p: string) => {
+    if (p.startsWith('/works/')) {
+      return { kind: 'works-route' as const, relPath: p.slice('/works/'.length) }
     }
-  }
-  if (normalized.startsWith('/dist/works/')) {
-    return {
-      kind: 'bundled-alias',
-      relPath: normalized.slice('/dist/works/'.length),
-      rootDir: path.resolve(webRoot, 'dist', 'works'),
+    if (p.startsWith('/public/works/')) {
+      return {
+        kind: 'bundled-alias' as const,
+        relPath: p.slice('/public/works/'.length),
+        rootDir: path.resolve(webRoot, 'public', 'works'),
+      }
     }
+    if (p.startsWith('/dist/works/')) {
+      return {
+        kind: 'bundled-alias' as const,
+        relPath: p.slice('/dist/works/'.length),
+        rootDir: path.resolve(webRoot, 'dist', 'works'),
+      }
+    }
+    return null
   }
+  const direct = matchPrefix(normalized)
+  if (direct && !direct.relPath.startsWith('.')) return direct
+  const collapsed = path.posix.normalize(normalized)
+  const afterCollapse = matchPrefix(collapsed)
+  if (afterCollapse) return afterCollapse
+  if (direct) return direct
   if (normalized.startsWith('/@fs/')) {
     const fsPath = path.resolve(normalized.slice('/@fs'.length))
     const roots = [...getCanonicalBundledWorkRoots(webRoot)]

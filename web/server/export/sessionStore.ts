@@ -248,20 +248,26 @@ export class SessionStore {
    * schema validity and SHA-256 digests. When `opts.verifyDisk` is true, bypasses the
    * in-memory cache and re-verifies on-disk integrity, refreshing or evicting the cached entry.
    */
-  public loadSealed(sessionId: string, opts?: { verifyDisk?: boolean }): SessionRecord | null {
-    if (!isValidSessionId(sessionId)) return null
+  public inspectSealed(
+    sessionId: string,
+    opts?: { verifyDisk?: boolean }
+  ):
+    | { status: 'ok'; record: SessionRecord }
+    | { status: 'missing_or_corrupt' }
+    | { status: 'io_error'; message: string } {
+    if (!isValidSessionId(sessionId)) return { status: 'missing_or_corrupt' }
     const existing = this.sessions.get(sessionId)
-    if (!opts?.verifyDisk && existing?.sealed) return existing
+    if (!opts?.verifyDisk && existing?.sealed) return { status: 'ok', record: existing }
 
-    const fail = (): null => {
+    const failCorrupt = (): { status: 'missing_or_corrupt' } => {
       if (this.sessions.get(sessionId)?.sealed) {
         this.sessions.delete(sessionId)
       }
-      return null
+      return { status: 'missing_or_corrupt' }
     }
 
     const dir = path.resolve(this.sessionsDir, sessionId)
-    if (!dir.startsWith(this.sessionsDir + path.sep)) return fail()
+    if (!dir.startsWith(this.sessionsDir + path.sep)) return failCorrupt()
 
     const snapshotPath = path.join(dir, 'snapshot.json')
     const scorePath = path.join(dir, 'display.musicxml')
@@ -272,20 +278,28 @@ export class SessionStore {
       const valid = validateRenderSessionSnapshot(
         JSON.parse(fs.readFileSync(snapshotPath, 'utf-8'))
       )
-      if (!valid.ok) return fail()
+      if (!valid.ok) return failCorrupt()
       snapshot = valid.snapshot
 
       if (sha256FileSync(scorePath) !== snapshot.score.xmlSha256.toLowerCase()) {
-        return fail()
+        return failCorrupt()
       }
       if (snapshot.recording.audio.kind === 'uploaded') {
-        if (!fs.statSync(audioPath).isFile()) return fail()
+        if (!fs.statSync(audioPath).isFile()) return failCorrupt()
         if (sha256FileSync(audioPath) !== snapshot.recording.audio.sha256.toLowerCase()) {
-          return fail()
+          return failCorrupt()
         }
       }
-    } catch {
-      return fail()
+    } catch (err) {
+      if (err instanceof SyntaxError) return failCorrupt()
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') {
+        return failCorrupt()
+      }
+      return {
+        status: 'io_error',
+        message: err instanceof Error ? err.message : String(err),
+      }
     }
 
     const createdMs = Date.parse(snapshot.createdAt)
@@ -303,7 +317,12 @@ export class SessionStore {
       createdAt: Number.isFinite(createdMs) ? createdMs : Date.now(),
     }
     this.sessions.set(sessionId, record)
-    return record
+    return { status: 'ok', record }
+  }
+
+  public loadSealed(sessionId: string, opts?: { verifyDisk?: boolean }): SessionRecord | null {
+    const res = this.inspectSealed(sessionId, opts)
+    return res.status === 'ok' ? res.record : null
   }
 
   private async receiveUpload(

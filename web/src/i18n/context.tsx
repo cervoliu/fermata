@@ -108,7 +108,7 @@ export const LocaleProvider: React.FC<{
       const raw =
         (locale !== 'en' && activeMessages[key] && activeMessages[key]!.trim() !== ''
           ? activeMessages[key]!
-          : EN_MESSAGES[key]) ?? EN_MESSAGES[key]
+          : EN_MESSAGES[key]) ?? key
       if (!params) return raw
       return raw.replace(/\{(\w+)\}/g, (_, k: string) =>
         params[k] !== undefined ? String(params[k]) : `{${k}}`

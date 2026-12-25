@@ -337,17 +337,52 @@ export async function runCliMain(argv: string[]): Promise<number> {
 
   const webRoot = resolveWebRootFromCliModule()
   const presetRaw = values.preset
+  if (
+    presetRaw !== undefined &&
+    presetRaw !== 'concert-score' &&
+    presetRaw !== 'study-commentary' &&
+    presetRaw !== 'clean-paged'
+  ) {
+    throw new Error(`Invalid --preset "${presetRaw}" (expected concert-score | study-commentary | clean-paged).`)
+  }
   const presetId: Exclude<ExportPresetId, 'workbench-current'> =
     presetRaw === 'study-commentary' || presetRaw === 'clean-paged' ? presetRaw : 'concert-score'
 
-  const editionOverride: ScoreEdition | undefined =
-    values.edition === 'study' || values.edition === 'full' ? values.edition : undefined
-  const modeOverride: ScoreScrollMode | undefined =
-    values.mode === 'scroll' || values.mode === 'paged' ? values.mode : undefined
-  const scrollFramingOverride: ScrollFramingMode | undefined =
-    values.framing === 'overview' || values.framing === 'directed'
-      ? values.framing
-      : undefined
+  if (values.edition !== undefined && values.edition !== 'study' && values.edition !== 'full') {
+    throw new Error(`Invalid --edition "${values.edition}" (expected study | full).`)
+  }
+  const editionOverride: ScoreEdition | undefined = values.edition
+  if (values.mode !== undefined && values.mode !== 'scroll' && values.mode !== 'paged') {
+    throw new Error(`Invalid --mode "${values.mode}" (expected scroll | paged).`)
+  }
+  const modeOverride: ScoreScrollMode | undefined = values.mode
+  if (values.framing !== undefined && values.framing !== 'overview' && values.framing !== 'directed') {
+    throw new Error(`Invalid --framing "${values.framing}" (expected overview | directed).`)
+  }
+  const scrollFramingOverride: ScrollFramingMode | undefined = values.framing
+
+  let parsedWorkers: number | undefined
+  if (values.workers !== undefined) {
+    const w = Number(values.workers)
+    if (!Number.isInteger(w) || w < 1) {
+      throw new Error(`Invalid --workers "${values.workers}" (expected positive integer).`)
+    }
+    parsedWorkers = w
+  }
+
+  const resolveOutputFlagPaths = (rawOutput: string | undefined, explicitOutDir: string | undefined) => {
+    if (!rawOutput) return { filename: undefined, outDir: explicitOutDir }
+    const base = path.basename(rawOutput)
+    if (!base) throw new Error(`Invalid --output "${rawOutput}".`)
+    if (base !== rawOutput) {
+      const resolvedDir = path.dirname(path.resolve(rawOutput))
+      if (explicitOutDir && path.resolve(explicitOutDir) !== resolvedDir) {
+        throw new Error('Cannot combine --out-dir with a directory path in --output; pass a bare filename to --output or omit --out-dir.')
+      }
+      return { filename: base, outDir: resolvedDir }
+    }
+    return { filename: base, outDir: explicitOutDir }
+  }
 
   const ac = new AbortController()
   const onSig = () => {
@@ -439,6 +474,9 @@ export async function runCliMain(argv: string[]): Promise<number> {
       if (values.recording && values.audio) {
         throw new Error('render cannot combine --recording with --audio.')
       }
+      if (values.output) {
+        throw new Error('render does not accept --output; use --out-dir or run batch --output <file.mp4>.')
+      }
       const bundleRecipe = values.bundle ? readBundleRenderRecipe(values.bundle) : undefined
       const resolvedOut = resolveOutputSettingsWithRecipe({
         cliResolution: values.resolution,
@@ -475,7 +513,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
         fps: resolvedOut.fps,
         encoder: resolvedOut.encoder,
         scope: resolvedOut.scope,
-        workers: values.workers ? Number.parseInt(values.workers, 10) : undefined,
+        workers: parsedWorkers,
         locale: (values.locale || 'en') as LocaleCode,
         presetId,
         editorialFlags,
@@ -512,28 +550,29 @@ export async function runCliMain(argv: string[]): Promise<number> {
             encoder: mf.encoder,
           },
         })
+        const mfOut = resolveOutputFlagPaths(values.output, values['out-dir'])
         let explicitOutput: BatchOutputSpec | undefined = mf.output
         if (values['split-movements']) {
           explicitOutput = { kind: 'split' }
-        } else if (values.output) {
+        } else if (mfOut.filename) {
           explicitOutput = {
             ...(mf.output?.kind === 'chaptered' ? mf.output : {}),
             kind: 'chaptered',
-            filename: path.basename(values.output),
+            filename: mfOut.filename,
           }
         }
         const state = await runCliBatchOrSingle({
           webRoot,
           distDir: values['dist-dir'],
           stateDir: values['state-dir'],
-          outDir: values['out-dir'] ?? mf.outDir,
+          outDir: mfOut.outDir ?? mf.outDir,
           resolution: resolvedOut.resolution,
           supersample: values.supersample || mf.supersample || undefined,
           fps: resolvedOut.fps,
           encoder: resolvedOut.encoder,
           scope: resolvedOut.scope,
           scopeOverride: values.scope ? parseScopeFlag(values.scope) : undefined,
-          workers: values.workers ? Number.parseInt(values.workers, 10) : mf.workers,
+          workers: parsedWorkers ?? mf.workers,
           locale: mf.locale ?? ((values.locale || 'en') as LocaleCode),
           presetId: mf.presetId ?? presetId,
           editorial: mf.editorial,
@@ -576,12 +615,13 @@ export async function runCliMain(argv: string[]): Promise<number> {
         modeOverride,
         scrollFramingOverride,
       }))
+      const batchOut = resolveOutputFlagPaths(values.output, values['out-dir'])
       const outputSpec: BatchOutputSpec | undefined = values['split-movements']
         ? { kind: 'split' }
-        : values.output
+        : batchOut.filename
           ? {
               kind: 'chaptered',
-              filename: path.basename(values.output),
+              filename: batchOut.filename,
               ...(values['recording-credit'] !== undefined
                 ? { recordingCredit: values['recording-credit'] }
                 : {}),
@@ -599,13 +639,13 @@ export async function runCliMain(argv: string[]): Promise<number> {
         webRoot,
         distDir: values['dist-dir'],
         stateDir: values['state-dir'],
-        outDir: values['out-dir'],
+        outDir: batchOut.outDir,
         resolution: resolvedOut.resolution,
         supersample: values.supersample || undefined,
         fps: resolvedOut.fps,
         encoder: resolvedOut.encoder,
         scope: resolvedOut.scope,
-        workers: values.workers ? Number.parseInt(values.workers, 10) : undefined,
+        workers: parsedWorkers,
         locale: (values.locale || 'en') as LocaleCode,
         presetId,
         editorialFlags,

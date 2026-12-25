@@ -17,8 +17,8 @@
     "test:render-gate": "node scripts/render-regression-gate.mjs"
   },
   "dependencies": {
-    "@fontsource/cormorant-garamond": "^5.3.1",
     "@fontsource/jetbrains-mono": "^5.3.1",
+    "@fontsource/newsreader": "^5.3.1",
     "fflate": "^0.8.2",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
@@ -31,6 +31,7 @@
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
+    "esbuild": "^0.25.12",
     "jsdom": "^31.3.0",
     "tailwindcss": "^4.1.4",
     "typescript": "^5.8.3",

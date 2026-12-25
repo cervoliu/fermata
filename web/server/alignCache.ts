@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { resolveWorkDir } from './workPaths'
+import { resolveSafeExternalWorkFile, resolveWorkDir } from './workPaths'
 
 export const PIPELINE_VERSION = '2.3.0'
 const SAFE_WORK_OR_MVT_ID_RE = /^[a-z0-9_-]{1,64}$/i
@@ -144,10 +144,10 @@ export function isValidAlignmentPoints(points: unknown): points is AlignmentOver
     const p = item as Record<string, unknown>
     if (
       typeof p.tick !== 'number' ||
-      !Number.isFinite(p.tick) ||
+      !Number.isInteger(p.tick) ||
       p.tick < 0 ||
       typeof p.m !== 'number' ||
-      !Number.isFinite(p.m) ||
+      !Number.isInteger(p.m) ||
       p.m < 0 ||
       typeof p.beat !== 'number' ||
       !Number.isFinite(p.beat) ||
@@ -158,7 +158,7 @@ export function isValidAlignmentPoints(points: unknown): points is AlignmentOver
     ) {
       return false
     }
-    if (p.tick < prevTick || p.timeSec < prevTime) return false
+    if (p.tick <= prevTick || p.timeSec <= prevTime) return false
     prevTick = p.tick
     prevTime = p.timeSec
   }
@@ -322,17 +322,17 @@ export function resolveFeatureScore(
     const mvt = manifest.movements?.find((m) => m.id === movementId)
     const rel = mvt?.paths?.featureScore
     if (!rel) return null
-    const mvtDir = path.resolve(workDir, 'movements', movementId)
-    const candidate = path.resolve(mvtDir, rel)
-    if (!candidate.startsWith(mvtDir + path.sep) || !fs.existsSync(candidate)) {
+    const worksRoot = path.dirname(workDir)
+    const candidate = resolveSafeExternalWorkFile(worksRoot, `${workId}/movements/${movementId}/${rel}`)
+    if (!candidate) {
       return null
     }
     let reductionMapPath: string | undefined
     let rmapSha = ''
     const rmapRel = mvt?.paths?.reductionMap
     if (rmapRel) {
-      const rmapCandidate = path.resolve(mvtDir, rmapRel)
-      if (rmapCandidate.startsWith(mvtDir + path.sep) && fs.existsSync(rmapCandidate)) {
+      const rmapCandidate = resolveSafeExternalWorkFile(worksRoot, `${workId}/movements/${movementId}/${rmapRel}`)
+      if (rmapCandidate) {
         reductionMapPath = rmapCandidate
         rmapSha = sha256Buffer(fs.readFileSync(rmapCandidate))
       }

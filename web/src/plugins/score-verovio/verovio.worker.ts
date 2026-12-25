@@ -1,4 +1,5 @@
 import type { MeterSpec } from '../../core/types'
+import { sanitizeVerovioSvg } from './timemapIndex'
 import {
   PAGED_VEROVIO_OPTIONS,
   runContinuousEngraving,
@@ -78,7 +79,8 @@ async function handleRequest(req: WorkerRequest): Promise<unknown> {
 
   if (req.kind === 'engraveContinuous') {
     loadedKey = null
-    return runContinuousEngraving(tk, req.musicXml, req.meter)
+    const res = runContinuousEngraving(tk, req.musicXml, req.meter)
+    return { ...res, svg: sanitizeVerovioSvg(res.svg) }
   }
 
   if (req.kind === 'engravePaged') {
@@ -94,7 +96,7 @@ async function handleRequest(req: WorkerRequest): Promise<unknown> {
       idToCanonicalMEntries: Array.from(res.idToCanonicalM.entries()),
       timemap: res.timemap,
       targetPage: res.targetPage,
-      targetSvg: res.targetSvg,
+      targetSvg: sanitizeVerovioSvg(res.targetSvg),
     }
   }
 
@@ -115,7 +117,7 @@ async function handleRequest(req: WorkerRequest): Promise<unknown> {
     if (!svg || !svg.includes('<svg')) {
       throw new Error('SCORE_RENDER_FAILED')
     }
-    return { svg }
+    return { svg: sanitizeVerovioSvg(svg) }
   }
 
   throw new Error('Unknown Verovio worker request')

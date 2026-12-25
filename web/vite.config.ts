@@ -14,7 +14,9 @@ function buildFsDenyPatterns(webRoot: string): string[] {
     '*.{crt,pem}',
     '**/.git/**',
     '**/recordings/exports/**',
+    '**/recordings/local/**',
     '**/.fermata-export-state/**',
+    '**/.fermata-export-cli/**',
     '**/sources/**',
     '**/*.override.json',
   ])
@@ -55,7 +57,7 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     fs: {
-      allow: [path.resolve(__dirname, '..')],
+      allow: [__dirname, path.resolve(__dirname, '../assets')],
       deny: buildFsDenyPatterns(__dirname),
     },
   },

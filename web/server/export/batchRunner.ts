@@ -561,7 +561,10 @@ export async function reconcilePendingPublications(params: {
   return dirty
 }
 
-async function isCompletedArtifactIntact(item: CliRunItemState): Promise<boolean> {
+async function isCompletedArtifactIntact(item: {
+  status: string
+  artifact?: { path: string; bytes: number; sha256: string }
+}): Promise<boolean> {
   if (item.status !== 'completed' || !item.artifact) return false
   if (!fs.existsSync(item.artifact.path)) return false
   try {
@@ -862,8 +865,8 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
       // ── Chaptered single full-work MP4 path (default) ──
       if (state.outputMode === 'chaptered') {
         const workOutput = state.workOutput!
-        if (workOutput.status === 'completed' && workOutput.artifact && fs.existsSync(workOutput.artifact.path)) {
-          log(`[fermata-export] Skipping already completed full-work MP4: ${workOutput.artifact.path}`)
+        if (await isCompletedArtifactIntact(workOutput)) {
+          log(`[fermata-export] Skipping already completed full-work MP4: ${workOutput.artifact!.path}`)
           return state
         }
 

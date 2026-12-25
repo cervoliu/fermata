@@ -148,12 +148,15 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   // Sync measure bounds, refresh job list & playhead snapshot whenever panel opens or movement changes
   useEffect(() => {
     if (!open) return
-    setFirstMeasure((prev) => Math.max(minMeasure, Math.min(maxMeasure, prev)))
-    setLastMeasure((prev) =>
-      Number.isInteger(prev) && prev >= minMeasure && prev <= maxMeasure
-        ? prev
-        : Math.min(maxMeasure, minMeasure + 15)
-    )
+    setFirstMeasure((prevFirst) => {
+      const nextFirst = Math.max(minMeasure, Math.min(maxMeasure, prevFirst))
+      setLastMeasure((prevLast) =>
+        Number.isInteger(prevLast) && prevLast >= nextFirst && prevLast <= maxMeasure
+          ? prevLast
+          : Math.min(maxMeasure, nextFirst + 15)
+      )
+      return nextFirst
+    })
     setPreviewStartSec(Number(controller.getFrame().timeSec.toFixed(2)))
     exportState.clearRecentCompleted()
     void exportState.refreshJobs()

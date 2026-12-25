@@ -362,7 +362,10 @@ export async function launchCaptureBrowser(params: {
           }
         }
         closePromise = new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 5000)
+          const timer = setTimeout(() => {
+            void browser.close().catch(() => {})
+            resolve()
+          }, 5000)
           void closeOps().finally(() => {
             clearTimeout(timer)
             resolve()

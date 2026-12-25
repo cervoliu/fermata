@@ -32,6 +32,7 @@ export interface AlignJob {
   cleanupScore?: boolean
   featureScorePath?: string
   reductionMapPath?: string
+  cleanupExtraPaths?: readonly string[]
   audioPath: string
   cleanupAudio: boolean
   label: string
@@ -63,6 +64,7 @@ export interface NewAlignJobSpec {
   cleanupScore?: boolean
   featureScorePath?: string
   reductionMapPath?: string
+  cleanupExtraPaths?: readonly string[]
   audioPath: string
   cleanupAudio: boolean
   label: string
@@ -377,6 +379,9 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
       if (job.cleanupScore) {
         safeUnlink(job.scorePath)
       }
+      if (job.cleanupExtraPaths) {
+        for (const p of job.cleanupExtraPaths) safeUnlink(p)
+      }
       safeUnlink(tmpOutPath)
       job.status = outcome.status
       if (outcome.status === 'done') {
@@ -620,6 +625,9 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
     if (cleanReq && cancelledRequestIds.has(cleanReq)) {
       if (spec.cleanupAudio) safeUnlink(spec.audioPath)
       if (spec.cleanupScore) safeUnlink(spec.scorePath)
+      if (spec.cleanupExtraPaths) {
+        for (const p of spec.cleanupExtraPaths) safeUnlink(p)
+      }
       const cancelledJob: AlignJob = {
         ...spec,
         status: 'cancelled',
@@ -707,6 +715,9 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
       if (job.cleanupScore) {
         safeUnlink(job.scorePath)
       }
+      if (job.cleanupExtraPaths) {
+        for (const p of job.cleanupExtraPaths) safeUnlink(p)
+      }
       if (activeJobByKey.get(job.dedupKey) === job.jobId) {
         activeJobByKey.delete(job.dedupKey)
       }
@@ -791,6 +802,22 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
     }
   }
 
+  const removeInstanceTmpDir = () => {
+    try {
+      fs.rmSync(instanceTmpDir, { recursive: true, force: true })
+    } catch {
+      // ignore
+    }
+  }
+
+  const onProcessExit = () => {
+    if (currentChild && !currentChildClosed) {
+      sendSignalToProcessTree(currentChild, 'SIGKILL', killProcess)
+    }
+    removeInstanceTmpDir()
+  }
+  process.once('exit', onProcessExit)
+
   const shutdown = () => {
     shuttingDown = true
     while (queue.length > 0) {
@@ -801,6 +828,9 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
       if (queued.cleanupScore) {
         safeUnlink(queued.scorePath)
       }
+      if (queued.cleanupExtraPaths) {
+        for (const p of queued.cleanupExtraPaths) safeUnlink(p)
+      }
       if (activeJobByKey.get(queued.dedupKey) === queued.jobId) {
         activeJobByKey.delete(queued.dedupKey)
       }
@@ -809,18 +839,21 @@ export function createAlignJobManager(options: AlignJobManagerOptions) {
       queued.error = 'Server shutting down'
       queued.finishedAt = Date.now()
     }
-    if (currentChild) {
+    if (currentChild && !currentChildClosed) {
+      const child = currentChild
       terminateProcessTree(
-        currentChild,
+        child,
         sigkillGraceMs,
         killProcess,
         () => currentChildClosed
       )
-    }
-    try {
-      fs.rmSync(instanceTmpDir, { recursive: true, force: true })
-    } catch {
-      // ignore
+      child.once('close', () => {
+        process.off('exit', onProcessExit)
+        removeInstanceTmpDir()
+      })
+    } else {
+      process.off('exit', onProcessExit)
+      removeInstanceTmpDir()
     }
   }
 

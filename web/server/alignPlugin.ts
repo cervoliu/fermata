@@ -72,6 +72,10 @@ function isAuthorizedLocalRequest(req: IncomingMessage): { ok: true } | { ok: fa
       return { ok: false, reason: 'Cross-origin request rejected' }
     }
   }
+  const fetchSite = req.headers['sec-fetch-site']
+  if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return { ok: false, reason: 'Cross-site request rejected' }
+  }
   return { ok: true }
 }
 
@@ -169,6 +173,31 @@ function copyFileWithCow(src: string, dest: string): void {
   }
 }
 
+function snapshotFeatureScoreInputs(
+  featureScore: { filePath: string; reductionMapPath?: string } | null,
+  instanceTmpDir: string,
+  jobId: string
+): { featureScorePath?: string; reductionMapPath?: string; cleanupPaths: string[] } {
+  if (!featureScore) return { cleanupPaths: [] }
+  const cleanupPaths: string[] = []
+  try {
+    const featExt = path.extname(featureScore.filePath).toLowerCase() === '.mxl' ? '.mxl' : '.musicxml'
+    const featSnap = path.join(instanceTmpDir, `${jobId}.feature${featExt}`)
+    copyFileWithCow(featureScore.filePath, featSnap)
+    cleanupPaths.push(featSnap)
+    let rmapSnap: string | undefined
+    if (featureScore.reductionMapPath) {
+      rmapSnap = path.join(instanceTmpDir, `${jobId}.reduction-map.json`)
+      copyFileWithCow(featureScore.reductionMapPath, rmapSnap)
+      cleanupPaths.push(rmapSnap)
+    }
+    return { featureScorePath: featSnap, reductionMapPath: rmapSnap, cleanupPaths }
+  } catch (err) {
+    for (const p of cleanupPaths) safeUnlink(p)
+    throw err
+  }
+}
+
 function sha256FileAsync(filePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256')
@@ -209,6 +238,23 @@ export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): P
       const pipelineDir = path.resolve(webRoot, '..', 'pipeline')
       const cachePaths = getCachePaths(path.join(pipelineDir, 'cache'))
       ensureCacheDirs(cachePaths)
+      try {
+        for (const name of fs.readdirSync(cachePaths.tmpDir)) {
+          const m = /^run_(\d+)_/.exec(name)
+          if (!m) continue
+          const pid = Number(m[1])
+          if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue
+          try {
+            process.kill(pid, 0)
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+              fs.rmSync(path.join(cachePaths.tmpDir, name), { recursive: true, force: true })
+            }
+          }
+        }
+      } catch {
+        // Best-effort sweep of stale temp dirs from crashed runs
+      }
 
       // Instance-owned temp directory so parallel Vite processes never delete each other's uploads
       const instanceTmpDir = path.join(
@@ -430,14 +476,26 @@ export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): P
               return
             }
 
+            let featSnap: ReturnType<typeof snapshotFeatureScoreInputs>
+            try {
+              featSnap = snapshotFeatureScoreInputs(featureScore, instanceTmpDir, jobId)
+            } catch (err) {
+              safeUnlink(audioPath)
+              sendJson(res, 500, {
+                error: `Failed to snapshot feature score: ${err instanceof Error ? err.message : String(err)}`,
+              })
+              return
+            }
+
             const job = jobManager.enqueue({
               jobId,
               dedupKey,
               destination: { kind: 'cache', cacheKey },
               recordingIdArg: `rec-${cacheKey.slice(0, 12)}`,
               scorePath,
-              featureScorePath: featureScore?.filePath,
-              reductionMapPath: featureScore?.reductionMapPath,
+              featureScorePath: featSnap.featureScorePath,
+              reductionMapPath: featSnap.reductionMapPath,
+              cleanupExtraPaths: featSnap.cleanupPaths,
               audioPath,
               cleanupAudio: true,
               label,
@@ -447,6 +505,7 @@ export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): P
             })
             if (!job) {
               safeUnlink(audioPath)
+              for (const p of featSnap.cleanupPaths) safeUnlink(p)
               sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
               return
             }
@@ -544,7 +603,7 @@ export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): P
                 return
               }
 
-              const dedupKey = `work:${workId}/${movementId}/${stem.toLowerCase()}`
+              const dedupKey = `work:${workId}/${movementId}/${stem.toLowerCase()}:${audioSha}:${repeatMode}`
               const activeJob = jobManager.getActiveJob(dedupKey)
               if (activeJob) {
                 if (replaceExisting && activeJob.destination.kind === 'work') {
@@ -609,6 +668,32 @@ export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): P
                 }
                 return
               }
+              const racedWorkJob = jobManager.getActiveJob(dedupKey)
+              if (racedWorkJob) {
+                safeUnlink(audioSnapshotPath)
+                safeUnlink(scoreSnapshotPath)
+                if (replaceExisting && racedWorkJob.destination.kind === 'work') {
+                  racedWorkJob.destination.replaceExisting = true
+                }
+                jobManager.attachSubscriber(racedWorkJob, clientId, requestId)
+                sendJson(res, 202, {
+                  jobId: racedWorkJob.jobId,
+                  audioSha256: audioSha,
+                  ...jobManager.serializeProgress(racedWorkJob),
+                })
+                return
+              }
+              let featSnap: ReturnType<typeof snapshotFeatureScoreInputs>
+              try {
+                featSnap = snapshotFeatureScoreInputs(featureScore, instanceTmpDir, jobId)
+              } catch (err) {
+                safeUnlink(audioSnapshotPath)
+                safeUnlink(scoreSnapshotPath)
+                sendJson(res, 500, {
+                  error: `Failed to snapshot feature score: ${err instanceof Error ? err.message : String(err)}`,
+                })
+                return
+              }
               const job = jobManager.enqueue({
                 jobId,
                 dedupKey,
@@ -616,8 +701,9 @@ export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): P
                 recordingIdArg: stem,
                 scorePath: scoreSnapshotPath,
                 cleanupScore: true,
-                featureScorePath: featureScore?.filePath,
-                reductionMapPath: featureScore?.reductionMapPath,
+                featureScorePath: featSnap.featureScorePath,
+                reductionMapPath: featSnap.reductionMapPath,
+                cleanupExtraPaths: featSnap.cleanupPaths,
                 audioPath: audioSnapshotPath,
                 cleanupAudio: true,
                 label,
@@ -628,6 +714,7 @@ export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): P
               if (!job) {
                 safeUnlink(audioSnapshotPath)
                 safeUnlink(scoreSnapshotPath)
+                for (const p of featSnap.cleanupPaths) safeUnlink(p)
                 sendJson(res, 429, { error: 'Alignment queue is full; please wait and retry' })
                 return
               }
@@ -712,6 +799,18 @@ export function fermataAlignPlugin(pluginOptions?: FermataAlignPluginOptions): P
               if (!res.writableEnded && !res.destroyed) {
                 sendJson(res, 200, { status: 'cancelled', cacheKey, audioSha256: audioSha, progress: 0 })
               }
+              return
+            }
+            const racedCacheJob = jobManager.getActiveJob(dedupKey)
+            if (racedCacheJob) {
+              safeUnlink(audioSnapshotPath)
+              jobManager.attachSubscriber(racedCacheJob, clientId, requestId)
+              sendJson(res, 202, {
+                jobId: racedCacheJob.jobId,
+                cacheKey,
+                audioSha256: audioSha,
+                ...jobManager.serializeProgress(racedCacheJob),
+              })
               return
             }
             const job = jobManager.enqueue({

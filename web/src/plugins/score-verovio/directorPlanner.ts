@@ -39,6 +39,7 @@ import {
   MOTION_FADE_SEC,
   MOTION_MAX_VEL_PX_SEC,
   MOTION_MAX_ZOOM_RATE,
+  peakQuinticLogZoomFactor,
   verifyThreePhaseWindows,
   certifyThreePhaseTransition,
   compileMotionRuns,
@@ -263,36 +264,8 @@ export function shotCfgBigKey(i: number, j: number, tierPx: number, m: Mask): bi
   return (BigInt(i) << 104n) | (BigInt(j) << 72n) | packedConfigKey(tierPx, m)
 }
 
-// The sampler interpolates scale linearly in smootherstep, so the peak
-// relative rate precedes its midpoint. Bound the unique maximum by
-// bracketing the zero of the derivative of scale'/scale.
-const zoomCache = new Map<number, Map<number, number>>()
 function zoomSeconds(a: number, b: number): number {
-  if (a === b) return 0
-  let row = zoomCache.get(a)
-  if (!row) {
-    if (zoomCache.size >= 64) zoomCache.clear()
-    zoomCache.set(a, row = new Map())
-  }
-  const cached = row.get(b)
-  if (cached !== undefined) return cached
-  if (row.size >= 64) row.clear()
-  const duration = computeZoomSeconds(a, b)
-  row.set(b, duration)
-  return duration
-}
-
-function computeZoomSeconds(a: number, b: number): number {
-  const low = Math.min(a,b), delta = Math.abs(a-b)
-  if (!delta) return 0
-  let l = 0, r = .5
-  for (let i = 0; i < 32; i++) {
-    const t = (l+r)/2, u = t*(1-t), v = 30*u*u
-    if (60*u*(1-2*t)*(low+delta*smootherstep(t)) > delta*v*v) l = t
-    else r = t
-  }
-  const u = r*(1-r)
-  return 30*u*u*delta / ((low+delta*smootherstep(l))*MOTION_MAX_ZOOM_RATE)
+  return peakQuinticLogZoomFactor(a, b) / MOTION_MAX_ZOOM_RATE
 }
 
 // Each interval contains at most one sign change. Keep exact zeros at
@@ -1803,6 +1776,18 @@ function solveAutoGapConfigGraph(
         if (iv.nextMask) bon += maskHas(iv.nextMask, b) ? params.tauSwap : -params.tauSwap
         bonus[b] = bon
       }
+      const pushRefinedSpan = (mask: Mask, tierPx: number) => {
+        const targets = [iv.j]
+        if (tl.knotSec[iv.j] - tl.knotSec[iv.i] > params.maxLookbackSec) {
+          for (const e of dp.edges) if (e.j > iv.i && e.j < iv.j) targets.push(e.j)
+        }
+        for (const kj of targets) {
+          if (!refined[kj].some((x) => x.tierPx === tierPx && maskEq(x.mask, mask))) {
+            refined[kj].push({ mask, tierPx })
+            added++
+          }
+        }
+      }
       const x0 = tl.atoms[a0].x0, x1 = tl.atoms[a1 - 1].x1
       for (const tierPx of params.tiersPx) {
         const scale = solver.scaleForTier(tierPx)
@@ -1813,22 +1798,14 @@ function solveAutoGapConfigGraph(
           const seeds = [iv.prevMask,pruneRest(iv.prevMask,a0,a1)]
           if (iv.nextMask) seeds.push(maskAnd(iv.prevMask,iv.nextMask))
           for (const seed of new Map(seeds.map(m => [maskKey(m),m])).values()) {
-            complete(seed,coreRes.cores[0],a0,a1,tierPx,win,mask => {
-              if (refined[iv.j].some(c => c.tierPx === tierPx && maskEq(c.mask,mask))) return
-              refined[iv.j].push({ mask, tierPx })
-              added++
-            })
+            complete(seed,coreRes.cores[0],a0,a1,tierPx,win,mask => pushRefinedSpan(mask, tierPx))
           }
         }
         for (const core of coreRes.cores.slice(0, 2)) {
           for (const m of generateTopMSubsetsExactOrGuided(model, tl, solver, a0, a1, tierPx, win, core, params, 1, bonus)) {
             const closed = solver.depClose(maskToBlocks(m, B), win).blocks
             if (!solver.fitsFixed(closed, scale, win)) continue
-            const cm = blocksToMask(closed)
-            if (!refined[iv.j].some((x) => x.tierPx === tierPx && maskEq(x.mask, cm))) {
-              refined[iv.j].push({ mask: cm, tierPx })
-              added++
-            }
+            pushRefinedSpan(blocksToMask(closed), tierPx)
           }
         }
       }
@@ -1896,7 +1873,8 @@ function solveAutoGapConfigGraph(
     const e = dp.edges[n], next = dp.edges[n+1]
     polish[e.j].push(e.toConfig)
     if (next && next.cert.mode === 'hold' && next.toConfig === e.toConfig) continue
-    const i = dp.edges[start].i, j = e.j
+    const first = start
+    const i = dp.edges[first].i, j = e.j
     start = n+1
     const { mask, tierPx, scale } = e.toConfig
     const a0 = tl.knotAtomIdx[i], a1 = tl.knotAtomIdx[j]
@@ -1915,12 +1893,17 @@ function solveAutoGapConfigGraph(
     if (maskEq(seed,mask)) continue
     complete(seed,seed,a0,a1,tierPx,win,m => {
       if (maskEq(m,mask)) return
-      polish[j].push({ mask:m, tierPx })
+      for (let s = first; s <= n; s++) {
+        const kj = dp.edges[s].j
+        if (!polish[kj].some(c => c.tierPx === tierPx && maskEq(c.mask, m))) {
+          polish[kj].push({ mask:m, tierPx })
+        }
+      }
       changed = true
     })
   }
   if (changed) {
-    const trial = runSemiMarkovDagDp(polish,model,tl,solver,worldXAtSec,params,48,shared,activeMaxPos,false,0,false)
+    const trial = runSemiMarkovDagDp(polish,model,tl,solver,worldXAtSec,params,Math.max(48,K),shared,activeMaxPos,false,0,false)
     if (trial.ok && improvesPolish(dp,trial,budget)) dp = trial
   }
 
@@ -2383,15 +2366,28 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
         const safe = (start: number, end: number) =>
           retainsClauses(tl, 0, retained, Math.max(start, tl.knotSec[0]), Math.min(end, tl.knotSec[tl.K]))
         if (safe(motion.t0, motion.t3)) continue
+        const allowBelowMin =
+          prev.intent === 'overview' ||
+          seg.intent === 'overview' ||
+          prev.placement.staffPx < DIRECTED_MIN_STAFF_PX - 0.05 ||
+          seg.placement.staffPx < DIRECTED_MIN_STAFF_PX - 0.05
         const direct = certifyThreePhaseTransition(prev.placement, seg.placement, seg.startSec, seg.endSec,
-          solver, model.staffGeoms, model.roster.blocks, worldXAtSec)
+          solver, model.staffGeoms, model.roster.blocks, worldXAtSec, { allowBelowMin })
         // An invalid certificate requests the compiler's diagnosed cut.
         const valid = direct.valid && direct.t3 <= seg.endSec && safe(direct.t0, direct.t3)
         preCertified.set(idx, valid ? direct : { ...direct, valid: false })
-        if (valid) shots[idx] = { ...shots[idx], transition: { ...shots[idx].transition, startSec: direct.t0, endSec: direct.t3 } }
       }
       if (preCertified.size === before) break
       compiled = compile()
+    }
+  }
+  for (const run of compiled.runs) {
+    for (const motion of run.transitions) {
+      const idx = motion.toShotIndex
+      const sh = shots[idx]
+      if (sh && sh.transition.kind === 'move') {
+        shots[idx] = { ...sh, transition: { ...sh.transition, startSec: motion.t0, endSec: motion.t3 } }
+      }
     }
   }
   for (const cutIdx of compiled.promotedCutShotIndices) {

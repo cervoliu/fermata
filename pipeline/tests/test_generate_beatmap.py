@@ -147,3 +147,45 @@ def test_generate_beatmap_splits_large_dynamic_swells() -> None:
     assert bm["events"][0]["mStart"] == 1 and bm["events"][0]["mEnd"] == 2
     assert bm["events"][1]["mStart"] == 3 and bm["events"][1]["mEnd"] == 3
     assert bm["events"][1]["intensity"] > bm["events"][0]["intensity"] + 0.25
+
+
+def test_process_work_honors_trimmed_lead_in_bars_and_skips_cue_notes(tmp_path: Path) -> None:
+    mvt_dir = tmp_path / "movements" / "m1"
+    (mvt_dir / "score").mkdir(parents=True)
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <score-partwise version="4.0">
+      <part-list>
+        <score-part id="P1"><part-name>Flute 1</part-name></score-part>
+        <score-part id="P2"><part-name>Trumpet 1</part-name></score-part>
+      </part-list>
+      <part id="P1">
+        <measure number="1"><note><rest/><duration>4</duration></note></measure>
+        <measure number="2"><note><rest/><duration>4</duration></note></measure>
+        <measure number="3"><note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration></note></measure>
+      </part>
+      <part id="P2">
+        <measure number="1"><note><rest/><duration>4</duration></note></measure>
+        <measure number="2"><note><cue/><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration></note></measure>
+        <measure number="3"><note><rest/><duration>4</duration></note></measure>
+      </part>
+    </score-partwise>"""
+    (mvt_dir / "score" / "full.musicxml").write_text(xml, encoding="utf-8")
+    (mvt_dir / "score" / "study.reduction-map.json").write_text(
+        json.dumps({"trimmedLeadInBars": 1, "hasPickup": False}), encoding="utf-8"
+    )
+    (tmp_path / "work.json").write_text(
+        json.dumps({
+            "movements": [{
+                "id": "m1",
+                "meter": {"numerator": 4, "denominator": 4, "totalMeasures": 2},
+                "paths": {"featureScore": "score/full.musicxml", "reductionMap": "score/study.reduction-map.json"},
+            }]
+        }),
+        encoding="utf-8",
+    )
+    assert main(["--work", str(tmp_path)]) == 0
+    bm = json.loads((mvt_dir / "guide" / "beatmap.json").read_text(encoding="utf-8"))
+    assert [f["id"] for f in bm["families"]] == ["woodwinds"]
+    assert [(e["familyId"], e["mStart"], e["mEnd"]) for e in bm["events"]] == [("woodwinds", 2, 2)]
+    assert validate_against_schema(bm, "guide.schema.json", def_name="BeatMapFile") == []
+

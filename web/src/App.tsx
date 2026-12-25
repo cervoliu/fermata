@@ -628,6 +628,7 @@ export const App: React.FC = () => {
         ? 'bundled'
         : 'synced'
 
+    editRevRef.current.set(recordingId, (editRevRef.current.get(recordingId) ?? 0) + 1)
     const activeCtrl = controllerRef.current
     if (activeCtrl && uiRef.current?.activeRecordingId === recordingId) {
       activeCtrl.updateAlignment(normalized, nextDelay, nextSegments ?? null)
@@ -943,16 +944,16 @@ export const App: React.FC = () => {
 
   // Load canonical English work bundle whenever target work/movement changes
   useEffect(() => {
-    if (!workTarget) return
     mountedRef.current = true
     let cancelled = false
-    scoreGenRef.current += 1
-    const expectedScoreGen = scoreGenRef.current
-    isCanonicalScoreRef.current = true
-    setLoadError(null)
-    setNotice(null)
+    if (workTarget) {
+      scoreGenRef.current += 1
+      const expectedScoreGen = scoreGenRef.current
+      isCanonicalScoreRef.current = true
+      setLoadError(null)
+      setNotice(null)
 
-    void (async () => {
+      void (async () => {
       try {
         const loaded = await loadMovementBundle(workTarget.baseUrl, workTarget.movementId)
         if (cancelled) return
@@ -989,6 +990,7 @@ export const App: React.FC = () => {
           workSlots.find((s) => s.canRealign) ??
           demoSlot
 
+        controllerRef.current?.dispose()
         const ctrl = new PlaybackController(loaded.meter, initialSlot)
         controllerRef.current = ctrl
 
@@ -1031,13 +1033,19 @@ export const App: React.FC = () => {
         if (initialSlot.workAudioRef && !initialSlot.alignmentTarget && !initialSlot.warning) {
           if (initialSlot.objectUrl) {
             const slotId = initialSlot.id
+            const startRev = editRevRef.current.get(slotId) ?? 0
             void probeAudioDuration(
               initialSlot.objectUrl,
               tRef.current('import.audioDurationErr'),
               tRef.current('import.audioDecodeErr')
             )
               .then((probedDur) => {
-                if (cancelled || !mountedRef.current || scoreGenRef.current !== expectedScoreGen) {
+                if (
+                  cancelled ||
+                  !mountedRef.current ||
+                  scoreGenRef.current !== expectedScoreGen ||
+                  (editRevRef.current.get(slotId) ?? 0) !== startRev
+                ) {
                   return
                 }
                 const rescaled = rescaleAlignmentToDuration(
@@ -1086,7 +1094,8 @@ export const App: React.FC = () => {
           setLoadError(err instanceof Error ? err.message : tRef.current('app.loadError'))
         }
       }
-    })()
+      })()
+    }
 
     return () => {
       cancelled = true
@@ -1878,13 +1887,14 @@ export const App: React.FC = () => {
           (r) => r.id === currentUi.activeRecordingId
         )
         const maxDur = activeRec?.durationSec
+        const currentBundle = baseBundleRef.current ?? baseBundle
         // Preserve estimated vs manual pin distinction when loading v2 pipeline alignments
         const isPipelineAlignment = Boolean(parsed.inputBinding || parsed.schemaVersion)
         let acc: AlignmentPoint[]
         try {
           acc = normalizeAlignmentPoints(
             raw,
-            baseBundle.meter,
+            currentBundle.meter,
             maxDur,
             isPipelineAlignment ? undefined : true,
             parsed.segments
@@ -1906,12 +1916,13 @@ export const App: React.FC = () => {
           () => acc,
           typeof parsed.globalDelayMs === 'number' ? parsed.globalDelayMs : undefined,
           parsed.inputBinding,
-          false,
+          true,
           parsed.segments ?? null
         )
       },
 
       exportPinsJson: () => {
+        const currentBundle = baseBundleRef.current ?? baseBundle
         const currentUi = uiRef.current
         const active = currentUi?.recordings.find(
           (r) => r.id === currentUi.activeRecordingId
@@ -1919,8 +1930,8 @@ export const App: React.FC = () => {
         if (!active) return
         const payload = {
           schemaVersion: 2,
-          workId: baseBundle.work.workId,
-          movementId: baseBundle.movementId,
+          workId: currentBundle.work.workId,
+          movementId: currentBundle.movementId,
           recordingId: active.id,
           label: active.label,
           durationSec: active.durationSec,
@@ -2188,6 +2199,10 @@ export const App: React.FC = () => {
         isDemoClock: true,
         syncState: 'bundled',
       }
+      for (const ac of alignAbortRef.current.values()) ac.abort('detach')
+      alignAbortRef.current.clear()
+      for (const url of objectUrlsRef.current) URL.revokeObjectURL(url)
+      objectUrlsRef.current = []
       controllerRef.current?.dispose()
       const ctrl = new PlaybackController(parsed.meter, demoSlot)
       controllerRef.current = ctrl

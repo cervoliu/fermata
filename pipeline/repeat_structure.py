@@ -156,10 +156,18 @@ class RepeatStructure:
 def load_musicxml_root(score_path: Path) -> ET.Element:
     if score_path.suffix.lower() == ".mxl":
         with zipfile.ZipFile(score_path, "r") as zf:
+            names = set(zf.namelist())
+            if "META-INF/container.xml" in names:
+                container = ET.fromstring(zf.read("META-INF/container.xml"))
+                for rf in container.iter():
+                    if rf.tag.rsplit("}", 1)[-1] == "rootfile":
+                        full_path = (rf.attrib.get("full-path") or "").strip()
+                        if full_path and full_path in names:
+                            return ET.fromstring(zf.read(full_path))
             xml_names = [
                 n
                 for n in zf.namelist()
-                if (n.endswith(".xml") or n.endswith(".musicxml")) and not n.startswith("META-INF/")
+                if n.lower().endswith((".xml", ".musicxml")) and not n.startswith("META-INF/")
             ]
             if not xml_names:
                 raise ValueError(f"No MusicXML found inside {score_path}")

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 from align_audio import (
@@ -139,3 +140,62 @@ def test_align_recording_emits_full_stage_sequence_monotonically(tmp_path: Path)
     assert progress_vals[-1] == 0.99
     assert all(b >= a for a, b in zip(progress_vals, progress_vals[1:], strict=False))
     assert any(abs(e.get("audioDurationSec", 0.0) - 4.0) < 0.05 for e in events)
+
+    with pytest.raises(FileNotFoundError, match="Anchors file not found"):
+        align_recording(
+            score_path=score_path,
+            audio_path=audio_path,
+            output_path=tmp_path / "nope.json",
+            anchors_path=tmp_path / "missing_anchors.json",
+        )
+
+
+def test_cross_check_pair_skips_leading_out_of_range_and_honors_global_delay(tmp_path: Path) -> None:
+    from align_audio import cross_check_pair
+
+    sr = 22050
+    t = np.linspace(0.0, 3.0, 3 * sr, endpoint=False, dtype=np.float32)
+    wave = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav_a = tmp_path / "a.wav"
+    wav_b = tmp_path / "b.wav"
+    sf.write(str(wav_a), wave, sr)
+    sf.write(str(wav_b), wave, sr)
+
+    align_a = {
+        "schemaVersion": 2,
+        "recordingId": "a",
+        "label": "A",
+        "durationSec": 3.0,
+        "globalDelayMs": 200.0,
+        "inputBinding": {"scoreSha256": "abc", "alignWindowSec": [0.5, 2.8]},
+        "points": [
+            {"tick": 0, "m": 1, "beat": 1, "timeSec": 0.2},
+            {"tick": 1920, "m": 2, "beat": 1, "timeSec": 1.2},
+            {"tick": 3840, "m": 3, "beat": 1, "timeSec": 2.2},
+            {"tick": 5760, "m": 3, "beat": 4, "timeSec": 3.0},
+        ],
+    }
+    align_b = {
+        "schemaVersion": 2,
+        "recordingId": "b",
+        "label": "B",
+        "durationSec": 3.0,
+        "globalDelayMs": 0.0,
+        "inputBinding": {"scoreSha256": "abc", "alignWindowSec": [0.5, 2.8]},
+        "points": [
+            {"tick": 0, "m": 1, "beat": 1, "timeSec": 0.0},
+            {"tick": 1920, "m": 2, "beat": 1, "timeSec": 1.0},
+            {"tick": 3840, "m": 3, "beat": 1, "timeSec": 2.0},
+            {"tick": 5760, "m": 3, "beat": 4, "timeSec": 2.8},
+        ],
+    }
+    pa = tmp_path / "a.json"
+    pb = tmp_path / "b.json"
+    pa.write_text(json.dumps(align_a), encoding="utf-8")
+    pb.write_text(json.dumps(align_b), encoding="utf-8")
+
+    res = cross_check_pair(wav_a, pa, wav_b, pb)
+    assert res["outOfRangeCount"] == 1
+    assert res["comparedMeasures"] == 2
+    assert res["medianLoopErrMs"] is not None and res["medianLoopErrMs"] < 40.0
+

@@ -60,3 +60,49 @@ def test_full_score_pickup_origin(tmp_path: Path, capsys: pytest.CaptureFixture[
     )
     assert intervals == [[(0, 480)]]
     assert active == [{0, 1}]
+
+
+def test_mid_measure_divisions_and_transpose_and_overfull_cadenza_reduction(tmp_path: Path) -> None:
+    from reduce_study_score import reduce_score
+    from score_events import extract_score_events
+
+    xml = """<score-partwise version="3.1">
+      <part-list><score-part id="P1"><part-name>Clarinet in Bb</part-name></score-part></part-list>
+      <part id="P1">
+        <measure number="1">
+          <attributes>
+            <divisions>2</divisions>
+            <transpose><chromatic>-2</chromatic></transpose>
+            <time><beats>4</beats><beat-type>4</beat-type></time>
+          </attributes>
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration></note>
+          <attributes>
+            <divisions>4</divisions>
+            <transpose><chromatic>-3</chromatic></transpose>
+          </attributes>
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration></note>
+        </measure>
+        <measure number="2">
+          <note><pitch><step>D</step><octave>4</octave></pitch><duration>24</duration></note>
+        </measure>
+      </part>
+    </score-partwise>"""
+    src = tmp_path / "cadenza.musicxml"
+    src.write_text(xml, encoding="utf-8")
+    root = parse_musicxml_root(src)
+    roster = extract_score_roster(root, classify_part)
+    grid = compile_measure_grid({
+        "numerator": 4, "denominator": 4, "totalMeasures": 2,
+        "irregularBars": [{"m": 2, "ticks": 2880}],
+    })
+    evs = [e for e in extract_score_events(root, roster, grid) if not e.is_rest]
+    assert [(e.measure, e.onset_tick, e.release_tick, e.concert_midi) for e in evs] == [
+        (1, 0, 960, 58),
+        (1, 960, 1920, 57),
+        (2, 1920, 4800, 59),
+    ]
+
+    dst = tmp_path / "study.musicxml"
+    rmap = reduce_score(src, dst)
+    assert rmap["meter"]["irregularBars"] == [{"m": 2, "ticks": 2880}]
+

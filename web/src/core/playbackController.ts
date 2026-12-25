@@ -36,7 +36,6 @@ export class PlaybackController {
   private lastRafMs: number | null = null
   private playbackRate = 1
   private playGen = 0
-  private loadGen = 0
   private currentFrame: RenderFrame
 
   // Live-audio edge-anchored monotonic PLL clock (strictly bypassed in Demo Clock & deterministic mode)
@@ -140,7 +139,6 @@ export class PlaybackController {
     const prevPassIndex = this.currentFrame.passIndex
     const wasPlaying = this.isPlaying
     this.stopSilent()
-    this.loadGen++
     this.deterministicTimeOverride = null
 
     this.recording = slot

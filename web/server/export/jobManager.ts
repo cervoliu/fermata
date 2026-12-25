@@ -127,8 +127,9 @@ export class ExportJobManager {
       this.jobStore = new JobStore(this.paths.jobsDir, this.paths.exportsDir)
       this.checkpoints = new CheckpointStore(this.paths.checkpointsDir)
 
-      const { records, expiredSessionIds, expiredCheckpointIds, hadReadErrors } =
+      const { records, expiredSessionIds, expiredCheckpointIds, hadReadErrors: initialReadErrors } =
         this.jobStore.loadAndRecoverRecords()
+      let hadReadErrors = initialReadErrors
       for (const expiredId of expiredSessionIds) {
         this.sessions.deleteInternal(expiredId)
       }
@@ -152,14 +153,26 @@ export class ExportJobManager {
               isValidExportFilename(rec.filename)
           )
           const loadedSessions: SessionRecord[] = []
+          let memberIoError = false
           if (hasValidMetadata && members) {
             for (const m of members) {
-              const loaded = this.sessions.loadSealed(m.sessionId)
-              if (!loaded) break
-              loadedSessions.push(loaded)
+              const inspected = this.sessions.inspectSealed(m.sessionId)
+              if (inspected.status === 'io_error') {
+                memberIoError = true
+                hadReadErrors = true
+                break
+              }
+              if (inspected.status !== 'ok') break
+              loadedSessions.push(inspected.record)
             }
           }
-          if (hasValidMetadata && members && loadedSessions.length === members.length) {
+          if (memberIoError && members) {
+            for (const m of members) {
+              protectedSessionIds.add(m.sessionId)
+              protectedCheckpointIds.add(m.checkpointId)
+            }
+            protectedCheckpointIds.add(rec.job.id)
+          } else if (hasValidMetadata && members && loadedSessions.length === members.length) {
             hydratedMembers = members.map((m, idx) => ({
               ...m,
               session: loadedSessions[idx],
@@ -725,8 +738,15 @@ export class ExportJobManager {
 
     const hydratedMembers: HydratedMemberEntry[] = []
     for (const m of current.members!) {
-      const hydrated = this.sessions.loadSealed(m.sessionId, { verifyDisk: true })
-      if (!hydrated) {
+      const inspected = this.sessions.inspectSealed(m.sessionId, { verifyDisk: true })
+      if (inspected.status === 'io_error') {
+        return {
+          ok: false,
+          status: 503,
+          message: `Transient I/O error reading render session (${inspected.message}); resumable checkpoints preserved.`,
+        }
+      }
+      if (inspected.status !== 'ok') {
         this.clearResumableState(jobId, current, true)
         return {
           ok: false,
@@ -734,7 +754,7 @@ export class ExportJobManager {
           message: 'Sealed render session is missing or corrupted and cannot be resumed.',
         }
       }
-      hydratedMembers.push({ ...m, session: hydrated })
+      hydratedMembers.push({ ...m, session: inspected.record })
     }
 
     const prevJob = cloneJob(current.job)

@@ -10,18 +10,13 @@ import {
 import { validateMeterSpec } from '../../src/core/invariants'
 import { isValidMeasureSegments } from '../../src/core/performanceTimeline'
 import type { MeterSpec } from '../../src/core/types'
+import { isExportPresetId } from '../../src/export/presets'
 import { isValidAlignmentPoints, isValidGlobalDelayMs, isValidSha256 } from '../alignCache'
 import { isValidSessionId } from './sessionStore'
 
 const execFileAsync = promisify(execFile)
 const DISALLOWED_FORMATS = new Set(['hls', 'applehttp', 'concat', 'm3u8', 'dash'])
 const VALID_SCROLL_FRAMING_MODES = new Set(['overview', 'directed'])
-const VALID_PRESET_IDS = new Set([
-  'workbench-current',
-  'concert-score',
-  'study-commentary',
-  'clean-paged',
-])
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
@@ -159,7 +154,7 @@ export function validateRenderSessionSnapshot(
     const ed = raw.editorial
     if (
       ed.presetId !== undefined &&
-      (typeof ed.presetId !== 'string' || !VALID_PRESET_IDS.has(ed.presetId))
+      !isExportPresetId(ed.presetId)
     ) {
       return { ok: false, message: 'Invalid editorial.presetId.' }
     }

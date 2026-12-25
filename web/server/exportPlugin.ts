@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
 import { EXPORT_LIMITS, probeExportHealth } from './export/capabilities'
 import { ExportJobManager } from './export/jobManager'
-import { buildContentDisposition, type ExportPaths } from './export/outputStore'
+import { buildContentDisposition, resolveExportPaths, type ExportPaths } from './export/outputStore'
 import { isValidSessionId } from './export/sessionStore'
 import { validateExportRequest, validateRenderSessionSnapshot } from './export/validation'
 import {
@@ -34,6 +34,7 @@ function pipeFileResponse(
       return
     }
     res.statusCode = 200
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
     for (const [k, v] of Object.entries(headers)) {
       res.setHeader(k, v)
     }
@@ -211,6 +212,11 @@ export function fermataExportPlugin(): Plugin {
       let manager: ExportJobManager | null = null
       let managerInitError: string | null = null
       const protectedRoots = new Set<string>()
+      try {
+        registerProtectedExportDirs(server, resolveExportPaths(webRoot), protectedRoots)
+      } catch {
+        // Invalid export dir config is surfaced via /api/export/health
+      }
 
       const ensureManager = (): ExportJobManager | null => {
         if (manager) return manager

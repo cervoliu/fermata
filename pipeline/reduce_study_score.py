@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import zipfile
 import xml.etree.ElementTree as ET
@@ -26,7 +27,7 @@ from music21 import chord, clef, duration, expressions, note, stream, tie
 from music21.meter.base import TimeSignature
 
 from invariants import assert_bar_duration_conservation
-from log_utils import log_stage, setup_logging
+from log_utils import atomic_write_text, log_stage, setup_logging
 from meter import TICKS_PER_QUARTER, _round_half_up, total_movement_ticks, validate_meter_spec
 from repeat_structure import extract_repeat_structure, load_musicxml_root
 
@@ -720,15 +721,15 @@ def reduce_score(
     bar_target_ql: Dict[int, float] = {}
     for rel_i, src_idx in enumerate(kept_indices):
         ts_here = ts_by_idx.get(src_idx)
-        nominal_ql = float(ts_here.barDuration.quarterLength) if ts_here else 1.5
+        nominal_ql = float(ts_here.barDuration.quarterLength) if ts_here else 4.0
         if rel_i == 0 and has_pickup:
             trim_val = pickup_trim_ql if pickup_trim_ql > 0 else pickup_pad_left_ql
             bar_target_ql[src_idx] = max(1 / TICKS_PER_QUARTER, nominal_ql - trim_val)
         else:
             ref_m = ref_measures[src_idx] if src_idx < len(ref_measures) else None
-            # Treat only genuine short bars (> 0.05 qL below nominal) as irregular; ignore sub-tuplet
-            # integer rounding residuals (e.g. 14/8 tuplet summing to 476/480 qL on a full 4/4 bar).
-            if ref_m is not None and 0 < float(ref_m.duration.quarterLength) < nominal_ql - 0.05:
+            # Preserve genuine irregular bars (short pickups/splits OR overfull cadenza bars > 0.05 qL
+            # from nominal); ignore sub-tuplet integer rounding residuals (e.g. 476/480 qL on 4/4).
+            if ref_m is not None and float(ref_m.duration.quarterLength) > 0 and abs(float(ref_m.duration.quarterLength) - nominal_ql) > 0.05:
                 bar_target_ql[src_idx] = float(ref_m.duration.quarterLength)
             else:
                 bar_target_ql[src_idx] = nominal_ql
@@ -867,8 +868,14 @@ def reduce_score(
     with log_stage(log, f"export {output_path.name}"):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         fmt = "mxl" if output_path.suffix.lower() == ".mxl" else "musicxml"
-        out_score.write(fmt, fp=str(output_path))
-        exported_parts = _postprocess_exported_score(input_path, output_path, kept_indices, has_pickup)
+        tmp_score = output_path.parent / f".{output_path.stem}.{os.getpid()}.part{output_path.suffix}"
+        try:
+            out_score.write(fmt, fp=str(tmp_score))
+            exported_parts = _postprocess_exported_score(input_path, tmp_score, kept_indices, has_pickup)
+            os.replace(tmp_score, output_path)
+        except BaseException:
+            tmp_score.unlink(missing_ok=True)
+            raise
 
     reduction_map_path = output_path.with_suffix(".reduction-map.json")
     reduction_map = {
@@ -889,7 +896,7 @@ def reduce_score(
         "omittedFamilies": omitted_families,
         "sourceParts": source_part_mapping,
     }
-    reduction_map_path.write_text(json.dumps(reduction_map, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(reduction_map_path, json.dumps(reduction_map, ensure_ascii=False, indent=2))
     log.info("Wrote reduction map -> %s", reduction_map_path)
 
     ordered_sigs: List[str] = [f"{open_num}/{open_den}"]

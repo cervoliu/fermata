@@ -91,6 +91,7 @@ export function buildRawWorkMovementAudioFilter(
       'aresample=48000',
       'aformat=sample_fmts=fltp:channel_layouts=stereo',
       `atrim=start_sample=${startSample}:end_sample=${endSample}`,
+      `apad=whole_len=${sourceSamples}`,
       'asetpts=N/SR/TB',
     ].join(',')
   }

@@ -43,7 +43,7 @@ from invariants import (
     assert_closed_loop_quality,
     assert_nonzero_audio_energy,
 )
-from log_utils import log_stage, setup_logging
+from log_utils import atomic_write_text, log_stage, setup_logging
 from meter import (
     CompiledMeasureGrid,
     _round_half_up,
@@ -1316,6 +1316,8 @@ def align_recording(
     reporter.emit("parse_score", 0.02, score_path.name, force=True)
     with log_stage(log, f"parse score grid ({score_path.name}) & notes ({feat_path.name})"):
         urtext_grid, urtext_total_ql, urtext_total_ticks = parse_measure_grid(score_path)
+        if reduction_map_path is not None and not reduction_map_path.exists():
+            raise FileNotFoundError(f"Reduction map not found: {reduction_map_path}")
         rmap_path = reduction_map_path or score_path.with_suffix(".reduction-map.json")
         rmap = json.loads(rmap_path.read_text(encoding="utf-8")) if rmap_path.exists() else None
 
@@ -1464,11 +1466,9 @@ def align_recording(
             ("skip", list(repeat_graph.simulate_playback(take_repeats=False))),
         ]
 
-    raw_anchors = (
-        json.loads(anchors_path.read_text(encoding="utf-8"))
-        if anchors_path is not None and anchors_path.exists()
-        else None
-    )
+    if anchors_path is not None and not anchors_path.exists():
+        raise FileNotFoundError(f"Anchors file not found: {anchors_path}")
+    raw_anchors = json.loads(anchors_path.read_text(encoding="utf-8")) if anchors_path is not None else None
 
     candidate_results: List[dict] = []
     num_candidates = max(1, len(candidates))
@@ -1651,8 +1651,7 @@ def align_recording(
     }
     reporter.emit("finalize", 0.98, "write alignment", force=True)
     assert_alignment_invariants(payload, expected_total_ticks=total_ticks, min_m=min_m, max_m=max_m)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(output_path, json.dumps(payload, ensure_ascii=False, indent=2))
     reporter.emit("finalize", 0.99, "written", force=True)
     log.info(
         "Wrote alignment (%d points, mode=%s, highConf=%.1f%%, anomalies=%d) -> %s",
@@ -1742,12 +1741,14 @@ def cross_check_pair(
     pts_a_bars = [p for p in align_a["points"][:-1] if abs(float(p.get("beat", 1)) - 1.0) < 1e-6]
     pts_b_bars = [p for p in align_b["points"][:-1] if abs(float(p.get("beat", 1)) - 1.0) < 1e-6]
 
+    delay_a_sec = float(align_a.get("globalDelayMs") or 0.0) / 1000.0
+    delay_b_sec = float(align_b.get("globalDelayMs") or 0.0) / 1000.0
     pts_b_by_tick: Dict[int, float] = {}
     for p in pts_b_bars:
         tick = int(p["tick"])
         if tick in pts_b_by_tick:
             raise ValueError(f"Duplicate tick {tick} in {align_b_path}")
-        pts_b_by_tick[tick] = float(p["timeSec"])
+        pts_b_by_tick[tick] = float(p["timeSec"]) - delay_b_sec
 
     total_a = max(1, len(pts_a_bars))
     errs_ms: List[float] = []
@@ -1757,9 +1758,10 @@ def cross_check_pair(
         tick = int(pa["tick"])
         if tick not in pts_b_by_tick:
             continue
-        t_a = float(pa["timeSec"])
+        t_a = float(pa["timeSec"]) - delay_a_sec
         if t_a < ta_grid[0] or t_a > ta_grid[-1]:
             out_of_range += 1
+            continue
         tb_direct = safe_interp(t_a, ta_grid, tb_grid)
         err_ms = abs(tb_direct - pts_b_by_tick[tick]) * 1000.0
         errs_ms.append(err_ms)

@@ -151,10 +151,13 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     }
   }, [activeRequestedEdition, fullScoreCacheKey, retryNonce])
 
+  const activeRequestedEditionRef = useRef(activeRequestedEdition)
+  activeRequestedEditionRef.current = activeRequestedEdition
+
   // Quiet idle background prefetch of full.mxl while user starts on Study Score
   useEffect(() => {
     if (
-      activeRequestedEdition === 'full' ||
+      activeRequestedEditionRef.current === 'full' ||
       !fullScoreCacheKey ||
       getCachedFullScoreXml(fullScoreCacheKey) !== null
     ) {
@@ -164,7 +167,13 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     const ac = new AbortController()
     let cancelled = false
     const runPrefetch = () => {
-      if (cancelled || getCachedFullScoreXml(fullScoreCacheKey) !== null) return
+      if (
+        cancelled ||
+        activeRequestedEditionRef.current === 'full' ||
+        getCachedFullScoreXml(fullScoreCacheKey) !== null
+      ) {
+        return
+      }
       void acquireFullScoreXml(bundleRef.current, ac.signal)
         .then((xml) => {
           if (cancelled) return
@@ -200,7 +209,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       ac.abort()
       window.clearTimeout(timer)
     }
-  }, [activeRequestedEdition, fullScoreCacheKey])
+  }, [fullScoreCacheKey])
 
   const readyFullXml =
     fullResource.status === 'ready' && fullResource.cacheKey === fullScoreCacheKey

@@ -343,3 +343,47 @@ def test_direction_v2_schema_and_xcheck(tmp_path: Path) -> None:
     (mvt_dir / "guide/direction.json").write_text(json.dumps(bad_hash_and_overlap), encoding="utf-8")
     assert check_movement(mvt_dir) == 1
 
+
+def test_xcheck_catches_non_demo_alignment_missing_mvt_i18n_and_mxl_container(tmp_path: Path) -> None:
+    import zipfile
+
+    mvt_dir = _build_synthetic_movement(tmp_path)
+    work_dir = mvt_dir.parent.parent
+    (work_dir / "work.json").write_text(
+        json.dumps({"locales": ["en", "zh-CN"], "movements": [{"id": mvt_dir.name}]}),
+        encoding="utf-8",
+    )
+    (work_dir / "i18n").mkdir(exist_ok=True)
+    (work_dir / "i18n" / "zh-CN.json").write_text(json.dumps({"title": "测试作品"}), encoding="utf-8")
+    assert check_movement(mvt_dir) == 0
+
+    # Removing movement i18n must fail even when work-level i18n/zh-CN.json exists
+    mvt_zh = mvt_dir / "i18n" / "zh-CN.json"
+    saved_zh = mvt_zh.read_text(encoding="utf-8")
+    mvt_zh.unlink()
+    assert check_movement(mvt_dir) == 1
+    mvt_zh.write_text(saved_zh, encoding="utf-8")
+
+    # Non-monotonic real recording alignment in alignments/rec.json must fail
+    bad_rec = json.loads((mvt_dir / "alignments" / "demo.alignment.json").read_text(encoding="utf-8"))
+    bad_rec["points"][2]["timeSec"] = 0.5
+    (mvt_dir / "alignments" / "rec.json").write_text(json.dumps(bad_rec), encoding="utf-8")
+    assert check_movement(mvt_dir) == 1
+    (mvt_dir / "alignments" / "rec.json").unlink()
+
+    # Schema-invalid form.json returns 1 cleanly instead of raising KeyError
+    form_path = mvt_dir / "guide" / "form.json"
+    saved_form = form_path.read_text(encoding="utf-8")
+    form_path.write_text(json.dumps({}), encoding="utf-8")
+    assert check_movement(mvt_dir) == 1
+    form_path.write_text(saved_form, encoding="utf-8")
+
+    # MXL container.xml rootfile takes precedence over earlier XML entries in the archive
+    mxl_path = tmp_path / "ordered.mxl"
+    with zipfile.ZipFile(mxl_path, "w") as zf:
+        zf.writestr("00_style.xml", "<style/>")
+        zf.writestr("META-INF/container.xml", '<container><rootfiles><rootfile full-path="real.xml"/></rootfiles></container>')
+        zf.writestr("real.xml", (mvt_dir / "score" / "study.musicxml").read_text(encoding="utf-8"))
+    assert parse_musicxml_root(mxl_path).tag == "score-partwise"
+
+

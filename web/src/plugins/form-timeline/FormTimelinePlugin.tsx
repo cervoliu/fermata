@@ -107,7 +107,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     }
 
     sync(controller.getFrame())
-    if (macroWidthRef.current > 0) {
+    if (!activeSection || macroWidthRef.current > 0) {
       captureCoordinator?.reportViewReady('form-timeline')
     }
     const unsub = controller.subscribe(sync)
@@ -115,7 +115,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       unsub()
       ro.disconnect()
     }
-  }, [captureCoordinator, controller, safeTotalTicks, projectedForm, sectionId])
+  }, [captureCoordinator, controller, safeTotalTicks, projectedForm, !activeSection])
 
   if (!activeSection) return null
 

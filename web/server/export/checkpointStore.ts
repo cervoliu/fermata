@@ -320,10 +320,6 @@ export class CheckpointStore {
     return path.resolve(this.jobDirPath(jobId), chunkFilename(index))
   }
 
-  public concatListPath(jobId: string): string {
-    return path.join(this.jobDirPath(jobId), CONCAT_FILENAME)
-  }
-
   public prepareOrLoad(params: PrepareCheckpointParams): ValidatedCheckpointState {
     const { jobId, chunks } = params
     const dir = this.jobDirPath(jobId)

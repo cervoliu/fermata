@@ -240,3 +240,16 @@ def test_end_to_end_cli_inspect_and_split_wav(tmp_path: Path) -> None:
     assert 21.0 <= report["selected_gaps"][0]["start"] <= 22.0
     assert 25.0 <= report["selected_gaps"][0]["end"] <= 26.0
     assert 23.0 <= report["suggested_splits_sec"][0] <= 25.0
+
+    # CJK movement names fall back to distinct mvt1/mvt2 stems instead of overwriting track.wav
+    cjk_dir = tmp_path / "cjk_tracks"
+    assert main(["-i", str(src), "-o", str(cjk_dir), "--splits", "23.5", "--names", "第一乐章,第二乐章"]) == 0
+    assert (cjk_dir / "mvt1.wav").is_file()
+    assert (cjk_dir / "mvt2.wav").is_file()
+
+    # Reject duplicate output stems and in-place source self-overwrite
+    with pytest.raises(ValueError, match="Duplicate output track"):
+        main(["-i", str(src), "-o", str(tmp_path / "dup"), "--splits", "23.5", "--names", "same,SAME"])
+    with pytest.raises(ValueError, match="collides with input"):
+        main(["-i", str(src), "-o", str(tmp_path), "--splits", "23.5", "--names", "symphony,other"])
+

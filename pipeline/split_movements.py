@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -132,11 +133,11 @@ def format_timestamp(seconds: float) -> str:
     return f"{minutes}:{secs:05.2f}"
 
 
-def sanitize_filename(name: str) -> str:
+def sanitize_filename(name: str, fallback: str = "track") -> str:
     """Convert an arbitrary track/movement title into a safe ASCII filename stem."""
     cleaned = re.sub(r"[^\w\-]+", "_", name.strip(), flags=re.ASCII)
     cleaned = re.sub(r"_+", "_", cleaned).strip("_").lower()
-    return cleaned or "track"
+    return cleaned or fallback
 
 
 def parse_cue_sheet(cue_text: str) -> list[CueTrack]:
@@ -555,11 +556,24 @@ def split_audio_file(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     ext = resolve_output_ext(input_path, media.codec_name, fmt)
+    src_resolved = input_path.resolve()
+    dst_paths: list[Path] = []
+    seen_dsts: set[Path] = set()
+    for idx in range(1, total_tracks + 1):
+        stem = sanitize_filename(names[idx - 1], fallback=f"mvt{idx}") if names is not None else f"mvt{idx}"
+        dst = output_dir / f"{stem}{ext}"
+        resolved_dst = dst.resolve()
+        if resolved_dst == src_resolved:
+            raise ValueError(f"Output track path collides with input audio file: {dst}")
+        if resolved_dst in seen_dsts:
+            raise ValueError(f"Duplicate output track filename resolved for movement {idx}: {dst.name}")
+        seen_dsts.add(resolved_dst)
+        dst_paths.append(dst)
 
     verifications: list[TrackVerification] = []
     for idx, (start_s, end_s) in enumerate(boundaries, start=1):
-        stem = sanitize_filename(names[idx - 1]) if names is not None else f"mvt{idx}"
-        dst = output_dir / f"{stem}{ext}"
+        dst = dst_paths[idx - 1]
+        tmp_dst = output_dir / f".{dst.stem}.{os.getpid()}.part{ext}"
 
         cmd: list[str] = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start_s:.3f}"]
         if end_s is not None:
@@ -588,9 +602,14 @@ def split_audio_file(
         if album:
             cmd += ["-metadata", f"album={album}"]
         cmd += ["-metadata", f"track={idx}/{total_tracks}"]
-        cmd.append(str(dst))
+        cmd.append(str(tmp_dst))
 
-        subprocess.run(cmd, check=True)
+        try:
+            subprocess.run(cmd, check=True)
+            os.replace(tmp_dst, dst)
+        except BaseException:
+            tmp_dst.unlink(missing_ok=True)
+            raise
 
         # Post-split verification
         probe = json.loads(

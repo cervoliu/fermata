@@ -113,38 +113,3 @@ export function usePlaybackSelector<T>(
 
   return currentSelected
 }
-
-/**
- * Subscribe to bar/play-state/second changes only (avoids 60fps React re-renders for text panels).
- */
-export function useMeasureFrame(): RenderFrame {
-  const { controller } = useFermata()
-  const [frame, setFrame] = useState<RenderFrame>(() => controller.getFrame())
-
-  useEffect(() => {
-    let lastM = -1
-    let lastPass = -1
-    let lastPlaying = frame.isPlaying
-    let lastRec = frame.recordingId
-    let lastSec = -1
-    return controller.subscribe((next) => {
-      const secInt = Math.floor(next.timeSec)
-      if (
-        next.m !== lastM ||
-        next.passIndex !== lastPass ||
-        next.isPlaying !== lastPlaying ||
-        next.recordingId !== lastRec ||
-        secInt !== lastSec
-      ) {
-        lastM = next.m
-        lastPass = next.passIndex
-        lastPlaying = next.isPlaying
-        lastRec = next.recordingId
-        lastSec = secInt
-        setFrame(next)
-      }
-    })
-  }, [controller])
-
-  return frame
-}

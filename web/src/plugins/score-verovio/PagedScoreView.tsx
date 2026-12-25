@@ -7,6 +7,7 @@ import { barBeatToTick, hasPickupMeasure, measureEndTick } from '../../core/tick
 import {
   buildPartStaffMap,
   findLastIndexAtOrBefore,
+  sanitizeVerovioSvg,
   TimemapTables,
 } from './timemapIndex'
 import {
@@ -144,6 +145,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   const activeNoteIdsRef = useRef<Set<string>>(new Set())
   const lastStateIdxRef = useRef<number>(-1)
   const pageAnchorsRef = useRef<CachedPlayheadAnchor[]>([])
+  const pageAnchorsBySystemRef = useRef<Map<string, CachedPlayheadAnchor[]>>(new Map())
   const pageMeasureGeomRef = useRef<Map<number, CachedMeasureGeom>>(new Map())
   const pageReadyRef = useRef<boolean>(false)
 
@@ -179,7 +181,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         return
       }
 
-      const sysAnchors = pageAnchorsRef.current.filter((a) => a.systemId === mGeom.systemId)
+      const sysAnchors = pageAnchorsBySystemRef.current.get(mGeom.systemId) ?? []
       let xPx: number | null = null
       let topPx = mGeom.topPx
       let heightPx = mGeom.heightPx
@@ -266,6 +268,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   const invalidateGeometry = useCallback(() => {
     pageMeasureGeomRef.current = new Map()
     pageAnchorsRef.current = []
+    pageAnchorsBySystemRef.current = new Map()
     pageReadyRef.current = false
     validGeomIdentityRef.current = null
     if (activeRef.current) {
@@ -352,8 +355,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
 
         let bestX: number | null = null
         for (const noteId of entry.attackIds) {
-          const noteEl =
-            noteMap.get(noteId) ?? svgEl.querySelector<SVGGElement>(`#${CSS.escape(noteId)}`)
+          const noteEl = noteMap.get(noteId)
           if (!noteEl) continue
           const head = noteEl.querySelector('g.notehead') ?? noteEl
           const x = getElementHostX(head, hostRect, scrollLeft)
@@ -401,8 +403,18 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         return false
       }
       anchors.sort((a, b) => a.tick - b.tick)
+      const bySystem = new Map<string, CachedPlayheadAnchor[]>()
+      for (const a of anchors) {
+        let list = bySystem.get(a.systemId)
+        if (!list) {
+          list = []
+          bySystem.set(a.systemId, list)
+        }
+        list.push(a)
+      }
       pageMeasureGeomRef.current = measureGeoms
       pageAnchorsRef.current = anchors
+      pageAnchorsBySystemRef.current = bySystem
       pageReadyRef.current = true
       geometryRevisionRef.current += 1
       validGeomIdentityRef.current = { gen, musicXml: srcXml, page: mountedPage }
@@ -987,7 +999,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
         <>
           <div
             className="my-auto w-full max-w-[1360px] shrink-0 py-4"
-            dangerouslySetInnerHTML={{ __html: renderedPage.svg }}
+            dangerouslySetInnerHTML={{ __html: sanitizeVerovioSvg(renderedPage.svg) }}
           />
           <div
             ref={playheadRef}
