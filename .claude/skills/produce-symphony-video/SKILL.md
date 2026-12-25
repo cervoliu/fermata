@@ -130,7 +130,7 @@ uv --directory pipeline run --frozen python align_audio.py \
   --label "<Conductor / Orchestra (Year)>"
 ```
 
-> 提示：若已将音频放入 `<mvt_dir>/audio/<recording-id>.<ext>` 但尚未离线跑对齐，在工作台选中该录音（或乐章尚无任何已对齐录音而自动选中它）时会触发本地磁盘对齐（零上传），并将不可变底稿写入 `<mvt_dir>/alignments/<recording-id>.json`。后续在工作台校准抽屉微调延迟或手动锚点时，会以 `<recording-id>.override.json` 独立保存覆盖层（绝不破坏底稿，随时可一键恢复），网页预览、网页导出与 CLI 批量导出读取同一份合并结果。
+> 提示：工作台不会自动对齐，对齐底稿只来自 `align_audio.py`。在工作台校准抽屉微调延迟或手动锚点时，会以 `<recording-id>.override.json` 独立保存覆盖层（绝不破坏底稿，随时可一键恢复），工作台预览与 CLI 导出读取同一份合并结果。
 
 **质量门禁与精修（详见 `align-symphony-audio`）：**
 1. **强制 QA 与地标核对**：审看 `anomalies`、`longWaitBars`、`silenceBars`、最低 `confidence` 与 `leadTrimEvidence`（开头全声部休止 `firstSoundingTick` 与尾音 `endSec`），并抽核 5–8 个强弱突变总谱地标与音频 RMS 曲线误差（目标 `< 0.7 s`）。
@@ -141,7 +141,7 @@ uv --directory pipeline run --frozen python align_audio.py \
      --cross-check <audio_a> <align_a.json> <audio_b> <align_b.json> --strict-qa
    ```
    关注 `medianLoopErrMs`、`within100msPct` 与 `worstBars`，定位漂移小节。
-4. **人耳抽检**：在工作台加载音频，重点听 **开头弱起/休止、全休止重进、速度突变、高潮全奏与尾声渐慢**；若有主观弹性或整体偏移，在 **Calibrator 抽屉**微调 `globalDelayMs`/锚点（落盘至 `.override.json`）并确认同步状态。
+4. **人耳抽检**：在工作台打开该录音，重点听 **开头弱起/休止、全休止重进、速度突变、高潮全奏与尾声渐慢**；若有主观弹性或整体偏移，在 **Calibrator 抽屉**微调 `globalDelayMs`/锚点（落盘至 `.override.json`）并确认同步状态。
 
 ---
 
@@ -167,7 +167,7 @@ uv --directory pipeline run --frozen python align_audio.py \
 
 ---
 
-## Stage 7：工作台定妆与 15 秒预览验证
+## Stage 7：选定成片版式与 15 秒样片验证
 
 启动本地工作台（严格端口 `5173`）：
 
@@ -175,16 +175,17 @@ uv --directory pipeline run --frozen python align_audio.py \
 cd web && npm run dev
 ```
 
-1. **锁定录音和成片版式**。导出快照保存导赏和视觉设置，实际取景按导出视区重新计算。
-   - 视图模式：`连续卷轴`（推荐配合 60 fps）或 `翻页`；
-   - 谱面版本：`完整总谱` 或 `缩编谱`；
-   - 辅助面板：导赏侧栏（开关、入门/进阶、宽度）、BeatMap（开关、高度、着色模式）、歌词栏、界面语言。
-2. **选定滚动取景方式（`scrollFraming`，仅连续卷轴模式生效，翻页模式固定全景）**：
+1. **锁定录音和成片版式**。导出只走 CLI，版式由 `--preset` 决定，工作台只用来按同样的设置预览：
+   - `concert-score`（默认）：完整总谱 + 连续卷轴 + 导播取景 + BeatMap，导赏侧栏关闭；
+   - `study-commentary`：缩编谱 + 连续卷轴 + 导播取景 + 导赏侧栏 + BeatMap；
+   - `clean-paged`：缩编谱 + 翻页 + 全景，无 BeatMap 与动机着色；
+   - 需要时用 `--edition study|full`、`--mode scroll|paged`、`--framing overview|directed` 覆盖预设，用 `--locale` 选界面语言。
+2. **选定滚动取景方式（`--framing`，仅连续卷轴模式生效，翻页模式固定全景）**：
 
    | 曲目 / 谱面特征 | 推荐模式 | 核心说明 |
    | --- | --- | --- |
    | 完整总谱，尤其需跟随主声部和动机接力时 | **`directed`（导播聚焦，默认）** | 动机参与选行，导赏 `focus` 提供偏好。24 px 是聚焦可读性目标，空间受限时可能缩小或省略部分谱表。有效分镜优先保留 `primary`，空白段自动规划。 |
-   | 缩编谱（4–6 行）、室内乐、古典小编制，或明确需要纵览整编制原生 Verovio 排版 | **`overview`（全景总谱）** | 保留 Verovio 原生 identity 排版，支持「适应全屏」或固定焦距（`overviewStaffPx`，14–44px） |
+   | 缩编谱（4–6 行）、室内乐、古典小编制，或明确需要纵览整编制原生 Verovio 排版 | **`overview`（全景总谱）** | 保留 Verovio 原生 identity 排版，导出时适应全屏 |
 
 3. **在目标录音上复核导赏听点**。
    - 无分镜时直接打开完整总谱卷轴，开启动机着色。检查同名乐器中的指定席位、同谱内的指定声部。无需创建空分镜。缩编谱按 `target` 检查乐器或乐组的对应关系，不要求复原总谱席位。
@@ -192,7 +193,7 @@ cd web && npm run dev
    - 交接前后逐帧检查还在演奏的声部。即使报告为零硬切，同一帧里多行换位仍可能打断跟谱。需要保留接力双方时，先试覆盖整句的同一镜头。再检查相邻边界和全章，避免只把跳变移到别处。
    - 可选的批量检查见[导播基准](../../../web/bench/README.md)。在 `web/` 中运行 `node bench/run.mjs --no-direction --out <新目录> <work-id>/<movement-id>`，即使作品已有分镜，也能在隔离会话中验证自动导播。先看 `guide.verified` 与 `bound`，再查看 `guide.entries` 中各目标谱表的 `shown`。核对默认录音与目标录音一致，验收成片时保留有效分镜。
 4. **导出 15 秒样片验收**
-   - 选择独奏进入或稀疏段落切入全奏的交界，预留交接前后的时间。用导出面板，或在 CLI 用 `--scope preview:60` 从第 60 秒开始预览。按实际录音替换起始秒数。
+   - 选择独奏进入或稀疏段落切入全奏的交界，预留交接前后的时间。用 `node web/dist-cli/fermata-export.mjs render --work <work-id> --movement <mvt> --preset <preset> --scope preview:60 --json` 从第 60 秒开始导出样片。按实际录音替换起始秒数。
    - 实看生成的 MP4，确认：
      - **取景构图与转场**（`move` / `fade-cut` / `cut`）自然顺滑、无文字或音符碰撞、无关键独奏或低音丢失。若听点缺失，先查导赏事实、谱表指纹、拍位和所选录音。确需固定构图时再补稀疏分镜，重跑 `xcheck_cards.py` 并复看前后交接。
      - 导赏排版、字号、高亮配色与乐谱清晰度满足目标屏幕（桌面/手机）；
@@ -204,18 +205,17 @@ cd web && npm run dev
 
 确认 15 秒预览满意后，正式导出整部作品（默认**整部作品输出为单个带章节 MP4**，适配 YouTube / B 站单视频分段看点，天然保留乐章间的连贯 *attacca* 演奏，且**仅在整部作品首尾生成一次整曲级片头 / 片尾**，乐章之间不插入独立片头片尾）：
 
-1. **整曲单视频章节化导出（默认，工作台或 agent-facing CLI）**：
-   - 工作台：多乐章作品打开导出面板时，导出范围默认选中 **`整曲章节`**、默认开启整曲级 **`片头` + `片尾`**；推荐参数 `1080p`（或精修 `4K`）+ `60 fps`（连续卷轴）/ `30 fps`（翻页）+ `libx264`（CRF 16）+ 并发数 `自动`。完成后可直接下载 MP4，并一键「复制章节」或下载 `.chapters.txt` 粘贴至 YouTube 简介 / B 站章节分段；
-   - CLI（agent-facing，确定性零猜测）：先 `inspect` 检查各乐章音频与对齐就绪度，再一键导出单视频全曲章节成片：
+1. **整曲单视频章节化导出（默认，agent-facing CLI）**：
+   - 先 `inspect` 检查各乐章音频与对齐就绪度，再一键导出单视频全曲章节成片（推荐 `--resolution 1080p`，精修用 `4k`；连续卷轴 `--fps 60`，翻页 `--fps 30`）：
      ```bash
      node web/dist-cli/fermata-export.mjs inspect --work <work-id>
      node web/dist-cli/fermata-export.mjs batch --work <work-id> --movements all --json
      ```
-     - 默认直接合成**单个**内嵌 `FFMETADATA1` 章节与连续 48 kHz 无缝音频的完整 MP4，并伴生 `<成片名>.chapters.txt`（零散乐章 MP4 不会污染输出目录）；可用 `--output <full.mp4>` 指定输出文件名，用 `--no-cards` / `--no-title-card` / `--no-outro-card` 关闭默认整曲片头/片尾；
+     - 默认直接合成**单个**内嵌 `FFMETADATA1` 章节与连续 48 kHz 无缝音频的完整 MP4，并伴生 `<成片名>.chapters.txt`（可直接粘贴至 YouTube 简介 / B 站章节分段；零散乐章 MP4 不会污染输出目录）；可用 `--output <full.mp4>` 指定输出文件名，用 `--no-cards` / `--no-title-card` / `--no-outro-card` 关闭默认整曲片头/片尾；
      - 不传音频参数时默认等价 `--recording auto`（仅当乐章内恰有 1 版已对齐且无冲突的录音时自动选中；多版本时需显式指定 `--recording <stem>`，0 版或未对齐直接快速报错；确实需要无声演示时钟导出时必须显式传 `--silent`）；
      - 长作品按 ~10s 分片并行渲染并落盘每乐章检查点，支持中断后**断点续传**（`resume --run <runId>`）；成片默认输出到 `recordings/exports/`（或 `FERMATA_EXPORTS_DIR`）。
 2. **按需逐乐章分 P 导出（显式 opt-in）**：
-   - 如确需为每个乐章输出独立 MP4（且各自附带乐章级片头/片尾），在 CLI 传入 `--split-movements`（或在工作台将导出范围切换为 `当前乐章`）：
+   - 如确需为每个乐章输出独立 MP4（且各自附带乐章级片头/片尾），在 CLI 传入 `--split-movements`：
      ```bash
      node web/dist-cli/fermata-export.mjs batch --work <work-id> --movements all --split-movements --json
      ```
