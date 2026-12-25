@@ -38,7 +38,6 @@ function makeTestBundle(): MovementBundle {
     meter: { numerator: 4, denominator: 4, totalMeasures: 40 },
     enabledPlugins: ['score-verovio', 'multi-level-commentary', 'form-timeline'],
     musicXml: '<score-partwise/>',
-    scoreMeasureOffset: 0,
     partLabels: { P1: 'Strings' },
     form: [
       {

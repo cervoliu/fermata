@@ -217,7 +217,6 @@ function makeGateSnapshot(fixture, durationSec) {
       timeSignature: '4/4',
       meter: { numerator: 4, denominator: 4, totalMeasures },
       enabledPlugins: ['score-verovio', 'form-timeline', 'multi-level-commentary'],
-      scoreMeasureOffset: 0,
       partLabels,
       form: [
         { id: 'sec-a', label: 'Exposition', shortLabel: 'A', key: 'C', mStart: 1, mEnd: half, tickStart: 0, tickEnd: totalTicks / 2, color: '#2c5a7a', subs: [] },
@@ -282,13 +281,11 @@ function makeGateSnapshot(fixture, durationSec) {
 async function runSvgEngravingGate(page, xml, meter) {
   return page.evaluate(
     async ({ xmlText, meterSpec }) => {
-      const [normMod, vrvMod, inkMod] = await Promise.all([
-        import('/src/core/fullScoreNormalizer.ts'),
+      const [vrvMod, inkMod] = await Promise.all([
         import('/src/plugins/score-verovio/verovioToolkit.ts'),
         import('/src/plugins/score-verovio/scoreInkGeometry.ts'),
       ])
-      const normalized = normMod.normalizeFullScoreMusicXml(xmlText, meterSpec)
-      const engraved = await vrvMod.engraveContinuousScore(normalized, meterSpec)
+      const engraved = await vrvMod.engraveContinuousScore(xmlText, meterSpec)
       const host = document.createElement('div')
       host.style.cssText = 'position:fixed;left:0;top:0;width:1920px;height:1080px;overflow:hidden;visibility:hidden;'
       host.innerHTML = engraved.svg

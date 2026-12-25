@@ -13,7 +13,6 @@ import {
   MotifDef,
   MotifRole,
   MovementBundle,
-  ReductionMapMeta,
   ScoreAnchor,
   SemanticTarget,
   WorkManifest,
@@ -21,11 +20,7 @@ import {
 import { barBeatToTick, measureEndTick, resolveScoreAnchor, upsertAlignmentPin } from './tickMapper'
 import { buildPerformanceTimeline, scoreTickToPerfTick } from './performanceTimeline'
 import { assertAlignmentPointsValid, assertMeterSpecValid } from './invariants'
-import {
-  extractMusicXmlFromMxlBuffer,
-  normalizeFullScoreMusicXml,
-  validateReductionMapMeta,
-} from './fullScoreNormalizer'
+import { extractMusicXmlFromMxlBuffer } from './mxl'
 import type { LocaleCode, MovementLocaleOverlay, WorkLocaleOverlay } from '../i18n/types'
 
 interface RawFormSection {
@@ -408,8 +403,8 @@ export async function loadMovementBundle(
   const mvtBase = `${workBaseUrl}/movements/${mvt.id}`
   const [musicXml, formRaw, motifsRaw, commentaryRaw, alignmentRaw, beatmapRaw, lyricsRaw] =
     await Promise.all([
-      fetch(`${mvtBase}/${mvt.paths.score}`).then((r) => {
-        if (!r.ok) throw new Error(`Failed to load score ${mvt.paths.score}`)
+      fetch(`${mvtBase}/${mvt.paths.condensedScore}`).then((r) => {
+        if (!r.ok) throw new Error(`Failed to load condensed score ${mvt.paths.condensedScore}`)
         return r.text()
       }),
       fetchJson<{ sections: RawFormSection[] }>(`${mvtBase}/${mvt.paths.form}`),
@@ -455,22 +450,6 @@ export async function loadMovementBundle(
       return undefined
     })
 
-  // Optional reduction-map timing metadata: never fail condensed-score loading if absent or invalid
-  const reductionMap: ReductionMapMeta | undefined = mvt.paths.reductionMap
-    ? await fetch(`${mvtBase}/${mvt.paths.reductionMap}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((raw) => validateReductionMapMeta(raw))
-        .catch(() => undefined)
-    : undefined
-
-  const fullScoreRelPath = mvt.paths.fullDisplayScore
-    ? mvt.paths.fullDisplayScore
-    : mvt.paths.featureScore && mvt.paths.featureScore !== mvt.paths.score
-      ? mvt.paths.featureScore
-      : undefined
-  const fullScoreUrl = fullScoreRelPath ? `${mvtBase}/${fullScoreRelPath}` : undefined
-  const fullScorePreNormalized = Boolean(mvt.paths.fullDisplayScore)
-
   const normalizedPoints = normalizeAlignmentPoints(
     alignmentRaw.points,
     mvt.meter,
@@ -490,10 +469,7 @@ export async function loadMovementBundle(
     meter: mvt.meter,
     enabledPlugins: mvt.enabledPlugins,
     musicXml,
-    fullScoreUrl,
-    fullScorePreNormalized,
-    reductionMap,
-    scoreMeasureOffset: 0,
+    fullScoreUrl: `${mvtBase}/${mvt.paths.score}`,
     partLabels: extractPartLabelsFromXml(musicXml),
     form: compileForm(formRaw.sections, mvt.meter),
     motifs: compileMotifs(motifsRaw.motifs, mvt.meter),
@@ -513,36 +489,19 @@ export async function loadMovementBundle(
   }
 }
 
-/**
- * Lazily fetch, decompress (if `.mxl`), and strictly normalize a movement's full orchestral score
- * so its measure grid and opening pickup align cleanly with `meter`.
- */
-export async function loadFullScoreMusicXml(
-  url: string,
-  meter: MeterSpec,
-  reductionMap?: ReductionMapMeta,
-  preNormalized = false,
-  signal?: AbortSignal
-): Promise<string> {
+/** Lazily fetch the canonical full score (`paths.score`), decompressing `.mxl`. */
+export async function loadFullScoreMusicXml(url: string, signal?: AbortSignal): Promise<string> {
   const res = await fetch(url, { signal })
   if (!res.ok) {
     throw new Error(`Failed to load full score (${res.status})`)
   }
-  const lower = url.toLowerCase().split('?')[0]
-  let rawXml: string
-  if (lower.endsWith('.mxl')) {
-    const buf = new Uint8Array(await res.arrayBuffer())
-    rawXml = extractMusicXmlFromMxlBuffer(buf)
-  } else {
-    rawXml = await res.text()
-  }
-  if (!rawXml.trim()) {
+  const xml = url.toLowerCase().split('?')[0].endsWith('.mxl')
+    ? extractMusicXmlFromMxlBuffer(new Uint8Array(await res.arrayBuffer()))
+    : await res.text()
+  if (!xml.trim()) {
     throw new Error('Full score response is empty.')
   }
-  if (preNormalized) {
-    return rawXml
-  }
-  return normalizeFullScoreMusicXml(rawXml, meter, reductionMap)
+  return xml
 }
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i

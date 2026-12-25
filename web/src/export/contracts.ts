@@ -85,8 +85,6 @@ export type FrozenMovement = Omit<
   MovementBundle,
   | 'musicXml'
   | 'fullScoreUrl'
-  | 'fullScorePreNormalized'
-  | 'reductionMap'
   | 'defaultAlignment'
   | 'work'
 > & {
@@ -376,7 +374,6 @@ export interface CliPrepInspectResult {
   workTitle: string
   movementId: string
   movementTitle: string
-  studyXmlSha256: string
   defaultDurationSec: number
   defaultLabel: string
   hasFullScore: boolean

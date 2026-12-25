@@ -164,14 +164,6 @@ export function runVerovioJob<T>(
 }
 
 /**
- * Strip `<multiple-rest>N</multiple-rest>` directives from MusicXML `<measure-style>` before
- * Verovio paged engraving so multi-measure rests never collapse canonical measure numbering (H-R2).
- */
-export function stripMultipleRestDirectives(musicXml: string): string {
-  return musicXml.replace(/<multiple-rest\b[^>]*>[\s\S]*?<\/multiple-rest>/gi, '')
-}
-
-/**
  * Enable MEI `<scoreDef optimize="true">` so Verovio's `condense: 'auto'` actually hides
  * empty resting staves per system on scores converted from MusicXML.
  * Uses O(1) targeted tag replacement (avoids parsing & re-serializing 10+ MB MEI DOM trees).
@@ -183,54 +175,6 @@ export function injectMeiScoreOptimize(mei: string): string {
     }
     return `<scoreDef optimize="true"${attrs}${selfClose}>`
   })
-}
-
-const SMUFL_METRONOME_PUA_MAP: ReadonlyMap<number, number> = new Map([
-  [0xeca2, 0xe1d2], // metNoteWhole -> noteWhole
-  [0xeca3, 0xe1d3], // metNoteHalfUp -> noteHalfUp
-  [0xeca4, 0xe1d4], // metNoteHalfDown -> noteHalfDown
-  [0xeca5, 0xe1d5], // metNoteQuarterUp -> noteQuarterUp
-  [0xeca6, 0xe1d6], // metNoteQuarterDown -> noteQuarterDown
-  [0xeca7, 0xe1d7], // metNote8thUp -> note8thUp
-  [0xeca8, 0xe1d8], // metNote8thDown -> note8thDown
-  [0xeca9, 0xe1d9], // metNote16thUp -> note16thUp
-  [0xecb7, 0xe1e7], // metAugmentationDot -> augmentationDot
-])
-
-const SMUFL_METRONOME_ENTITY_RE = /&#x0*ec(?:a[2-9]|b7);|&#(?:6057[89]|6058[0-5]|60599);/i
-
-/**
- * Fast pre-check for MuseScore `Leland Text` SMuFL metronome note PUA glyphs
- * (`U+ECA2..U+ECA9`, `U+ECB7`) so scores without them incur zero MEI round-trip cost.
- */
-export function hasSmuflMetronomePua(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    if (SMUFL_METRONOME_PUA_MAP.has(text.charCodeAt(i))) return true
-  }
-  return SMUFL_METRONOME_ENTITY_RE.test(text)
-}
-
-/**
- * Upgrade MuseScore `Leland Text` metronome PUA glyphs (`U+ECA2..U+ECA9`, `U+ECB7`)
- * inside MEI text runs into native `<rend glyph.auth="smufl">&#xE1D?;</rend>` elements
- * so Verovio embeds its Leipzig SMuFL `@font-face` and renders real vector note glyphs
- * instead of browser missing-glyph tofu boxes.
- */
-export function upgradeSmuflMetronomePuaInMei(mei: string): { mei: string; changed: boolean } {
-  if (!hasSmuflMetronomePua(mei)) return { mei, changed: false }
-  let changed = false
-  let out = ''
-  for (let i = 0; i < mei.length; i++) {
-    const code = mei.charCodeAt(i)
-    const mapped = SMUFL_METRONOME_PUA_MAP.get(code)
-    if (mapped !== undefined) {
-      out += `<rend glyph.auth="smufl">${String.fromCharCode(mapped)}</rend>`
-      changed = true
-    } else {
-      out += mei[i]
-    }
-  }
-  return { mei: out, changed }
 }
 
 export interface ContinuousEngraveResult {
@@ -254,7 +198,7 @@ export interface PagedEngraveResult {
 
 /**
  * Shared continuous engraving routine used identically by BOTH Web Worker and main-thread fallback (H-03).
- * Strips `<multiple-rest>` directives and validates canonical measure count.
+ * Validates the canonical measure count.
  */
 export function runContinuousEngraving(
   tk: VerovioToolkit,
@@ -262,17 +206,8 @@ export function runContinuousEngraving(
   meter: MeterSpec
 ): ContinuousEngraveResult {
   tk.setOptions(CONTINUOUS_VEROVIO_OPTIONS)
-  const stripped = stripMultipleRestDirectives(musicXml)
-  const ok = tk.loadData(stripped)
+  const ok = tk.loadData(musicXml)
   if (!ok) throw new Error('SCORE_RENDER_FAILED')
-
-  if (hasSmuflMetronomePua(stripped)) {
-    const upgraded = upgradeSmuflMetronomePuaInMei(tk.getMEI())
-    if (upgraded.changed) {
-      const okUp = tk.loadData(upgraded.mei)
-      if (!okUp) throw new Error('SCORE_RENDER_FAILED')
-    }
-  }
 
   const svg = tk.renderToSVG(1)
   if (!svg || !svg.includes('<svg')) {
@@ -299,7 +234,7 @@ export function runContinuousEngraving(
 
 /**
  * Shared paged engraving routine used identically by BOTH Web Worker and main-thread fallback (H-03).
- * Strips `<multiple-rest>`, injects MEI `optimize="true"`, rejects unresolved page IDs, and validates measure count.
+ * Injects MEI `optimize="true"`, rejects unresolved page IDs, and validates measure count.
  */
 export function runPagedEngraving(
   tk: VerovioToolkit,
@@ -309,11 +244,10 @@ export function runPagedEngraving(
   sessionKey = ''
 ): PagedEngraveResult {
   tk.setOptions(PAGED_VEROVIO_OPTIONS)
-  const ok = tk.loadData(stripMultipleRestDirectives(musicXml))
+  const ok = tk.loadData(musicXml)
   if (!ok) throw new Error('SCORE_RENDER_FAILED')
 
-  const upgraded = upgradeSmuflMetronomePuaInMei(tk.getMEI())
-  const optimizedMei = injectMeiScoreOptimize(upgraded.mei)
+  const optimizedMei = injectMeiScoreOptimize(tk.getMEI())
   const okOpt = tk.loadData(optimizedMei)
   if (!okOpt) throw new Error('SCORE_RENDER_FAILED')
 

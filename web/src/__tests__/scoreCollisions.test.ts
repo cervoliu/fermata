@@ -1,12 +1,8 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
-import { normalizeFullScoreMusicXml } from '../core/fullScoreNormalizer'
-import type { MeterSpec } from '../core/types'
 import {
-  hasSmuflMetronomePua,
   measureControlVisualBBox,
   resolveDirCollisions,
-  upgradeSmuflMetronomePuaInMei,
 } from '../plugins/score-verovio/verovioToolkit'
 import {
   extractHairpinSlices,
@@ -65,49 +61,6 @@ function parseTranslate(el: Element): { dx: number; dy: number } {
   if (!m) return { dx: 0, dy: 0 }
   return { dx: Number(m[1]), dy: Number(m[2]) }
 }
-
-describe('fullScoreNormalizer — PUA glyph-hack direction stripping', () => {
-  it('strips standalone SMuFL PUA glyph-hack <words> while keeping normal and mixed text', () => {
-    const puaBrace = String.fromCharCode(0xe000)
-    const puaNote = String.fromCharCode(0xeca5)
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="3.1">
-  <part-list><score-part id="P1"><part-name>Violin I</part-name></score-part></part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes>
-        <divisions>1</divisions>
-        <time><beats>2</beats><beat-type>4</beat-type></time>
-        <clef><sign>G</sign><line>2</line></clef>
-      </attributes>
-      <direction placement="below">
-        <direction-type>
-          <words font-family="Leland Text" font-size="99">${puaBrace}</words>
-        </direction-type>
-      </direction>
-      <direction placement="below">
-        <direction-type>
-          <words font-style="italic">leggiero</words>
-        </direction-type>
-      </direction>
-      <direction placement="above">
-        <direction-type>
-          <words>(</words>
-          <words font-family="Leland Text">${puaNote}</words>
-          <words> wie vorher)</words>
-        </direction-type>
-      </direction>
-      <note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><type>half</type></note>
-    </measure>
-  </part>
-</score-partwise>`
-    const meter: MeterSpec = { numerator: 2, denominator: 4, totalMeasures: 1 }
-    const out = normalizeFullScoreMusicXml(xml, meter)
-    expect(out).not.toContain(puaBrace)
-    expect(out).toContain('leggiero')
-    expect(out).toContain('wie vorher')
-  })
-})
 
 describe('resolveDirCollisions & measureControlVisualBBox', () => {
   it('places same-onset dynamic glyph + text (`p` + `dim`) horizontally side-by-side when inside measure', () => {
@@ -317,62 +270,6 @@ describe('staffSceneBindings — rigid group lifting for stacked topPinnedEls', 
     // Lower tempo bottom = 1683 -> needs lift = 134. BOTH top-pinned tempos must lift by -134!
     expect(lowerTempo.getAttribute('transform')).toBe('translate(0, -134.0)')
     expect(upperTempo.getAttribute('transform')).toBe('translate(0, -134.0) translate(0, -124)')
-  })
-})
-
-describe('fullScoreNormalizer — exact duplicate coalescing & SMuFL metronome preservation', () => {
-  it('coalesces exact duplicate same-onset dynamics (Brahms 3 m4 m.149) while keeping distinct dynamics (f vs fff)', () => {
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="3.1">
-  <part-list><score-part id="P1"><part-name>Viola</part-name></score-part></part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes>
-        <divisions>1</divisions>
-        <time><beats>4</beats><beat-type>4</beat-type></time>
-        <clef><sign>C</sign><line>3</line></clef>
-      </attributes>
-      <direction placement="below">
-        <direction-type><dynamics><f/></dynamics></direction-type>
-      </direction>
-      <direction placement="below">
-        <direction-type><dynamics><f/></dynamics></direction-type>
-        <sound dynamics="88"/>
-      </direction>
-      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
-      <direction placement="below">
-        <direction-type><dynamics><f/></dynamics></direction-type>
-      </direction>
-      <direction placement="below">
-        <direction-type><dynamics><fff/></dynamics></direction-type>
-      </direction>
-      <note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
-    </measure>
-  </part>
-</score-partwise>`
-    const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: 1 }
-    const out = normalizeFullScoreMusicXml(xml, meter)
-    // Beat 1 duplicate <f/> coalesced to 1 (preserving <sound dynamics="88"/>); beat 3 keeps BOTH <f/> and <fff/>
-    const fMatches = out.match(/<f\s*\/>/g) ?? []
-    const fffMatches = out.match(/<fff\s*\/>/g) ?? []
-    expect(fMatches).toHaveLength(2)
-    expect(fffMatches).toHaveLength(1)
-    expect(out).toContain('dynamics="88"')
-  })
-
-  it('upgrades SMuFL Leland Text metronome PUA glyphs in MEI to native smufl rend tags', () => {
-    const halfPua = String.fromCharCode(0xeca3)
-    const quarterPua = String.fromCharCode(0xeca5)
-    const normalMei = '<dir>Allegro</dir>'
-    expect(hasSmuflMetronomePua(normalMei)).toBe(false)
-    expect(upgradeSmuflMetronomePuaInMei(normalMei)).toEqual({ mei: normalMei, changed: false })
-
-    const puaMei = `<dir>(<rend fontfam="Leland Text">${halfPua}</rend> wie vorher <rend fontfam="Leland Text">${quarterPua}</rend>)</dir>`
-    expect(hasSmuflMetronomePua(puaMei)).toBe(true)
-    const upgraded = upgradeSmuflMetronomePuaInMei(puaMei)
-    expect(upgraded.changed).toBe(true)
-    expect(upgraded.mei).toContain(`<rend glyph.auth="smufl">${String.fromCharCode(0xe1d3)}</rend>`)
-    expect(upgraded.mei).toContain(`<rend glyph.auth="smufl">${String.fromCharCode(0xe1d5)}</rend>`)
   })
 })
 

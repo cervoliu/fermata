@@ -330,7 +330,7 @@ export function readMovementManifestPaths(
   }
 }
 
-export async function resolveCanonicalMovementStudyScore(
+export async function resolveCanonicalMovementScore(
   webRoot: string,
   workId: string,
   movementId: string

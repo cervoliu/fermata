@@ -9,7 +9,6 @@
  *   4. Random-access frame sampling determinism & recording timing rebind parity
  */
 import { describe, expect, it } from 'vitest'
-import { normalizeFullScoreMusicXml } from '../core/fullScoreNormalizer'
 import type { DirectionFile, MeterSpec } from '../core/types'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
@@ -27,9 +26,7 @@ import {
 } from '../plugins/score-verovio/scrollCamera'
 import { samplePresentationPlan } from '../plugins/score-verovio/trajectorySampler'
 import {
-  hasSmuflMetronomePua,
   resolveDirCollisions,
-  upgradeSmuflMetronomePuaInMei,
 } from '../plugins/score-verovio/verovioToolkit'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -475,47 +472,6 @@ describe('Layer 1 Render Regression Gate — Scroll camera monotonicity', () => 
 })
 
 describe('Layer 1 Render Regression Gate — Dirty MusicXML & SMuFL hygiene', () => {
-  it('strips PUA glyph-hack words and analytical colored/hidden lyrics while preserving real vocal lyrics', () => {
-    const puaBrace = String.fromCharCode(0xe000)
-    const dirtyXml = `<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="3.1">
-  <part-list><score-part id="P1"><part-name>Soprano</part-name></score-part></part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes><divisions>1</divisions><time><beats>2</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
-      <direction placement="below"><direction-type><words font-family="Leland Text">${puaBrace}</words></direction-type></direction>
-      <note>
-        <pitch><step>C</step><octave>5</octave></pitch><duration>1</duration><type>quarter</type>
-        <lyric number="1"><text>Freu-</text></lyric>
-        <lyric number="2" color="#FF0000"><text>Motif A</text></lyric>
-        <lyric number="3" print-object="no"><text>hidden-tag</text></lyric>
-      </note>
-      <note>
-        <pitch><step>D</step><octave>5</octave></pitch><duration>1</duration><type>quarter</type>
-        <lyric number="1"><text>de</text></lyric>
-      </note>
-    </measure>
-  </part>
-</score-partwise>`
-
-    const normalized = normalizeFullScoreMusicXml(dirtyXml, { numerator: 2, denominator: 4, totalMeasures: 1 })
-    expect(normalized).not.toContain(puaBrace)
-    expect(normalized).not.toContain('Motif A')
-    expect(normalized).not.toContain('hidden-tag')
-    expect(normalized).toContain('Freu-')
-    expect(normalized).toContain('de')
-  })
-
-  it('upgrades SMuFL metronome PUA in MEI into standard SMuFL <rend> glyphs with zero residual PUA', () => {
-    const puaQuarter = String.fromCharCode(0xeca5)
-    const mei = `<mei><music><body><mdiv><score><section><measure n="1"><tempo staff="1" tstamp="1">${puaQuarter} = 120</tempo></measure></section></score></mdiv></body></music></mei>`
-    expect(hasSmuflMetronomePua(mei)).toBe(true)
-    const upgraded = upgradeSmuflMetronomePuaInMei(mei)
-    expect(upgraded.changed).toBe(true)
-    expect(hasSmuflMetronomePua(upgraded.mei)).toBe(false)
-    expect(upgraded.mei).toContain('<rend')
-    expect(upgraded.mei).toContain('\uE1D5')
-  })
 
   it('resolves overlapping multi-class markings on the same staff without residual overlap', () => {
     const svg = document.createElementNS(SVG_NS, 'svg')

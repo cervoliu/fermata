@@ -60,7 +60,6 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
         : {}),
     },
     enabledPlugins: [...bundle.enabledPlugins],
-    scoreMeasureOffset: bundle.scoreMeasureOffset,
     partLabels: { ...bundle.partLabels },
     form: bundle.form.map((sec) => ({
       ...sec,

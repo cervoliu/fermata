@@ -23,7 +23,7 @@ import {
   isSafeWorkAudioFileName,
   isSafeWorkId,
   readMovementManifestPaths,
-  resolveCanonicalMovementStudyScore,
+  resolveCanonicalMovementScore,
   resolveSafeWorkAudioFile,
   resolveWorkDir,
   resolveWritableExternalWorkDir,
@@ -51,8 +51,8 @@ interface WorkRecordingContext {
   alignDir: string
   audioPath: string
   audioSha256: string
-  studyScorePath: string
-  studyScoreSha256: string
+  scorePath: string
+  scoreSha256: string
   meter?: MeterSpec
   stem: string
   basePath: string
@@ -173,7 +173,7 @@ function validateWorkAlignmentBase(
   ) {
     return {
       ok: false,
-      reason: 'Alignment base scoreSha256 does not match the canonical movement study score.',
+      reason: 'Alignment base scoreSha256 does not match the canonical score at paths.score.',
     }
   }
   return { ok: true, payload: doc as unknown as AlignmentPayload }
@@ -258,12 +258,12 @@ async function resolveWorkRecordingContext(
     return { ok: false, reason: `Work audio file "${ref.fileName}" not found.` }
   }
 
-  const studyScore = await resolveCanonicalMovementStudyScore(
+  const canonicalScore = await resolveCanonicalMovementScore(
     webRoot,
     ref.workId,
     ref.movementId
   )
-  if (!studyScore) {
+  if (!canonicalScore) {
     return { ok: false, reason: 'Canonical movement study score not found.' }
   }
 
@@ -338,8 +338,8 @@ async function resolveWorkRecordingContext(
       alignDir,
       audioPath,
       audioSha256,
-      studyScorePath: studyScore.filePath,
-      studyScoreSha256: studyScore.sha256,
+      scorePath: canonicalScore.filePath,
+      scoreSha256: canonicalScore.sha256,
       ...(manifestPaths?.meter ? { meter: manifestPaths.meter } : {}),
       stem,
       basePath,
@@ -404,7 +404,7 @@ export async function loadEffectiveWorkAlignment(
   const validated = validateWorkAlignmentBase(
     baseParsed,
     ctx.audioSha256,
-    ctx.studyScoreSha256,
+    ctx.scoreSha256,
     ctx.meter
   )
   if (!validated.ok) {

@@ -34,7 +34,6 @@ function makeBundle(overrides: Partial<MovementBundle> = {}): MovementBundle {
     keySignature: 'C major',
     timeSignature: '4/4',
     meter: { numerator: 4, denominator: 4, totalMeasures: 4 },
-    scoreMeasureOffset: 0,
     enabledPlugins: ['score-verovio', 'form-timeline'],
     musicXml: SAMPLE_XML,
     partLabels: { P1: 'Violin' },
@@ -411,7 +410,6 @@ describe('export/snapshot & CaptureCoordinator', () => {
     const bundle = makeBundle({
       movementId: 'm_abort_test',
       fullScoreUrl: '/works/test-work/movements/m1/score/full.xml',
-      fullScorePreNormalized: true,
     })
     const cacheKey = buildFullScoreCacheKey(bundle)!
     evictFullScoreCacheKey(cacheKey)

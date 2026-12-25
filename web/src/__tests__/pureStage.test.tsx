@@ -33,7 +33,6 @@ function makeTestBundle(): MovementBundle {
     keySignature: 'A♭ major',
     timeSignature: '3/8',
     meter,
-    scoreMeasureOffset: 0,
     enabledPlugins: ['orchestra-beatmap', 'multi-level-commentary', 'form-timeline'],
     musicXml: '<score-partwise version="3.1"><part-list/><part id="P1"/></score-partwise>',
     partLabels: { P1: 'Violin I' },

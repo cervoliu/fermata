@@ -27,15 +27,6 @@ export interface ScoreEditionByMode {
   paged: ScoreEdition
 }
 
-export interface ReductionMapMeta {
-  schemaVersion?: number
-  trimmedLeadInBars: number
-  hasPickup: boolean
-  pickupTrimQl: number
-  pickupPadLeftQl: number
-  totalMeasures?: number
-}
-
 export type OrchestralFamilyId =
   | 'vocal'
   | 'woodwinds'
@@ -143,10 +134,8 @@ export interface AlignmentPoint {
 
 export interface AlignmentInputBinding {
   scoreSha256?: string
-  featureScoreSha256?: string
   audioSha256?: string
   sourceScore?: string
-  sourceFeatureScore?: string
   sourceAudio?: string
   tuningOffsetCents?: number
   thresholdRec?: number
@@ -301,10 +290,10 @@ export interface WorkManifest {
     historicalNote?: string
     enabledPlugins: string[]
     paths: {
+      /** Canonical full score from prepare_score.py: the bar grid alignments pin, and the Full view. */
       score: string
-      featureScore?: string
-      fullDisplayScore?: string
-      reductionMap?: string
+      /** Display-only condensed score from condense_score.py (Condensed view). */
+      condensedScore: string
       form: string
       motifs: string
       commentary: string
@@ -417,14 +406,10 @@ export interface MovementBundle {
   historicalNote?: string
   meter: MeterSpec
   enabledPlugins: string[]
+  /** Condensed score XML, loaded eagerly (Condensed view and part labels). */
   musicXml: string
-  /** Optional URL to the full orchestral display score (featureScore / fullDisplayScore). */
+  /** URL of the canonical full score (`paths.score`), fetched lazily for the Full view. */
   fullScoreUrl?: string
-  /** True when fullScoreUrl points to an already-normalized display edition (no client trim needed). */
-  fullScorePreNormalized?: boolean
-  /** Optional validated timing-trim metadata from study.reduction-map.json (never authoritative for staff IDs). */
-  reductionMap?: ReductionMapMeta
-  scoreMeasureOffset: number
   partLabels: Record<string, string>
   form: FormSection[]
   motifs: MotifDef[]

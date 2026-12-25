@@ -62,10 +62,8 @@ function reconstructBundle(
       movements: [],
     },
     musicXml,
-    // Display XML is already resolved and normalized; never re-fetch or double-normalize.
+    // Display XML is frozen in the snapshot; never re-fetch.
     fullScoreUrl: undefined,
-    fullScorePreNormalized: undefined,
-    reductionMap: undefined,
     defaultAlignment: {
       recordingId: recording.id,
       label: recording.label,

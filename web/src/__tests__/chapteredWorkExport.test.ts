@@ -146,7 +146,6 @@ function makeWorkMovementSnapshot(
       timeSignature: '4/4',
       meter: { numerator: 4, denominator: 4, totalMeasures: 4 },
       enabledPlugins: ['score-verovio'],
-      scoreMeasureOffset: 0,
       partLabels: { P1: 'Violin' },
       form: [],
       motifs: [],

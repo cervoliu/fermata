@@ -1,5 +1,4 @@
 import { loadFullScoreMusicXml } from './workLoader'
-import { meterSpecKey } from './tickMapper'
 import type { MovementBundle, ScoreEdition } from './types'
 
 const MAX_FULL_SCORE_CACHE = 4
@@ -18,18 +17,7 @@ const inflightFullLoads = new Map<string, InflightFullLoad>()
 
 export function buildFullScoreCacheKey(bundle: MovementBundle): string | null {
   if (!bundle.fullScoreUrl) return null
-  const rm = bundle.reductionMap
-  return [
-    bundle.work.workId,
-    bundle.movementId,
-    bundle.fullScoreUrl,
-    meterSpecKey(bundle.meter),
-    bundle.fullScorePreNormalized ? 'pre' : 'norm',
-    rm?.trimmedLeadInBars ?? 0,
-    rm?.hasPickup ? 1 : 0,
-    rm?.pickupTrimQl ?? 0,
-    rm?.pickupPadLeftQl ?? 0,
-  ].join('|')
+  return [bundle.work.workId, bundle.movementId, bundle.fullScoreUrl].join('|')
 }
 
 export function getCachedFullScoreXml(cacheKey: string | null): string | null {
@@ -38,9 +26,8 @@ export function getCachedFullScoreXml(cacheKey: string | null): string | null {
 }
 
 /**
- * Shared single-flight full-score acquisition & normalization cache.
- * Used by both ScoreVerovioPlugin and the export snapshot builder so full-score
- * MusicXML is fetched and normalized at most once and never double-normalized.
+ * Shared single-flight full-score fetch cache, used by both ScoreVerovioPlugin and the export
+ * snapshot builder so the canonical full score is fetched at most once.
  */
 export function acquireFullScoreXml(
   bundle: MovementBundle,
@@ -78,13 +65,7 @@ export function acquireFullScoreXml(
       }, timeoutMs),
     }
 
-    created.promise = loadFullScoreMusicXml(
-      url,
-      bundle.meter,
-      bundle.reductionMap,
-      Boolean(bundle.fullScorePreNormalized),
-      controller.signal
-    )
+    created.promise = loadFullScoreMusicXml(url, controller.signal)
       .then((xml) => {
         fullScoreCache.delete(key)
         fullScoreCache.set(key, xml)

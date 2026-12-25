@@ -13,14 +13,12 @@ import type {
 import { resolveNamedPreset } from '../export/presets'
 import {
   buildRenderSessionSnapshotFromPrepared,
-  sha256Bytes,
   type PreparedRecording,
 } from '../export/snapshot'
 
 /**
- * Minimal headless preparation surface (`/?cliPrep=1`) so the standalone CLI executes the exact
- * browser-native MusicXML normalization (`resolveDisplayMusicXml`), locale overlay, and snapshot
- * builder without reimplementing DOMParser/XMLSerializer in Node.
+ * Minimal headless preparation surface (`/?cliPrep=1`) so the standalone CLI runs the exact
+ * browser score loading, locale overlay, and snapshot builder without reimplementing them in Node.
  */
 export const CliPrepApp: React.FC = () => {
   useEffect(() => {
@@ -31,10 +29,6 @@ export const CliPrepApp: React.FC = () => {
         const base = await loadMovementBundle(input.workBaseUrl, input.movementId, {
           strictMovement: true,
         })
-        // Compute study XML SHA-256 BEFORE full-score resolution & locale overlay (exact alignCache key)
-        const studyBytes = new TextEncoder().encode(base.musicXml)
-        const studyXmlSha256 = await sha256Bytes(studyBytes)
-
         const overlays = await loadLocaleOverlays(
           input.workBaseUrl,
           base.movementId,
@@ -49,7 +43,6 @@ export const CliPrepApp: React.FC = () => {
           workTitle: localized.work.title,
           movementId: localized.movementId,
           movementTitle: localized.title,
-          studyXmlSha256,
           defaultDurationSec: localized.defaultAlignment.durationSec,
           defaultLabel: localized.defaultAlignment.label,
           hasFullScore: Boolean(localized.fullScoreUrl),
