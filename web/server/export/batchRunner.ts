@@ -74,7 +74,7 @@ export interface BatchItemSpec {
   chapterTitle?: string
   filenameLabel?: string
   locale?: LocaleCode
-  presetId?: Exclude<ExportPresetId, 'workbench-current'>
+  presetId?: ExportPresetId
   editionOverride?: ScoreEdition
   modeOverride?: ScoreScrollMode
   scrollFramingOverride?: ScrollFramingMode
@@ -113,7 +113,7 @@ export interface BatchManifestFile {
   encoder?: ExportEncoderChoice
   workers?: number
   locale?: LocaleCode
-  presetId?: Exclude<ExportPresetId, 'workbench-current'>
+  presetId?: ExportPresetId
   recording?: string
   silent?: boolean
   editorial?: ExportEditorialSettings
@@ -136,7 +136,7 @@ export interface RunBatchParams {
   scopeOverride?: ExportScope
   workers?: number
   locale: LocaleCode
-  presetId: Exclude<ExportPresetId, 'workbench-current'>
+  presetId: ExportPresetId
   editorial?: ExportEditorialSettings
   editorialFlags?: EditorialFlagOverrides
   output?: BatchOutputSpec
@@ -616,7 +616,7 @@ async function resolveNodeRecordingLabelHint(
 function resolveEffectiveEditorial(params: {
   targetKind: 'work' | 'movement'
   scopeKind: ExportScope['kind']
-  presetId: Exclude<ExportPresetId, 'workbench-current'>
+  presetId: ExportPresetId
   manifestEditorial?: ExportEditorialSettings
   flags?: EditorialFlagOverrides
   recordingCredit?: string

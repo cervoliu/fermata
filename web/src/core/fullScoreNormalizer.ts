@@ -1125,7 +1125,7 @@ function coalesceDuplicateDirections(doc: Document): void {
  * canonical `meter` and `reductionMap` timing metadata.
  *
  * Throws on any structural or chronological invariant failure so callers can atomically fall back
- * to the bundled Study Score.
+ * to the bundled condensed score.
  */
 export function normalizeFullScoreMusicXml(
   rawXml: string,

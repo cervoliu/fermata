@@ -172,7 +172,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   value={activeRequestedEdition}
                   disabled={scoreBridge.fullLoadPending}
                   options={[
-                    { value: 'study', label: t('settings.editionStudy') },
+                    { value: 'condensed', label: t('settings.editionCondensed') },
                     { value: 'full', label: t('settings.editionFull') },
                   ]}
                   onChange={(next) => actions.setScoreEdition(next)}
@@ -192,10 +192,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => actions.setScoreEdition('study')}
+                      onClick={() => actions.setScoreEdition('condensed')}
                       className="cursor-pointer text-[var(--fm-ink-secondary)] underline hover:text-[var(--fm-ink)]"
                     >
-                      {t('settings.useStudy')}
+                      {t('settings.useCondensed')}
                     </button>
                   </div>
                 </div>

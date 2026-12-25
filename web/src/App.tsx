@@ -700,7 +700,7 @@ export const App: React.FC = () => {
                 scoreEditionByMode: {
                   ...p.scoreEditionByMode,
                   [p.scrollMode]:
-                    p.scoreEditionByMode[p.scrollMode] === 'study' ? 'full' : 'study',
+                    p.scoreEditionByMode[p.scrollMode] === 'condensed' ? 'full' : 'condensed',
                 },
               }
             : p

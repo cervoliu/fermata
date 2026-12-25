@@ -676,7 +676,7 @@ export interface EstimateExportRenderInput {
   >
   encoder: ExportEncoder
   workers: number
-  edition?: 'study' | 'full'
+  edition?: 'condensed' | 'full'
   mode?: 'scroll' | 'paged'
 }
 
@@ -748,10 +748,10 @@ export function estimateExportRenderTime(
 
   const isHighRes = plan.deviceScaleFactor === 2 || plan.outputWidth >= 3840
   const baseFpsPerWorker = isHighRes
-    ? edition === 'study'
+    ? edition === 'condensed'
       ? 14
       : 10.5
-    : edition === 'study'
+    : edition === 'condensed'
       ? 34
       : 26
   const modeMult = mode === 'paged' ? 1.15 : 1.0

@@ -64,7 +64,7 @@ function makeUi(slot: RecordingSlot): AppUIState {
     scrollMode: 'scroll',
     scrollFraming: 'directed',
     overviewStaffPx: null,
-    scoreEditionByMode: { scroll: 'study', paged: 'full' },
+    scoreEditionByMode: { scroll: 'condensed', paged: 'full' },
     commentaryLevel: 'beginner',
     activeMotifId: null,
     showMotifOverlay: true,
@@ -111,7 +111,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       bundle,
       locale: 'zh-CN',
       mode: 'scroll',
-      requestedEdition: 'study',
+      requestedEdition: 'condensed',
       visualSettings: makeUi(demoSlot),
       recording: {
         id: demoSlot.id,
@@ -127,13 +127,13 @@ describe('export/snapshot & CaptureCoordinator', () => {
     expect(built.snapshot.settings.scrollFraming).toBe('directed')
     expect(built.snapshot.settings.overviewStaffPx).toBeNull()
     expect(resolveCaptureSettingsFromSnapshot(built.snapshot)).toEqual({
-      edition: 'study',
+      edition: 'condensed',
       mode: 'scroll',
       scrollFraming: 'directed',
       overviewStaffPx: null,
     })
     expect(built.snapshot.locale).toBe('zh-CN')
-    expect(built.snapshot.score.edition).toBe('study')
+    expect(built.snapshot.score.edition).toBe('condensed')
     expect(built.snapshot.score.normalizedForDisplay).toBe(true)
     expect(built.snapshot.score.xmlSha256).toMatch(/^[0-9a-f]{64}$/)
     expect(built.snapshot.recording.audio).toEqual({ kind: 'silence' })
@@ -147,7 +147,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       bundle,
       locale: 'en',
       mode: 'scroll',
-      requestedEdition: 'study',
+      requestedEdition: 'condensed',
       visualSettings: makeUi(demoSlot),
       recording: {
         id: 'cli-rec',
@@ -180,7 +180,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
     )
 
     const coord = new CaptureCoordinator()
-    coord.configure({ edition: 'study', mode: 'paged', requiredViews: [] })
+    coord.configure({ edition: 'condensed', mode: 'paged', requiredViews: [] })
     const observedCommits: Array<{ sequence: number; phase: string; overlayOpacity: number }> = []
     coord.bindReactCommitTrigger((payload) => {
       observedCommits.push(payload)
@@ -263,7 +263,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
     )
 
     const coord = new CaptureCoordinator()
-    coord.configure({ edition: 'study', mode: 'scroll', requiredViews: [] })
+    coord.configure({ edition: 'condensed', mode: 'scroll', requiredViews: [] })
     let reapplyCount = 0
     coord.registerReapply(() => {
       reapplyCount += 1
@@ -350,7 +350,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
     })
 
     const coord = new CaptureCoordinator()
-    coord.configure({ edition: 'study', mode: 'scroll', requiredViews: [] })
+    coord.configure({ edition: 'condensed', mode: 'scroll', requiredViews: [] })
     const bridge = coord.buildBridge(ctrl)
     try {
       const readyPromise = bridge.ready()
@@ -465,7 +465,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
     }
   })
 
-  it('EditorialOverlays renders stacked serif credits without Study Score and suppresses redundant tempo markings', async () => {
+  it('EditorialOverlays renders stacked serif credits without condensed score and suppresses redundant tempo markings', async () => {
     const bundle = makeBundle({
       work: {
         workId: 'brahms-sym3',
@@ -509,7 +509,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       expect(text).toContain('Claudio Abbado')
       expect(text).toContain('Berliner Philharmoniker')
       expect(text).not.toContain('/')
-      expect(text).not.toContain('Study Score')
+      expect(text).not.toContain('condensed score')
       expect(text.match(/Allegro con brio/g)).toHaveLength(1)
 
       // Distinct tempo marking is still shown when movementTitle doesn't already end with it

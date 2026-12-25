@@ -1,11 +1,11 @@
 ---
 name: produce-symphony-video
-description: End-to-end production workflow for turning a complete symphony (or multi-movement classical work) into synchronized score-following commentary videos in fermata — from repertoire selection, score/audio acquisition, Study Score reduction, audio-score alignment, and score-grounded guide authoring to 15s preview verification, background MP4 export, and optional multi-movement concatenation. Use when the user asks to produce a full symphony/work video from scratch, onboard a new work bundle into FERMATA_WORKS_DIR, or run the complete workflow from picking a piece to exporting MP4s (制作交响曲视频、新开一部作品、从选曲到导出视频、全流程出片).
+description: End-to-end production workflow for turning a complete symphony (or multi-movement classical work) into synchronized score-following commentary videos in fermata — from repertoire selection, score/audio acquisition, condensed-score reduction, audio-score alignment, and score-grounded guide authoring to 15s preview verification, background MP4 export, and optional multi-movement concatenation. Use when the user asks to produce a full symphony/work video from scratch, onboard a new work bundle into FERMATA_WORKS_DIR, or run the complete workflow from picking a piece to exporting MP4s (制作交响曲视频、新开一部作品、从选曲到导出视频、全流程出片).
 ---
 
 # Produce Symphony Video (`produce-symphony-video`)
 
-端到端编排一部完整交响曲（或多乐章古典作品）在 `fermata` 中的生产闭环：**选曲立项 → 找谱与标准化 → 找无损录音与分轨 → 搭建作品包 → 缩编 Study Score → 音谱对齐与校核 → 编写总谱驱动导赏 → 15 秒预览定妆 → 后台全乐章导出与成片合成**。
+端到端编排一部完整交响曲（或多乐章古典作品）在 `fermata` 中的生产闭环：**选曲立项 → 找谱与标准化 → 找无损录音与分轨 → 搭建作品包 → 生成缩编谱 → 音谱对齐与校核 → 编写总谱驱动导赏 → 15 秒预览定妆 → 后台全乐章导出与成片合成**。
 
 本 skill 作为总控工作流，各专项环节直接复用项目内既有 skill，不重复造轮子：
 - 找谱：调用 `find-classical-score`
@@ -20,7 +20,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
 
 开始前与用户确认 4 项基本约束（能从上下文推断的直接给出默认建议）：
 1. **曲目与范围**：作曲家、作品号、覆盖全部乐章还是先做试点乐章（整部交响曲建议**先完整跑通 1 个代表乐章出 15s 预览**，验证无误再批量铺开其余乐章）。
-2. **呈现形态**：连续卷轴（`scroll`）还是翻页（`paged`）、默认展示完整总谱还是 4–6 行 Study Score、是否包含双语导赏（`en` + `zh-CN`）及声乐歌词（`vocal-lyrics`）。
+2. **呈现形态**：连续卷轴（`scroll`）还是翻页（`paged`）、默认展示完整总谱还是 4–6 行缩编谱、是否包含双语导赏（`en` + `zh-CN`）及声乐歌词（`vocal-lyrics`）。
 3. **发布目标与版权边界**：本地研究对比，还是公开视频平台发布（影响录音授权选择与成片规格，如 `1080p`/`4K`、`60 fps`）。
 4. **作品存储根目录**：确认 `FERMATA_WORKS_DIR`（shell 环境或 `web/.env.local`）及目标 `<work-id>`（kebab-case，如 `mahler-symphony-2`）。
 
@@ -96,9 +96,9 @@ description: End-to-end production workflow for turning a complete symphony (or 
 
 ---
 
-## Stage 4：生成 Study Score 缩编谱（逐乐章）
+## Stage 4：生成缩编谱（逐乐章）
 
-对每个乐章的 `score/full.mxl` 运行缩编脚本，生成 4–6 行实音 Study Score 及伴生 `study.reduction-map.json`：
+对每个乐章的 `score/full.mxl` 运行缩编脚本，生成 4–6 行实音缩编谱 及伴生 `study.reduction-map.json`：
 
 ```bash
 uv --directory pipeline run --frozen python reduce_study_score.py \
@@ -177,9 +177,9 @@ cd web && npm run dev
 
 1. **锁定录音和成片版式**。导出只走 CLI，版式由 `--preset` 决定，工作台只用来按同样的设置预览：
    - `concert-score`（默认）：完整总谱 + 连续卷轴 + 导播取景 + BeatMap，导赏侧栏关闭；
-   - `study-commentary`：缩编谱 + 连续卷轴 + 导播取景 + 导赏侧栏 + BeatMap；
+   - `condensed-commentary`：缩编谱 + 连续卷轴 + 导播取景 + 导赏侧栏 + BeatMap；
    - `clean-paged`：缩编谱 + 翻页 + 全景，无 BeatMap 与动机着色；
-   - 需要时用 `--edition study|full`、`--mode scroll|paged`、`--framing overview|directed` 覆盖预设，用 `--locale` 选界面语言。
+   - 需要时用 `--edition condensed|full`、`--mode scroll|paged`、`--framing overview|directed` 覆盖预设，用 `--locale` 选界面语言。
 2. **选定滚动取景方式（`--framing`，仅连续卷轴模式生效，翻页模式固定全景）**：
 
    | 曲目 / 谱面特征 | 推荐模式 | 核心说明 |

@@ -7,7 +7,7 @@ export type PresentationSurface = 'interactive' | 'capture'
 export type CommentaryLevel = 'beginner' | 'advanced'
 export type ScoreScrollMode = 'scroll' | 'paged'
 export type ScrollFramingMode = 'overview' | 'directed'
-export type ScoreEdition = 'study' | 'full'
+export type ScoreEdition = 'condensed' | 'full'
 export type BeatMapColorBy = 'family' | 'motif'
 
 export interface ScoreShellBridge {
@@ -203,7 +203,7 @@ export interface MotifOccurrence {
   staves?: StaffRef[]
   /** Optional MusicXML `<voice>` filter per StaffRef (`{ "P14#1": ["1"] }`). */
   voices?: Record<StaffRef, string[]>
-  /** Canonical semantic target derived from `staves` (used for Study Score & BeatMap projection). */
+  /** Canonical semantic target derived from `staves` (used for condensed score & BeatMap projection). */
   target: SemanticTarget
   role?: MotifRole
   note?: string

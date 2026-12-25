@@ -33,7 +33,7 @@ export interface PrepareMovementSessionParams {
   workId: string
   movementId: string
   locale: LocaleCode
-  presetId: Exclude<ExportPresetId, 'workbench-current'>
+  presetId: ExportPresetId
   editionOverride?: ScoreEdition
   modeOverride?: ScoreScrollMode
   scrollFramingOverride?: ScrollFramingMode

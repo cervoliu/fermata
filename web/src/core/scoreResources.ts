@@ -158,7 +158,7 @@ export async function resolveDisplayMusicXml(
     const xml = await acquireFullScoreXml(bundle, signal)
     return { edition: 'full', xml }
   }
-  return { edition: 'study', xml: bundle.musicXml }
+  return { edition: 'condensed', xml: bundle.musicXml }
 }
 
 export function evictFullScoreCacheKey(cacheKey: string): void {

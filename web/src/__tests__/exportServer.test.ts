@@ -161,7 +161,7 @@ function makeMinimalSnapshot(
       lyrics: [],
     },
     score: {
-      edition: 'study',
+      edition: 'condensed',
       mode: 'scroll',
       xmlSha256: crypto.createHash('sha256').update(xml).digest('hex'),
       xmlBytes: Buffer.byteLength(xml),

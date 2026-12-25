@@ -79,7 +79,7 @@ export interface TimemapTables {
 }
 
 /**
- * Parse <part-list> from any MusicXML (built-in, reduced Study Score, or full orchestral .mxl)
+ * Parse <part-list> from any MusicXML (built-in, condensed score, or full orchestral .mxl)
  * into canonical InstrumentId and OrchestralFamilyId staff index maps.
  */
 const UNSAFE_SVG_FAST_RE =

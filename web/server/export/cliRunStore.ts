@@ -31,7 +31,7 @@ export type CliRunItemStatus =
 
 export interface CliRunItemPrepSpec {
   locale: LocaleCode
-  presetId: Exclude<ExportPresetId, 'workbench-current'>
+  presetId: ExportPresetId
   scope: ExportScope
   editionOverride?: ScoreEdition
   modeOverride?: ScoreScrollMode

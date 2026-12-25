@@ -55,7 +55,7 @@ export class CaptureCoordinator {
   private sessionHydrated = false
   private localeReady = false
   private fontsSettled = false
-  private expectedEdition: ScoreEdition = 'study'
+  private expectedEdition: ScoreEdition = 'condensed'
   private expectedMode: ScoreScrollMode = 'scroll'
   private requiredViews = new Set<string>()
   private readyViews = new Set<string>()

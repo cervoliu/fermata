@@ -958,10 +958,10 @@ describe('ADR-1..5: Objective salience, label invariance, tutti clustering & 3-p
     expect(audit3.minStaffPx).toBeGreaterThanOrEqual(DIRECTED_MIN_STAFF_PX - 0.1)
   })
 
-  it('keeps a 5-staff Study Score completely stationary with 0 unnecessary layout transitions', () => {
+  it('keeps a 5-staff condensed score completely stationary with 0 unnecessary layout transitions', () => {
     const totalBars = 24
     const meter: MeterSpec = { numerator: 4, denominator: 4, totalMeasures: totalBars }
-    // 5-staff Study Score where 4-5 staves are active in every section (1 staff rests briefly in bars 9..16)
+    // 5-staff condensed score where 4-5 staves are active in every section (1 staff rests briefly in bars 9..16)
     const xml = buildScoreXml(totalBars, [
       { id: 'P1', name: 'Flute 1', barBuilder: () => noteXml('G', 5, 8) + noteXml('A', 5, 8) },
       { id: 'P2', name: 'Horn 1', barBuilder: (m) => (m >= 9 && m <= 16 ? restXml() : noteXml('C', 4, 16)) },

@@ -31,7 +31,7 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
     expect(() => resolveScoreAnchor({ m: 1, beat: 4 }, meter, 'end')).toThrow()
   })
 
-  it('resolves exact StaffRef + voices on Full Score and falls back to SemanticTarget on Study Score', () => {
+  it('resolves exact StaffRef + voices on Full Score and falls back to SemanticTarget on condensed score', () => {
     const motifs: MotifDef[] = [
       {
         id: 'M1',
@@ -101,7 +101,7 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
     expect(fullMap.has('h1-v2-a')).toBe(false)
     expect(fullMap.has('h2-v1-a')).toBe(false)
 
-    // Study score (different rosterHash): falls back to verified semantic target
+    // condensed score (different rosterHash): falls back to verified semantic target
     const studyMap = buildNoteMotifColorMap({
       motifs,
       motifStaffRosterHash: '4aea268ee67f1d57',

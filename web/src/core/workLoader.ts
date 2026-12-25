@@ -455,7 +455,7 @@ export async function loadMovementBundle(
       return undefined
     })
 
-  // Optional reduction-map timing metadata: never fail Study loading if absent or invalid
+  // Optional reduction-map timing metadata: never fail condensed-score loading if absent or invalid
   const reductionMap: ReductionMapMeta | undefined = mvt.paths.reductionMap
     ? await fetch(`${mvtBase}/${mvt.paths.reductionMap}`)
         .then((r) => (r.ok ? r.json() : null))

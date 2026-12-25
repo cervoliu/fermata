@@ -22,11 +22,11 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   const { controller, actions, surface } = useFermata()
   const { t } = useLocale()
   const [pageCountByEdition, setPageCountByEdition] = useState<Record<ScoreEdition, number>>({
-    study: 1,
+    condensed: 1,
     full: 1,
   })
   const [currentPageByEdition, setCurrentPageByEdition] = useState<Record<ScoreEdition, number>>({
-    study: 1,
+    condensed: 1,
     full: 1,
   })
   const [retryNonce, setRetryNonce] = useState(0)
@@ -34,8 +34,8 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   const isScrollMode = ui.scrollMode === 'scroll'
   const hasFullScore = Boolean(bundle.fullScoreUrl)
 
-  const requestedScrollEdition: ScoreEdition = hasFullScore ? ui.scoreEditionByMode.scroll : 'study'
-  const requestedPagedEdition: ScoreEdition = hasFullScore ? ui.scoreEditionByMode.paged : 'study'
+  const requestedScrollEdition: ScoreEdition = hasFullScore ? ui.scoreEditionByMode.scroll : 'condensed'
+  const requestedPagedEdition: ScoreEdition = hasFullScore ? ui.scoreEditionByMode.paged : 'condensed'
   const activeRequestedEdition: ScoreEdition = isScrollMode
     ? requestedScrollEdition
     : requestedPagedEdition
@@ -56,22 +56,22 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   // Track which (mode, edition) slots have been visited for the current movement (zero-ms repeat toggle!)
   const [mountedSlots, setMountedSlots] = useState<{
     movementKey: string
-    scrollStudy: boolean
+    scrollCondensed: boolean
     scrollFull: boolean
-    pagedStudy: boolean
+    pagedCondensed: boolean
     pagedFull: boolean
   }>(() => ({
     movementKey: movementSlotKey,
-    scrollStudy: isScrollMode && requestedScrollEdition === 'study',
+    scrollCondensed: isScrollMode && requestedScrollEdition === 'condensed',
     scrollFull: false,
-    pagedStudy: !isScrollMode && requestedPagedEdition === 'study',
+    pagedCondensed: !isScrollMode && requestedPagedEdition === 'condensed',
     pagedFull: false,
   }))
 
   const [paginationReadyByEdition, setPaginationReadyByEdition] = useState<{
-    study: boolean
+    condensed: boolean
     full: boolean
-  }>({ study: false, full: false })
+  }>({ condensed: false, full: false })
 
   // Reset per-movement keep-alive slots when switching works/movements or importing a local score
   useEffect(() => {
@@ -80,22 +80,22 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
         ? prev
         : {
             movementKey: movementSlotKey,
-            scrollStudy: false,
+            scrollCondensed: false,
             scrollFull: false,
-            pagedStudy: false,
+            pagedCondensed: false,
             pagedFull: false,
           }
     )
-    setPageCountByEdition({ study: 1, full: 1 })
-    setCurrentPageByEdition({ study: 1, full: 1 })
-    setPaginationReadyByEdition({ study: false, full: false })
+    setPageCountByEdition({ condensed: 1, full: 1 })
+    setCurrentPageByEdition({ condensed: 1, full: 1 })
+    setPaginationReadyByEdition({ condensed: false, full: false })
   }, [movementSlotKey])
 
-  // Invalidate Study pagination immediately whenever study MusicXML changes (e.g. same-structure .mxl replacement)
+  // Invalidate condensed-score pagination immediately whenever study MusicXML changes (e.g. same-structure .mxl replacement)
   useEffect(() => {
-    setPaginationReadyByEdition((prev) => (prev.study ? { ...prev, study: false } : prev))
-    setPageCountByEdition((prev) => (prev.study === 1 ? prev : { ...prev, study: 1 }))
-    setCurrentPageByEdition((prev) => (prev.study === 1 ? prev : { ...prev, study: 1 }))
+    setPaginationReadyByEdition((prev) => (prev.condensed ? { ...prev, condensed: false } : prev))
+    setPageCountByEdition((prev) => (prev.condensed === 1 ? prev : { ...prev, condensed: 1 }))
+    setCurrentPageByEdition((prev) => (prev.condensed === 1 ? prev : { ...prev, condensed: 1 }))
   }, [bundle.musicXml])
 
   // Reset full-score resource state when movement / URL changes (or hit shared cache immediately)
@@ -154,7 +154,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   const activeRequestedEditionRef = useRef(activeRequestedEdition)
   activeRequestedEditionRef.current = activeRequestedEdition
 
-  // Quiet idle background prefetch of full.mxl while user starts on Study Score
+  // Quiet idle background prefetch of full.mxl while user starts on condensed score
   useEffect(() => {
     if (
       activeRequestedEditionRef.current === 'full' ||
@@ -221,7 +221,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     activeRequestedEdition === 'full' && hasFullScore && !readyFullXml && !fullLoadFailed
 
   const activeDisplayedEdition: ScoreEdition =
-    activeRequestedEdition === 'full' && readyFullXml ? 'full' : 'study'
+    activeRequestedEdition === 'full' && readyFullXml ? 'full' : 'condensed'
 
   useEffect(() => {
     if (fullLoadPending) window.__fermataScoreReady = false
@@ -243,19 +243,19 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
           ? prev
           : {
               movementKey: movementSlotKey,
-              scrollStudy: false,
+              scrollCondensed: false,
               scrollFull: false,
-              pagedStudy: false,
+              pagedCondensed: false,
               pagedFull: false,
             }
-      if (isScrollMode && activeDisplayedEdition === 'study' && !base.scrollStudy) {
-        return { ...base, scrollStudy: true }
+      if (isScrollMode && activeDisplayedEdition === 'condensed' && !base.scrollCondensed) {
+        return { ...base, scrollCondensed: true }
       }
       if (isScrollMode && activeDisplayedEdition === 'full' && readyFullXml && !base.scrollFull) {
         return { ...base, scrollFull: true }
       }
-      if (!isScrollMode && activeDisplayedEdition === 'study' && !base.pagedStudy) {
-        return { ...base, pagedStudy: true }
+      if (!isScrollMode && activeDisplayedEdition === 'condensed' && !base.pagedCondensed) {
+        return { ...base, pagedCondensed: true }
       }
       if (!isScrollMode && activeDisplayedEdition === 'full' && readyFullXml && !base.pagedFull) {
         return { ...base, pagedFull: true }
@@ -302,17 +302,17 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     setRetryNonce((n) => n + 1)
   }, [])
 
-  const setStudyPageCount = useCallback((count: number) => {
-    setPageCountByEdition((p) => (p.study === count ? p : { ...p, study: count }))
-    setPaginationReadyByEdition((p) => (p.study ? p : { ...p, study: true }))
+  const setCondensedPageCount = useCallback((count: number) => {
+    setPageCountByEdition((p) => (p.condensed === count ? p : { ...p, condensed: count }))
+    setPaginationReadyByEdition((p) => (p.condensed ? p : { ...p, condensed: true }))
   }, [])
   const setFullPageCount = useCallback((count: number) => {
     setPageCountByEdition((p) => (p.full === count ? p : { ...p, full: count }))
     setPaginationReadyByEdition((p) => (p.full ? p : { ...p, full: true }))
   }, [])
-  const setStudyCurrentPage = useCallback(
+  const setCondensedCurrentPage = useCallback(
     (page: number) =>
-      setCurrentPageByEdition((p) => (p.study === page ? p : { ...p, study: page })),
+      setCurrentPageByEdition((p) => (p.condensed === page ? p : { ...p, condensed: page })),
     []
   )
   const setFullCurrentPage = useCallback(
@@ -375,12 +375,12 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
   }, [actions])
 
   // Capture puts the frozen display XML (possibly full) in the base slot.
-  // Interactive fallback always displays the study XML, even after a failed full load.
-  const baseEdition = surface === 'capture' ? ui.scoreEditionByMode[ui.scrollMode] : 'study'
-  const showScrollStudy = isScrollMode && !fullLoadPending && activeDisplayedEdition === 'study'
+  // Interactive fallback always displays the condensed score (study XML), even after a failed full load.
+  const baseEdition = surface === 'capture' ? ui.scoreEditionByMode[ui.scrollMode] : 'condensed'
+  const showScrollCondensed = isScrollMode && !fullLoadPending && activeDisplayedEdition === 'condensed'
   const showScrollFull =
     isScrollMode && !fullLoadPending && activeDisplayedEdition === 'full' && Boolean(readyFullXml)
-  const showPagedStudy = !isScrollMode && !fullLoadPending && activeDisplayedEdition === 'study'
+  const showPagedCondensed = !isScrollMode && !fullLoadPending && activeDisplayedEdition === 'condensed'
   const showPagedFull =
     !isScrollMode && !fullLoadPending && activeDisplayedEdition === 'full' && Boolean(readyFullXml)
 
@@ -392,17 +392,17 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
         </div>
       )}
 
-      {mountedSlots.movementKey === movementSlotKey && mountedSlots.scrollStudy && (
+      {mountedSlots.movementKey === movementSlotKey && mountedSlots.scrollCondensed && (
         <div
-          key={`${movementSlotKey}:scroll:study`}
-          className={showScrollStudy ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
+          key={`${movementSlotKey}:scroll:condensed`}
+          className={showScrollCondensed ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
         >
           <ContinuousScoreView
             bundle={bundle}
             ui={ui}
             edition={baseEdition}
             musicXml={bundle.musicXml}
-            active={showScrollStudy}
+            active={showScrollCondensed}
             onEngraveError={handleScrollEngraveError}
           />
         </div>
@@ -424,20 +424,20 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
         </div>
       )}
 
-      {mountedSlots.movementKey === movementSlotKey && mountedSlots.pagedStudy && (
+      {mountedSlots.movementKey === movementSlotKey && mountedSlots.pagedCondensed && (
         <div
-          key={`${movementSlotKey}:paged:study`}
-          className={showPagedStudy ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
+          key={`${movementSlotKey}:paged:condensed`}
+          className={showPagedCondensed ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
         >
           <PagedScoreView
             bundle={bundle}
             ui={ui}
             edition={baseEdition}
             musicXml={bundle.musicXml}
-            active={showPagedStudy}
-            currentPage={currentPageByEdition.study}
-            onPageCountChange={setStudyPageCount}
-            onCurrentPageChange={setStudyCurrentPage}
+            active={showPagedCondensed}
+            currentPage={currentPageByEdition.condensed}
+            onPageCountChange={setCondensedPageCount}
+            onCurrentPageChange={setCondensedCurrentPage}
             onEngraveError={handlePagedEngraveError}
           />
         </div>

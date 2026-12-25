@@ -108,7 +108,7 @@ function makeSnapshot(xml: string, audioSha?: string): RenderSessionSnapshot {
       lyrics: [],
     },
     score: {
-      edition: 'study',
+      edition: 'condensed',
       mode: 'scroll',
       xmlSha256: crypto.createHash('sha256').update(xml).digest('hex'),
       xmlBytes: Buffer.byteLength(xml),
@@ -326,7 +326,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
             chapterTitle: 'I. Allegro',
             prepSpec: {
               locale: 'zh-CN',
-              presetId: 'study-commentary',
+              presetId: 'condensed-commentary',
               scope: { kind: 'measures', firstMeasure: 1, lastMeasure: 8 },
               recordingLabel: 'Abbado',
               chapterTitleOverride: 'I. Allegro',
@@ -340,7 +340,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
       expect(loaded.runId).toBe(runId)
       expect(loaded.items[0].jobId).toBe(jobId)
       expect(loaded.items[0].prepSpec.locale).toBe('zh-CN')
-      expect(loaded.items[0].prepSpec.presetId).toBe('study-commentary')
+      expect(loaded.items[0].prepSpec.presetId).toBe('condensed-commentary')
       expect(loaded.items[0].prepSpec.chapterTitleOverride).toBe('I. Allegro')
       expect(fs.existsSync(paths.reportPath)).toBe(true)
 

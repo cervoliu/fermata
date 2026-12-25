@@ -16,7 +16,7 @@ An open, local-first framework for interactive classical music score synchroniza
 
 ## Features
 
-- **Real-time engraved score, directed framing & note tracking** — Powered by Verovio WASM running off-thread in a Web Worker. Switch between **Study Score** (condensed orchestral staves) and **Full Score** (with automatic full-score normalization), and between **Continuous Scroll** and **Paged** view. Continuous Scroll features a four-layer directed-score engine (**Directed** framing with adaptive staff condensation, `⋮ +N` fold badges, and optional curated `guide/direction.json` shot plans, plus **Overview** framing with adjustable focal zoom), unfolded repeat/volta `perfTick` timelines, segmented meter changes, authentic clef-aware engraved key signatures and instrument silhouettes in the pinned left gutter, and 60 fps attack-constrained active-note highlighting in Prussian blue or active motif pigment tones.
+- **Real-time engraved score, directed framing & note tracking** — Powered by Verovio WASM running off-thread in a Web Worker. Switch between **Condensed** (4–6 staves, one per instrument family) and **Full Score** (with automatic full-score normalization), and between **Continuous Scroll** and **Paged** view. Continuous Scroll features a four-layer directed-score engine (**Directed** framing with adaptive staff condensation, `⋮ +N` fold badges, and optional curated `guide/direction.json` shot plans, plus **Overview** framing with adjustable focal zoom), unfolded repeat/volta `perfTick` timelines, segmented meter changes, authentic clef-aware engraved key signatures and instrument silhouettes in the pinned left gutter, and 60 fps attack-constrained active-note highlighting in Prussian blue or active motif pigment tones.
 - **Pure appreciation stage & 16:9 Broadcast mode** — All presentation toggles and view preferences live in a single unified **Settings** panel in the bottom Studio Bar, leaving the main listening canvas uncluttered and the 16:9 Broadcast capture frame (`B`) completely free of UI controls.
 - **Local background video export & standalone CLI** — Render deterministic 16:9 MP4 presentation videos (`1080p`, `1080p` 2× supersampled, or native `4K` at `30`/`60` fps) locally via headless Chromium (`playwright-core`) and `ffmpeg` (`libx264` or Apple `VideoToolbox`). Defaults multi-movement works to a **single chaptered full-work MP4** (embedded `FFMETADATA1` chapters, `.chapters.txt` for YouTube/Bilibili, continuous zero-gap *attacca* 48 kHz audio, and one work-level Title + Outro colophon), with opt-in per-movement (`--split-movements`), measure-range, and 15s preview scopes, parallel chunked workers, durable checkpoints with resume, pre-export render ETA estimates, and zero-upload CoW audio attachment — via the standalone `fermata-export` CLI.
 - **Multi-recording audio synchronization** — Auto-discovers per-movement local recordings (`movements/<id>/audio/<stem>.<ext>`) over loopback with HTTP Range streaming, bound to immutable `alignments/<stem>.json` plus optional `alignments/<stem>.override.json` calibration (single source of truth across workbench and CLI). Alignments are produced offline by `pipeline/align_audio.py` (SyncToolbox 50 Hz `MrMsDTW`); the workbench adds manual **Tap-to-Sync** calibration.
@@ -67,7 +67,7 @@ Each work directory under `FERMATA_WORKS_DIR` (or `web/public/works/`) follows a
 └── movements/<movement-id>/
     ├── score/
     │   ├── full.mxl                  # Full orchestral MusicXML / MXL (optional)
-    │   ├── study.musicxml            # Condensed Study Score
+    │   ├── study.musicxml            # Condensed score (also the canonical measure grid)
     │   └── study.reduction-map.json  # Source-to-study staff provenance map
     ├── guide/
     │   ├── form.json                 # Two-level form sections
@@ -116,7 +116,7 @@ uv run pytest
 
 Always invoke pipeline scripts through `uv run` (for example `uv run python align_audio.py --help`):
 
-- `reduce_study_score.py` — `music21`-based orchestral condensation (full orchestral score → 4–6 staff concert-pitch Study Score + `*.reduction-map.json`).
+- `reduce_study_score.py` — `music21`-based orchestral condensation (full orchestral score → 4–6 staff concert-pitch condensed score + `*.reduction-map.json`).
 - `split_movements.py` — Adaptive RMS silence-gap detection, CUE parsing, and zero-reencode lossless splitting of continuous multi-movement recordings into verified movement tracks.
 - `align_audio.py` — SyncToolbox symbolic 50 Hz `MrMsDTW` alignment with `estimate_tuning`, HPF+AGC `ppp` resilience, sub-bar curvature refinement, `--anchors`, dual-recording `--cross-check`, and `inputBinding` provenance.
 - `inspect_score_facts.py` — Inspect score facts for guides and direction. Batch short passages with [`evidence --window ...`](docs/score-evidence-pilot.md) or group motif matches with `match --by-onset`.

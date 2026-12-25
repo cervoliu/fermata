@@ -20,9 +20,8 @@ export const EXPORT_MAX_DURATION_SEC = 4 * 3600
 export const EXPORT_MIN_DURATION_SEC = 0.25
 
 export type ExportPresetId =
-  | 'workbench-current'
   | 'concert-score'
-  | 'study-commentary'
+  | 'condensed-commentary'
   | 'clean-paged'
 
 export type EditorialCardScope = 'work' | 'movement'
@@ -384,7 +383,7 @@ export interface CliPrepInspectResult {
 }
 
 export interface CliPrepBuildInput {
-  presetId: Exclude<ExportPresetId, 'workbench-current'>
+  presetId: ExportPresetId
   locale: LocaleCode
   editionOverride?: ScoreEdition
   modeOverride?: ScoreScrollMode

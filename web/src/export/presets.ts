@@ -28,9 +28,8 @@ export const DEFAULT_OUTRO_CARD_DURATION_SEC = 2.5
 export const DEFAULT_OUTRO_CARD_FADEIN_SEC = 0.4
 
 export const EXPORT_PRESET_IDS: readonly ExportPresetId[] = [
-  'workbench-current',
   'concert-score',
-  'study-commentary',
+  'condensed-commentary',
   'clean-paged',
 ] as const
 
@@ -40,11 +39,10 @@ export function isExportPresetId(v: unknown): v is ExportPresetId {
 
 /**
  * Resolve a deterministic named visual preset into concrete mode, preferred edition,
- * and frozen ExportVisualSettings. `workbench-current` requires live UI state and
- * is resolved directly by the Workbench adapter.
+ * and frozen ExportVisualSettings.
  */
 export function resolveNamedPreset(
-  presetId: Exclude<ExportPresetId, 'workbench-current'>
+  presetId: ExportPresetId
 ): ResolvedPresetLayout {
   switch (presetId) {
     case 'concert-score':
@@ -69,11 +67,11 @@ export function resolveNamedPreset(
           lyricsOpen: false,
         },
       }
-    case 'study-commentary':
+    case 'condensed-commentary':
       return {
         presetId,
         mode: 'scroll',
-        preferredEdition: 'study',
+        preferredEdition: 'condensed',
         visualSettings: {
           overviewStaffPx: null,
           scrollFraming: 'directed',
@@ -95,7 +93,7 @@ export function resolveNamedPreset(
       return {
         presetId,
         mode: 'paged',
-        preferredEdition: 'study',
+        preferredEdition: 'condensed',
         visualSettings: {
           overviewStaffPx: null,
           scrollFraming: 'overview',

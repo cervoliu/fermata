@@ -344,7 +344,7 @@ describe('export/framePlan', () => {
       },
       encoder: 'libx264',
       workers: 4,
-      edition: 'study',
+      edition: 'condensed',
     })
     expect(etaShort.effectiveWorkers).toBe(1)
 

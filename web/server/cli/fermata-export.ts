@@ -152,8 +152,8 @@ function formatHelp(): string {
     '  --label <text>         Recording label override',
     '  --recording-credit <t> Work-level title/outro recording credit override (empty string suppresses credit)',
     '  --locale <code>        Locale code (default: en)',
-    '  --preset <id>          concert-score | study-commentary | clean-paged (default: concert-score)',
-    '  --edition <ed>         study | full',
+    '  --preset <id>          concert-score | condensed-commentary | clean-paged (default: concert-score)',
+    '  --edition <ed>         condensed | full',
     '  --mode <mode>          scroll | paged',
     '  --framing <mode>       overview | directed',
     '  --scope <spec>         full | preview[:startSec] | m1-m16 (default: full)',
@@ -340,16 +340,16 @@ export async function runCliMain(argv: string[]): Promise<number> {
   if (
     presetRaw !== undefined &&
     presetRaw !== 'concert-score' &&
-    presetRaw !== 'study-commentary' &&
+    presetRaw !== 'condensed-commentary' &&
     presetRaw !== 'clean-paged'
   ) {
-    throw new Error(`Invalid --preset "${presetRaw}" (expected concert-score | study-commentary | clean-paged).`)
+    throw new Error(`Invalid --preset "${presetRaw}" (expected concert-score | condensed-commentary | clean-paged).`)
   }
-  const presetId: Exclude<ExportPresetId, 'workbench-current'> =
-    presetRaw === 'study-commentary' || presetRaw === 'clean-paged' ? presetRaw : 'concert-score'
+  const presetId: ExportPresetId =
+    presetRaw === 'condensed-commentary' || presetRaw === 'clean-paged' ? presetRaw : 'concert-score'
 
-  if (values.edition !== undefined && values.edition !== 'study' && values.edition !== 'full') {
-    throw new Error(`Invalid --edition "${values.edition}" (expected study | full).`)
+  if (values.edition !== undefined && values.edition !== 'condensed' && values.edition !== 'full') {
+    throw new Error(`Invalid --edition "${values.edition}" (expected condensed | full).`)
   }
   const editionOverride: ScoreEdition | undefined = values.edition
   if (values.mode !== undefined && values.mode !== 'scroll' && values.mode !== 'paged') {

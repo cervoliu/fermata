@@ -61,7 +61,7 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
   } as unknown as ReturnType<typeof useFermata>)
   const host = document.createElement('div')
   const root = createRoot(host)
-  const render = async (edition: 'study' | 'full', hash = expectedHash) => {
+  const render = async (edition: 'condensed' | 'full', hash = expectedHash) => {
     const bundle = {
       work: { workId: 'test' }, movementId: 'm1', musicXml, meter,
       motifStaffRosterHash: hash,
@@ -93,10 +93,10 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
     expect(host.querySelectorAll('g.note.fm-note-motif')).toHaveLength(1)
     expect(host.querySelector('g.staff[data-n="1"] g.layer[data-n="2"] g.note.fm-note-motif')).toBeTruthy()
 
-    const study = await render('study')
+    const condensed = await render('condensed')
     if (scrollMode === 'scroll') {
-      expect(study?.rosterHash).toBe('')
-      expect(study?.cues[0].requirementBlockSets).toEqual([[0, 1]])
+      expect(condensed?.rosterHash).toBe('')
+      expect(condensed?.cues[0].requirementBlockSets).toEqual([[0, 1]])
     }
     expect(host.querySelectorAll('g.note.fm-note-motif')).toHaveLength(3)
 

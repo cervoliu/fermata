@@ -1257,7 +1257,7 @@ function solveAutoGapConfigGraph(
   const globalSpanClauses = tEnd - tStart <= params.maxLookbackSec + 1e-3 ? collectKnotRangeClauses(tl, 0, K) : null
   const isSmallEnsemble = B <= 10
 
-  // Small-ensemble / Study Score global static hold check: if ALL active blocks fit comfortably across `[tStart, tEnd]`
+  // Small-ensemble / condensed score global static hold check: if ALL active blocks fit comfortably across `[tStart, tEnd]`
   // at 24px or 32px, seed it as a protected candidate at every knot so small scores stay effortlessly calm!
   const allActiveBlocks = barRangeActiveBlocks(model, span.seqStart, span.seqEnd)
   const allActiveMask = blocksToMask(allActiveBlocks.length > 0 ? allActiveBlocks : Array.from({ length: B }, (_, i) => i))

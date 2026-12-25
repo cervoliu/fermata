@@ -32,7 +32,7 @@ description: Agent-in-the-loop audio-to-score alignment, acoustic QA triage, and
 
 ## Step 2：初版 SyncToolbox 对齐与强制 QA 排查
 
-优先同时传入 Study Score（规范小节网格）与完整总谱（更丰富的和声/织体声学特征）：
+优先同时传入缩编谱 `study.musicxml`（规范小节网格）与完整总谱（更丰富的和声/织体声学特征）：
 
 ```bash
 uv --directory pipeline run --frozen python align_audio.py \

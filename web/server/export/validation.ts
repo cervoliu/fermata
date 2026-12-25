@@ -51,7 +51,7 @@ export function validateRenderSessionSnapshot(
   if (!isRecord(raw.score)) {
     return { ok: false, message: 'Missing score metadata in snapshot.' }
   }
-  if (raw.score.edition !== 'study' && raw.score.edition !== 'full') {
+  if (raw.score.edition !== 'condensed' && raw.score.edition !== 'full') {
     return { ok: false, message: 'Invalid score edition.' }
   }
   if (raw.score.mode !== 'scroll' && raw.score.mode !== 'paged') {

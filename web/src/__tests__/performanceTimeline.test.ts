@@ -226,7 +226,7 @@ describe('PerformanceTimeline & repeat/volta support', () => {
         meter: BRAHMS3_M1_METER,
       },
       score: {
-        edition: 'study',
+        edition: 'condensed',
         mode: 'scroll',
         xmlSha256: 'a'.repeat(64),
         xmlBytes: 1000,

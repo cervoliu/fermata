@@ -218,7 +218,7 @@ export async function buildRenderSessionSnapshotFromPrepared(
     signal,
   } = params
 
-  // Never silently downgrade from failed full edition to study edition during export
+  // Never silently downgrade from failed full edition to condensed edition during export
   const resolved = await resolveDisplayMusicXml(bundle, requestedEdition, signal)
   const xmlBytesArr = new TextEncoder().encode(resolved.xml)
   const xmlSha256 = await sha256Bytes(xmlBytesArr)

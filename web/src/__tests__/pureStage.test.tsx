@@ -138,7 +138,7 @@ function makeTestUi(mode: 'workbench' | 'broadcast'): AppUIState {
     scrollMode: 'scroll',
     scrollFraming: 'overview',
     overviewStaffPx: null,
-    scoreEditionByMode: { scroll: 'study', paged: 'full' },
+    scoreEditionByMode: { scroll: 'condensed', paged: 'full' },
     commentaryLevel: 'beginner',
     commentaryAutoHide: true,
     commentaryAutoHideSec: null,

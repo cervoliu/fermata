@@ -70,7 +70,7 @@ export interface MeasureMotifSlice {
 /**
  * Resolve the exact flat staff indices (and optional voice filter per staff) for a MotifOccurrence.
  * Uses exact `staves` + `voices` when the rendered score's `rosterHash` matches `motifStaffRosterHash`
- * (Full Score), falling back to verified `target` on Study Score or synthetic test bundles.
+ * (Full Score), falling back to verified `target` on condensed score or synthetic test bundles.
  */
 export function resolveMotifOccurrenceStaves(
   occ: MotifOccurrence,

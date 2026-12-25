@@ -1063,7 +1063,7 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
       expect(svg, `icon ${id}`).toMatch(/viewBox="0 0 \d+ \d+"/)
     }
 
-    // Study-score condensed family labels localize cleanly in both EN and zh-CN
+    // Condensed-score family labels localize cleanly in both EN and zh-CN
     expect(localizeStaffLabel('Woodwinds', tZh)).toBe('木管组')
     expect(localizeStaffLabel('Brass', tZh)).toBe('铜管与圆号')
     expect(localizeStaffLabel('Strings (High)', tZh)).toBe('高音弦乐')
