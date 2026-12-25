@@ -18,7 +18,7 @@ description: Agent-in-the-loop audio-to-score alignment, acoustic QA triage, and
 1. **开头全声部休止（`firstSoundingTick`）与弱起小节（`m = 0`）**：
    - 检查乐谱首个发声音符是否晚于 `tick = 0`（如马勒第九第四乐章 `m.1` 第一拍四分休止、`firstSoundingTick = 480`；贝多芬第五第一乐章 `m.1` 八分休止、`firstSoundingTick = 240`）。
    - `align_audio.py` 会自动检测 `firstSoundingQl > 0`，将 `startSec` 锚定到首个发声音符起音并按局部开头速度向后外推 `m.1 beat 1`（若被截断至 `0.0s`，会自动在 `firstSoundingTick` 处插入显式子拍起音点以保证零滞后）。
-   - 核对 `study.musicxml`、`full.mxl` 与 `study.reduction-map.json` 的总小节数及弱起 `m = 0` 完全一致。
+   - 确认 `score/full.mxl` 已由 `prepare_score.py` 生成，且 `prepare_score.py --check --input <mvt_dir>/score/full.mxl --work <work_dir> --movement-id <mvt>` 退出 `0`（总小节数与弱起 `m = 0` 和 `work.json` 完全一致）。
 2. **反复结构与录音时长匹配**：
    - 若总谱含反复记号，预估 `take` / `skip` 两种演奏总拍数与录音实际时长；默认 `--repeats auto` 自动比对余弦得分，若已知版本反复选择（或存在非常规跳段），直接显式传 `--repeats take|skip` 或 `--segments '1-72,1-70,73-226'`。
 3. **动态范围与速度弹性画像**：
@@ -32,13 +32,11 @@ description: Agent-in-the-loop audio-to-score alignment, acoustic QA triage, and
 
 ## Step 2：初版 SyncToolbox 对齐与强制 QA 排查
 
-优先同时传入缩编谱 `study.musicxml`（规范小节网格）与完整总谱（更丰富的和声/织体声学特征）：
+只传规范总谱 `score/full.mxl`：小节网格与声学特征都来自它，对齐文件钉住它的 `scoreSha256`。
 
 ```bash
 uv --directory pipeline run --frozen python align_audio.py \
-  -s <mvt_dir>/score/study.musicxml \
-  --feature-score <mvt_dir>/score/full.mxl \
-  --reduction-map <mvt_dir>/score/study.reduction-map.json \
+  -s <mvt_dir>/score/full.mxl \
   -a <mvt_dir>/audio/<recording-id>.<ext> \
   -o <mvt_dir>/alignments/<recording-id>.json \
   --recording-id <recording-id> \
@@ -104,18 +102,16 @@ uv --directory pipeline run --frozen python align_audio.py \
 
 ```bash
 uv --directory pipeline run --frozen python align_audio.py \
-  -s <mvt_dir>/score/study.musicxml \
-  --feature-score <mvt_dir>/score/full.mxl \
-  --reduction-map <mvt_dir>/score/study.reduction-map.json \
+  -s <mvt_dir>/score/full.mxl \
   -a <mvt_dir>/audio/<recording-id>.<ext> \
   -o <mvt_dir>/alignments/<recording-id>.json \
   --recording-id <recording-id> \
   --label "<Conductor / Orchestra (Year)>" \
   --end-sec <verified_end_sec> \
-  --anchors /tmp/<recording-id>_anchors.json
+  --anchors <work_dir>/sources/<recording-id>-anchors.json
 ```
 
-循环精修直至：`longWaitBarCount == 0`、`silenceBarCount == 0`（对全部发声小节）、零 `confidence == 0` 卡死点、中段 RMS 地标全部 `< 0.7 s`。清理临时 `/tmp/*_anchors.json`。
+循环精修直至：`longWaitBarCount == 0`、`silenceBarCount == 0`（对全部发声小节）、零 `confidence == 0` 卡死点、中段 RMS 地标全部 `< 0.7 s`。最终锚点文件留在 `<work_dir>/sources/`，保证用同样参数重跑能逐点复现对齐；任何手工改点只写进 `<recording-id>.override.json`，绝不直接改 `alignments/<recording-id>.json`。
 
 ---
 

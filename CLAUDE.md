@@ -6,12 +6,12 @@ Turns classical works (mostly symphonies) into score-following commentary videos
 
 ```text
 work bundle (FERMATA_WORKS_DIR/<work>/)   →   render(t)                         →   fermata-export (CLI)
-  score: study.musicxml + full.mxl              full score + camera + highlights      headless Chrome frame capture
+  score: full.mxl (+ condensed.musicxml)        full score + camera + highlights      headless Chrome frame capture
   audio/<stem> + alignments/<stem>.json         form timeline · BeatMap · commentary  → ffmpeg → MP4 + chapters
   guide/{form,motifs,commentary,beatmap}.json
 ```
 
-- `pipeline/` (Python, run by agents through the CLI) builds the bundle: find/split audio, reduce the score, align, author and verify the guide.
+- `pipeline/` (Python, run by agents through the CLI) builds the bundle: find/split audio, prepare the score, align, author and verify the guide.
 - `web/` holds the one renderer. The workbench (`npm run dev`) is only for previewing and hand-tuning alignment; export runs only through `fermata-export`.
 
 ## Commands
@@ -22,7 +22,7 @@ work bundle (FERMATA_WORKS_DIR/<work>/)   →   render(t)                       
 
 ## Rules that must not break
 
-- **`study.musicxml` is the canonical spine.** Alignments pin its `scoreSha256`, and the measure grid comes from it. `full.mxl` is what gets displayed, mapped onto that grid by `study.reduction-map.json`. Never delete or regenerate these casually: doing so silently invalidates every alignment.
+- **`score/full.mxl` is the canonical score.** `pipeline/prepare_score.py` builds it from `score/source.mxl` so its bars match `work.json` exactly (recipe in `full.prepare.json`); every tool and the renderer read it as-is, and alignments pin its `scoreSha256`. `condensed.musicxml` is display-only. Never regenerate `full.mxl` casually: it invalidates every alignment.
 - **Time is 480-TPQ integer ticks; an uncounted pickup is measure `m = 0`.** Ticks and times must be monotonic, enforced by `web/src/core/invariants.ts` and `pipeline/invariants.py`.
 - **Alignment files are immutable.** `alignments/<stem>.json` comes from `pipeline/align_audio.py`; manual calibration lives only in `<stem>.override.json`.
 - **Preview equals export.** The workbench must show exactly what `fermata-export` renders: one `render(t)`, with preview driving `t` from the audio clock. Existing capture-only or preview-only branches in score-verovio are defects to converge; never add new ones.

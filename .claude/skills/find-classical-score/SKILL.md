@@ -63,7 +63,7 @@ Search `imslp.org` **regardless** of Tier 1–2 hits:
 
 ## 3. Mandatory Candidate Audit & Ingestion Gate (`fermata`)
 
-**Every acquired candidate score MUST pass all six checks below BEFORE running `reduce_study_score.py`, authoring guides, or aligning audio.** If defects are found, fix them in the canonical `full.mxl` first (or reject the candidate for a better source) so downstream Study Score, BeatMap, alignment, and rendering inherit clean data.
+**Every acquired candidate score MUST pass all six checks below BEFORE running `prepare_score.py`, authoring guides, or aligning audio.** If defects are found, fix them in the canonical `full.mxl` first (or reject the candidate for a better source) so downstream Study Score, BeatMap, alignment, and rendering inherit clean data.
 
 ### Step 3.1: Convert & Inspect Provenance
 - Convert `.mscz` or `.mid` via local MuseScore Studio CLI:
@@ -99,16 +99,15 @@ Search `imslp.org` **regardless** of Tier 1–2 hits:
   - **Extreme MIDI range scan** across all parts (flag notes outside plausible instrument range, allowing legitimate extremes like contrabassoon B♭0 = MIDI 22).
 
 ### Step 3.6: Mandatory Canonicalization Gate (`pipeline/prepare_score.py`)
-- Store the untouched downloaded file under private `<work_dir>/sources/` and produce the canonical `<mvt_dir>/score/full.mxl` via `prepare_score.py` (**never** rely on the runtime renderer to repair dirty scores):
+- Keep the untouched download under private `<work_dir>/sources/`. Put the chosen source (with any audited corrections applied, listed in `sources/corrections.json`) at `<mvt_dir>/score/source.mxl`, then produce the canonical `<mvt_dir>/score/full.mxl` via `prepare_score.py` (**never** rely on the runtime renderer to repair dirty scores). It also writes `full.prepare.json` so the result can be rebuilt:
   ```bash
   uv --directory pipeline run --frozen python prepare_score.py \
-    --input <work_dir>/sources/<raw_score>.mxl \
+    --input <mvt_dir>/score/source.mxl \
     --output <mvt_dir>/score/full.mxl \
     --json
   ```
 - Silent lead-in bars / leading rests: add `--drop-leading-bars N` / `--trim-opening-ticks T` (the trimmed first bar becomes pickup `m = 0`). Marks before the new start collapse onto it; of the tempos there, only the one in effect at the new start is kept.
 - Inspect `candidates` in the `--json` report against the IMSLP PDF. Approve whole-orchestra agogic/tempo words text by text in a decisions file (`{"<measure>": ["<exact text>", ...]}`; never approve player techniques such as `pizz.` or `mit Dämpfer`) and rerun with `--decisions <decisions.json>`, so every systemic tempo lives once on Part 1 as a native `<tempo>` and all SMuFL metronome PUA characters upgrade to native `<metronome>`. `prepare_score.py --check --input <mvt_dir>/score/full.mxl --json` (add `--work <work_dir> --movement-id <mvt>` once `work.json` exists, to check every bar against its meter) must exit `0` (`1` = needs canonicalization, `2` = bad flags/input, `3` = duration/PUA defects, `4` = conflicting tempos).
-- After `reduce_study_score.py`, confirm **zero** `Bar duration sum differs from MeterSpec total` warnings.
 - If a movement bundle already exists, run `uv --directory pipeline run --frozen python xcheck_cards.py <movement_dir>`.
 
 ## 4. Output Format
@@ -118,4 +117,4 @@ Present a concise structured report:
 2. **Candidate Score Comparison Table** (`Platform | Source Edition | Format | Completeness | Editorial Trust | License | Direct Link | Notes`)
 3. **Authoritative Reference PDFs (IMSLP)** (Critical Full Score + Piano Reduction with IMSLP IDs & plate numbers)
 4. **Candidate Audit Report** (provenance, transpositions, measure-duration/split-bar check, bar-number/repeat/meter comparison, pitch spot-check results, defects fixed, and any remaining caveats)
-5. **Next Ingestion Steps** (conversion, cleanup, or `reduce_study_score.py` commands)
+5. **Next Ingestion Steps** (conversion, corrections, `prepare_score.py` and `condense_score.py` commands)

@@ -66,9 +66,10 @@ Each work directory under `FERMATA_WORKS_DIR` (or `web/public/works/`) follows a
 ├── i18n/zh-CN.json                   # Optional sparse text-only locale overlay
 └── movements/<movement-id>/
     ├── score/
-    │   ├── full.mxl                  # Full orchestral MusicXML / MXL (optional)
-    │   ├── study.musicxml            # Condensed score (also the canonical measure grid)
-    │   └── study.reduction-map.json  # Source-to-study staff provenance map
+    │   ├── source.mxl                # Source edition as acquired (input to prepare_score.py)
+    │   ├── full.mxl                  # Canonical full score: bar grid, alignment pin, Full view
+    │   ├── full.prepare.json         # Recipe: source hash, prepare flags, output hash
+    │   └── condensed.musicxml        # Display-only 4–6 staff condensed score
     ├── guide/
     │   ├── form.json                 # Two-level form sections
     │   ├── motifs.json               # Semantic motif definitions & spans (v2)
@@ -116,7 +117,8 @@ uv run pytest
 
 Always invoke pipeline scripts through `uv run` (for example `uv run python align_audio.py --help`):
 
-- `reduce_study_score.py` — `music21`-based orchestral condensation (full orchestral score → 4–6 staff concert-pitch condensed score + `*.reduction-map.json`).
+- `prepare_score.py` — Offline canonicalizer: source edition → `full.mxl` whose bars match `work.json` exactly (lead-in/pickup trimming, multi-rests, rounded tuplets, glyph and duplicate-tempo hygiene), plus a `full.prepare.json` recipe.
+- `condense_score.py` — `music21`-based condensation of the canonical full score into the 4–6 staff `condensed.musicxml` (display only).
 - `split_movements.py` — Adaptive RMS silence-gap detection, CUE parsing, and zero-reencode lossless splitting of continuous multi-movement recordings into verified movement tracks.
 - `align_audio.py` — SyncToolbox symbolic 50 Hz `MrMsDTW` alignment with `estimate_tuning`, HPF+AGC `ppp` resilience, sub-bar curvature refinement, `--anchors`, dual-recording `--cross-check`, and `inputBinding` provenance.
 - `inspect_score_facts.py` — Inspect score facts for guides and direction. Batch short passages with [`evidence --window ...`](docs/score-evidence-pilot.md) or group motif matches with `match --by-onset`.

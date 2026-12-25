@@ -36,13 +36,15 @@ description: End-to-end production workflow for turning a complete symphony (or 
    mscore -o <work_dir>/sources/<mvt>_raw.mxl <input>.mscz
    ```
 2. **对照 IMSLP 权威 PDF 核对并修正 `<part-list>` / 移调 / 反复 / 弱起**：确认是否存在弱起小节（`m = 0`）、全休止引导小节、拍号/调号变化、不规则小节（`irregularBars`）及反复记号。
-3. **运行 `prepare_score.py` 生成唯一权威正本 `score/full.mxl`**：
+3. **运行 `prepare_score.py` 生成唯一权威正本 `score/full.mxl`**：原始下载留在 `sources/` 不动；选定（必要时按审计校正，校正清单记入 `sources/corrections.json`）的源版本放到 `<mvt_dir>/score/source.mxl`，再：
    ```bash
    uv --directory pipeline run --frozen python prepare_score.py \
-     --input <work_dir>/sources/<mvt>_raw.mxl \
+     --input <mvt_dir>/score/source.mxl \
      --output <mvt_dir>/score/full.mxl \
+     --work <work_dir> --movement-id <mvt> \
      --json
    ```
+   同目录会写出 `full.prepare.json`（源哈希、参数、产物哈希），用来复现。
    根据 `--json` 输出的 `candidates` 对照 IMSLP 总谱确认全团级速度/表情词，在 decisions 文件中逐条批准原文（`{"<小节>": ["<原文>"]}`，演奏法如 `pizz.` 不得批准），再以 `--decisions <decisions.json>` 将其唯一落位到首行 `<tempo>`，确保 `prepare_score.py --check --input <mvt_dir>/score/full.mxl --json` 零错误通过（退出码 `0`）。
 
 ---
@@ -72,9 +74,10 @@ description: End-to-end production workflow for turning a complete symphony (or 
   movements/
     mvt1/
       score/
-        full.mxl                   # Stage 1 规范化后的权威完整总谱
-        study.musicxml             # Stage 4 生成的 4–6 行缩编谱
-        study.reduction-map.json   # Stage 4 生成的声部与前置裁切映射
+        source.mxl                 # Stage 1 选定的源版本（如有校正，见 sources/corrections.json）
+        full.mxl                   # Stage 1 prepare_score.py 产出的规范总谱：小节网格、对齐钉住的哈希、完整总谱视图
+        full.prepare.json          # prepare_score.py 回执：源哈希、参数、产物哈希
+        condensed.musicxml         # Stage 4 生成的 4–6 行缩编谱（仅供显示）
       guide/
         form.json                  # Stage 6 曲式分段
         motifs.json                # Stage 6 音符级动机标注（Schema v3，绑定 staffRosterHash）
@@ -92,26 +95,27 @@ description: End-to-end production workflow for turning a complete symphony (or 
     mvt2/ ...
 ```
 
-在 `work.json` 中为每个乐章填齐 `id`、`index`、`title`、`tempoMarking`、`keySignature`、`timeSignature`、`meter`（拍号、`totalMeasures`、按需填写的 `changes` 和 `irregularBars`，弱起用 `m = 0` 的实际 tick 数）、`enabledPlugins` 以及 `paths`（`score`、`featureScore`、`fullDisplayScore`、`reductionMap`、`form`、`motifs`、`commentary`、`alignment`，可选 `beatmap`/`lyrics`）。
+在 `work.json` 中为每个乐章填齐 `id`、`index`、`title`、`tempoMarking`、`keySignature`、`timeSignature`、`meter`（拍号、`totalMeasures`、按需填写的 `changes` 和 `irregularBars`，弱起用 `m = 0` 的实际 tick 数）、`enabledPlugins` 以及 `paths`（`score` = `score/full.mxl`、`condensedScore` = `score/condensed.musicxml`、`form`、`motifs`、`commentary`、`alignment`，可选 `beatmap`/`lyrics`）。
 
 ---
 
 ## Stage 4：生成缩编谱（逐乐章）
 
-对每个乐章的 `score/full.mxl` 运行缩编脚本，生成 4–6 行实音缩编谱 及伴生 `study.reduction-map.json`：
+对每个乐章的规范总谱 `score/full.mxl` 运行缩编脚本，生成 4–6 行实音缩编谱（只用于缩编谱视图，不影响对齐）：
 
 ```bash
-uv --directory pipeline run --frozen python reduce_study_score.py \
+uv --directory pipeline run --frozen python condense_score.py \
   -i <mvt_dir>/score/full.mxl \
-  -o <mvt_dir>/score/study.musicxml
+  -o <mvt_dir>/score/condensed.musicxml
 ```
 
 按需配合常用参数：
 - `--max-staves 5`：控制缩编谱行数（默认 5 行）；
-- `--key-fifths` / `--key-timeline 'm:fifths,...'`：MIDI/社区谱调号丢失时注入权威实音调号时间线；
-- `--keep-empty-leadin`：默认会自动裁掉 MIDI 开头全休止引导小节并记录在 `reduction-map.json`，确需保留时传入。
+- `--key-fifths` / `--key-timeline 'm:fifths,...'`：MIDI/社区谱调号丢失时注入权威实音调号时间线。
 
-**核验点**：确认 `study.musicxml` 与 `study.reduction-map.json` 同时生成，且总小节数和弱起 `m = 0` 与 `work.json` 的 `meter` 完全一致。
+前奏空小节、弱起裁切都已在 Stage 1 的 `prepare_score.py` 完成，这里不再处理。
+
+**核验点**：`condensed.musicxml` 的总小节数和弱起 `m = 0` 与 `work.json` 的 `meter` 完全一致。
 
 ---
 
@@ -121,9 +125,7 @@ uv --directory pipeline run --frozen python reduce_study_score.py \
 
 ```bash
 uv --directory pipeline run --frozen python align_audio.py \
-  -s <mvt_dir>/score/study.musicxml \
-  --feature-score <mvt_dir>/score/full.mxl \
-  --reduction-map <mvt_dir>/score/study.reduction-map.json \
+  -s <mvt_dir>/score/full.mxl \
   -a <mvt_dir>/audio/<recording-id>.flac \
   -o <mvt_dir>/alignments/<recording-id>.json \
   --recording-id <recording-id> \
