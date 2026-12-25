@@ -86,10 +86,6 @@ export interface MeasureCondenseBinding {
   barLineSegments: BarLineSegmentBinding[]
   /** Per-staff upper ink top Y in this specific measure (populated only when topPinnedEls is non-empty). */
   staffUpperInkTopY?: Float32Array
-  /** Per-staff flag indicating required non-note notation (dynamics, hairpins, ties, etc.) */
-  staffHasRequiredNotation: boolean[]
-  /** Any cross-staff endpoint pairs discovered (e.g. cross-staff slur/tie) */
-  coupledPairs: Array<[number, number]>
   /** World-space single-staff text boxes owned by this measure (used for cross-measure barline gaps). */
   textBoxes?: MeasureTextBox[]
   appliedVersion: number
@@ -348,8 +344,6 @@ export function indexMeasureCondenseBinding(
     top: number
     bottom: number
   }> = []
-  const staffHasRequiredNotation = new Array<boolean>(staffCount).fill(false)
-  const coupledPairs: Array<[number, number]> = []
 
   let fallbackStaffCursor = 0
 
@@ -479,19 +473,12 @@ export function indexMeasureCondenseBinding(
     if (staffCount === 0) continue
 
     let ownerIdx: number | null = parseFirstStaffNumber(gEl.getAttribute('data-staff'), staffCount)
-
-    const startRef = stripHash(gEl.getAttribute('data-startid'))
-    const endRef = stripHash(gEl.getAttribute('data-endid'))
-    const startStaff =
-      startRef !== null ? (noteToStaffIdx.get(startRef) ?? restToStaffIdx.get(startRef) ?? null) : null
-    const endStaff =
-      endRef !== null ? (noteToStaffIdx.get(endRef) ?? restToStaffIdx.get(endRef) ?? null) : null
-
-    if (startStaff !== null && endStaff !== null && startStaff !== endStaff) {
-      coupledPairs.push([startStaff, endStaff])
-    }
     if (ownerIdx === null) {
-      ownerIdx = startStaff ?? endStaff
+      const startRef = stripHash(gEl.getAttribute('data-startid'))
+      const endRef = stripHash(gEl.getAttribute('data-endid'))
+      ownerIdx =
+        (startRef !== null ? (noteToStaffIdx.get(startRef) ?? restToStaffIdx.get(startRef) ?? null) : null) ??
+        (endRef !== null ? (noteToStaffIdx.get(endRef) ?? restToStaffIdx.get(endRef) ?? null) : null)
     }
     let measuredBox: {
       left?: number
@@ -540,18 +527,6 @@ export function indexMeasureCondenseBinding(
           })
         }
       }
-      // M11: Count meaningful staff-attached notation as activity for that staff
-      if (
-        cls === 'dynam' ||
-        cls === 'dir' ||
-        cls === 'hairpin' ||
-        cls === 'fermata' ||
-        cls === 'pedal' ||
-        cls === 'slur' ||
-        cls === 'tie'
-      ) {
-        staffHasRequiredNotation[ownerIdx] = true
-      }
     }
   }
 
@@ -598,8 +573,6 @@ export function indexMeasureCondenseBinding(
     topPinnedEls,
     suppressedEls: suppressedEls.length > 0 ? suppressedEls : undefined,
     barLineSegments,
-    staffHasRequiredNotation,
-    coupledPairs,
     textBoxes: textBoxes.length > 0 ? textBoxes : undefined,
     appliedVersion: -1,
   }

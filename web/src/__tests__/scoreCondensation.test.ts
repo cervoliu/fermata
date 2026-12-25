@@ -29,10 +29,7 @@ import {
   runPagedEngraving,
   stripMultipleRestDirectives,
 } from '../plugins/score-verovio/verovioToolkit'
-import {
-  buildStaffActivityIndex,
-  findVisibleMeasureRange,
-} from '../plugins/score-verovio/staffActivity'
+import { findVisibleMeasureRange } from '../plugins/score-verovio/staffActivity'
 import {
   buildDefaultMeasureInkTable,
   buildIdentityFrameLayout,
@@ -825,30 +822,13 @@ describe('Verovio full-score integration: MEI condensation & C4 downbeat timemap
   }, 20000)
 })
 
-describe('Scroll-mode adaptive staff condensation (H5, H7, M4, M7, M8, M9, M11)', () => {
+describe('Scroll-mode adaptive staff condensation (H5, H7, M4, M7, M8, M9)', () => {
   const sampleStaffGeoms: StaffGeom[] = [
     { staffIdx: 0, label: 'Flute', topY: 1000, bottomY: 1720, centerY: 1360, height: 720, lineCount: 5 },
     { staffIdx: 1, label: 'Harp I (1)', topY: 3000, bottomY: 3720, centerY: 3360, height: 720, lineCount: 5 },
     { staffIdx: 2, label: 'Harp I (2)', topY: 4500, bottomY: 5220, centerY: 4860, height: 720, lineCount: 5 },
     { staffIdx: 3, label: 'Violin I', topY: 6500, bottomY: 7220, centerY: 6860, height: 720, lineCount: 5 },
   ]
-
-  it('couples grand-staff pairs and treats required staff notation as activity (M11)', () => {
-    const notes = [
-      [false, true, false, true], // m0: Harp I upper active -> must also activate Harp I lower (idx 2)
-      [false, false, false, true], // m1: Violin I only
-      [false, false, false, false], // m2: silent notes, but Flute has pre-entry dynamic
-    ]
-    const notation = [
-      [false, false, false, false],
-      [false, false, false, false],
-      [true, false, false, false],
-    ]
-    const index = buildStaffActivityIndex(4, 3, [[0], [1, 2], [3]], notes, notation)
-    expect(Array.from(index.measureActivity[0])).toEqual([0, 1, 1, 1])
-    expect(Array.from(index.measureActivity[1])).toEqual([0, 0, 0, 1])
-    expect(Array.from(index.measureActivity[2])).toEqual([1, 0, 0, 0])
-  })
 
   it('preserves exact identity for overview and places rigid grand staves with local clearance', () => {
     const idLayout = buildIdentityFrameLayout(4, 480, 7740)

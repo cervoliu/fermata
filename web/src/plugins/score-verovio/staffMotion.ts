@@ -106,19 +106,6 @@ export function computePlacementScreenY(
   return out
 }
 
-export function computePlacementPosKey(
-  placement: Placement,
-  blocks: readonly RigidBlock[],
-  screenY: Float64Array
-): string {
-  let key = ''
-  for (let i = 0; i < placement.blocks.length; i++) {
-    const s0 = blocks[placement.blocks[i]].startStaff
-    key += `${Math.round(screenY[s0])},`
-  }
-  return key
-}
-
 /**
  * Strict 0.00 px verification of `visBlocks` at `placement` over `worldWindow`:
  *   - Enforces full cross-staff dependency closure over `worldWindow`
