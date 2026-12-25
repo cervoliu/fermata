@@ -1,5 +1,7 @@
 # 总谱自动导播算法第一性原理调研
 
+> **历史调研**：针对旧基线 `d77613a`。§1 的缺陷已在现行实现中全部移除，§3.2 的目标函数和参数也已被实现取代；现行设计见 [director-architecture-decisions.md](director-architecture-decisions.md)。§2 文献与 §4 消融仍是设计依据。文中代码行号指向旧版本。
+>
 > 本文替代已删除的历史试点基准（`director-benchmark`、`director-row-changes`、`director-reference`、`guide-handoff-verification`、`agent-guided-listening`）。所有结论来自四路独立调研：音乐学与 MIR 文献、视觉人体工学与控制数学、本库 14 个完整交响乐章实证消融（183.5 分钟实录音频），以及对 `main`（`d77613a`）源码的逐行结构审计。架构决策见 [director-architecture-decisions.md](director-architecture-decisions.md)。
 
 ---

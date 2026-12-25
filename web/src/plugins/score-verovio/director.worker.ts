@@ -1,7 +1,7 @@
 /**
  * Dedicated ES module Web Worker for off-thread auto-director planning (ADR-5 item 3).
  *
- * Keeps 0.4–1.4 s Mahler-9 Semi-Markov DAG optimization completely off the main UI thread.
+ * Keeps the semi-Markov DAG optimization (about 1–3 s per movement) off the main UI thread.
  * Maintains a small LRU scene cache (size 3) so viewport resizes and recording rebinds transfer
  * only a few KB instead of re-cloning multi-megabyte `SceneInkGeometry` Float32 profiles.
  */

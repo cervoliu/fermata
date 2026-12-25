@@ -375,7 +375,7 @@ export interface DirectionFocusShotSpec extends DirectionShotBase {
   intent?: 'focus'
   /** Hard required MusicXML StaffRefs (never silently dropped). */
   primary: StaffRef[]
-  /** Priority-ordered optional MusicXML StaffRefs admitted while >= 24px readability holds. */
+  /** Priority-ordered optional MusicXML StaffRefs admitted while they still fit at 18 px. */
   context?: StaffRef[]
   /** Optional auto-completion after primary + context (`'none'` default). */
   fill?: DirectionFillPolicy

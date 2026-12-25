@@ -188,7 +188,7 @@ export function entranceAverage(start: number, end: number, readiness: number): 
 export function readabilityAtPx(px: number, params: DirectorParams): number {
   const r18 = params.readabilityByTier[18] ?? 1.0
   const r24 = params.readabilityByTier[24] ?? 1.12
-  const r32 = params.readabilityByTier[32] ?? 1.18
+  const r32 = params.readabilityByTier[32] ?? 1.17
   if (px <= 18) return r18
   if (px === 24) return r24
   if (px >= 32) return r32
