@@ -1,11 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import {
-  classifyPartFamily,
-  FAMILY_DEFAULTS,
-  parseMusicXmlMetadata,
-} from '../core/musicXmlParser'
+import { classifyPartFamily, FAMILY_DEFAULTS } from '../core/partFamilies'
 import { normalizeAlignmentPoints } from '../core/workLoader'
 import {
   barBeatToTick,
@@ -146,39 +142,6 @@ describe('MusicXML deterministic parser invariants', () => {
     expect(classifyPartFamily('Bass Solo').id).toBe('vocal')
   })
 
-  it('handles <backup>/<forward> polyphonic pickup and opening key mode without cross-bar leakage', () => {
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
-    <score-partwise version="3.1">
-      <work><work-title>Poly Pickup Test</work-title></work>
-      <part-list>
-        <score-part id="P1"><part-name>Piano</part-name></score-part>
-      </part-list>
-      <part id="P1">
-        <measure number="0" implicit="yes">
-          <attributes>
-            <divisions>4</divisions>
-            <key><fifths>0</fifths></key>
-            <time><beats>4</beats><beat-type>4</beat-type></time>
-          </attributes>
-          <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
-          <backup><duration>4</duration></backup>
-          <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><type>quarter</type></note>
-        </measure>
-        <measure number="1">
-          <attributes><key><fifths>1</fifths><mode>minor</mode></key></attributes>
-          <note><pitch><step>E</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
-        </measure>
-      </part>
-    </score-partwise>`
-
-    const parsed = parseMusicXmlMetadata(xml, 'test.xml')
-    expect(parsed.meter.irregularBars).toEqual([{ m: 0, ticks: 480 }])
-    expect(parsed.meter.totalMeasures).toBe(1)
-    // Must stay C major (not leak bar 1's minor mode into bar 0's fifths=0 -> A minor!)
-    expect(parsed.keyFifths).toBe(0)
-    expect(parsed.keyMode).toBe('major')
-    expect(parsed.keySignature).toBe('C major')
-  })
 })
 
 describe('Alignment JSON contract & monotonicity invariants', () => {

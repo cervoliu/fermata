@@ -46,8 +46,6 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
     title: bundle.title,
     tempoMarking: bundle.tempoMarking,
     keySignature: bundle.keySignature,
-    keyFifths: bundle.keyFifths,
-    keyMode: bundle.keyMode,
     timeSignature: bundle.timeSignature,
     historicalNote: bundle.historicalNote,
     meter: {
@@ -64,7 +62,6 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
     enabledPlugins: [...bundle.enabledPlugins],
     scoreMeasureOffset: bundle.scoreMeasureOffset,
     partLabels: { ...bundle.partLabels },
-    isExternalImport: bundle.isExternalImport ? true : undefined,
     form: bundle.form.map((sec) => ({
       ...sec,
       subs: sec.subs.map((sub) => ({ ...sub })),
@@ -226,16 +223,9 @@ export async function buildRenderSessionSnapshotFromPrepared(
   const xmlBytesArr = new TextEncoder().encode(resolved.xml)
   const xmlSha256 = await sha256Bytes(xmlBytesArr)
 
-  const scoreSource: FrozenScore['source'] = bundle.isExternalImport
-    ? 'external'
-    : bundle.fullScoreUrl
-      ? 'catalog'
-      : 'catalog-replacement'
-
   const frozenScore: FrozenScore = {
     edition: resolved.edition,
     mode,
-    source: scoreSource,
     xmlSha256,
     xmlBytes: xmlBytesArr.byteLength,
     normalizedForDisplay: true,

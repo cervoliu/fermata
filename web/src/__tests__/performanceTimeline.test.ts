@@ -228,7 +228,6 @@ describe('PerformanceTimeline & repeat/volta support', () => {
       score: {
         edition: 'study',
         mode: 'scroll',
-        source: 'catalog',
         xmlSha256: 'a'.repeat(64),
         xmlBytes: 1000,
         normalizedForDisplay: true,

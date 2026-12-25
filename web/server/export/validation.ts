@@ -9,7 +9,7 @@ import { validateMeterSpec } from '../../src/core/invariants'
 import { isValidMeasureSegments } from '../../src/core/performanceTimeline'
 import type { MeterSpec } from '../../src/core/types'
 import { isExportPresetId } from '../../src/export/presets'
-import { isValidAlignmentPoints, isValidGlobalDelayMs, isValidSha256 } from '../alignCache'
+import { isValidAlignmentPoints, isValidGlobalDelayMs, isValidSha256 } from '../alignmentFormat'
 
 const execFileAsync = promisify(execFile)
 const DISALLOWED_FORMATS = new Set(['hls', 'applehttp', 'concat', 'm3u8', 'dash'])
@@ -56,13 +56,6 @@ export function validateRenderSessionSnapshot(
   }
   if (raw.score.mode !== 'scroll' && raw.score.mode !== 'paged') {
     return { ok: false, message: 'Invalid score scroll mode.' }
-  }
-  if (
-    raw.score.source !== 'catalog' &&
-    raw.score.source !== 'catalog-replacement' &&
-    raw.score.source !== 'external'
-  ) {
-    return { ok: false, message: 'Invalid score source.' }
   }
   if (typeof raw.score.xmlSha256 !== 'string' || !isValidSha256(raw.score.xmlSha256)) {
     return { ok: false, message: 'Invalid score xmlSha256.' }

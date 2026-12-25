@@ -148,7 +148,7 @@ function formatHelp(): string {
     '  --bundle <dir>         Render directly from a portable session directory',
     '  --save-bundle <dir>    Export prepared sealed session as a portable directory',
     '  --audio <file>         Explicit external recording audio file (FLAC/WAV/MP3/M4A)',
-    '  --alignment <file>     Explicit alignment JSON (otherwise reads work alignments/<stem>.json + .override.json, or pipeline/cache for external audio)',
+    '  --alignment <file>     Explicit alignment JSON (otherwise reads work alignments/<stem>.json + .override.json)',
     '  --label <text>         Recording label override',
     '  --recording-credit <t> Work-level title/outro recording credit override (empty string suppresses credit)',
     '  --locale <code>        Locale code (default: en)',
@@ -426,7 +426,6 @@ export async function runCliMain(argv: string[]): Promise<number> {
                   hasOverride: Boolean(r.hasOverride),
                   ...(r.alignment ? { durationSec: r.alignment.durationSec } : {}),
                   ...(r.warning ? { warning: r.warning } : {}),
-                  ...(r.canRealign ? { canRealign: true } : {}),
                 })),
                 warnings: disc.warnings,
               }

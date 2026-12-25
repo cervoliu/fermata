@@ -104,11 +104,6 @@ export function verifyWorkerCapability(
   return { ok: false, reason: 'Invalid worker capability token' }
 }
 
-export function hasContentType(req: IncomingMessage, expectedPrefix: string): boolean {
-  const ct = (req.headers['content-type'] ?? '').toLowerCase()
-  return ct.startsWith(expectedPrefix)
-}
-
 export function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body)
   res.statusCode = status

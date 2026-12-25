@@ -11,7 +11,6 @@ import {
   totalMovementTicks,
 } from '../core/tickMapper'
 import { assertMeterSpecValid, FermataInvariantError, validateMeterSpec } from '../core/invariants'
-import { parseMusicXmlMetadata } from '../core/musicXmlParser'
 import { computeFramePlan } from '../export/framePlan'
 import { validateRenderSessionSnapshot } from '../../server/export/validation'
 import type { MeterSpec } from '../core/types'
@@ -155,85 +154,6 @@ describe('segmented MeterSpec & tickMapper', () => {
     ).toBeTruthy()
   })
 
-  it('extracts mid-movement meter changes in parseMusicXmlMetadata', () => {
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="4.0">
-  <work><work-title>Meter Test</work-title></work>
-  <part-list><score-part id="P1"><part-name>Violin 1</part-name></score-part></part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes><divisions>1</divisions><key><fifths>-1</fifths></key><time><beats>6</beats><beat-type>4</beat-type></time></attributes>
-      <note><pitch><step>F</step><octave>4</octave></pitch><duration>6</duration></note>
-    </measure>
-    <measure number="2">
-      <attributes><time><beats>9</beats><beat-type>4</beat-type></time></attributes>
-      <note><pitch><step>A</step><octave>4</octave></pitch><duration>9</duration></note>
-    </measure>
-    <measure number="3">
-      <attributes><time><beats>6</beats><beat-type>4</beat-type></time></attributes>
-      <note><pitch><step>C</step><octave>5</octave></pitch><duration>6</duration></note>
-    </measure>
-  </part>
-</score-partwise>`
-    const parsed = parseMusicXmlMetadata(xml, 'test.musicxml')
-    expect(parsed.timeSignature).toBe('6/4 · 9/4')
-    expect(parsed.meter).toEqual({
-      numerator: 6,
-      denominator: 4,
-      totalMeasures: 3,
-      changes: [
-        { m: 2, numerator: 9, denominator: 4 },
-        { m: 3, numerator: 6, denominator: 4 },
-      ],
-    })
-
-    // 6/8 with divisions=1 and quarter-note pickup (dur=1 -> 480 ticks) + short closing bar (dur=2 -> 960 ticks)
-    const pickupXml = `<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="4.0">
-  <part-list><score-part id="P1"><part-name>Violin 1</part-name></score-part></part-list>
-  <part id="P1">
-    <measure number="0" implicit="yes">
-      <attributes><divisions>1</divisions><time><beats>6</beats><beat-type>8</beat-type></time></attributes>
-      <note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration></note>
-    </measure>
-    <measure number="1">
-      <note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration></note>
-    </measure>
-  </part>
-</score-partwise>`
-    expect(parseMusicXmlMetadata(pickupXml, 'pickup.musicxml').meter).toEqual({
-      numerator: 6,
-      denominator: 8,
-      totalMeasures: 1,
-      irregularBars: [
-        { m: 0, ticks: 480 },
-        { m: 1, ticks: 960 },
-      ],
-    })
-
-    // Additive numerators (`3+2` -> 5) work for both opening and mid-movement meter changes
-    const additiveXml = `<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="4.0">
-  <part-list><score-part id="P1"><part-name>Violin 1</part-name></score-part></part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes><divisions>2</divisions><time><beats>3+2</beats><beat-type>8</beat-type></time></attributes>
-      <note><pitch><step>C</step><octave>5</octave></pitch><duration>5</duration></note>
-    </measure>
-    <measure number="2">
-      <attributes><time><beats>2+3+2</beats><beat-type>8</beat-type></time></attributes>
-      <note><pitch><step>D</step><octave>5</octave></pitch><duration>7</duration></note>
-    </measure>
-  </part>
-</score-partwise>`
-    expect(parseMusicXmlMetadata(additiveXml, 'additive.musicxml').meter).toEqual({
-      numerator: 5,
-      denominator: 8,
-      totalMeasures: 2,
-      changes: [{ m: 2, numerator: 7, denominator: 8 }],
-    })
-  })
-
   it('validates meter.changes in export snapshot validation and frames across 6/4 -> 9/4 -> 6/4', () => {
     const totalTicks = totalMovementTicks(BRAHMS3_M1_METER)
     const alignment = [
@@ -266,7 +186,6 @@ describe('segmented MeterSpec & tickMapper', () => {
       score: {
         edition: 'study',
         mode: 'scroll',
-        source: 'catalog',
         xmlSha256: 'a'.repeat(64),
         xmlBytes: 1000,
         normalizedForDisplay: true,
@@ -301,60 +220,4 @@ describe('segmented MeterSpec & tickMapper', () => {
     expect(validateRenderSessionSnapshot(badSnap).ok).toBe(false)
   })
 
-  it('handles mid-bar <divisions>, exact rational half-tick parity, and upper bounds', () => {
-    const midDivXml = `<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="4.0">
-  <part-list><score-part id="P1"><part-name>Violin 1</part-name></score-part></part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
-      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration></note>
-      <attributes><divisions>4</divisions></attributes>
-      <note><pitch><step>D</step><octave>4</octave></pitch><duration>8</duration></note>
-    </measure>
-    <measure number="2">
-      <note><pitch><step>E</step><octave>4</octave></pitch><duration>16</duration></note>
-    </measure>
-  </part>
-</score-partwise>`
-    expect(parseMusicXmlMetadata(midDivXml, 'mid-div.xml').meter).toEqual({
-      numerator: 4,
-      denominator: 4,
-      totalMeasures: 2,
-    })
-
-    // Exact rational half-up parity with Python: 715 / 704 * 480 = 487.5 -> 488
-    const halfTickXml = `<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="4.0">
-  <part-list><score-part id="P1"><part-name>Violin 1</part-name></score-part></part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes><divisions>704</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
-      <note><pitch><step>C</step><octave>4</octave></pitch><duration>715</duration></note>
-    </measure>
-    <measure number="2">
-      <note><pitch><step>D</step><octave>4</octave></pitch><duration>2816</duration></note>
-    </measure>
-  </part>
-</score-partwise>`
-    expect(parseMusicXmlMetadata(halfTickXml, 'half-tick.xml').meter).toEqual({
-      numerator: 4,
-      denominator: 4,
-      totalMeasures: 1,
-      irregularBars: [{ m: 0, ticks: 488 }],
-    })
-
-    // Bounds prevent Int32 overflow and DoS dense allocation
-    expect(
-      validateMeterSpec({ numerator: 4, denominator: 4, totalMeasures: 100_001 })
-    ).toBeTruthy()
-    expect(
-      validateMeterSpec({
-        numerator: 4,
-        denominator: 4,
-        totalMeasures: 4,
-        irregularBars: [{ m: 0, ticks: 2_147_483_648 }],
-      })
-    ).toBeTruthy()
-  })
 })

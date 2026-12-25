@@ -277,7 +277,7 @@ export function applyLocaleOverlay(
   workOv: WorkLocaleOverlay | null,
   mvtOv: MovementLocaleOverlay | null
 ): MovementBundle {
-  if ((!workOv && !mvtOv) || base.isExternalImport) return base
+  if (!workOv && !mvtOv) return base
 
   const nextWork: WorkManifest = workOv
     ? {
@@ -495,7 +495,6 @@ export async function loadMovementBundle(
     reductionMap,
     scoreMeasureOffset: 0,
     partLabels: extractPartLabelsFromXml(musicXml),
-    isExternalImport: false,
     form: compileForm(formRaw.sections, mvt.meter),
     motifs: compileMotifs(motifsRaw.motifs, mvt.meter),
     ...(typeof motifsRaw.staffRosterHash === 'string' &&

@@ -157,7 +157,7 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
           ...(snapshot.recording.segments ? { segments: snapshot.recording.segments } : {}),
           globalDelayMs: snapshot.recording.globalDelayMs,
           isDemoClock: true,
-          syncState: snapshot.recording.syncState ?? 'synced',
+          syncState: snapshot.recording.syncState ?? 'bundled',
         }
 
         const controller = new PlaybackController(bundle.meter, virtualSlot)

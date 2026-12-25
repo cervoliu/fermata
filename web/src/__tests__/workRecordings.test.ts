@@ -6,8 +6,8 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { loadBatchManifest } from '../../server/export/batchRunner'
 import { runCliMain } from '../../server/cli/fermata-export'
+import type { WorkAudioRef } from '../core/types'
 import {
-  createWorkAlignmentBase,
   discoverMovementRecordings,
   loadEffectiveWorkAlignment,
   resetWorkAlignmentOverride,
@@ -18,10 +18,20 @@ import {
 import {
   classifyWorkRelativePath,
   extractWorkPathFromRequestPathname,
+  getAudioFileStem,
   isSafeWorkAudioFileName,
   resolveWritableExternalWorkDir,
 } from '../../server/workPaths'
 import { serveWorkFileWithRange } from '../../server/worksPlugin'
+
+/** Stand-in for pipeline/align_audio.py: write `alignments/<stem>.json` if absent, then load it like the app does. */
+async function writeAlignmentBase(webRoot: string, ref: WorkAudioRef, payload: unknown) {
+  const alignDir = path.join(resolveWritableExternalWorkDir(webRoot, ref.workId)!, 'movements', ref.movementId, 'alignments')
+  fs.mkdirSync(alignDir, { recursive: true })
+  const basePath = path.join(alignDir, `${getAudioFileStem(ref.fileName)}.json`)
+  if (!fs.existsSync(basePath)) fs.writeFileSync(basePath, JSON.stringify(payload, null, 2) + '\n')
+  return loadEffectiveWorkAlignment(webRoot, ref)
+}
 
 function sha256Buf(buf: Buffer | string): string {
   return crypto.createHash('sha256').update(buf).digest('hex')
@@ -181,8 +191,8 @@ describe('work-bundle audio single-owner alignment, security boundaries, Range &
     })
     expect(earlyCal.state).toBe('conflict')
 
-    // Create base atomically (second create-if-absent preserves original bytes)
-    const created = await createWorkAlignmentBase(webRoot, ref, basePayload)
+    // Base alignment as written by pipeline/align_audio.py
+    const created = await writeAlignmentBase(webRoot, ref, basePayload)
     expect(created.state).toBe('ready')
     if (created.state !== 'ready') return
     expect(created.hasOverride).toBe(false)
@@ -317,63 +327,6 @@ describe('work-bundle audio single-owner alignment, security boundaries, Range &
     expect(resolveWritableExternalWorkDir(webRoot, 'bundled-sym')).toBeNull()
   })
 
-  it('flags stale base conflicts as replaceable and atomically replaces base + clears stale override when replaceExisting=true', async () => {
-    const { mvtDir, studyScoreSha256 } = writeMinimalWork(externalWorksDir, 'brahms-sym3', 'm1')
-    const oldAudio = Buffer.from('OLD-AUDIO-V1')
-    const newAudio = Buffer.from('NEW-LOSSLESS-AUDIO-V2')
-    const newAudioSha = sha256Buf(newAudio)
-    const audioPath = path.join(mvtDir, 'audio', 'abbado.flac')
-    fs.writeFileSync(audioPath, newAudio)
-
-    const ref = { workId: 'brahms-sym3', movementId: 'm1', fileName: 'abbado.flac' }
-    const staleBase = makeValidAlignment({
-      recordingId: 'abbado',
-      label: 'Old Abbado',
-      audioSha256: sha256Buf(oldAudio),
-      scoreSha256: studyScoreSha256,
-    })
-    fs.writeFileSync(path.join(mvtDir, 'alignments', 'abbado.json'), JSON.stringify(staleBase), 'utf-8')
-    fs.writeFileSync(
-      path.join(mvtDir, 'alignments', 'abbado.override.json'),
-      JSON.stringify({
-        schemaVersion: 2,
-        updatedAt: new Date().toISOString(),
-        baseSha256: sha256Buf(JSON.stringify(staleBase)),
-        globalDelayMs: 60,
-        points: staleBase.points,
-      }),
-      'utf-8'
-    )
-
-    // Discovery reports conflict with canRealign=true for writable external work
-    const discBefore = await discoverMovementRecordings(webRoot, 'brahms-sym3', 'm1')
-    expect(discBefore.recordings).toHaveLength(1)
-    expect(discBefore.recordings[0].alignment).toBeUndefined()
-    expect(discBefore.recordings[0].warning).toMatch(/audioSha256/i)
-    expect(discBefore.recordings[0].canRealign).toBe(true)
-
-    const freshBase = makeValidAlignment({
-      recordingId: 'abbado',
-      label: 'New Abbado',
-      audioSha256: newAudioSha,
-      scoreSha256: studyScoreSha256,
-      durationSec: 15,
-    })
-
-    // Default createWorkAlignmentBase (replaceExisting=false) refuses to overwrite stale base
-    const noReplace = await createWorkAlignmentBase(webRoot, ref, freshBase)
-    expect(noReplace.state).toBe('conflict')
-
-    // Explicit replaceExisting=true atomically replaces base and removes stale override
-    const replaced = await createWorkAlignmentBase(webRoot, ref, freshBase, { replaceExisting: true })
-    expect(replaced.state).toBe('ready')
-    if (replaced.state !== 'ready') return
-    expect(replaced.alignment.label).toBe('New Abbado')
-    expect(replaced.alignment.durationSec).toBe(15)
-    expect(replaced.hasOverride).toBe(false)
-    expect(fs.existsSync(path.join(mvtDir, 'alignments', 'abbado.override.json'))).toBe(false)
-  })
-
   it('resolves CLI --recording <stem|auto> deterministically and fails fast on ambiguity or unaligned audio', async () => {
     const { mvtDir, studyScoreSha256 } = writeMinimalWork(externalWorksDir, 'brahms-sym3', 'm1')
     const abbadoBytes = Buffer.from('ABBADO-CLI-BYTES')
@@ -405,7 +358,7 @@ describe('work-bundle audio single-owner alignment, security boundaries, Range &
     ).rejects.toThrow(/no alignment base/i)
 
     // Create 1 aligned recording -> both --recording auto and --recording abbado-bpo succeed
-    await createWorkAlignmentBase(
+    await writeAlignmentBase(
       webRoot,
       { workId: 'brahms-sym3', movementId: 'm1', fileName: 'abbado-bpo.m4a' },
       makeValidAlignment({
@@ -426,7 +379,7 @@ describe('work-bundle audio single-owner alignment, security boundaries, Range &
 
     // Add a 2nd aligned recording -> --recording auto fails fast with ambiguity listing stems; explicit stem succeeds
     fs.writeFileSync(karajanPath, karajanBytes)
-    await createWorkAlignmentBase(
+    await writeAlignmentBase(
       webRoot,
       { workId: 'brahms-sym3', movementId: 'm1', fileName: 'karajan-1964.flac' },
       makeValidAlignment({

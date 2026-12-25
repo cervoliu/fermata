@@ -46,15 +46,11 @@ export interface FermataActions {
   seekTime: (timeSec: number) => void
   togglePlay: () => void
   selectRecording: (recordingId: string) => void
-  addLocalRecording: (file: File) => Promise<void>
-  importMusicXml: (file: File) => Promise<void>
   tapSyncCurrentMeasure: (targetMeasure: number, preferredSegmentIndex?: number) => void
   nudgeMeasurePin: (m: number, deltaMs: number, preferredSegmentIndex?: number) => void
   setGlobalDelayMs: (delayMs: number) => void
   importPinsJson: (file: File) => Promise<void>
   exportPinsJson: () => void
-  retryAlignment: (recordingId: string) => void
-  cancelAlignment: (recordingId: string) => Promise<void>
   resetAlignmentToAuto: (recordingId: string) => Promise<void>
   selectWorkMovement: (baseUrl: string, movementId: string) => void
   getActiveAlignment: () => AlignmentPoint[]

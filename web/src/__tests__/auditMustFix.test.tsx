@@ -6,8 +6,7 @@ import path from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { ViteDevServer } from 'vite'
 import { describe, expect, it, vi } from 'vitest'
-import { isValidAlignmentPoints, resolveFeatureScore } from '../../server/alignCache'
-import { fermataAlignPlugin } from '../../server/alignPlugin'
+import { isValidAlignmentPoints } from '../../server/alignmentFormat'
 import { runCliMain } from '../../server/cli/fermata-export'
 import { buildRawWorkMovementAudioFilter } from '../../server/export/ffmpeg'
 import { SessionStore } from '../../server/export/sessionStore'
@@ -43,32 +42,6 @@ describe('Audit must-fix regressions (server, audio sync, i18n, capture fonts)',
     expect(isAuthorizedLocalRequest(makeReq({ host: 'localhost:5173', 'sec-fetch-site': 'none' }), sec).ok).toBe(true)
     expect(isAuthorizedLocalRequest(makeReq({ host: 'localhost:5173', 'sec-fetch-site': 'cross-site' }), sec).ok).toBe(false)
     expect(isAuthorizedLocalRequest(makeReq({ host: 'localhost:5173', 'sec-fetch-site': 'same-site' }), sec).ok).toBe(false)
-  })
-
-  it('rejects symlinked featureScore escapes outside the work directory', () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fermata-feat-sym-'))
-    try {
-      const outside = path.join(tmp, 'secret.xml')
-      fs.writeFileSync(outside, '<score-partwise/>')
-      const worksDir = path.join(tmp, 'works')
-      const mvtScoreDir = path.join(worksDir, 'sym1', 'movements', 'm1', 'score')
-      fs.mkdirSync(mvtScoreDir, { recursive: true })
-      fs.symlinkSync(outside, path.join(mvtScoreDir, 'full.xml'))
-      fs.writeFileSync(
-        path.join(worksDir, 'sym1', 'work.json'),
-        JSON.stringify({ movements: [{ id: 'm1', paths: { featureScore: 'score/full.xml' } }] })
-      )
-      const prev = process.env.FERMATA_WORKS_DIR
-      process.env.FERMATA_WORKS_DIR = worksDir
-      try {
-        expect(resolveFeatureScore(tmp, 'sym1', 'm1')).toBeNull()
-      } finally {
-        if (prev === undefined) delete process.env.FERMATA_WORKS_DIR
-        else process.env.FERMATA_WORKS_DIR = prev
-      }
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true })
-    }
   })
 
   it('does not open a ReadStream when the client already aborted the Range response', () => {
@@ -221,7 +194,7 @@ describe('Audit must-fix regressions (server, audio sync, i18n, capture fonts)',
         },
       } as unknown as ViteDevServer
 
-      for (const plug of [fermataWorksPlugin(), fermataAlignPlugin()]) {
+      for (const plug of [fermataWorksPlugin()]) {
         const cfg = plug.configureServer
         if (typeof cfg === 'function') cfg(fakeVite)
       }
@@ -255,11 +228,6 @@ describe('Audit must-fix regressions (server, audio sync, i18n, capture fonts)',
         })
         expect(sameAudio.status).toBe(200)
         expect(sameAudio.headers.get('cross-origin-resource-policy')).toBe('same-origin')
-
-        const crossAlign = await fetch(`${base}/api/align/jobs/nonexistent`, {
-          headers: { 'Sec-Fetch-Site': 'cross-site' },
-        })
-        expect(crossAlign.status).toBe(403)
       } finally {
         await new Promise<void>((resolve) => httpServer.close(() => resolve()))
       }

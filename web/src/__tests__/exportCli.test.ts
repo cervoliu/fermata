@@ -110,7 +110,6 @@ function makeSnapshot(xml: string, audioSha?: string): RenderSessionSnapshot {
     score: {
       edition: 'study',
       mode: 'scroll',
-      source: 'external',
       xmlSha256: crypto.createHash('sha256').update(xml).digest('hex'),
       xmlBytes: Buffer.byteLength(xml),
       normalizedForDisplay: true,

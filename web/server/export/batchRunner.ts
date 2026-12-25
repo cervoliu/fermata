@@ -143,7 +143,6 @@ export interface RunBatchParams {
   continueOnError?: boolean
   items?: BatchItemSpec[]
   resumeRunId?: string
-  alignCacheRoot?: string
   signal?: AbortSignal
   log?: (msg: string) => void
 }
@@ -900,7 +899,6 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
               audioPath: item.audioPath,
               alignmentPath: item.alignmentPath,
               recordingLabel: item.prepSpec.recordingLabel,
-              alignCacheRoot: params.alignCacheRoot,
               signal: ac.signal,
             })
             session = sessions.sealFromLocalFiles({
@@ -1172,8 +1170,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
                 audioPath: item.audioPath,
                 alignmentPath: item.alignmentPath,
                 recordingLabel: prepSpec.recordingLabel,
-                alignCacheRoot: params.alignCacheRoot,
-                signal: ac.signal,
+                  signal: ac.signal,
               })
               session = sessions.sealFromLocalFiles({
                 snapshot: prepared.snapshot,

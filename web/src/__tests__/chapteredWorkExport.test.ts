@@ -158,7 +158,6 @@ function makeWorkMovementSnapshot(
     score: {
       edition: 'study',
       mode: 'scroll',
-      source: 'catalog',
       xmlSha256: crypto.createHash('sha256').update(xml).digest('hex'),
       xmlBytes: Buffer.byteLength(xml),
       normalizedForDisplay: true,

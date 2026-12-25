@@ -25,6 +25,7 @@ work bundle (FERMATA_WORKS_DIR/<work>/)   →   render(t)                       
 - **`study.musicxml` is the canonical spine.** Alignments pin its `scoreSha256`, and the measure grid comes from it. `full.mxl` is what gets displayed, mapped onto that grid by `study.reduction-map.json`. Never delete or regenerate these casually: doing so silently invalidates every alignment.
 - **Time is 480-TPQ integer ticks; an uncounted pickup is measure `m = 0`.** Ticks and times must be monotonic, enforced by `web/src/core/invariants.ts` and `pipeline/invariants.py`.
 - **Alignment files are immutable.** `alignments/<stem>.json` comes from `pipeline/align_audio.py`; manual calibration lives only in `<stem>.override.json`.
+- **Preview equals export.** The workbench must show exactly what `fermata-export` renders: one `render(t)`, with preview driving `t` from the audio clock. Existing capture-only or preview-only branches in score-verovio are defects to converge; never add new ones.
 - **Rendering is deterministic.** The capture surface (`/?renderSession=<id>`) uses a virtual clock and no animations, and steps frames via `window.__fermataCapture` / `window.__renderAt(t)`. Visual changes must keep the layout-commit acks working.
 - **Fix bad scores at offline ingestion, never with renderer patches.** Prefer a better source score.
 - **Never commit audio, renders or runtime state** (`recordings/`, `.fermata-export-state/`, `pipeline/cache|workspace/`, `web/.env.local`). Never unlink `.fermata-export-state/export.lock` by hand.

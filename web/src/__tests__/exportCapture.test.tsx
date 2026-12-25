@@ -134,7 +134,6 @@ describe('export/snapshot & CaptureCoordinator', () => {
     })
     expect(built.snapshot.locale).toBe('zh-CN')
     expect(built.snapshot.score.edition).toBe('study')
-    expect(built.snapshot.score.source).toBe('catalog')
     expect(built.snapshot.score.normalizedForDisplay).toBe(true)
     expect(built.snapshot.score.xmlSha256).toMatch(/^[0-9a-f]{64}$/)
     expect(built.snapshot.recording.audio).toEqual({ kind: 'silence' })

@@ -86,7 +86,7 @@ export const CliPrepApp: React.FC = () => {
             ...(rec.segments && rec.segments.length > 0 ? { segments: rec.segments } : {}),
             globalDelayMs: rec.globalDelayMs,
             audio: { kind: 'uploaded', sha256: rec.audioSha256.toLowerCase() },
-            syncState: rec.syncState ?? 'synced',
+            syncState: rec.syncState ?? 'bundled',
           }
         } else {
           recording = {

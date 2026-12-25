@@ -16,7 +16,7 @@ import {
   mergeAlignmentWithOverride,
   type AlignmentOverride,
   type AlignmentPayload,
-} from './alignCache'
+} from './alignmentFormat'
 import {
   getAudioFileStem,
   isReservedRecordingStem,
@@ -43,7 +43,7 @@ export type WorkAlignmentResult =
       baseSha256: string
       warning?: string
     }
-  | { state: 'conflict'; reason: string; replaceable?: boolean }
+  | { state: 'conflict'; reason: string }
 
 interface WorkRecordingContext {
   workDir: string
@@ -373,14 +373,12 @@ export async function loadEffectiveWorkAlignment(
   const baseExists = fs.existsSync(ctx.basePath)
   const overrideExists = fs.existsSync(ctx.overridePath)
 
-  const isWritableExternal = Boolean(resolveWritableExternalWorkDir(webRoot, ref.workId))
 
   if (!baseExists) {
     if (overrideExists) {
       return {
         state: 'conflict',
         reason: `Orphaned calibration override "${path.basename(ctx.overridePath)}" exists without base alignment "${path.basename(ctx.basePath)}".`,
-        replaceable: isWritableExternal,
       }
     }
     return { state: 'missing' }
@@ -391,7 +389,6 @@ export async function loadEffectiveWorkAlignment(
     return {
       state: 'conflict',
       reason: 'Alignment base file is unreadable or a symlink.',
-      replaceable: false,
     }
   }
   const baseSha256 = sha256Buffer(baseBuf)
@@ -402,7 +399,6 @@ export async function loadEffectiveWorkAlignment(
     return {
       state: 'conflict',
       reason: 'Alignment base file is malformed JSON.',
-      replaceable: isWritableExternal,
     }
   }
   const validated = validateWorkAlignmentBase(
@@ -415,7 +411,6 @@ export async function loadEffectiveWorkAlignment(
     return {
       state: 'conflict',
       reason: validated.reason,
-      replaceable: isWritableExternal,
     }
   }
 
@@ -497,95 +492,6 @@ export async function loadEffectiveWorkAlignment(
       warning: 'Calibration override is malformed JSON and was ignored.',
     }
   }
-}
-
-export async function createWorkAlignmentBase(
-  webRoot: string,
-  ref: WorkAudioRef,
-  payload: AlignmentPayload,
-  opts?: { replaceExisting?: boolean }
-): Promise<WorkAlignmentResult> {
-  const resolved = await resolveWorkRecordingContext(webRoot, ref, { requireExternalWrite: true })
-  if (!resolved.ok) {
-    return { state: 'conflict', reason: resolved.reason }
-  }
-  const { ctx } = resolved
-
-  const validated = validateWorkAlignmentBase(
-    payload,
-    ctx.audioSha256,
-    ctx.studyScoreSha256,
-    ctx.meter
-  )
-  if (!validated.ok) {
-    return { state: 'conflict', reason: validated.reason }
-  }
-
-  try {
-    if (!fs.existsSync(ctx.alignDir)) {
-      fs.mkdirSync(ctx.alignDir, { recursive: true })
-    }
-    // Re-verify confinement right before publication
-    const alignStat = fs.lstatSync(ctx.alignDir)
-    if (alignStat.isSymbolicLink() || !alignStat.isDirectory()) {
-      return { state: 'conflict', reason: 'Movement alignments directory is invalid or a symlink.' }
-    }
-    const realAlign = fs.realpathSync(ctx.alignDir)
-    if (!realAlign.startsWith(ctx.realMvtDir + path.sep)) {
-      return { state: 'conflict', reason: 'Movement alignments directory escapes movement root.' }
-    }
-    if (opts?.replaceExisting && fs.existsSync(ctx.basePath)) {
-      const existingStat = fs.lstatSync(ctx.basePath)
-      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
-        return { state: 'conflict', reason: 'Existing alignment base is not a regular file.' }
-      }
-    }
-  } catch (err) {
-    return {
-      state: 'conflict',
-      reason: `Cannot prepare alignments directory: ${err instanceof Error ? err.message : String(err)}`,
-    }
-  }
-
-  const tmpPath = path.join(
-    ctx.alignDir,
-    `.${ctx.stem}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
-  )
-  try {
-    fs.writeFileSync(tmpPath, JSON.stringify(validated.payload, null, 2) + '\n', {
-      encoding: 'utf-8',
-      flag: 'wx',
-    })
-    if (opts?.replaceExisting) {
-      // Explicit user-confirmed re-alignment: atomically replace stale base and remove stale override
-      fs.renameSync(tmpPath, ctx.basePath)
-      try {
-        fs.unlinkSync(ctx.overridePath)
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-          throw err
-        }
-      }
-    } else {
-      try {
-        // Default atomic no-overwrite create-if-absent: EEXIST preserves any existing base
-        fs.linkSync(tmpPath, ctx.basePath)
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-          throw err
-        }
-      }
-    }
-  } catch (err) {
-    return {
-      state: 'conflict',
-      reason: `Failed to publish work alignment base: ${err instanceof Error ? err.message : String(err)}`,
-    }
-  } finally {
-    safeUnlink(tmpPath)
-  }
-
-  return loadEffectiveWorkAlignment(webRoot, ref)
 }
 
 export async function saveWorkAlignmentOverride(
@@ -784,7 +690,6 @@ export async function discoverMovementRecordings(
           audioSha256: sha256,
           sizeBytes: size,
           warning: effective.reason,
-          ...(effective.replaceable ? { canRealign: true } : {}),
         })
       } else {
         recordings.push({

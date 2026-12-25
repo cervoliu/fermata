@@ -8,7 +8,7 @@ import {
 } from '../../core/types'
 import { barBeatToTick, hasPickupMeasure, measureEndTick } from '../../core/tickMapper'
 import { assertTimemapTicksValid } from '../../core/invariants'
-import { classifyPartFamily } from '../../core/musicXmlParser'
+import { classifyPartFamily } from '../../core/partFamilies'
 
 export interface PartStaffMap {
   byInstrument: Map<InstrumentId, number[]>

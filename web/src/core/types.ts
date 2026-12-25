@@ -315,36 +315,8 @@ export interface WorkManifest {
   }>
 }
 
-export type AlignmentSyncState =
-  | 'bundled'
-  | 'estimated'
-  | 'aligning'
-  | 'synced'
-  | 'reviewed'
-  | 'failed'
-
-export type AlignmentStageId =
-  | 'checking'
-  | 'uploading'
-  | 'queued'
-  | 'starting'
-  | 'parse_score'
-  | 'load_audio'
-  | 'audio_features'
-  | 'align_dtw'
-  | 'finalize'
-  | 'done'
-
-export interface AlignmentProgressUpdate {
-  stageId?: AlignmentStageId
-  stage?: string
-  progress?: number
-  detail?: string
-  startedAt?: number
-  elapsedMs?: number
-  audioDurationSec?: number
-  queuePosition?: number
-}
+/** bundled = work alignment file · reviewed = with manual calibration override · estimated = no alignment yet · failed = stale/invalid alignment */
+export type AlignmentSyncState = 'bundled' | 'estimated' | 'reviewed' | 'failed'
 
 export interface WorkAudioRef {
   workId: string
@@ -352,16 +324,11 @@ export interface WorkAudioRef {
   fileName: string
 }
 
-export type AlignmentTarget =
-  | {
-      kind: 'work'
-      ref: WorkAudioRef
-      baseSha256: string
-    }
-  | {
-      kind: 'cache'
-      cacheKey: string
-    }
+/** Work-directory alignment a calibration override is saved against (`If-Match: baseSha256`). */
+export interface AlignmentTarget {
+  ref: WorkAudioRef
+  baseSha256: string
+}
 
 export interface DiscoveredWorkRecording {
   fileName: string
@@ -373,7 +340,6 @@ export interface DiscoveredWorkRecording {
   hasOverride?: boolean
   baseSha256?: string
   warning?: string
-  canRealign?: boolean
 }
 
 export interface RecordingSlot {
@@ -381,12 +347,10 @@ export interface RecordingSlot {
   label: string
   fileName?: string
   objectUrl?: string
-  sourceFile?: File
   workAudioRef?: WorkAudioRef
   alignmentTarget?: AlignmentTarget
   hasOverride?: boolean
   warning?: string
-  canRealign?: boolean
   durationSec: number
   alignment: AlignmentPoint[]
   segments?: MeasureSegment[]
@@ -396,15 +360,6 @@ export interface RecordingSlot {
   scoreSha256?: string
   audioSha256?: string
   syncState?: AlignmentSyncState
-  syncStage?: string
-  syncStageId?: AlignmentStageId
-  syncProgress?: number
-  syncDetail?: string
-  syncStartedAt?: number
-  syncElapsedMs?: number
-  syncAudioDurationSec?: number
-  syncQueuePosition?: number
-  syncCancelled?: boolean
   syncError?: string
 }
 
@@ -458,8 +413,6 @@ export interface MovementBundle {
   title: string
   tempoMarking: string
   keySignature: string
-  keyFifths?: number
-  keyMode?: 'major' | 'minor'
   timeSignature: string
   historicalNote?: string
   meter: MeterSpec
@@ -473,7 +426,6 @@ export interface MovementBundle {
   reductionMap?: ReductionMapMeta
   scoreMeasureOffset: number
   partLabels: Record<string, string>
-  isExternalImport?: boolean
   form: FormSection[]
   motifs: MotifDef[]
   /** 16-hex structural fingerprint of the authoritative full-score roster bound to `motifs`. */

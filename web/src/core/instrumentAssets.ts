@@ -19,7 +19,7 @@ import vocalSvg from '@assets/instruments/vocal.svg?raw'
 import ensembleSvg from '@assets/instruments/ensemble.svg?raw'
 
 import type { InstrumentId, OrchestralFamilyId } from './types'
-import { classifyPartFamily, FAMILY_DEFAULTS } from './musicXmlParser'
+import { classifyPartFamily, FAMILY_DEFAULTS } from './partFamilies'
 import { classifyInstrumentId, INSTRUMENT_TO_FAMILY } from '../plugins/score-verovio/timemapIndex'
 import type { UIKey } from '../i18n/en'
 

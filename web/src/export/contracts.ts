@@ -112,7 +112,6 @@ export interface FrozenRecording {
 export interface FrozenScore {
   edition: ScoreEdition
   mode: ScoreScrollMode
-  source: 'catalog' | 'catalog-replacement' | 'external'
   xmlSha256: string
   xmlBytes: number
   normalizedForDisplay: true
@@ -399,7 +398,7 @@ export interface CliPrepBuildInput {
     audioSha256: string
     points: AlignmentPoint[]
     segments?: MeasureSegment[]
-    syncState?: 'synced' | 'reviewed' | 'estimated'
+    syncState?: 'bundled' | 'reviewed' | 'estimated'
   }
 }
 

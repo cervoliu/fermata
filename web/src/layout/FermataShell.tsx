@@ -1,14 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  BookOpen,
-  FileMusic,
-  Film,
-  Pause,
-  Play,
-  Settings2,
-  SlidersHorizontal,
-  Upload,
-} from 'lucide-react'
+import { BookOpen, Film, Pause, Play, Settings2, SlidersHorizontal } from 'lucide-react'
 import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
 import { resolvePluginsForSlot } from '../plugins/registry'
@@ -19,7 +10,6 @@ import {
 } from '../plugins/multi-level-commentary/commentaryInteractive'
 import { formatTime } from '../core/tickMapper'
 import { projectFormToPerformance } from '../core/performanceTimeline'
-import { AlignProgress } from './AlignProgress'
 import { CalibratorDrawer } from './CalibratorDrawer'
 import { FermataMark } from './FermataMark'
 import { MotifLegend } from './MotifLegend'
@@ -127,10 +117,7 @@ export const FermataShell: React.FC = () => {
   const { t } = useLocale()
   const isCapture = surface === 'capture'
 
-  const audioInputRef = useRef<HTMLInputElement | null>(null)
-  const scoreInputRef = useRef<HTMLInputElement | null>(null)
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null)
-  const [dragOver, setDragOver] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [commentaryOverride, setCommentaryOverride] =
     useState<CommentaryInteractiveOverride | null>(null)
@@ -167,7 +154,7 @@ export const FermataShell: React.FC = () => {
     [catalog]
   )
   const showWorkSelector =
-    totalCatalogMovements > 1 || (bundle.isExternalImport && totalCatalogMovements > 0)
+    totalCatalogMovements > 1
 
   const isBroadcast = ui.mode === 'broadcast'
   const activeRecording = actions.getActiveRecording()
@@ -223,7 +210,6 @@ export const FermataShell: React.FC = () => {
   useEffect(() => {
     if (isBroadcast) {
       setSettingsOpen(false)
-      setDragOver(false)
       setCommentaryOverride(null)
     }
   }, [isBroadcast])
@@ -293,33 +279,6 @@ export const FermataShell: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [actions, anyPopoverOpen, controller, isBroadcast, isCapture, bundle.form, bundle.meter])
 
-  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
-    if (isBroadcast) return
-    e.preventDefault()
-    setDragOver(false)
-    const files = Array.from(e.dataTransfer.files)
-    // Load audio/score first so alignment .json attaches to the newly loaded recording when dropped together
-    const audioAndScore = files.filter((f) => !f.name.toLowerCase().endsWith('.json'))
-    const jsonFiles = files.filter((f) => f.name.toLowerCase().endsWith('.json'))
-    for (const file of audioAndScore) {
-      const lower = file.name.toLowerCase()
-      if (lower.endsWith('.musicxml') || lower.endsWith('.mxl') || lower.endsWith('.xml')) {
-        await actions.importMusicXml(file)
-      } else if (
-        lower.endsWith('.flac') ||
-        lower.endsWith('.wav') ||
-        lower.endsWith('.mp3') ||
-        lower.endsWith('.m4a') ||
-        lower.endsWith('.ogg')
-      ) {
-        await actions.addLocalRecording(file)
-      }
-    }
-    for (const file of jsonFiles) {
-      await actions.importPinsJson(file)
-    }
-  }
-
   // Persistent component tree across Workbench <-> Broadcast (never remounts ScoreVerovioPlugin)
   return (
     <CommentaryInteractiveContext.Provider value={commentaryInteractiveValue}>
@@ -360,25 +319,7 @@ export const FermataShell: React.FC = () => {
                 ? 'aspect-video max-h-full max-w-full w-[min(100%,calc((100vh-3.5rem)*16/9))] border border-[var(--fm-hairline)]'
                 : 'min-h-0 flex-1 w-full'
           }`}
-          onDragOver={
-            isBroadcast
-              ? undefined
-              : (e) => {
-                  e.preventDefault()
-                  setDragOver(true)
-                }
-          }
-          onDragLeave={isBroadcast ? undefined : () => setDragOver(false)}
-          onDrop={isBroadcast ? undefined : (e) => void handleDrop(e)}
         >
-          {!isBroadcast && dragOver && (
-            <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center border-2 border-dashed border-[var(--fm-accent)] bg-[rgba(247,245,240,0.88)]">
-              <div className="font-serif-editorial text-lg text-[var(--fm-accent)]">
-                {t('app.dropHint')}
-              </div>
-            </div>
-          )}
-
           {/* Whisper-quiet editorial masthead (pure musical metadata + top-right motif legend) */}
           <header className="flex shrink-0 items-baseline justify-between gap-x-6 gap-y-1 px-7 pt-3.5 pb-2 [contain:layout_style]">
             <div className="flex shrink-0 flex-wrap items-baseline gap-x-3.5 gap-y-1">
@@ -519,17 +460,6 @@ export const FermataShell: React.FC = () => {
               <span className="hidden text-[11px] text-[var(--fm-ink-muted)] xl:inline">
                 {t('app.demoHint')}
               </span>
-            ) : activeRecording?.syncState === 'aligning' ? (
-              <AlignProgress
-                recording={activeRecording}
-                variant="inline"
-                onCancel={() => void actions.cancelAlignment(activeRecording.id)}
-              />
-            ) : activeRecording?.syncState === 'synced' ? (
-              <span className="inline-flex items-center gap-1 rounded border border-[var(--fm-hairline)] px-2 py-0.5 text-[11px] text-[var(--fm-ink-muted)]">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#3f7a5a]" />
-                {t('sync.synced')}
-              </span>
             ) : activeRecording?.syncState === 'reviewed' ? (
               <span className="inline-flex items-center gap-1 rounded border border-[var(--fm-hairline)] px-2 py-0.5 text-[11px] text-[var(--fm-accent)]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[var(--fm-accent)]" />
@@ -538,34 +468,17 @@ export const FermataShell: React.FC = () => {
             ) : activeRecording?.syncState === 'failed' ? (
               <span
                 title={activeRecording.syncError}
-                className="inline-flex items-center gap-1.5 rounded border border-[#c77b68] bg-[var(--fm-paper)] px-2 py-0.5 text-[11px] text-[#9e432e]"
+                className="inline-flex items-center rounded border border-[#c77b68] bg-[var(--fm-paper)] px-2 py-0.5 text-[11px] text-[#9e432e]"
               >
-                {activeRecording.canRealign ? t('sync.stale') : t('sync.failed')}
-                <button
-                  type="button"
-                  onClick={() => actions.retryAlignment(activeRecording.id)}
-                  className="cursor-pointer underline hover:opacity-80"
-                >
-                  {activeRecording.canRealign ? t('sync.realign') : t('sync.retry')}
-                </button>
+                {t('sync.failed')}
               </span>
             ) : activeRecording?.syncState === 'estimated' ? (
-              activeRecording.syncCancelled ? (
-                <span className="inline-flex items-center gap-1.5 rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2 py-0.5 text-[11px] text-[var(--fm-ink-secondary)]">
-                  {t('sync.cancelled')}
-                  <button
-                    type="button"
-                    onClick={() => actions.retryAlignment(activeRecording.id)}
-                    className="cursor-pointer text-[var(--fm-accent)] underline hover:opacity-80"
-                  >
-                    {t('sync.retry')}
-                  </button>
-                </span>
-              ) : (
-                <span className="inline-flex items-center rounded border border-[var(--fm-hairline)] px-2 py-0.5 text-[11px] text-[var(--fm-ink-muted)]">
-                  {t('sync.estimated')}
-                </span>
-              )
+              <span
+                title={activeRecording.warning}
+                className="inline-flex items-center rounded border border-[var(--fm-hairline)] px-2 py-0.5 text-[11px] text-[var(--fm-ink-muted)]"
+              >
+                {t('sync.estimated')}
+              </span>
             ) : null}
 
             {scoreBridge?.fullLoadFailed && !settingsOpen && (
@@ -619,44 +532,6 @@ export const FermataShell: React.FC = () => {
                 <BookOpen className="h-3 w-3" /> {t('header.guide')}
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() => audioInputRef.current?.click()}
-              className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2.5 py-1 text-[11px] text-[var(--fm-ink-secondary)] hover:border-[var(--fm-accent)] hover:text-[var(--fm-accent)]"
-            >
-              <Upload className="h-3 w-3" /> {t('transport.loadAudio')}
-            </button>
-            <input
-              ref={audioInputRef}
-              type="file"
-              accept="audio/*,.flac,.wav,.mp3,.m4a"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0]
-                if (f) void actions.addLocalRecording(f)
-                e.target.value = ''
-              }}
-            />
-
-            <button
-              type="button"
-              onClick={() => scoreInputRef.current?.click()}
-              className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper)] px-2.5 py-1 text-[11px] text-[var(--fm-ink-secondary)] hover:border-[var(--fm-accent)] hover:text-[var(--fm-accent)]"
-            >
-              <FileMusic className="h-3 w-3" /> {t('transport.importMxl')}
-            </button>
-            <input
-              ref={scoreInputRef}
-              type="file"
-              accept=".musicxml,.mxl,.xml"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0]
-                if (f) void actions.importMusicXml(f)
-                e.target.value = ''
-              }}
-            />
 
             <button
               type="button"

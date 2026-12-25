@@ -501,23 +501,6 @@ export function upsertAlignmentPin(
   return next
 }
 
-/**
- * Rescale an existing alignment point array to match a newly loaded real recording's duration.
- */
-export function rescaleAlignmentToDuration(
-  points: AlignmentPoint[],
-  newDurationSec: number
-): AlignmentPoint[] {
-  if (points.length < 2 || newDurationSec <= 0) return points
-  const oldDur = points[points.length - 1].timeSec
-  if (oldDur <= 0) return points
-  const scale = newDurationSec / oldDur
-  return points.map((p) => ({
-    ...p,
-    timeSec: Number((p.timeSec * scale).toFixed(3)),
-  }))
-}
-
 export function formatTime(sec: number): string {
   const clamped = Math.max(0, Math.floor(sec))
   const m = Math.floor(clamped / 60)

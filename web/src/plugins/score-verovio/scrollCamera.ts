@@ -52,7 +52,7 @@ export interface ScrollCamera {
 
 
 /**
- * Single canonical sequence-to-measure mapping consistent with musicXmlParser.ts.
+ * Single canonical sequence-to-measure mapping.
  * Printed `data-n` labels are preserved separately for display and never drive alignment ticks.
  */
 export function buildCanonicalMeasureMapping(

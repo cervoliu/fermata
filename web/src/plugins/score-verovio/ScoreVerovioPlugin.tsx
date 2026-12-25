@@ -40,7 +40,7 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     ? requestedScrollEdition
     : requestedPagedEdition
 
-  const movementSlotKey = `${bundle.work.workId}|${bundle.movementId}|${bundle.isExternalImport ? 'ext' : 'std'}`
+  const movementSlotKey = `${bundle.work.workId}|${bundle.movementId}`
 
   const fullScoreCacheKey = useMemo(() => buildFullScoreCacheKey(bundle), [bundle])
   const bundleRef = useRef(bundle)
