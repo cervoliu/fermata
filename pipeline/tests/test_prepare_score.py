@@ -288,21 +288,30 @@ def test_failures(tmp_path, capsys):
     assert "offset" in invoke(capsys, src, out, code=3)["error"]
 
 
-@pytest.mark.parametrize("work,movement", [("beethoven-sym2", "m1"), ("brahms-sym3", "m1"), ("mahler-sym2", "m2")])
+@pytest.mark.parametrize(
+    "work,movement", [("beethoven-sym2", "m1"), ("brahms-sym3", "m1"), ("brahms-sym4", "m2"), ("mahler-sym2", "m2")]
+)
 def test_corpus(tmp_path, capsys, work, movement):
+    """Replaying each receipt from source.mxl rebuilds the committed full.mxl byte for byte."""
     base = Path.home() / "Music/fermata-works" / work
-    src = base / "movements" / movement / "score/full.mxl"
-    if not src.exists():
+    score_dir = base / "movements" / movement / "score"
+    if not (score_dir / "full.prepare.json").exists():
         pytest.skip("Private corpus unavailable")
-    local = shutil.copyfile(src, tmp_path / "source.mxl")
-    shutil.copyfile(base / "work.json", tmp_path / "work.json")
-    args = ["--work", str(tmp_path), "--movement-id", movement]
-    trim = (
-        ["--drop-leading-bars", "1", "--trim-opening-ticks", "480", "--pickup-ticks", "240"] if movement == "m2" else []
-    )
-    out = tmp_path / "prepared.mxl"
-    invoke(capsys, local, out, *args, *trim)
-    invoke(capsys, out, None, "--check", *args)
+    receipt = json.loads((score_dir / "full.prepare.json").read_text())
+    args = ["--work", str(base), "--movement-id", movement]
+    recipe = ["--drop-leading-bars", str(receipt["dropLeadingBars"])]
+    recipe += ["--trim-opening-ticks", str(receipt["trimOpeningTicks"])]
+    if receipt["pickupTicks"] is not None:
+        recipe += ["--pickup-ticks", str(receipt["pickupTicks"])]
+    if receipt["decisions"]:
+        decisions = tmp_path / "decisions.json"
+        decisions.write_text(json.dumps(receipt["decisions"]))
+        recipe += ["--decisions", str(decisions)]
+    out = tmp_path / "full.mxl"
+    invoke(capsys, score_dir / receipt["input"]["path"], out, *args, *recipe)
+    committed = (score_dir / "full.mxl").read_bytes()
+    assert ps.sha256(out.read_bytes()) == receipt["output"]["sha256"] == ps.sha256(committed)
+    invoke(capsys, score_dir / "full.mxl", None, "--check", *args)
 
 
 def test_transfer_and_conflict(tmp_path, capsys):
