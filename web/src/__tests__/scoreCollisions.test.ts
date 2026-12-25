@@ -15,9 +15,17 @@ import {
 import { solveNearestOutwardShift } from '../plugins/score-verovio/controlPlacement'
 import {
   applyCondensationToMeasure,
+  collectSuppressedSystemHeaderReplicas,
   indexMeasureCondenseBinding,
 } from '../plugins/score-verovio/staffSceneBindings'
-import type { FrameLayout } from '../plugins/score-verovio/placementSolver'
+import {
+  buildIdentityFrameLayout,
+  createPlacementSolver,
+  type FrameLayout,
+  type RigidBlock,
+} from '../plugins/score-verovio/placementSolver'
+import { compileMotionRuns, sampleMotionRun } from '../plugins/score-verovio/staffMotion'
+import type { PlannedShot, PresentationPlan } from '../plugins/score-verovio/trajectorySampler'
 import type { StaffGeom } from '../plugins/score-verovio/staffGutter'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -451,3 +459,137 @@ describe('scoreInkGeometry & obstruction-aware controlPlacement', () => {
     expect(hitShift.dy).toBeGreaterThanOrEqual(180)
   })
 })
+
+describe('system-tempo deduplication & zero-drift 3-phase top-anchor motion', () => {
+  it('suppresses lower-staff system-tempo replicas in condensed mode and restores them in identity mode', () => {
+    const m = makeSvgEl('g', { class: 'measure', 'data-n': '43' })
+    const staff1 = makeSvgEl('g', { class: 'staff', 'data-n': '1' })
+    const staff2 = makeSvgEl('g', { class: 'staff', 'data-n': '2' })
+    const topTempo = makeSvgEl('g', { class: 'tempo', 'data-staff': '1', 'data-tstamp': '1' })
+    topTempo.appendChild(makeSvgEl('text')).textContent = 'Etwas (aber unmerklich) drängend'
+    const dupDir = makeSvgEl('g', { class: 'dir', 'data-staff': '2', 'data-place': 'above', 'data-tstamp': '1' })
+    dupDir.setAttribute('transform', 'translate(0, -12)')
+    dupDir.appendChild(makeSvgEl('text')).textContent = '  Etwas   (aber unmerklich) drängend '
+    const otherDir = makeSvgEl('g', { class: 'dir', 'data-staff': '2', 'data-place': 'above', 'data-tstamp': '3' })
+    otherDir.appendChild(makeSvgEl('text')).textContent = 'Etwas (aber unmerklich) drängend'
+    const promDir = makeSvgEl('g', { class: 'dir', 'data-staff': '2', 'data-place': 'above', 'data-tstamp': '1' })
+    promDir.appendChild(makeSvgEl('text')).textContent = 'stark hervortretend'
+    m.append(staff1, staff2, topTempo, dupDir, otherDir, promDir)
+
+    expect(collectSuppressedSystemHeaderReplicas(m)).toEqual([dupDir])
+
+    const staffGeoms: StaffGeom[] = [
+      { staffIdx: 0, label: 'Piccolo', topY: 1000, bottomY: 1720, centerY: 1360, height: 720, lineCount: 5 },
+      { staffIdx: 1, label: 'Violin I Solo', topY: 5000, bottomY: 5720, centerY: 5360, height: 720, lineCount: 5 },
+    ]
+    const binding = indexMeasureCondenseBinding(
+      m,
+      staffGeoms,
+      new Map(),
+      new Map(),
+      (_el, x, y) => ({ x, y }),
+      (el) => (el === topTempo ? { left: 100, right: 900, top: 620, bottom: 860, centerY: 740 } : null)
+    )
+    binding.staffUpperInkTopY = new Float32Array([1000, 4600])
+
+    expect(binding.attachedEls.map((a) => a.el)).toEqual([otherDir, promDir])
+
+    // Condensed Phase 3 fade-in (incoming staff 2 at opacity 0.25, retained lower staff would be 1.0):
+    // topTempo must sit at its exact final lifted Y (-160) with opacity 0.25, never drifting as opacity -> 1!
+    const fadeLayout: FrameLayout = {
+      isIdentity: false,
+      visible: new Uint8Array([0, 1]),
+      opacity: new Float32Array([0, 0.25]),
+      deltaY: new Float32Array([0, -4000]),
+      topAnchorDeltaY: 0,
+      topAnchorStaffIdx: 1,
+      topAnchorOpacity: 0.25,
+      worldTopY: 400,
+      worldBottomY: 2000,
+      inkWorldTopY: 400,
+      inkWorldBottomY: 2000,
+    }
+    applyCondensationToMeasure(binding, fadeLayout, 1)
+    expect(dupDir.style.display).toBe('none')
+    expect(topTempo.style.opacity).toBe('0.25')
+    expect(topTempo.getAttribute('transform')).toBe('translate(0, -420.0)')
+
+    applyCondensationToMeasure(binding, { ...fadeLayout, opacity: new Float32Array([0, 1]), topAnchorOpacity: 1 }, 2)
+    expect(topTempo.style.opacity).toBe('')
+    expect(topTempo.getAttribute('transform')).toBe('translate(0, -420.0)')
+
+    // Identity / Overview restores suppressed replica and resets topTempo transform
+    applyCondensationToMeasure(binding, buildIdentityFrameLayout(2, 500, 6000), 3)
+    expect(dupDir.style.display).toBe('')
+    expect(dupDir.getAttribute('transform')).toBe('translate(0, -12)')
+    expect(topTempo.getAttribute('transform')).toBeNull()
+  })
+
+  it('hides top-pinned headers during retained-only Phase 2 glide when top owners change (no empty-air float)', () => {
+    const staffGeoms: StaffGeom[] = [
+      { staffIdx: 0, label: 'Flute', topY: 1000, bottomY: 1720, centerY: 1360, height: 720, lineCount: 5 },
+      { staffIdx: 1, label: 'Horn', topY: 3000, bottomY: 3720, centerY: 3360, height: 720, lineCount: 5 },
+      { staffIdx: 2, label: 'Cello', topY: 5000, bottomY: 5720, centerY: 5360, height: 720, lineCount: 5 },
+    ]
+    const blocks: RigidBlock[] = [0, 1, 2].map((i) => ({
+      id: i, startStaff: i, endStaff: i, topology: 'single', partId: `P${i + 1}`, canonicalRef: `P${i + 1}`,
+    }))
+    const measureGeoms = [
+      { mNum: 1, printedLabel: '1', svgId: 'm1', left: 0, contentLeft: 0, right: 2000, inkLeft: 0, inkRight: 2000 },
+      { mNum: 2, printedLabel: '2', svgId: 'm2', left: 2000, contentLeft: 2000, right: 4000, inkLeft: 2000, inkRight: 4000 },
+    ]
+    const inkTable = {
+      measureCount: 2,
+      staffCount: 3,
+      topPad: new Float32Array(6),
+      bottomPad: new Float32Array(6),
+      topPinnedHeight: new Float32Array([300, 0]),
+    }
+    const solver = createPlacementSolver({
+      staffGeoms, blocks, measureGeoms, inkTable,
+      hostW: 1600, hostH: 900, gutterWidth: 160, topPadPx: 12, bottomPadPx: 12,
+      medianStaffHeight: 720, origWorldTopY: 800, origWorldBottomY: 6000, openingHeaderUnits: 0,
+    })
+    const pFrom = solver.fit(0, 0, [0, 2], { targetStaffPx: 24 })!
+    const pTo = solver.fit(1, 1, [1, 2], { targetStaffPx: 32 })!
+    const shots: PlannedShot[] = [
+      {
+        id: 's0', source: 'auto', intent: 'focus', seqStart: 0, seqEnd: 0,
+        perfTickStart: 0, perfTickEnd: 1920, startSec: 0, endSec: 5,
+        placement: pFrom, primaryMask: new Uint8Array([1, 0, 1]), omissions: [],
+        transition: { kind: 'none', startSec: 0, endSec: 0, outgoing: [], retained: [], incoming: [] },
+      },
+      {
+        id: 's1', source: 'auto', intent: 'focus', seqStart: 1, seqEnd: 1,
+        perfTickStart: 1920, perfTickEnd: 3840, startSec: 5, endSec: 10,
+        placement: pTo, primaryMask: new Uint8Array([0, 1, 1]), omissions: [],
+        transition: { kind: 'move', startSec: 4.2, endSec: 5, outgoing: [0], retained: [2], incoming: [1] },
+      },
+    ]
+    const { runs } = compileMotionRuns(shots, staffGeoms, blocks, solver, (t) => t * 400)
+    expect(runs).toHaveLength(1)
+    const tr = runs[0].transitions[0]
+    expect(tr.t2).toBeGreaterThan(tr.t1)
+
+    const plan: PresentationPlan = {
+      shots, motion: runs, diagnostics: [], authored: false,
+      staffCount: 3, staffGeoms, blocks,
+      durationSec: 10, hostW: 1600, hostH: 900, topPadPx: 12, bottomPadPx: 12, playheadX: 400,
+      origWorldTopY: 800, origWorldBottomY: 6000,
+    }
+    const midFadeOut = sampleMotionRun(plan, runs[0], (tr.t0 + tr.t1) * 0.5)
+    expect(midFadeOut.layout.topAnchorStaffIdx).toBe(0)
+    expect(midFadeOut.layout.topAnchorOpacity).toBeGreaterThan(0)
+    expect(midFadeOut.layout.topAnchorOpacity).toBeLessThan(1)
+
+    const midGlide = sampleMotionRun(plan, runs[0], (tr.t1 + tr.t2) * 0.5)
+    expect(midGlide.layout.topAnchorStaffIdx).toBe(-1)
+    expect(midGlide.layout.topAnchorOpacity).toBe(0)
+
+    const midFadeIn = sampleMotionRun(plan, runs[0], (tr.t2 + tr.t3) * 0.5)
+    expect(midFadeIn.layout.topAnchorStaffIdx).toBe(1)
+    expect(midFadeIn.layout.topAnchorOpacity).toBeGreaterThan(0)
+    expect(midFadeIn.layout.topAnchorOpacity).toBeLessThan(1)
+  })
+})
+

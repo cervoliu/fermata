@@ -6,6 +6,8 @@ import type { MeasureInkTable, RigidBlock } from './placementSolver'
 export const DEFAULT_INK_BIN_WIDTH = 160
 /** Horizontal side-bearing expansion in native Verovio world units (prevents tight corner grazes). */
 export const INK_BIN_HORIZ_PAD = 25
+/** Vertical clearance in native Verovio world units between top-pinned headers and staff upper ink. */
+export const TOP_PINNED_CLEARANCE_WORLD = 160
 /** Cap bin count on ultra-long scores (~4000+ bars) to keep Float32 profile memory strictly bounded. */
 const MAX_INK_BIN_COUNT = 32768
 
@@ -56,6 +58,8 @@ export interface SceneInkGeometry {
   /** Viewport-independent coarse per-measure block top/bottom pads `[seq * blockCount + b]`. */
   readonly blockTopPad: Float32Array
   readonly blockBotPad: Float32Array
+  /** Exact X-span top-pinned headroom required above block `b` when measure `seq` is in view `[seq * blockCount + b]`. */
+  readonly blockPinTopHead?: Float32Array
   /** Native rigid block height (`bottomY[endStaff] - topY[startStaff]`). */
   readonly blockSpanH: Float64Array
 }
