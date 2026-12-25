@@ -13,9 +13,9 @@ import json
 import sys
 from pathlib import Path
 import xml.etree.ElementTree as ET
-from typing import Any, Iterable, TypedDict
+from typing import Any, Iterable
 
-from meter import compile_measure_grid, extract_meter_spec_from_musicxml, has_pickup_measure
+from meter import compile_measure_grid, has_pickup_measure
 from motif_matcher import (
     MatchMode,
     TranspositionMode,
@@ -77,7 +77,6 @@ def format_key(fifths: int, mode: str | None) -> str:
 
 def inspect_score(
     score_path: Path,
-    lead_in_bars: int = 0,
     has_pickup: bool = False,
     max_gap: int = 1,
     *,
@@ -107,10 +106,7 @@ def inspect_score(
         _, inst, fam = meta_by_pid.get(pid, ("", None, "ensemble"))
         p_info = roster.part_by_id.get(pid)
         for idx, m_el in enumerate(part_el.findall("./measure")):
-            if idx < lead_in_bars:
-                continue
-            rel = idx - lead_in_bars
-            cm = rel if has_pickup else (rel + 1)
+            cm = idx if has_pickup else idx + 1
             if min_m is None or cm < min_m:
                 min_m = cm
             if max_m is None or cm > max_m:
@@ -170,7 +166,6 @@ def inspect_score(
         "score": score_path.name,
         "canonicalRange": [min_m, max_m],
         "terminalEndAnchor": {"m": (max_m + 1) if max_m is not None else 1, "beat": 1},
-        "leadInBarsTrimmed": lead_in_bars,
         "hasPickup": has_pickup,
         "staffRosterHash": roster.roster_hash,
         "staffRoster": [
@@ -210,7 +205,7 @@ def render_markdown(facts: dict) -> str:
     lo, hi = facts["canonicalRange"]
     lines = [
         f"# Score Fact Sheet: `{facts['score']}`",
-        f"- Canonical measures: `m.{lo}–{hi}` (pickup={facts['hasPickup']}, trimmedLeadInBars={facts['leadInBarsTrimmed']})",
+        f"- Canonical measures: `m.{lo}–{hi}` (pickup={facts['hasPickup']})",
         f"- `staffRosterHash`: `{facts['staffRosterHash']}` ({len(facts['staffRoster'])} staves)",
         f"- Parts ({len(facts['parts'])}): "
         + ", ".join(f"{p['id']}:{p['name']} [{p['instrument'] or p['family']}]" for p in facts["parts"]),
@@ -241,64 +236,19 @@ def render_markdown(facts: dict) -> str:
     return "\n".join(lines)
 
 
-class _ScoreOrigin(TypedDict):
-    lead_in_bars: int
-    has_pickup: bool
-    pickup_trim_ql: float
-
-
-def _resolve_movement_context(mvt_dir: Path) -> tuple[Path, ET.Element, dict[str, Any], _ScoreOrigin]:
-    """Resolve the authoritative score, meter and full-score offsets for canonical events."""
-    study_path = mvt_dir / "score/study.musicxml"
-    truth_path = study_path
-    lead_in_bars = 0
-    pickup_trim_ql = 0.0
-    has_pickup = False
-    active_meter: dict[str, Any] | None = None
-
-    work_manifest = mvt_dir.parent.parent / "work.json"
-    if work_manifest.exists():
-        manifest = json.loads(work_manifest.read_text(encoding="utf-8"))
-        for m_entry in manifest.get("movements", []):
-            if m_entry.get("id") != mvt_dir.name:
-                continue
-            m_meter = m_entry.get("meter")
-            if isinstance(m_meter, dict):
-                active_meter = m_meter
-                has_pickup = has_pickup_measure(m_meter)
-            paths = m_entry.get("paths", {})
-            feat_rel = paths.get("featureScore")
-            has_feat = bool(feat_rel and (mvt_dir / feat_rel).exists())
-            if has_feat and feat_rel:
-                truth_path = mvt_dir / feat_rel
-            rmap_rel = paths.get("reductionMap")
-            if rmap_rel and (mvt_dir / rmap_rel).exists():
-                rmap = json.loads((mvt_dir / rmap_rel).read_text(encoding="utf-8"))
-                if has_feat:
-                    lead_in_bars = int(rmap.get("trimmedLeadInBars", 0))
-                    pickup_trim_ql = float(rmap.get("pickupTrimQl", 0))
-                has_pickup = bool(rmap.get("hasPickup", has_pickup))
-                if active_meter is None and isinstance(rmap.get("meter"), dict):
-                    active_meter = rmap["meter"]
-            break
-
-    if not truth_path.exists():
-        raise FileNotFoundError(f"Authoritative score not found in {mvt_dir}")
-    root = parse_musicxml_root(truth_path)
-    if active_meter is None:
-        grid_root = parse_musicxml_root(study_path) if study_path != truth_path and study_path.exists() else root
-        active_meter = extract_meter_spec_from_musicxml(grid_root)
-        has_pickup = has_pickup_measure(active_meter)
-    return truth_path, root, active_meter, _ScoreOrigin(
-        lead_in_bars=lead_in_bars, has_pickup=has_pickup, pickup_trim_ql=pickup_trim_ql
-    )
+def _resolve_movement_context(mvt_dir: Path) -> tuple[Path, ET.Element, dict[str, Any]]:
+    """The movement's canonical score (`paths.score`) and its work.json meter."""
+    manifest = json.loads((mvt_dir.parent.parent / "work.json").read_text(encoding="utf-8"))
+    entry = next((m for m in manifest.get("movements", []) if m.get("id") == mvt_dir.name), None)
+    if entry is None:
+        raise ValueError(f"Movement {mvt_dir.name} not found in work.json")
+    score_path = mvt_dir / entry["paths"]["score"]
+    return score_path, parse_musicxml_root(score_path), entry["meter"]
 
 
 def _cmd_roster(args: argparse.Namespace) -> int:
-    truth_path, root, meter, origin = _resolve_movement_context(args.movement)
-    facts = inspect_score(
-        truth_path, lead_in_bars=origin["lead_in_bars"], has_pickup=origin["has_pickup"], max_gap=args.max_gap, root=root
-    )
+    score_path, root, meter = _resolve_movement_context(args.movement)
+    facts = inspect_score(score_path, has_pickup=has_pickup_measure(meter), max_gap=args.max_gap, root=root)
     facts["movement"] = str(args.movement)
     facts["meter"] = meter
     if args.json:
@@ -309,10 +259,10 @@ def _cmd_roster(args: argparse.Namespace) -> int:
 
 
 def _cmd_evidence(args: argparse.Namespace) -> int:
-    path, root, meter, origin = _resolve_movement_context(args.movement)
+    path, root, meter = _resolve_movement_context(args.movement)
     roster = extract_score_roster(root, classify_part)
     grid = compile_measure_grid(meter)
-    events = extract_score_events(root, roster, grid, **origin)
+    events = extract_score_events(root, roster, grid)
     windows = evidence_windows(args.window, grid, roster, events)
     if args.json:
         print(json.dumps({"score": path.name, "staffRosterHash": roster.roster_hash, "windows": windows}, ensure_ascii=False))
@@ -323,7 +273,7 @@ def _cmd_evidence(args: argparse.Namespace) -> int:
 
 
 def _cmd_transcribe(args: argparse.Namespace) -> int:
-    _, root, meter, origin = _resolve_movement_context(args.movement)
+    _, root, meter = _resolve_movement_context(args.movement)
     roster = extract_score_roster(root, classify_part)
     grid = compile_measure_grid(meter)
 
@@ -348,7 +298,7 @@ def _cmd_transcribe(args: argparse.Namespace) -> int:
             print(f"[transcribe] ERROR: unknown StaffRef(s): {bad}", file=sys.stderr)
             return 2
 
-    events = extract_score_events(root, roster, grid, **origin)
+    events = extract_score_events(root, roster, grid)
     attacks_by_line = build_logical_attacks(events, merge_ties=(args.ties == "merge"))
 
     lines_out: list[dict[str, Any]] = []
@@ -413,7 +363,7 @@ def _cmd_transcribe(args: argparse.Namespace) -> int:
 
 
 def _cmd_match(args: argparse.Namespace) -> int:
-    _, root, meter, origin = _resolve_movement_context(args.movement)
+    _, root, meter = _resolve_movement_context(args.movement)
     roster = extract_score_roster(root, classify_part)
     grid = compile_measure_grid(meter)
 
@@ -431,7 +381,7 @@ def _cmd_match(args: argparse.Namespace) -> int:
             print(f"[match] ERROR: {msg}", file=sys.stderr)
         return 2
 
-    events = extract_score_events(root, roster, grid, **origin)
+    events = extract_score_events(root, roster, grid)
     attacks_by_line = build_logical_attacks(events, merge_ties=True)
 
     seed_line = attacks_by_line.get((args.seed_staff, args.seed_voice), [])
@@ -604,26 +554,13 @@ def main() -> None:
         raise SystemExit(2)
 
     parser = argparse.ArgumentParser(description="Extract objective score facts for fermata guide authoring.")
-    parser.add_argument("score", type=Path, help="Path to full.mxl or study.musicxml")
-    parser.add_argument("--reduction-map", type=Path, default=None, help="Optional *.reduction-map.json")
+    parser.add_argument("score", type=Path, help="Path to a canonical score (score/full.mxl)")
     parser.add_argument("--has-pickup", action="store_true", help="Force pickup measure numbering (m.0)")
     parser.add_argument("--max-gap", type=int, default=1, help="Max silent-bar gap to bridge in runs (default: 1)")
     parser.add_argument("--json", action="store_true", help="Output raw JSON instead of Markdown")
     args = parser.parse_args()
 
-    lead_in_bars = 0
-    has_pickup = args.has_pickup
-    if args.reduction_map and args.reduction_map.exists():
-        rmap = json.loads(args.reduction_map.read_text(encoding="utf-8"))
-        lead_in_bars = int(rmap.get("trimmedLeadInBars", 0))
-        has_pickup = bool(rmap.get("hasPickup", has_pickup))
-
-    facts = inspect_score(
-        args.score,
-        lead_in_bars=lead_in_bars,
-        has_pickup=has_pickup,
-        max_gap=args.max_gap,
-    )
+    facts = inspect_score(args.score, has_pickup=args.has_pickup, max_gap=args.max_gap)
     if args.json:
         print(json.dumps(facts, ensure_ascii=False, indent=2))
     else:

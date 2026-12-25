@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Automatic orchestral Study Score reducer for fermata.
+"""Condense a canonical full score into a 4-6 staff condensed score for the workbench's Condensed view.
 
-Condenses a full orchestral MusicXML/MXL score (15-30 staves) into a clean
-4-6 staff concert-pitch Study Score using music21's chordify() engine,
-preserving melody + bass outer voices, per-pitch tie continuity, mid-piece
-key/meter changes, orchestral re-entry cue labels, and canonical measure
-numbering. Emits a companion `*.reduction-map.json` recording exported XML
-part IDs and source-to-family mappings.
+Input is `score/full.mxl` from prepare_score.py, which already matches work.json bar for bar,
+so there is no lead-in or pickup trimming here. Uses music21's chordify() per instrument family,
+keeping melody + bass outer voices, ties, key/meter changes and re-entry cue labels.
+The condensed score is display-only; nothing pins it.
 """
 
 from __future__ import annotations
@@ -27,7 +25,7 @@ from music21 import chord, clef, duration, expressions, note, stream, tie
 from music21.meter.base import TimeSignature
 
 from invariants import assert_bar_duration_conservation
-from log_utils import atomic_write_text, log_stage, setup_logging
+from log_utils import log_stage, setup_logging
 from meter import TICKS_PER_QUARTER, _round_half_up, total_movement_ticks, validate_meter_spec
 from repeat_structure import extract_repeat_structure, load_musicxml_root
 
@@ -243,7 +241,6 @@ def extract_concert_key_timeline(
     total_src_measures: int,
     override_fifths: Optional[int],
     key_timeline: Optional[List[Tuple[int, int]]],
-    start_idx: int,
     has_pickup: bool,
     logger,
 ) -> Tuple[Dict[int, Optional[music21.key.KeySignature]], str]:
@@ -257,8 +254,7 @@ def extract_concert_key_timeline(
     if key_timeline:
         ks_by_idx: Dict[int, Optional[music21.key.KeySignature]] = {}
         for idx in range(total_src_measures):
-            rel_i = max(0, idx - start_idx)
-            canonical_m = rel_i if has_pickup else (rel_i + 1)
+            canonical_m = idx if has_pickup else idx + 1
             active_fifths = key_timeline[0][1]
             for km, kf in key_timeline:
                 if canonical_m >= km:
@@ -301,81 +297,26 @@ def extract_concert_key_timeline(
     return ks_by_idx, "inferred"
 
 
-def detect_leadin_and_pickup(
-    parts_measures: List[List[stream.Measure]],
-    trim_leadin: bool,
-    infer_rest_pickup: Optional[bool] = None,
-) -> Tuple[int, bool, float, float]:
-    """Return (start_index, has_pickup, pickup_trim_ql, pickup_padding_left_ql).
-
-    `infer_rest_pickup`:
-      - None (default): only infer a rest-padded pickup when all-rest MIDI lead-in bars were
-        trimmed (`start_idx > 0`), so counted full-length MusicXML bars starting on a rest
-        (e.g. Mahler 9 IV, Beethoven 5 I) are never misclassified as uncounted `m=0`.
-      - True / False: explicitly force rest-padded pickup inference on or off.
-    """
-    n_measures = max((len(ms) for ms in parts_measures), default=0)
-    start_idx = 0
-    if trim_leadin:
-        while start_idx < n_measures:
-            if any(
-                start_idx < len(ms) and measure_has_pitched_notes(ms[start_idx])
-                for ms in parts_measures
-            ):
-                break
-            start_idx += 1
-
-    if start_idx >= n_measures:
-        return 0, False, 0.0, 0.0
-    if n_measures - start_idx <= 1:
-        # A single retained measure is counted m.1 (with irregularBars if short), never an uncounted pickup m.0
-        return start_idx, False, 0.0, 0.0
-
-    # Native MusicXML anacrusis metadata first
+def detect_pickup(parts_measures: List[List[stream.Measure]]) -> Tuple[bool, float]:
+    """Return (has_pickup, padding_left_ql) for a canonical score, whose pickup is a short bar m.0."""
+    if max((len(ms) for ms in parts_measures), default=0) <= 1:
+        return False, 0.0
     for ms in parts_measures:
-        if start_idx >= len(ms):
+        if not ms:
             continue
-        m = ms[start_idx]
+        m = ms[0]
         bar_ql = float(m.barDuration.quarterLength)
         actual_ql = float(m.duration.quarterLength)
         pad_left = float(m.paddingLeft or 0.0)
         if m.number == 0 or pad_left > 1e-4 or (0.0 < actual_ql < bar_ql - 1e-4):
-            pad = pad_left if pad_left > 1e-4 else max(0.0, bar_ql - actual_ql)
-            return start_idx, True, 0.0, pad
-
-    allow_rest_pickup = (start_idx > 0) if infer_rest_pickup is None else infer_rest_pickup
-    if not allow_rest_pickup:
-        return start_idx, False, 0.0, 0.0
-
-    # MIDI-import shared leading rest across ALL sounding notes/voices
-    earliest_offsets: List[float] = []
-    bar_ql = 0.0
-    for ms in parts_measures:
-        if start_idx >= len(ms):
-            continue
-        m = ms[start_idx]
-        if bar_ql <= 0:
-            bar_ql = float(m.barDuration.quarterLength)
-        m_offsets = [
-            float(el.getOffsetInHierarchy(m))
-            for el in m.recurse().notes
-            if not isinstance(el, note.Unpitched)
-        ]
-        if m_offsets:
-            earliest_offsets.append(min(m_offsets))
-
-    if earliest_offsets and bar_ql > 0:
-        min_offset = min(earliest_offsets)
-        if 0.0 < min_offset < bar_ql - 1e-4:
-            return start_idx, True, min_offset, min_offset
-    return start_idx, False, 0.0, 0.0
+            return True, pad_left if pad_left > 1e-4 else max(0.0, bar_ql - actual_ql)
+    return False, 0.0
 
 
 def build_condensed_measure(
     source_measures: List[Tuple[str, stream.Measure]],
     measure_num: int,
     target_ql: float,
-    pickup_trim_ql: float,
     pickup_pad_left_ql: float,
     max_chord_notes: int,
     prev_cue: str,
@@ -412,7 +353,7 @@ def build_condensed_measure(
                 continue
             if getattr(el, "notehead", "normal") in (None, "none") or el.style.hideObjectOnPrint:
                 continue
-            off = float(el.getOffsetInHierarchy(src_m)) - pickup_trim_ql
+            off = float(el.getOffsetInHierarchy(src_m))
             ql = float(el.quarterLength)
             if off < -1e-6:
                 if off + ql <= 1e-6:
@@ -551,7 +492,7 @@ def _postprocess_exported_score(
     1. Split non-full-measure `<type>whole</type>` rests into two `<type>half</type>` rests so
        music21 re-parses non-4/4 bars (e.g. 6/4, 9/4) with exact conserved duration.
     2. Copy `<repeat>` (all staves) and `<ending>` (top staff) barlines from source part[0].
-    3. Return actual exported `<score-part>` IDs and names for `study.reduction-map.json`.
+    3. Return actual exported `<score-part>` IDs and names for the JSON report.
     """
     import copy
 
@@ -657,8 +598,6 @@ def reduce_score(
     output_path: Path,
     max_staves: int = 5,
     max_chord_notes: int = 3,
-    trim_leadin: bool = True,
-    infer_rest_pickup: Optional[bool] = None,
     key_fifths: Optional[int] = None,
     key_timeline: Optional[List[Tuple[int, int]]] = None,
     title: Optional[str] = None,
@@ -676,16 +615,13 @@ def reduce_score(
             raise ValueError(f"No parts found in {input_path}")
         parts_measures_pre = [list(p.getElementsByClass(stream.Measure)) for p in parts]
         total_src_measures = max(len(ms) for ms in parts_measures_pre)
-        start_idx_pre, has_pickup_pre, _, _ = detect_leadin_and_pickup(
-            parts_measures_pre, trim_leadin, infer_rest_pickup=infer_rest_pickup
-        )
+        has_pickup_pre, _ = detect_pickup(parts_measures_pre)
         ks_by_idx, key_source = extract_concert_key_timeline(
             parts,
             parts_measures_pre,
             total_src_measures,
             key_fifths,
             key_timeline,
-            start_idx_pre,
             has_pickup_pre,
             log,
         )
@@ -695,18 +631,9 @@ def reduce_score(
         parts = list(src.parts)
         parts_measures = [list(p.getElementsByClass(stream.Measure)) for p in parts]
 
-    start_idx, has_pickup, pickup_trim_ql, pickup_pad_left_ql = detect_leadin_and_pickup(
-        parts_measures, trim_leadin, infer_rest_pickup=infer_rest_pickup
-    )
-    kept_indices = list(range(start_idx, total_src_measures))
-    log.info(
-        "Measure grid: source=%d, trimmedLeadIn=%d, hasPickup=%s (padLeft=%.2f qL), kept=%d",
-        total_src_measures,
-        start_idx,
-        has_pickup,
-        pickup_pad_left_ql,
-        len(kept_indices),
-    )
+    has_pickup, pickup_pad_left_ql = detect_pickup(parts_measures)
+    kept_indices = list(range(total_src_measures))
+    log.info("Measure grid: %d bars, hasPickup=%s (padLeft=%.2f qL)", total_src_measures, has_pickup, pickup_pad_left_ql)
 
     ref_measures = parts_measures[0]
     ts_by_idx: Dict[int, Optional[TimeSignature]] = {}
@@ -723,8 +650,7 @@ def reduce_score(
         ts_here = ts_by_idx.get(src_idx)
         nominal_ql = float(ts_here.barDuration.quarterLength) if ts_here else 4.0
         if rel_i == 0 and has_pickup:
-            trim_val = pickup_trim_ql if pickup_trim_ql > 0 else pickup_pad_left_ql
-            bar_target_ql[src_idx] = max(1 / TICKS_PER_QUARTER, nominal_ql - trim_val)
+            bar_target_ql[src_idx] = max(1 / TICKS_PER_QUARTER, nominal_ql - pickup_pad_left_ql)
         else:
             ref_m = ref_measures[src_idx] if src_idx < len(ref_measures) else None
             # Preserve genuine irregular bars (short pickups/splits OR overfull cadenza bars > 0.05 qL
@@ -782,7 +708,6 @@ def reduce_score(
 
             for rel_i, src_idx in enumerate(kept_indices):
                 m_num = rel_i if has_pickup else (rel_i + 1)
-                this_trim = pickup_trim_ql if (rel_i == 0 and has_pickup) else 0.0
                 this_pad = pickup_pad_left_ql if (rel_i == 0 and has_pickup) else 0.0
                 src_ms = [(cue_label, ms[src_idx]) for cue_label, ms in fam_parts if src_idx < len(ms)]
 
@@ -799,7 +724,6 @@ def reduce_score(
                     source_measures=src_ms,
                     measure_num=m_num,
                     target_ql=bar_target_ql[src_idx],
-                    pickup_trim_ql=this_trim,
                     pickup_pad_left_ql=this_pad,
                     max_chord_notes=max_chord_notes,
                     prev_cue=prev_cue,
@@ -852,12 +776,8 @@ def reduce_score(
     meter_issues = validate_meter_spec(meter_spec, context="reduced meter")
     if meter_issues:
         raise ValueError("; ".join(meter_issues))
-    # Validate repeat structure BEFORE replacing score or reduction map on disk
-    repeat_struct = extract_repeat_structure(
-        input_path,
-        trimmed_leadin_bars=start_idx,
-        has_pickup=has_pickup,
-    )
+    # Validate repeat structure BEFORE replacing the score on disk
+    extract_repeat_structure(input_path, has_pickup=has_pickup)
     expected_total_ticks = sum(_round_half_up(ql * TICKS_PER_QUARTER) for ql in expected_bar_qls)
     meter_total_ticks = total_movement_ticks(meter_spec)
     if expected_total_ticks != meter_total_ticks:
@@ -877,28 +797,6 @@ def reduce_score(
             tmp_score.unlink(missing_ok=True)
             raise
 
-    reduction_map_path = output_path.with_suffix(".reduction-map.json")
-    reduction_map = {
-        "schemaVersion": 1,
-        "sourceScore": input_path.name,
-        "reducedScore": output_path.name,
-        "keySignatureSource": key_source,
-        "trimmedLeadInBars": start_idx,
-        "hasPickup": has_pickup,
-        "pickupTrimQl": pickup_trim_ql,
-        "pickupPadLeftQl": pickup_pad_left_ql,
-        "totalMeasures": len(kept_indices),
-        "meter": meter_spec,
-        "repeatStructure": repeat_struct.to_metadata_dict(),
-        "exportedStaves": [
-            {**exp, "family": fam} for exp, fam in zip(exported_parts, ordered_families, strict=True)
-        ],
-        "omittedFamilies": omitted_families,
-        "sourceParts": source_part_mapping,
-    }
-    atomic_write_text(reduction_map_path, json.dumps(reduction_map, ensure_ascii=False, indent=2))
-    log.info("Wrote reduction map -> %s", reduction_map_path)
-
     ordered_sigs: List[str] = [f"{open_num}/{open_den}"]
     for ch in meter_changes:
         s_str = f"{ch['numerator']}/{ch['denominator']}"
@@ -910,38 +808,23 @@ def reduce_score(
         "families": ordered_families,
         "omitted_families": omitted_families,
         "key_source": key_source,
-        "trimmed_leadin_bars": start_idx,
         "has_pickup": has_pickup,
         "pickup_pad_left_ql": pickup_pad_left_ql,
         "total_measures": len(kept_indices),
         "time_signature": " · ".join(ordered_sigs),
         "meter": meter_spec,
         "output": str(output_path),
-        "reduction_map": str(reduction_map_path),
+        "exportedStaves": [{**exp, "family": fam} for exp, fam in zip(exported_parts, ordered_families, strict=True)],
+        "sourceParts": source_part_mapping,
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Automatically condense orchestral MusicXML/MXL into a 4-6 staff Study Score.")
-    parser.add_argument("--input", "-i", required=True, type=Path, help="Input full orchestral .mxl or .musicxml")
-    parser.add_argument("--output", "-o", required=True, type=Path, help="Output Study Score .mxl or .musicxml")
-    parser.add_argument("--max-staves", type=int, default=5, help="Maximum staves in condensed Study Score (default: 5)")
+    parser = argparse.ArgumentParser(description="Condense a canonical full score (score/full.mxl) into a 4-6 staff condensed score for display.")
+    parser.add_argument("--input", "-i", required=True, type=Path, help="Canonical full score from prepare_score.py (score/full.mxl)")
+    parser.add_argument("--output", "-o", required=True, type=Path, help="Output condensed score (score/condensed.musicxml)")
+    parser.add_argument("--max-staves", type=int, default=5, help="Maximum staves in the condensed score (default: 5)")
     parser.add_argument("--max-chord-notes", type=int, default=3, help="Max simultaneous notes per chord per staff (default: 3)")
-    parser.add_argument("--keep-empty-leadin", action="store_true", help="Do not trim all-rest leading MIDI bars")
-    pickup_group = parser.add_mutually_exclusive_group()
-    pickup_group.add_argument(
-        "--infer-rest-pickup",
-        dest="infer_rest_pickup",
-        action="store_true",
-        default=None,
-        help="Force inferring an uncounted pickup (m=0) from a shared leading rest inside measure 1",
-    )
-    pickup_group.add_argument(
-        "--no-rest-pickup",
-        dest="infer_rest_pickup",
-        action="store_false",
-        help="Disable inferring an uncounted pickup (m=0) from a shared leading rest even after trimmed MIDI lead-in",
-    )
     parser.add_argument("--key-fifths", type=int, default=None, help="Authoritative concert key fifths override (e.g. -4 for Ab major)")
     parser.add_argument(
         "--key-timeline",
@@ -960,8 +843,6 @@ def main() -> None:
         output_path=args.output,
         max_staves=args.max_staves,
         max_chord_notes=args.max_chord_notes,
-        trim_leadin=not args.keep_empty_leadin,
-        infer_rest_pickup=args.infer_rest_pickup,
         key_fifths=args.key_fifths,
         key_timeline=parse_key_timeline(args.key_timeline),
         title=args.title,

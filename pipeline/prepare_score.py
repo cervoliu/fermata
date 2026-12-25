@@ -1,6 +1,7 @@
 """Prepare a deterministic partwise MusicXML score before reduction and alignment."""
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -13,6 +14,7 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
+from math import gcd
 from pathlib import Path
 
 from meter import CompiledMeasureGrid, compile_measure_grid, measure_span_quarters, pickup_ticks
@@ -506,6 +508,97 @@ def systems(root, groups, top, args):
     return candidates
 
 
+TYPE_QUARTERS = {
+    "long": Fraction(16),
+    "breve": Fraction(8),
+    "whole": Fraction(4),
+    "half": Fraction(2),
+    "quarter": Fraction(1),
+    **{name: Fraction(1, 2 ** (i + 1)) for i, name in enumerate("eighth 16th 32nd 64th 128th 256th".split())},
+}
+
+
+def notated(n):
+    """Exact tuplet note length in quarters, from <type>, dots and <time-modification>."""
+    tm = n.find("time-modification")
+    if tm is None or n.find("grace") is not None or n.findtext("type") not in TYPE_QUARTERS:
+        return None
+    dots = len(n.findall("dot"))
+    return (
+        TYPE_QUARTERS[n.findtext("type")]
+        * (2 - Fraction(1, 2**dots))
+        * int(tm.findtext("normal-notes"))
+        / int(tm.findtext("actual-notes"))
+    )
+
+
+def exact_tuplets(part):
+    """Undo exporter rounding of tuplets that are not representable in the part's divisions.
+
+    MuseScore 3 exports 7- and 9-tuplets at divisions=480 with each note rounded to whole divisions,
+    so bars drift by a few ticks. Raise the part's divisions until every such tuplet is exact and
+    re-derive backups/forwards from the corrected voice positions.
+    """
+    pid = part.get("id")
+    scale, div = 1, 1
+    for m in part.findall("measure"):
+        for e in m:
+            if e.tag == "attributes" and e.find("divisions") is not None:
+                div = int(e.findtext("divisions"))
+            q = notated(e) if e.tag == "note" else None
+            if q is not None and (q * div).denominator != 1 and abs(int(e.findtext("duration")) - q * div) < 1:
+                scale = scale * (q * div).denominator // gcd(scale, (q * div).denominator)
+    if scale == 1:
+        return []
+    fixes = []
+    div = 1
+    for m in part.findall("measure"):
+        old = new = Fraction(0)  # voice cursor in scaled divisions, before and after the fix
+        known = {Fraction(0): Fraction(0)}
+        changed = 0
+        for e in m:
+            if e.tag == "attributes" and e.find("divisions") is not None:
+                div = int(e.findtext("divisions"))
+                e.find("divisions").text = str(div * scale)
+                continue
+            for off in e.iter("offset"):
+                off.text = integer(Fraction(off.text) * scale)
+            if e.tag not in ("note", "backup", "forward") or e.find("grace") is not None:
+                continue
+            dur = e.find("duration")
+            old_d = int(dur.text) * scale
+            if e.tag == "note":
+                q = notated(e)
+                exact = q * div * scale if q is not None else None
+                new_d = exact if exact is not None and abs(exact - old_d) < scale else old_d
+                changed += new_d != old_d
+                dur.text = integer(new_d)
+                if e.find("chord") is None:
+                    old, new = old + old_d, new + new_d
+                    known[old] = new
+                continue
+            target = old - old_d if e.tag == "backup" else old + old_d
+            drift = abs(old - new)
+            near = min(known, key=lambda p: abs(p - target))
+            if not drift:
+                new_target = new + target - old
+            elif abs(near - target) <= drift:
+                new_target = known[near]
+            elif e.tag == "forward":
+                new_target = new + old_d
+            else:
+                raise Failure(
+                    "Backup lands between voice positions after tuplet correction",
+                    diagnostics=[dict(partId=pid, measure=m.get("number"))],
+                )
+            dur.text = integer(abs(new_target - new))
+            old, new = target, new_target
+            known.setdefault(old, new)
+        if changed:
+            fixes.append(dict(partId=pid, measure=m.get("number"), notes=changed, divisionsScale=scale))
+    return fixes
+
+
 def ticks(x):
     return int(x) if x.denominator == 1 else str(x)
 
@@ -532,7 +625,9 @@ def normalize(root, args, grid: CompiledMeasureGrid | None, *, replay=False):
     groups = defaultdict(list)
     top = {}
     errors = []
+    tuplet_fixes = []
     for pi, part in enumerate(parts):
+        tuplet_fixes += exact_tuplets(part)
         bars = part.findall("measure")
         pid = part.attrib["id"]
         for i, m in enumerate(bars):
@@ -575,7 +670,9 @@ def normalize(root, args, grid: CompiledMeasureGrid | None, *, replay=False):
     if errors:
         raise Failure("Measure duration or count mismatch", diagnostics=errors)
     reject_pua(root)
-    return dict(parts=len(parts), measures=len(expected), candidates=systems(root, groups, top, args))
+    return dict(
+        parts=len(parts), measures=len(expected), tupletFixes=tuplet_fixes, candidates=systems(root, groups, top, args)
+    )
 
 
 def run(args):
@@ -626,7 +723,25 @@ def run(args):
     if second != xml:
         raise Failure("Canonicalization is not idempotent")
     write(args.output, data)
+    receipt = dict(
+        input=dict(path=os.path.relpath(args.input, args.output.parent), sha256=sha256(args.input.read_bytes())),
+        output=dict(sha256=sha256(data)),
+        dropLeadingBars=args.drop_leading_bars,
+        trimOpeningTicks=args.trim_opening_ticks,
+        pickupTicks=args.pickup_ticks,
+        decisions=args.approved,
+    )
+    write(receipt_path(args.output), (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode())
     return result
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def receipt_path(output):
+    """`score/full.mxl` -> `score/full.prepare.json`: how to rebuild the canonical score from its source."""
+    return output.with_name(output.name.split(".")[0] + ".prepare.json")
 
 
 class Parser(argparse.ArgumentParser):

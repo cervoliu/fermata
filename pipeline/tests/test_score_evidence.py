@@ -63,7 +63,7 @@ def movement(tmp_path: Path) -> Path:
         "irregularBars": [{"m": 0, "ticks": 240}],
         "changes": [{"m": 2, "numerator": 2, "denominator": 4}],
     }
-    entry = {"id": path.name, "meter": meter, "paths": {"featureScore": "score/full.musicxml"}}
+    entry = {"id": path.name, "meter": meter, "paths": {"score": "score/full.musicxml"}}
     (tmp_path / "work.json").write_text(json.dumps({"movements": [entry]}), encoding="utf-8")
     return path
 

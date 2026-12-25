@@ -168,7 +168,6 @@ def generate_beatmap(
     *,
     total_measures: int | None = None,
     has_pickup: bool | None = None,
-    lead_in_bars: int = 0,
     root: ET.Element | None = None,
 ) -> dict[str, Any]:
     """Generate a schema-valid `BeatMapFile` dict from a MusicXML / MXL score."""
@@ -187,17 +186,16 @@ def generate_beatmap(
     if first_part_el is None:
         raise ValueError(f"Missing <part> element for {roster.parts[0].part_id} in {score_path}")
     first_measures = first_part_el.findall("./measure")
-    kept_first = first_measures[max(0, lead_in_bars) :]
-    if not kept_first:
+    if not first_measures:
         raise ValueError(f"Score contains no measures: {score_path}")
 
     # Determine pickup and canonical measure bounds
     if has_pickup is None:
-        m0 = kept_first[0]
+        m0 = first_measures[0]
         m0_num = (m0.attrib.get("number") or "").strip()
         has_pickup = m0.attrib.get("implicit") == "yes" or m0_num == "0"
     if total_measures is None:
-        total_measures = max(1, len(kept_first) - (1 if has_pickup else 0))
+        total_measures = max(1, len(first_measures) - (1 if has_pickup else 0))
 
     # Map each part to its resolved BeatMap family and count parts per family
     part_family: dict[str, str] = {}
@@ -226,10 +224,7 @@ def generate_beatmap(
             m_dyn, m_sfz = _extract_measure_dynamics(m_el)
             if m_dyn is not None:
                 current_dyn = m_dyn
-            if seq_idx < lead_in_bars:
-                continue
-            rel_idx = seq_idx - lead_in_bars
-            canonical_m = rel_idx if has_pickup else rel_idx + 1
+            canonical_m = seq_idx if has_pickup else seq_idx + 1
             if canonical_m < 0 or canonical_m > total_measures:
                 continue
 
@@ -353,31 +348,12 @@ def _process_work(work_dir: Path, *, dry_run: bool = False) -> list[dict[str, An
         mvt_id = mvt["id"]
         mvt_dir = work_dir / "movements" / mvt_id
         paths = mvt.get("paths", {})
-        feat_rel = paths.get("featureScore")
-        score_rel = feat_rel or paths.get("score")
         beatmap_rel = paths.get("beatmap") or "guide/beatmap.json"
-        if not score_rel:
-            raise ValueError(f"{work_dir.name}/{mvt_id}: missing featureScore/score path in work.json")
-
-        score_path = mvt_dir / score_rel
+        score_path = mvt_dir / paths["score"]
         beatmap_path = mvt_dir / beatmap_rel
         meter = mvt.get("meter", {})
         total_measures = int(meter["totalMeasures"]) if "totalMeasures" in meter else None
-        pickup = has_pickup_measure(meter)
-        lead_in_bars = 0
-        rmap_rel = paths.get("reductionMap")
-        if rmap_rel and (mvt_dir / rmap_rel).exists():
-            rmap = json.loads((mvt_dir / rmap_rel).read_text(encoding="utf-8"))
-            if feat_rel:
-                lead_in_bars = int(rmap.get("trimmedLeadInBars", 0))
-            pickup = bool(rmap.get("hasPickup", pickup))
-
-        bm = generate_beatmap(
-            score_path,
-            total_measures=total_measures,
-            has_pickup=pickup,
-            lead_in_bars=lead_in_bars,
-        )
+        bm = generate_beatmap(score_path, total_measures=total_measures, has_pickup=has_pickup_measure(meter))
         if not dry_run:
             atomic_write_text(beatmap_path, json.dumps(bm, indent=2, ensure_ascii=False) + "\n")
 

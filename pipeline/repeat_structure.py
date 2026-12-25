@@ -228,17 +228,15 @@ def _parse_ending_numbers(raw: str) -> frozenset[int]:
 def parse_repeat_graph_from_root(
     root: ET.Element,
     *,
-    trimmed_leadin_bars: int = 0,
     has_pickup: bool | None = None,
 ) -> RepeatGraph:
     """Stage 1 & 2: Extract barline repeat/volta syntax and pair jumps via a stack."""
     first_part = root.find("./part")
     if first_part is None:
         raise ValueError("MusicXML has no <part> element")
-    all_measures = first_part.findall("./measure")
-    kept = all_measures[max(0, trimmed_leadin_bars) :]
+    kept = first_part.findall("./measure")
     if not kept:
-        raise ValueError("MusicXML first <part> has no measures after lead-in trim")
+        raise ValueError("MusicXML first <part> has no measures")
 
     if has_pickup is None:
         m0 = kept[0]
@@ -379,12 +377,10 @@ def parse_repeat_graph_from_root(
 def parse_repeat_graph(
     score_path: Path,
     *,
-    trimmed_leadin_bars: int = 0,
     has_pickup: bool | None = None,
 ) -> RepeatGraph:
     return parse_repeat_graph_from_root(
         load_musicxml_root(score_path),
-        trimmed_leadin_bars=trimmed_leadin_bars,
         has_pickup=has_pickup,
     )
 
@@ -392,14 +388,12 @@ def parse_repeat_graph(
 def extract_repeat_structure_from_root(
     root: ET.Element,
     *,
-    trimmed_leadin_bars: int = 0,
     has_pickup: bool | None = None,
     max_steps: int | None = None,
 ) -> RepeatStructure:
     """Parse repeat graph and simulate both taken and skipped playback paths."""
     graph = parse_repeat_graph_from_root(
         root,
-        trimmed_leadin_bars=trimmed_leadin_bars,
         has_pickup=has_pickup,
     )
     skipped = graph.simulate_playback(take_repeats=False)
@@ -416,13 +410,11 @@ def extract_repeat_structure_from_root(
 def extract_repeat_structure(
     score_path: Path,
     *,
-    trimmed_leadin_bars: int = 0,
     has_pickup: bool | None = None,
     max_steps: int | None = None,
 ) -> RepeatStructure:
     return extract_repeat_structure_from_root(
         load_musicxml_root(score_path),
-        trimmed_leadin_bars=trimmed_leadin_bars,
         has_pickup=has_pickup,
         max_steps=max_steps,
     )

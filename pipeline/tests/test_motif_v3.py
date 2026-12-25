@@ -11,7 +11,7 @@ import pytest
 
 import inspect_score_facts as cli
 
-from meter import compile_measure_grid
+from meter import compile_measure_grid, extract_meter_spec_from_musicxml
 from motif_matcher import match_motif_across_score
 from score_events import (
     build_logical_attacks,
@@ -120,8 +120,22 @@ def _build_polyphonic_movement(tmp_path: Path) -> tuple[Path, str]:
   </part>
 </score-partwise>
 """
-    score_path = mvt_dir / "score/study.musicxml"
+    score_path = mvt_dir / "score/full.musicxml"
     score_path.write_text(xml, encoding="utf-8")
+    (work_dir / "work.json").write_text(
+        json.dumps(
+            {
+                "movements": [
+                    {
+                        "id": "m1",
+                        "meter": extract_meter_spec_from_musicxml(parse_musicxml_root(score_path)),
+                        "paths": {"score": "score/full.musicxml"},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
     roster = extract_score_roster(parse_musicxml_root(score_path), classify_part)
 
     form_doc = {
@@ -178,12 +192,12 @@ def test_fractional_beat_anchor_resolution() -> None:
 
 def test_matcher_finds_octave_doubled_chord_reprise(tmp_path: Path) -> None:
     mvt_dir, _ = _build_polyphonic_movement(tmp_path)
-    root = parse_musicxml_root(mvt_dir / "score/study.musicxml")
+    root = parse_musicxml_root(mvt_dir / "score/full.musicxml")
     roster = extract_score_roster(root, classify_part)
     grid = compile_measure_grid(
         {"numerator": 3, "denominator": 8, "totalMeasures": 6, "irregularBars": [{"m": 0, "ticks": 240}]}
     )
-    events = extract_score_events(root, roster, grid, has_pickup=True)
+    events = extract_score_events(root, roster, grid)
     attacks = build_logical_attacks(events, merge_ties=True)
     seed = slice_attacks_in_span(attacks[("P2", "1")], 0, grid.start_ticks[3])  # m.0..m.3:1
     assert len(seed) == 6
@@ -223,7 +237,7 @@ def test_match_by_onset_preserves_every_hit(tmp_path: Path, capsys: pytest.Captu
 
 def test_xcheck_v3_gates_accept_valid_and_reject_errors(tmp_path: Path) -> None:
     mvt_dir, rhash = _build_polyphonic_movement(tmp_path)
-    root = parse_musicxml_root(mvt_dir / "score/study.musicxml")
+    root = parse_musicxml_root(mvt_dir / "score/full.musicxml")
     roster = extract_score_roster(root, classify_part)
 
     # 1. Valid v3 motifs (prototype on P2 voice 1, reprise on P1+P2)

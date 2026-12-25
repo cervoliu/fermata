@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from invariants import SCHEMAS_DIR, validate_against_schema
-from reduce_study_score import FAMILY_SPECS
+from condense_score import FAMILY_SPECS
 from score_roster import extract_score_roster
 from xcheck_cards import (
     CANONICAL_FAMILIES,
@@ -81,8 +81,14 @@ def _build_synthetic_movement(tmp_path: Path) -> Path:
   </part>
 </score-partwise>
 """
-    (mvt_dir / "score" / "study.musicxml").write_text(study_xml, encoding="utf-8")
-    study_roster = extract_score_roster(parse_musicxml_root(mvt_dir / "score" / "study.musicxml"), classify_part)
+    (mvt_dir / "score" / "full.musicxml").write_text(study_xml, encoding="utf-8")
+    (work_dir / "work.json").write_text(
+        json.dumps({"locales": ["en", "zh-CN"], "movements": [{"id": "m1", "paths": {"score": "score/full.musicxml"}}]}),
+        encoding="utf-8",
+    )
+    (work_dir / "i18n").mkdir()
+    (work_dir / "i18n" / "zh-CN.json").write_text(json.dumps({"title": "测试作品"}), encoding="utf-8")
+    study_roster = extract_score_roster(parse_musicxml_root(mvt_dir / "score" / "full.musicxml"), classify_part)
 
     form_doc = {
         "sections": [
@@ -286,7 +292,7 @@ def test_overlay_allowlist_rejects_structural_keys_orphans_and_bad_types(tmp_pat
 
 def test_direction_v2_schema_and_xcheck(tmp_path: Path) -> None:
     mvt_dir = _build_synthetic_movement(tmp_path)
-    root = parse_musicxml_root(mvt_dir / "score/study.musicxml")
+    root = parse_musicxml_root(mvt_dir / "score/full.musicxml")
     roster = extract_score_roster(root, classify_part)
 
     # 1. Valid sparse v2 direction file (focus + overview + touching boundary + terminal sentinel)
@@ -350,11 +356,11 @@ def test_xcheck_catches_non_demo_alignment_missing_mvt_i18n_and_mxl_container(tm
     mvt_dir = _build_synthetic_movement(tmp_path)
     work_dir = mvt_dir.parent.parent
     (work_dir / "work.json").write_text(
-        json.dumps({"locales": ["en", "zh-CN"], "movements": [{"id": mvt_dir.name}]}),
+        json.dumps(
+            {"locales": ["en", "zh-CN"], "movements": [{"id": mvt_dir.name, "paths": {"score": "score/full.musicxml"}}]}
+        ),
         encoding="utf-8",
     )
-    (work_dir / "i18n").mkdir(exist_ok=True)
-    (work_dir / "i18n" / "zh-CN.json").write_text(json.dumps({"title": "测试作品"}), encoding="utf-8")
     assert check_movement(mvt_dir) == 0
 
     # Removing movement i18n must fail even when work-level i18n/zh-CN.json exists
@@ -383,7 +389,7 @@ def test_xcheck_catches_non_demo_alignment_missing_mvt_i18n_and_mxl_container(tm
     with zipfile.ZipFile(mxl_path, "w") as zf:
         zf.writestr("00_style.xml", "<style/>")
         zf.writestr("META-INF/container.xml", '<container><rootfiles><rootfile full-path="real.xml"/></rootfiles></container>')
-        zf.writestr("real.xml", (mvt_dir / "score" / "study.musicxml").read_text(encoding="utf-8"))
+        zf.writestr("real.xml", (mvt_dir / "score" / "full.musicxml").read_text(encoding="utf-8"))
     assert parse_musicxml_root(mxl_path).tag == "score-partwise"
 
 

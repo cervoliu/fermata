@@ -65,7 +65,7 @@ from repeat_structure import (
     validate_segments,
 )
 
-PIPELINE_VERSION = "2.3.0"
+PIPELINE_VERSION = "3.0.0"
 TICKS_PER_QUARTER = 480
 FS = 22050
 FEATURE_RATE = 50  # 22050 / 50 == 441 samples exact integer hop
@@ -212,8 +212,6 @@ def parse_measure_grid(score_path: Path) -> Tuple[List[dict], float, int]:
 def extract_symbolic_notes(
     score_path: Path,
     total_ql: float,
-    trim_leadin_ql: float = 0.0,
-    trimmed_leadin_bars: int = 0,
     on_progress: Optional[Callable[[float], object]] = None,
 ) -> Tuple[List[dict], List[dict]]:
     """Extract concert-pitch (occupancy_rows, attack_rows), filtering hidden/grace notes & merging ties."""
@@ -225,8 +223,7 @@ def extract_symbolic_notes(
     if not s.parts:
         raise ValueError(f"No parts found in {score_path}")
     p0_measures = list(s.parts[0].getElementsByClass(stream.Measure))
-    start_idx = max(0, min(trimmed_leadin_bars, len(p0_measures) - 1)) if p0_measures else 0
-    origin = (float(p0_measures[start_idx].offset) if p0_measures else 0.0) + trim_leadin_ql
+    origin = float(p0_measures[0].offset) if p0_measures else 0.0
 
     occupancy_rows: List[dict] = []
     attack_rows: List[dict] = []
@@ -1295,8 +1292,6 @@ def align_recording(
     score_path: Path,
     audio_path: Path,
     output_path: Path,
-    feature_score_path: Optional[Path] = None,
-    reduction_map_path: Optional[Path] = None,
     recording_id: Optional[str] = None,
     label: Optional[str] = None,
     start_sec_override: Optional[float] = None,
@@ -1311,21 +1306,11 @@ def align_recording(
 ) -> dict:
     log = logger or setup_logging("fermata.align")
     reporter = progress_reporter or ProgressReporter()
-    feat_path = feature_score_path or score_path
 
     reporter.emit("parse_score", 0.02, score_path.name, force=True)
-    with log_stage(log, f"parse score grid ({score_path.name}) & notes ({feat_path.name})"):
+    with log_stage(log, f"parse score grid & notes ({score_path.name})"):
         urtext_grid, urtext_total_ql, urtext_total_ticks = parse_measure_grid(score_path)
-        if reduction_map_path is not None and not reduction_map_path.exists():
-            raise FileNotFoundError(f"Reduction map not found: {reduction_map_path}")
-        rmap_path = reduction_map_path or score_path.with_suffix(".reduction-map.json")
-        rmap = json.loads(rmap_path.read_text(encoding="utf-8")) if rmap_path.exists() else None
-
-        meter_spec: dict
-        if isinstance(rmap, dict) and isinstance(rmap.get("meter"), dict):
-            meter_spec = rmap["meter"]
-        else:
-            meter_spec = extract_meter_spec_from_musicxml(load_musicxml_root(score_path))
+        meter_spec = extract_meter_spec_from_musicxml(load_musicxml_root(score_path))
 
         meter_issues = validate_meter_spec(meter_spec, context=f"{score_path.name} meter")
         if meter_issues:
@@ -1358,7 +1343,6 @@ def align_recording(
 
         min_m = meter_grid.min_m
         max_m = meter_grid.max_m
-        trimmed_bars = int(rmap.get("trimmedLeadInBars", 0)) if isinstance(rmap, dict) else 0
         has_pickup = min_m == 0
 
         # Validate explicit --segments BEFORE and WITHOUT running automatic repeat extraction
@@ -1368,30 +1352,12 @@ def align_recording(
             if seg_issues:
                 raise ValueError("; ".join(seg_issues))
         else:
-            repeat_graph = parse_repeat_graph(
-                feat_path if feature_score_path is not None else score_path,
-                trimmed_leadin_bars=trimmed_bars if feature_score_path is not None else 0,
-                has_pickup=has_pickup,
-            )
+            repeat_graph = parse_repeat_graph(score_path, has_pickup=has_pickup)
 
-        # If feature_score is the raw full score, apply exact lead-in bar offset from feature_score itself
-        trim_pickup_ql = 0.0
-        feat_leadin_bars = 0
-        if feature_score_path is not None and isinstance(rmap, dict):
-            feat_leadin_bars = trimmed_bars
-            trim_pickup_ql = float(rmap.get("pickupTrimQl", 0.0))
-            log.info(
-                "Applying reduction-map lead-in (%d bars + %.2f qL pickup trim) to feature score",
-                feat_leadin_bars,
-                trim_pickup_ql,
-            )
-
-        reporter.emit("parse_score", 0.06, f"notes ({feat_path.name})", force=True)
+        reporter.emit("parse_score", 0.06, "notes", force=True)
         urtext_occ, urtext_att = extract_symbolic_notes(
-            feat_path,
+            score_path,
             total_ql=urtext_total_ql,
-            trim_leadin_ql=trim_pickup_ql,
-            trimmed_leadin_bars=feat_leadin_bars,
             on_progress=lambda frac: reporter.emit("parse_score", 0.06 + 0.06 * frac),
         )
         reporter.emit("parse_score", 0.12, f"{len(urtext_grid)} bars", force=True)
@@ -1632,10 +1598,8 @@ def align_recording(
         **({"segments": [[a, b] for a, b in chosen_segments]} if not is_identity_segments else {}),
         "inputBinding": {
             "scoreSha256": sha256_file(score_path),
-            "featureScoreSha256": sha256_file(feat_path),
             "audioSha256": sha256_file(audio_path),
             "sourceScore": score_path.name,
-            "sourceFeatureScore": feat_path.name,
             "sourceAudio": audio_path.name,
             "tuningOffsetCents": tuning_cents,
             "thresholdRec": threshold_rec,
@@ -1798,9 +1762,9 @@ def cross_check_pair(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Align orchestral audio to MusicXML/MXL via SyncToolbox MrMsDTW.")
-    parser.add_argument("--score", "-s", type=Path, help="Canonical measure-grid .mxl/.musicxml (e.g. Study Score)")
-    parser.add_argument("--feature-score", type=Path, default=None, help="Optional full orchestral .mxl for richer alignment features")
-    parser.add_argument("--reduction-map", type=Path, default=None, help="Optional *.reduction-map.json specifying lead-in trim offset for --feature-score")
+    parser.add_argument(
+        "--score", "-s", type=Path, help="Canonical full score (score/full.mxl from prepare_score.py): bar grid and notes"
+    )
     parser.add_argument("--audio", "-a", type=Path, help="Input recording (.flac/.wav/.mp3/.m4a/.ogg)")
     parser.add_argument("--output", "-o", type=Path, help="Output fermata alignment JSON path")
     parser.add_argument("--recording-id", default=None, help="Recording ID in JSON")
@@ -1860,8 +1824,6 @@ def main() -> None:
         score_path=args.score,
         audio_path=args.audio,
         output_path=args.output,
-        feature_score_path=args.feature_score,
-        reduction_map_path=args.reduction_map,
         recording_id=args.recording_id,
         label=args.label,
         start_sec_override=args.start_sec,

@@ -246,7 +246,7 @@ def test_extract_meter_spec_and_xcheck_9_4_beats(tmp_path: Path) -> None:
     mvt_dir = work_dir / "movements" / "m1"
     for sub in ("score", "guide", "alignments"):
         (mvt_dir / sub).mkdir(parents=True)
-    (mvt_dir / "score/study.musicxml").write_text(score_xml, encoding="utf-8")
+    (mvt_dir / "score/full.musicxml").write_text(score_xml, encoding="utf-8")
     (work_dir / "work.json").write_text(
         json.dumps(
             {
@@ -264,7 +264,7 @@ def test_extract_meter_spec_and_xcheck_9_4_beats(tmp_path: Path) -> None:
                         "meter": extracted,
                         "enabledPlugins": ["score-verovio"],
                         "paths": {
-                            "score": "score/study.musicxml",
+                            "score": "score/full.musicxml",
                             "form": "guide/form.json",
                             "motifs": "guide/motifs.json",
                             "commentary": "guide/commentary.json",
@@ -405,14 +405,14 @@ def test_short_closing_bar_deficit_and_xcheck(tmp_path: Path) -> None:
     mvt_dir = work_dir / "movements/m1"
     for sub in ("score", "guide", "alignments"):
         (mvt_dir / sub).mkdir(parents=True)
-    (mvt_dir / "score/study.musicxml").write_text(short_xml, encoding="utf-8")
+    (mvt_dir / "score/full.musicxml").write_text(short_xml, encoding="utf-8")
     (work_dir / "work.json").write_text(
         json.dumps(
             {
                 "id": "short-close-work",
                 "title": "Short Close",
                 "composer": "Test",
-                "movements": [{"id": "m1", "title": "M1", "meter": extracted}],
+                "movements": [{"id": "m1", "title": "M1", "meter": extracted, "paths": {"score": "score/full.musicxml"}}],
             }
         ),
         encoding="utf-8",
@@ -573,7 +573,7 @@ def test_mid_bar_divisions_exact_half_tick_and_bounds() -> None:
 
 
 def test_reducer_single_short_bar_and_32nd_closing_bar(tmp_path: Path) -> None:
-    from reduce_study_score import reduce_score
+    from condense_score import reduce_score
 
     # Finding #5: single short 4/4 measure (1 quarter) -> counted m.1 (480 ticks), never phantom m.0 + m.1
     single_xml = """<?xml version="1.0" encoding="UTF-8"?>
@@ -587,11 +587,10 @@ def test_reducer_single_short_bar_and_32nd_closing_bar(tmp_path: Path) -> None:
   </part>
 </score-partwise>"""
     src1 = tmp_path / "single.musicxml"
-    out1 = tmp_path / "single.study.musicxml"
+    out1 = tmp_path / "single.condensed.musicxml"
     src1.write_text(single_xml, encoding="utf-8")
-    reduce_score(src1, out1, trim_leadin=False)
-    rmap1 = json.loads(out1.with_suffix(".reduction-map.json").read_text(encoding="utf-8"))
-    assert rmap1["hasPickup"] is False
+    rmap1 = reduce_score(src1, out1)
+    assert rmap1["has_pickup"] is False
     assert rmap1["meter"] == {
         "numerator": 4,
         "denominator": 4,
@@ -614,10 +613,9 @@ def test_reducer_single_short_bar_and_32nd_closing_bar(tmp_path: Path) -> None:
   </part>
 </score-partwise>"""
     src2 = tmp_path / "short32.musicxml"
-    out2 = tmp_path / "short32.study.musicxml"
+    out2 = tmp_path / "short32.condensed.musicxml"
     src2.write_text(thirty_second_xml, encoding="utf-8")
-    reduce_score(src2, out2, trim_leadin=False)
-    rmap2 = json.loads(out2.with_suffix(".reduction-map.json").read_text(encoding="utf-8"))
+    rmap2 = reduce_score(src2, out2)
     assert rmap2["meter"] == {
         "numerator": 4,
         "denominator": 4,
@@ -627,7 +625,7 @@ def test_reducer_single_short_bar_and_32nd_closing_bar(tmp_path: Path) -> None:
 
 
 def test_reducer_no_rest_pickup_and_cross_tuplet_quantization(tmp_path: Path) -> None:
-    from reduce_study_score import reduce_score
+    from condense_score import reduce_score
 
     # Counted 4/4 measure 1 beginning with a quarter rest + simultaneous 14/8 vs 7/4 cross-tuplets in m.2
     tuplet_14 = "".join(
@@ -669,12 +667,11 @@ def test_reducer_no_rest_pickup_and_cross_tuplet_quantization(tmp_path: Path) ->
   </part>
 </score-partwise>"""
     src = tmp_path / "cross_tuplet.musicxml"
-    out = tmp_path / "cross_tuplet.study.musicxml"
+    out = tmp_path / "cross_tuplet.condensed.musicxml"
     src.write_text(xml, encoding="utf-8")
-    # Default behavior: full-length m.1 starting with a rest (no trimmed MIDI lead-in) stays counted m.1
-    reduce_score(src, out, trim_leadin=True)
-    rmap = json.loads(out.with_suffix(".reduction-map.json").read_text(encoding="utf-8"))
-    assert rmap["hasPickup"] is False
+    # A full-length m.1 starting with a rest stays counted m.1
+    rmap = reduce_score(src, out)
+    assert rmap["has_pickup"] is False
     assert rmap["meter"] == {"numerator": 4, "denominator": 4, "totalMeasures": 2}
     assert out.exists() and out.stat().st_size > 0
 

@@ -31,7 +31,7 @@ from invariants import (
     assert_nonzero_audio_energy,
 )
 from meter import compile_measure_grid
-from reduce_study_score import classify_part, parse_key_timeline
+from condense_score import classify_part, parse_key_timeline
 
 
 def test_pickup_study_score_grid_and_explicit_tuplets(tmp_path: Path) -> None:

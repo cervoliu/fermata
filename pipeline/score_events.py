@@ -22,10 +22,8 @@ import xml.etree.ElementTree as ET
 from meter import (
     TICKS_PER_QUARTER,
     CompiledMeasureGrid,
-    _round_half_up,
     _round_half_up_fraction,
     bar_beat_to_tick,
-    measure_span_quarters,
     measure_ticks,
     ticks_per_beat,
     total_movement_ticks,
@@ -222,10 +220,6 @@ def extract_score_events(
     root: ET.Element,
     roster: ScoreRoster,
     grid: CompiledMeasureGrid,
-    *,
-    lead_in_bars: int = 0,
-    has_pickup: bool = False,
-    pickup_trim_ql: float = 0.0,
 ) -> list[ScoreNoteEvent]:
     """Extract canonical 480-TPQ note events across all parts, staves, and voices."""
     part_els_by_id: dict[str, ET.Element] = {}
@@ -234,7 +228,6 @@ def extract_score_events(
         if pid:
             part_els_by_id[pid] = p_el
 
-    min_m = grid.min_m
     max_m = grid.max_m
     events: list[ScoreNoteEvent] = []
 
@@ -246,49 +239,13 @@ def extract_score_events(
         transpose_semitones = 0
 
         for idx, m_el in enumerate(p_el.findall("./measure")):
-            rel = idx - lead_in_bars
-            cm = rel if has_pickup else (rel + 1)
-            if idx < lead_in_bars or cm < min_m or cm > max_m:
-                # Track attributes across skipped bars so divisions & transposition carry forward
-                for attr_el in m_el.findall("./attributes"):
-                    div_txt = attr_el.findtext("divisions")
-                    if div_txt is not None:
-                        try:
-                            parsed = int(round(float(div_txt.strip())))
-                            if parsed > 0:
-                                divisions = parsed
-                        except ValueError:
-                            pass
-                    tr_el = attr_el.find("transpose")
-                    if tr_el is not None:
-                        chrom_txt = tr_el.findtext("chromatic")
-                        oct_chg_txt = tr_el.findtext("octave-change")
-                        chrom = 0
-                        oct_chg = 0
-                        if chrom_txt is not None:
-                            try:
-                                chrom = int(round(float(chrom_txt.strip())))
-                            except ValueError:
-                                chrom = 0
-                        if oct_chg_txt is not None:
-                            try:
-                                oct_chg = int(round(float(oct_chg_txt.strip())))
-                            except ValueError:
-                                oct_chg = 0
-                        transpose_semitones = chrom + 12 * oct_chg
-                continue
-
+            cm = grid.min_m + idx
+            if cm > max_m:
+                break
             m_start_tick = bar_beat_to_tick(cm, 1.0, grid)
             m_dur_ticks = measure_ticks(cm, grid)
             m_end_tick = m_start_tick + m_dur_ticks
             source_start_tick = m_start_tick
-            if cm == 0 and pickup_trim_ql > 0:
-                # Some full scores retain a rest-padded opening bar. A native
-                # short pickup already spans the canonical duration.
-                span_ql, _, _ = measure_span_quarters(m_el, divisions)
-                trim_ticks = _round_half_up(pickup_trim_ql * TICKS_PER_QUARTER)
-                if _round_half_up_fraction(span_ql * TICKS_PER_QUARTER) == m_dur_ticks + trim_ticks:
-                    source_start_tick -= trim_ticks
 
             cursor_q = Fraction(0)
             last_onset_q = Fraction(0)

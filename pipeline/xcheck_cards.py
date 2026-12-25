@@ -5,7 +5,7 @@ Validates:
   - Non-empty numeric measures, contiguous non-overlapping form sections & sub-sections
   - Unique IDs across form sections, sub-sections, motifs, motif occurrences, commentary entries, beatmap families
   - Valid sectionId, motifIds, beatmap familyId, and semantic targets (families + instruments)
-  - Ground-truth score note-presence invariants against featureScore (full.mxl) or study.musicxml
+  - Ground-truth score note-presence invariants against the canonical score (work.json paths.score)
   - Strict per-entity text-field ALLOWLIST validation for all `i18n/<locale>.json` sidecar overlays
     (hard-failing on any structural key, unknown/orphan ID, or invalid value type).
 """
@@ -23,7 +23,6 @@ from meter import (
     CompiledMeasureGrid,
     compile_measure_grid,
     extract_meter_spec_from_musicxml,
-    has_pickup_measure,
     measure_ticks,
     min_measure,
     normalize_meter_for_compare,
@@ -354,13 +353,15 @@ def _intersected_measures(start_tick: int, end_tick: int, grid: CompiledMeasureG
 
 
 def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
-    score_path = mvt_dir / "score/study.musicxml"
+    work_dir = mvt_dir.parent.parent
+    work_manifest_path = work_dir / "work.json"
+    manifest_obj = json.loads(work_manifest_path.read_text(encoding="utf-8"))
+    movement_entry = next(m for m in manifest_obj["movements"] if m.get("id") == mvt_dir.name)
+    score_path = mvt_dir / movement_entry["paths"]["score"]
     form_path = mvt_dir / "guide/form.json"
     commentary_path = mvt_dir / "guide/commentary.json"
     motifs_path = mvt_dir / "guide/motifs.json"
     beatmap_path = mvt_dir / "guide/beatmap.json"
-    work_dir = mvt_dir.parent.parent
-    work_manifest_path = work_dir / "work.json"
 
     root = parse_musicxml_root(score_path)
 
@@ -432,56 +433,20 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
                 check_contiguous(sub_spans, m_s, m_e, f"form {sec.get('id')} subs", issues)
         check_contiguous(sec_spans, min_m, max_m, "form sections", issues)
 
-    # Resolve authoritative score for ground-truth note-presence verification (prefer full featureScore)
-    truth_score_path = score_path
-    lead_in_bars = 0
-    pickup_trim_ql = 0.0
-    has_pickup = min_m == 0
     active_meter: dict[str, Any] = score_meter
-    if work_manifest_path.exists():
-        manifest_obj = json.loads(work_manifest_path.read_text(encoding="utf-8"))
-        for m_entry in manifest_obj.get("movements", []):
-            if m_entry.get("id") == mvt_dir.name:
-                m_meter = m_entry.get("meter")
-                if isinstance(m_meter, dict):
-                    for err in validate_against_schema(m_meter, "common.schema.json", def_name="MeterSpec"):
-                        issues.append(f"schema work.json meter: {err}")
-                    m_issues = validate_meter_spec(m_meter, context=f"work.json {mvt_dir.name}.meter")
-                    issues.extend(m_issues)
-                    if not m_issues:
-                        active_meter = m_meter
-                        has_pickup = has_pickup_measure(m_meter)
-                        if normalize_meter_for_compare(m_meter) != normalize_meter_for_compare(score_meter):
-                            issues.append(
-                                f"work.json {mvt_dir.name}.meter disagrees with {score_path.name} time signatures "
-                                f"(work={m_meter}, score={score_meter})"
-                            )
-                m_paths = m_entry.get("paths", {})
-                feat_rel = m_paths.get("featureScore")
-                has_separate_feature_score = bool(feat_rel and (mvt_dir / feat_rel).exists())
-                if has_separate_feature_score and feat_rel:
-                    truth_score_path = mvt_dir / feat_rel
-                rmap_rel = m_paths.get("reductionMap")
-                if rmap_rel and (mvt_dir / rmap_rel).exists():
-                    rmap = json.loads((mvt_dir / rmap_rel).read_text(encoding="utf-8"))
-                    # Apply the opening offset only to the original full score.
-                    if has_separate_feature_score:
-                        lead_in_bars = int(rmap.get("trimmedLeadInBars", 0))
-                        pickup_trim_ql = float(rmap.get("pickupTrimQl", 0))
-                    has_pickup = bool(rmap.get("hasPickup", has_pickup))
-                    rmap_meter = rmap.get("meter")
-                    if isinstance(rmap_meter, dict):
-                        rmap_meter_issues = validate_meter_spec(
-                            rmap_meter, context=f"{rmap_rel} meter"
-                        )
-                        if rmap_meter_issues:
-                            issues.extend(rmap_meter_issues)
-                        elif normalize_meter_for_compare(rmap_meter) != normalize_meter_for_compare(active_meter):
-                            issues.append(
-                                f"work.json {mvt_dir.name}.meter disagrees with {rmap_rel} meter "
-                                f"(work={active_meter}, reductionMap={rmap_meter})"
-                            )
-                break
+    m_meter = movement_entry.get("meter")
+    if isinstance(m_meter, dict):
+        for err in validate_against_schema(m_meter, "common.schema.json", def_name="MeterSpec"):
+            issues.append(f"schema work.json meter: {err}")
+        m_issues = validate_meter_spec(m_meter, context=f"work.json {mvt_dir.name}.meter")
+        issues.extend(m_issues)
+        if not m_issues:
+            active_meter = m_meter
+            if normalize_meter_for_compare(m_meter) != normalize_meter_for_compare(score_meter):
+                issues.append(
+                    f"work.json {mvt_dir.name}.meter disagrees with {score_path.name} time signatures "
+                    f"(work={m_meter}, score={score_meter})"
+                )
 
     active_grid: CompiledMeasureGrid | None = (
         compile_measure_grid(active_meter) if not validate_meter_spec(active_meter) else None
@@ -514,20 +479,10 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
         except InvariantError as exc:
             issues.append(f"{ap.name}: {exc}")
 
-    truth_root = parse_musicxml_root(truth_score_path)
+    truth_score_path = score_path
+    truth_root = root
     truth_roster = extract_score_roster(truth_root, classify_part)
-    truth_events = (
-        extract_score_events(
-            truth_root,
-            truth_roster,
-            active_grid,
-            lead_in_bars=lead_in_bars,
-            has_pickup=has_pickup,
-            pickup_trim_ql=pickup_trim_ql,
-        )
-        if active_grid is not None
-        else []
-    )
+    truth_events = extract_score_events(truth_root, truth_roster, active_grid) if active_grid is not None else []
     attacks_by_line = build_logical_attacks(truth_events, merge_ties=True)
 
     motifs = motifs_doc.get("motifs", [])
@@ -882,14 +837,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
             for err in dir_schema_errs:
                 issues.append(f"schema direction.json: {err}")
             if not dir_schema_errs and active_grid is not None:
-                sounding_ivs, _ = extract_staff_sounding_intervals(
-                    truth_root,
-                    truth_roster,
-                    active_grid,
-                    lead_in_bars=lead_in_bars,
-                    has_pickup=has_pickup,
-                    pickup_trim_ql=pickup_trim_ql,
-                )
+                sounding_ivs, _ = extract_staff_sounding_intervals(truth_root, truth_roster, active_grid)
                 align_segs = align_doc.get("segments") if isinstance(align_doc, dict) else None
                 dir_issues, dir_warns = validate_direction_file(
                     direction_doc,

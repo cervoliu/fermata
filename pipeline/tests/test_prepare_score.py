@@ -329,3 +329,35 @@ def test_check_is_read_only(tmp_path, capsys):
     (tmp_path / "work.json").write_text(json.dumps(dict(movements=[dict(id="m1", meter=meter)])))
     report = invoke(capsys, src, None, "--check", "--work", str(tmp_path), "--movement-id", "m1", code=3)
     assert report["diagnostics"] == [dict(partId="P1", measure=1, expectedTicks=1440, observedTicks=1920)]
+
+
+def septuplet(dur=69, voice=1):
+    tm = "<time-modification><actual-notes>7</actual-notes><normal-notes>4</normal-notes></time-modification>"
+    return "".join(
+        f"<note><pitch><step>C</step><octave>5</octave></pitch><duration>{dur}</duration>"
+        f"<voice>{voice}</voice><type>16th</type>{tm}</note>"
+        for _ in range(7)
+    )
+
+
+def test_rounded_tuplets_become_exact(tmp_path, capsys):
+    # Bar 1: three quarters + a 16th septuplet rounded to 69 each (483 ticks), then a second voice
+    # behind a backup of the rounded length. Bar 2 has no tuplet but must survive the new divisions.
+    q = '<note><pitch><step>C</step><octave>5</octave></pitch><duration>480</duration><voice>1</voice><type>quarter</type></note>'
+    bar1 = q * 3 + septuplet() + "<backup><duration>1923</duration></backup>" + rest().replace("1</voice>", "2</voice>")
+    bar2 = rest()
+    source = tmp_path / "source.musicxml"
+    source.write_text(score([bar1, bar2]))
+    out = tmp_path / "full.mxl"
+    report = invoke(capsys, source, out)
+    assert report["tupletFixes"] == [dict(partId="P1", measure="1", notes=7, divisionsScale=7)]
+    root = ET.fromstring(ps.unpack(out))
+    m1, m2 = root.findall("part/measure")
+    assert m1.findtext("attributes/divisions") == "3360"
+    assert {n.findtext("duration") for n in m1.findall("note") if n.find("time-modification") is not None} == {"480"}
+    assert m1.findtext("backup/duration") == "13440"
+    assert m2.findtext("note/duration") == str(1920 * 7)
+    receipt = json.loads((tmp_path / "full.prepare.json").read_text())
+    assert receipt["input"] == dict(path="source.musicxml", sha256=ps.sha256(source.read_bytes()))
+    assert receipt["output"]["sha256"] == ps.sha256(out.read_bytes())
+    assert receipt["dropLeadingBars"] == 0 and receipt["decisions"] == {}

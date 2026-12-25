@@ -31,10 +31,8 @@
       "type": "object",
       "properties": {
         "scoreSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-        "featureScoreSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "audioSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "sourceScore": { "type": "string" },
-        "sourceFeatureScore": { "type": "string" },
         "sourceAudio": { "type": "string" },
         "tuningOffsetCents": { "type": "number" },
         "thresholdRec": { "type": "integer", "minimum": 1 },
