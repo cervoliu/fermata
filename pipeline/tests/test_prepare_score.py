@@ -217,6 +217,24 @@ def test_metronomes(tmp_path, capsys):
     assert len(render["tempos"]) == 2 and render["embedsLeipzig"] and not render["pua"]
 
 
+def test_bracketed_metronome(tmp_path, capsys):
+    metro = '<metronome parentheses="no"><beat-unit>eighth</beat-unit><per-minute>80</per-minute></metronome>'
+    square = (
+        '<direction placement="above"><direction-type><words font-weight="bold">Andante moderato [</words></direction-type>'
+        f'<direction-type>{metro}</direction-type><direction-type><words font-weight="bold">]</words></direction-type>'
+        '<sound tempo="40"/></direction>'
+    )
+    bare = f"<direction><direction-type><words>[</words></direction-type><direction-type>{metro}</direction-type><direction-type><words>]</words></direction-type></direction>"
+    root = process(tmp_path, capsys, score([square + rest(), bare + rest()]))
+    a, b = root.findall(".//direction")
+    assert [c.tag for dt in a.findall("direction-type") for c in dt] == ["words", "metronome"]
+    assert [(w.text, w.get("font-weight")) for w in a.iter("words")] == [("Andante moderato ", "bold")]
+    assert [c.tag for dt in b.findall("direction-type") for c in dt] == ["metronome"]
+    assert all(m.get("parentheses") == "no" for m in root.iter("metronome"))
+    render = consumers(tmp_path / "result.xml")
+    assert len(render["tempos"]) == 2
+
+
 def test_promote(tmp_path, capsys):
     echo = direction('<words font-weight="bold">Lento</words>', "<offset>480</offset>")
     # Stable note IDs allow an exact timemap comparison across different XML trees.

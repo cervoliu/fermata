@@ -144,6 +144,28 @@ def convert_words(dt):
     return metro
 
 
+def unbracket_metronome(d):
+    """Drop the editorial brackets in words "Tempo [" + <metronome> + words "]".
+
+    OpenScore brackets editorial metronome marks this way; Verovio gathers all words before
+    the metronome and would print "Tempo []♪ = 80".
+    """
+    dts = d.findall("direction-type")
+    for before, dt, after in zip(dts, dts[1:], dts[2:], strict=False):
+        words = before.findall("words")
+        if dt.find("metronome") is None or not words or len(after) != 1 or after[0].tag != "words":
+            continue
+        opening = (words[-1].text or "").rstrip()
+        if not opening.endswith("[") or (after[0].text or "").strip() != "]":
+            continue
+        prefix = opening[:-1].rstrip()
+        if prefix:
+            words[-1].text = prefix + " "
+        else:
+            before.remove(words[-1])
+        d.remove(after)
+
+
 def discard(m, d):
     """Remove a direction but keep its playback as a measure-level <sound> at the same cursor."""
     sound = d.find("sound")
@@ -170,6 +192,7 @@ def hygiene(m):
         if d.get("print-object") == "no":
             discard(m, d)
             continue
+        unbracket_metronome(d)
         for dt in d.findall("direction-type"):
             for w in dt.findall("words"):
                 if re.fullmatch(r"[\s.,_•·\-\ue000-\ueca1\uecaa-\uecb6\uecb8-\uf8ff]+", w.text or ""):

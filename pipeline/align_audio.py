@@ -1792,7 +1792,7 @@ def main() -> None:
     )
     parser.add_argument("--log-level", default="INFO", help="Logging verbosity: DEBUG, INFO, WARNING, ERROR")
     parser.add_argument("--log-file", type=Path, default=None, help="Optional path for rotating debug log file")
-    parser.add_argument("--strict-qa", action="store_true", help="Fail non-zero if --cross-check median error > 250ms or coverage < 98%")
+    parser.add_argument("--strict-qa", action="store_true", help="Fail non-zero if --cross-check median error > 250ms or coverage < 98%%")
     parser.add_argument(
         "--cross-check",
         nargs=4,
