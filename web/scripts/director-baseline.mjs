@@ -14,8 +14,10 @@
  *
  * Usage (from web/, FERMATA_BROWSER_PATH set):
  *   node scripts/director-baseline.mjs [--work <id>] [--movement <id>] [--json]
- *   node scripts/director-baseline.mjs --out ../docs/director-baseline.json
- *   node scripts/director-baseline.mjs --compare ../docs/director-baseline.json [--json]
+ *   node scripts/director-baseline.mjs --out ../recordings/local/director-baseline-<commit>.json
+ *   node scripts/director-baseline.mjs --compare ../recordings/local/director-baseline-<commit>.json [--json]
+ * A baseline depends on the private works dir and the Chrome version, so it is local runtime state:
+ * record one on the commit before a change, then compare after it. Never commit it.
  * Compare exits 1 when any fingerprint differs or a movement is missing/new; workerMs is never compared.
  * Fingerprints include Chrome-measured text layout, so compare warns when the Chrome version differs.
  */

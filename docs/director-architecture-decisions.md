@@ -98,7 +98,7 @@
 
 ## ADR-7：验证现状
 
-- **现行基线**是 [director-baseline.json](director-baseline.json)，由 `web/scripts/director-baseline.mjs` 在真实导出捕获面上（concert-score、1920×1080、en、作品自带对齐、静音时钟）逐乐章读出 Worker 提交的规划：整份规划 + 相机节点的精确指纹、输入哈希，以及镜头/运动/硬切数、占空比、字号档占比、平均可见谱表、发声谱表显示率（按镜头粒度）、诊断码、Worker 耗时。改导播后用 `--compare docs/director-baseline.json` 对比；只重构不该改变决策时，指纹必须全部一致。
+- **基线**由 `web/scripts/director-baseline.mjs` 在真实导出捕获面上（concert-score、1920×1080、en、作品自带对齐、静音时钟）逐乐章读出 Worker 提交的规划：整份规划 + 相机节点的精确指纹、输入哈希，以及镜头/运动/硬切数、占空比、字号档占比、平均可见谱表、发声谱表显示率（按镜头粒度）、诊断码、Worker 耗时。基线依赖本机作品目录和 Chrome 版本，属于本地运行态，不进 git：改动前在旧 commit 上 `--out recordings/local/director-baseline-<commit>.json`，改动后 `--compare` 同一文件；只重构不该改变决策时，指纹必须全部一致。
 - **仓库里最新的实测**是 [director-validation-14mvt-prod.csv](director-validation-14mvt-prod.csv)，在 `64e4dcb` 前后生成，**早于** `0065387`（相机漂移）和 `cf82ce9`（R4 声学先验与参数重调），所以**不代表现行代码**。当时汇总：669,483 帧，空行 1,015 块·秒，独立覆盖 91.8%，占空比 4.7%，字号 18/24/32 占 9.3/76.8/13.9%，唯一发声漏显 0，碰撞/裁切/硬切 0，Worker 耗时每乐章 0.9–3.0 s。
 - **R4 的验收**只记在 `cf82ce9` 的提交说明里（马九 I m.44 小号 7/7 高度全露出、8 项总体护栏、158/158 安全检查与哈希一致、5 路 Chrome 批量最长 13.56 s），仓库里没有对应数据或脚本。
 - **测试**（全是合成谱）锁定：证据细分下规划哈希逐位不变（`directorR4.test.ts`）、改名/翻译不变（`directorAdversarial.test.ts`）、硬高度单调。
