@@ -7,12 +7,24 @@
  * - Falls back cleanly when `typeof Worker === 'undefined'` (Vitest/jsdom) or on infra failure.
  */
 import type { PresentationPlan } from './trajectorySampler'
+import type { CameraKnot } from './scrollCamera'
 import type {
   DirectorWorkerPlanParams,
   DirectorWorkerRequest,
   DirectorWorkerResponse,
   DirectorWorkerScenePayload,
 } from './director.worker'
+
+declare global {
+  interface Window {
+    /** Last committed Worker plan, read by `web/scripts/director-baseline.mjs`. */
+    __fermataDirectorPlan?: {
+      plan: PresentationPlan
+      cameraKnots: readonly CameraKnot[]
+      workerMs: number
+    }
+  }
+}
 
 const WORKER_TIMEOUT_MS = 30_000
 

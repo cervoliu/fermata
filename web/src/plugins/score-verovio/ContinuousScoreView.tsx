@@ -1567,6 +1567,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         if (directorPlanGenRef.current !== reqGen || sceneRef.current !== scene || !activeRef.current) {
           return
         }
+        const dispatchedAtMs = performance.now()
         planDirectedInWorker(
           {
             sessionKey: scene.directorSessionKey,
@@ -1608,6 +1609,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
               console.warn(`[ScoreDirector:${diag.code}] ${diag.message}`)
             }
             directorPlanPendingRef.current = false
+            window.__fermataDirectorPlan = { plan: directedPlan, cameraKnots: scene.exactCamera.knots, workerMs: performance.now() - dispatchedAtMs }
             commitViewportLayout(scene, dims, directedPlan, planKey, true)
           })
           .catch((err) => {
