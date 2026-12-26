@@ -164,16 +164,31 @@ export const FermataShell: React.FC = () => {
   const guideVisibleNow = showSidebar && (!useOverlaySidebar || commentaryStatus.visible)
   const anyPopoverOpen = settingsOpen
 
+  // Broadcast preview lays the stage out at the export viewport (1920x1080 CSS px) and scales it
+  // to fit, so the director plans and draws for the same stage the CLI captures.
+  const isPreviewStage = isBroadcast && !isCapture
+  const surroundRef = useRef<HTMLDivElement | null>(null)
+  const [stageScale, setStageScale] = useState(1)
+  useEffect(() => {
+    const el = surroundRef.current
+    if (!isPreviewStage || !el) return
+    const ro = new ResizeObserver(() => {
+      setStageScale(Math.min((el.clientWidth - 40) / 1920, (el.clientHeight - 56) / 1080))
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [isPreviewStage])
+
   const commentaryInteractiveValue = useMemo(
     () =>
-      isBroadcast || isCapture
+      isBroadcast
         ? null
         : {
             override: commentaryOverride,
             setOverride: setCommentaryOverride,
             reportStatus: reportCommentaryStatus,
           },
-    [isBroadcast, isCapture, commentaryOverride, reportCommentaryStatus]
+    [isBroadcast, commentaryOverride, reportCommentaryStatus]
   )
 
   const handleToggleGuide = useCallback(() => {
@@ -289,11 +304,12 @@ export const FermataShell: React.FC = () => {
     >
       {/* Presentation Surround: frames the pure appreciation stage (full-bleed 100vw x 100vh on capture surface) */}
       <div
+        ref={surroundRef}
         className={`relative flex min-h-0 flex-1 ${
           isCapture
             ? 'h-full w-full flex-col overflow-hidden'
             : isBroadcast
-              ? 'group items-center justify-center px-5 pt-9 pb-5'
+              ? 'group overflow-hidden'
               : 'flex-col'
         }`}
       >
@@ -312,13 +328,18 @@ export const FermataShell: React.FC = () => {
         {/* Pure Appreciation Stage — 100% free of settings toggles & toolbar chrome */}
         <div
           data-fermata-stage
-          className={`relative flex flex-col bg-[var(--fm-paper)] text-[var(--fm-ink)] ${
+          className={`flex flex-col bg-[var(--fm-paper)] text-[var(--fm-ink)] ${
             isCapture
-              ? 'h-full w-full overflow-hidden border-0'
+              ? 'relative h-full w-full overflow-hidden border-0'
               : isBroadcast
-                ? 'aspect-video max-h-full max-w-full w-[min(100%,calc((100vh-3.5rem)*16/9))] border border-[var(--fm-hairline)]'
-                : 'min-h-0 flex-1 w-full'
+                ? 'absolute top-[calc(50%+8px)] left-1/2 h-[1080px] w-[1920px] overflow-hidden outline outline-1 outline-[var(--fm-hairline)]'
+                : 'relative min-h-0 flex-1 w-full'
           }`}
+          style={
+            isPreviewStage
+              ? { transform: `translate(-50%, -50%) scale(${stageScale})` }
+              : undefined
+          }
         >
           {/* Whisper-quiet editorial masthead (pure musical metadata + top-right motif legend) */}
           <header className="flex shrink-0 items-baseline justify-between gap-x-6 gap-y-1 px-7 pt-3.5 pb-2 [contain:layout_style]">
@@ -397,12 +418,12 @@ export const FermataShell: React.FC = () => {
       </div>
 
       {/* Workbench-only Calibrator Drawer */}
-      {!isBroadcast && !isCapture && ui.calibratorOpen && (
+      {!isBroadcast && ui.calibratorOpen && (
         <CalibratorDrawer shortcutsSuspended={anyPopoverOpen} />
       )}
 
       {/* Workbench-only Studio Bar (transport, production actions, Settings & Broadcast) */}
-      {!isBroadcast && !isCapture && (
+      {!isBroadcast && (
         <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 bg-[var(--fm-paper-subtle)] px-6 py-2 text-[12px] [contain:layout_style]">
           <div className="flex items-center gap-3">
             <TransportPlayButton />
@@ -574,7 +595,7 @@ export const FermataShell: React.FC = () => {
       )}
 
       {/* Settings popover (mounted outside footer containment & stage capture root) */}
-      {!isBroadcast && !isCapture && (
+      {!isBroadcast && (
           <SettingsPanel
             open={settingsOpen}
             onClose={handleCloseSettings}

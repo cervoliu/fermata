@@ -121,137 +121,79 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
 
   const secSpan = Math.max(1, activeSection.tickEnd - activeSection.tickStart)
 
+  // Each row is a segmented band; every segment carries its own label inside it.
+  // The active segment is tinted, and the played part of each row is shaded up to the playhead.
+  const seekRow = (e: React.MouseEvent<HTMLDivElement>, startTick: number, span: number, maxTick: number) => {
+    if (isBroadcast) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    if (rect.width <= 0) return
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    actions.seekPerfTick(Math.min(maxTick, Math.round(startTick + ratio * span)))
+  }
+  const segmentClass = (isActive: boolean) =>
+    `truncate rounded-[2px] px-2 ${
+      isActive
+        ? 'bg-[var(--fm-accent-soft)] font-medium text-[var(--fm-accent)]'
+        : 'bg-[#ebe8df] text-[var(--fm-ink-muted)]'
+    }`
+
   return (
-    <div className="font-serif-editorial bg-[var(--fm-paper)] px-7 pt-2 pb-3.5 select-none">
-      {/* Level 1: Macro Form (active segment surfaces full section label in place, zero extra header row) */}
-      <div className="relative flex w-full text-[12.5px] tracking-[0.01em]">
+    <div className="font-serif-editorial flex flex-col gap-[3px] bg-[var(--fm-paper)] px-7 pt-2 pb-2.5 select-none">
+      {/* Level 1: macro form across the whole performance timeline */}
+      <div
+        ref={macroTrackRef}
+        className={`relative flex h-[19px] w-full gap-[2px] overflow-hidden text-[12px] leading-[19px] tracking-[0.01em] ${isBroadcast ? '' : 'cursor-pointer'}`}
+        style={{ contain: 'layout style' }}
+        onClick={(e) => seekRow(e, 0, safeTotalTicks, safeTotalTicks)}
+      >
         {projectedForm.map((sec) => {
           const widthPct = ((sec.tickEnd - sec.tickStart) / safeTotalTicks) * 100
           const isActive = sec.id === activeSection.id
-          const displayLabel = isActive && widthPct >= 16 ? sec.label : sec.shortLabel
-          if (isBroadcast) {
-            return (
-              <span
-                key={sec.id}
-                style={{ width: `${widthPct}%` }}
-                className={`truncate pr-2 pb-1 text-left ${
-                  isActive ? 'font-medium text-[var(--fm-accent)]' : 'text-[var(--fm-ink-muted)]'
-                }`}
-              >
-                {displayLabel}
-              </span>
-            )
-          }
           return (
-            <button
+            <span
               key={sec.id}
-              type="button"
-              onClick={() => actions.seekPerfTick(sec.tickStart)}
-              title={sec.label}
+              title={isBroadcast ? undefined : sec.label}
               style={{ width: `${widthPct}%` }}
-              className={`cursor-pointer truncate pr-2 pb-1 text-left transition-colors ${
-                isActive
-                  ? 'font-medium text-[var(--fm-accent)]'
-                  : 'text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-secondary)]'
-              }`}
+              className={segmentClass(isActive)}
             >
-              {displayLabel}
-            </button>
+              {isActive && widthPct >= 16 ? sec.label : sec.shortLabel}
+            </span>
           )
         })}
-      </div>
-
-      {/* Level 1 razor-thin track */}
-      <div
-        ref={macroTrackRef}
-        className={`relative mb-3 h-[3px] w-full bg-[#dddad0] ${isBroadcast ? '' : 'cursor-pointer'}`}
-        style={{ contain: 'layout style' }}
-        onClick={(e) => {
-          if (isBroadcast) return
-          const rect = e.currentTarget.getBoundingClientRect()
-          if (rect.width <= 0) return
-          const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-          actions.seekPerfTick(Math.round(ratio * safeTotalTicks))
-        }}
-      >
-        <div
-          className="absolute top-0 bottom-0 bg-[var(--fm-accent)]"
-          style={{
-            left: `${(activeSection.tickStart / safeTotalTicks) * 100}%`,
-            width: `${((activeSection.tickEnd - activeSection.tickStart) / safeTotalTicks) * 100}%`,
-          }}
-        />
         <div
           ref={macroTickRef}
-          className="pointer-events-none absolute -top-[4px] left-0 h-[11px] w-[1.8px] bg-[var(--fm-accent)]"
+          className="pointer-events-none absolute top-0 -left-full h-full w-full bg-[var(--fm-accent-soft)]"
           style={{ willChange: 'transform' }}
         />
       </div>
 
-      {/* Level 2: Active Section Sub-phrases */}
-      <div className="relative flex w-full text-[12px] tracking-[0.01em]">
-        {activeSection.subs.map((sub) => {
-          const widthPct = ((sub.tickEnd - sub.tickStart) / secSpan) * 100
-          const isActive = activeSub?.id === sub.id
-          if (isBroadcast) {
-            return (
-              <span
-                key={sub.id}
-                style={{ width: `${widthPct}%` }}
-                className={`truncate pb-1 text-left ${
-                  isActive ? 'font-medium text-[var(--fm-ink)]' : 'text-[var(--fm-ink-muted)]'
-                }`}
-              >
-                {sub.label}
-              </span>
-            )
-          }
-          return (
-            <button
-              key={sub.id}
-              type="button"
-              onClick={() => actions.seekPerfTick(sub.tickStart)}
-              style={{ width: `${widthPct}%` }}
-              className={`cursor-pointer truncate pb-1 text-left transition-colors ${
-                isActive
-                  ? 'font-medium text-[var(--fm-ink)]'
-                  : 'text-[var(--fm-ink-muted)] hover:text-[var(--fm-ink-secondary)]'
-              }`}
-            >
-              {sub.label}
-            </button>
-          )
-        })}
-      </div>
-
-      {/* Level 2 razor-thin track */}
+      {/* Level 2: sub-phrases inside the active section */}
       <div
         ref={subTrackRef}
-        className={`relative h-[3px] w-full bg-[#dddad0] ${isBroadcast ? '' : 'cursor-pointer'}`}
+        className={`relative flex h-[19px] w-full gap-[2px] overflow-hidden text-[12px] leading-[19px] tracking-[0.01em] ${isBroadcast ? '' : 'cursor-pointer'}`}
         style={{ contain: 'layout style' }}
-        onClick={(e) => {
-          if (isBroadcast) return
-          const rect = e.currentTarget.getBoundingClientRect()
-          if (rect.width <= 0) return
-          const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-          const maxInSection = Math.max(activeSection.tickStart, activeSection.tickEnd - 1)
-          actions.seekPerfTick(
-            Math.min(maxInSection, Math.round(activeSection.tickStart + ratio * secSpan))
+        onClick={(e) =>
+          seekRow(
+            e,
+            activeSection.tickStart,
+            secSpan,
+            Math.max(activeSection.tickStart, activeSection.tickEnd - 1)
           )
-        }}
+        }
       >
-        {activeSub && (
-          <div
-            className="absolute top-0 bottom-0 bg-[var(--fm-accent)]"
-            style={{
-              left: `${((activeSub.tickStart - activeSection.tickStart) / secSpan) * 100}%`,
-              width: `${((activeSub.tickEnd - activeSub.tickStart) / secSpan) * 100}%`,
-            }}
-          />
-        )}
+        {activeSection.subs.map((sub) => (
+          <span
+            key={sub.id}
+            title={isBroadcast ? undefined : sub.label}
+            style={{ width: `${((sub.tickEnd - sub.tickStart) / secSpan) * 100}%` }}
+            className={segmentClass(activeSub?.id === sub.id)}
+          >
+            {sub.label}
+          </span>
+        ))}
         <div
           ref={subTickRef}
-          className="pointer-events-none absolute -top-[4px] left-0 h-[11px] w-[1.8px] bg-[var(--fm-accent)]"
+          className="pointer-events-none absolute top-0 -left-full h-full w-full bg-[var(--fm-accent-soft)]"
           style={{ willChange: 'transform' }}
         />
       </div>

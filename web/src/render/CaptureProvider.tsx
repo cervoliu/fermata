@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useLayoutEffect, useState } from 'react'
-import type { CapturePhase, CaptureSettings } from '../export/contracts'
+import type { CapturePhase } from '../export/contracts'
 import type { CaptureCommitPayload, CaptureCoordinator } from './CaptureCoordinator'
 
 export interface CapturePresentationState {
@@ -13,15 +13,10 @@ const DEFAULT_PRESENTATION: CapturePresentationState = {
 }
 
 const CaptureContext = createContext<CaptureCoordinator | null>(null)
-const CaptureSettingsContext = createContext<CaptureSettings | null>(null)
 const CapturePresentationContext = createContext<CapturePresentationState>(DEFAULT_PRESENTATION)
 
 export function useCaptureCoordinator(): CaptureCoordinator | null {
   return useContext(CaptureContext)
-}
-
-export function useCaptureSettings(): CaptureSettings | null {
-  return useContext(CaptureSettingsContext)
 }
 
 export function useCapturePresentation(): CapturePresentationState {
@@ -30,9 +25,8 @@ export function useCapturePresentation(): CapturePresentationState {
 
 export const CaptureProvider: React.FC<{
   coordinator: CaptureCoordinator
-  settings?: CaptureSettings
   children: React.ReactNode
-}> = ({ coordinator, settings = null, children }) => {
+}> = ({ coordinator, children }) => {
   const [commit, setCommit] = useState<CaptureCommitPayload>({
     sequence: 0,
     phase: 'score',
@@ -54,13 +48,11 @@ export const CaptureProvider: React.FC<{
 
   return (
     <CaptureContext.Provider value={coordinator}>
-      <CaptureSettingsContext.Provider value={settings}>
-        <CapturePresentationContext.Provider
-          value={{ phase: commit.phase, overlayOpacity: commit.overlayOpacity }}
-        >
-          {children}
-        </CapturePresentationContext.Provider>
-      </CaptureSettingsContext.Provider>
+      <CapturePresentationContext.Provider
+        value={{ phase: commit.phase, overlayOpacity: commit.overlayOpacity }}
+      >
+        {children}
+      </CapturePresentationContext.Provider>
     </CaptureContext.Provider>
   )
 }

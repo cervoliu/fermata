@@ -8,8 +8,6 @@ import type {
   ScoreShellBridge,
 } from '../core/types'
 import {
-  resolveCaptureSettingsFromSnapshot,
-  type CaptureSettings,
   type RenderSessionSnapshot,
 } from '../export/contracts'
 import { LocaleProvider } from '../i18n/context'
@@ -38,7 +36,6 @@ const CaptureStageWithEditorial: React.FC<{
 
 interface HydratedSession {
   snapshot: RenderSessionSnapshot
-  captureSettings: CaptureSettings
   bundle: MovementBundle
   ui: AppUIState
   controller: PlaybackController
@@ -144,7 +141,6 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
         const musicXml = await xmlRes.text()
         if (cancelled) return
 
-        const captureSettings = resolveCaptureSettingsFromSnapshot(snapshot)
         const bundle = reconstructBundle(snapshot, musicXml)
         // Always use virtual demo clock inside Chromium: FFmpeg owns real audio muxing.
         const virtualSlot: RecordingSlot = {
@@ -185,7 +181,7 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
         const bridge = coordinator.buildBridge(controller)
         window.__fermataCapture = bridge
 
-        setSession({ snapshot, captureSettings, bundle, ui, controller })
+        setSession({ snapshot, bundle, ui, controller })
         coordinator.setSessionHydrated(true)
       } catch (err) {
         if (!cancelled) {
@@ -277,7 +273,7 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
       fixedLocale={session.snapshot.locale}
       onLocaleReady={(ready) => coordinator.setLocaleReady(ready)}
     >
-      <CaptureProvider coordinator={coordinator} settings={session.captureSettings}>
+      <CaptureProvider coordinator={coordinator}>
         <FermataContext.Provider
           value={{
             bundle: session.bundle,

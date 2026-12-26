@@ -9,7 +9,7 @@ import {
 } from '../../core/types'
 import { useFermata } from '../../core/context'
 import type { ScrollFramingMode } from '../../export/contracts'
-import { useCaptureCoordinator, useCaptureSettings } from '../../render/CaptureProvider'
+import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { localizeStaffLabel } from '../../core/instrumentAssets'
 import { hasPickupMeasure, meterSpecKey } from '../../core/tickMapper'
@@ -65,7 +65,6 @@ import {
   computePlayheadXForScale,
   createPlacementSolver,
   FrameLayout,
-  frameLayoutsDiffer,
   MeasureInkTable,
 } from './placementSolver'
 import {
@@ -159,163 +158,14 @@ export interface AnchoredVirtualItem {
   attached: boolean
 }
 
-/**
- * Compute sliding SVG strip CSS width bounded to <= 10,240 device px (safe GPU texture ceiling)
- * and <= 1,024px forward slack (keeps natural re-center DOM swap batch K ~ 5-8 measures -> <3ms BMF).
- */
-export function computeStripWidth(scoreAreaW: number, dpr: number): number {
-  const safeScoreW = Math.max(80, scoreAreaW)
-  const safeDpr = Math.max(1, Number.isFinite(dpr) ? dpr : 1)
-  const maxTextureCssW = Math.floor(10240 / safeDpr)
-  const desiredStripW = Math.max(
-    safeScoreW + 512,
-    Math.min(safeScoreW + 1024, Math.ceil(safeScoreW * 2.5))
-  )
-  return Math.max(safeScoreW + 128, Math.min(desiredStripW, maxTextureCssW))
-}
-
 export function formatStripViewBox(
   originPx: number,
   offsetY: number,
   stripW: number,
   svgH: number,
-  scale: number,
-  deterministic: boolean
-): string {
-  const decimals = deterministic ? 4 : 2
-  return `${(originPx / scale).toFixed(decimals)} ${(-offsetY / scale).toFixed(decimals)} ${(stripW / scale).toFixed(decimals)} ${(svgH / scale).toFixed(decimals)}`
-}
-
-/** Max relative scale drift before interactive adaptive-zoom rebakes the SVG strip viewBox. */
-export const INTERACTIVE_ZOOM_REBAKE_DRIFT = 0.06
-
-const INTERACTIVE_ZOOM_SETTLE_MS = 180
-
-export interface BakedStripState {
-  initialized: boolean
   scale: number
-  originWorldX: number
-  offsetY: number
-  widthPx: number
-  heightPx: number
-  /** World-space horizontal bounds currently attached/culled into DOM */
-  culledWorldLeft: number
-  culledWorldRight: number
-}
-
-function createEmptyBakedStripState(): BakedStripState {
-  return {
-    initialized: false,
-    scale: 0,
-    originWorldX: 0,
-    offsetY: 0,
-    widthPx: 0,
-    heightPx: 0,
-    culledWorldLeft: Number.POSITIVE_INFINITY,
-    culledWorldRight: Number.NEGATIVE_INFINITY,
-  }
-}
-
-/**
- * Compute GPU-composited CSS transform (`translate3d(dx, dy, 0) scale(ratio)` with `transform-origin: 0 0`)
- * that maps every world point `(wx, wy)` inside a baked SVG strip to its exact canonical stage screen
- * coordinate `(projection.tx + wx * projection.scale, projection.offsetY + wy * projection.scale)`.
- */
-export function computeInteractiveStripTransform(
-  projection: { scale: number; tx: number; offsetY: number },
-  baked: Pick<BakedStripState, 'scale' | 'originWorldX' | 'offsetY'>,
-  gutterWidth: number
-): { ratio: number; dx: number; dy: number } {
-  const ratio = baked.scale > 0 ? projection.scale / baked.scale : 1
-  const dx = projection.tx + baked.originWorldX * projection.scale - gutterWidth
-  const dy = projection.offsetY - ratio * baked.offsetY
-  return { ratio, dx, dy }
-}
-
-/**
- * Decide whether an interactive sliding SVG strip must rebake its `viewBox` and DOM culling window.
- * Keeps zoom ramps smooth via CSS scale while guaranteeing bounded scale drift and full horizontal/vertical coverage.
- */
-export function needsInteractiveStripRebake(params: {
-  baked: BakedStripState
-  projection: { scale: number; tx: number; offsetY: number; svgH: number }
-  hostW: number
-  hostH: number
-  gutterWidth: number
-  stripW: number
-  requiredWorldTopY: number
-  requiredWorldBottomY: number
-  driftThreshold?: number
-}): boolean {
-  const {
-    baked,
-    projection,
-    hostW,
-    hostH,
-    gutterWidth,
-    stripW,
-    requiredWorldTopY,
-    requiredWorldBottomY,
-  } = params
-  const driftThreshold = params.driftThreshold ?? INTERACTIVE_ZOOM_REBAKE_DRIFT
-
-  if (
-    !baked.initialized ||
-    !Number.isFinite(baked.scale) ||
-    baked.scale <= 0 ||
-    !Number.isFinite(projection.scale) ||
-    projection.scale <= 0 ||
-    baked.widthPx !== stripW ||
-    baked.heightPx <= 0
-  ) {
-    return true
-  }
-
-  // 1. Relative scale drift ceiling
-  const ratio = projection.scale / baked.scale
-  if (Math.abs(ratio - 1) > driftThreshold) {
-    return true
-  }
-
-  // 2. Horizontal coverage check (guards zoom-out strip narrowing and horizontal panning)
-  const scoreAreaW = Math.max(1, hostW - gutterWidth)
-  const visWorldLeft = (gutterWidth - projection.tx) / projection.scale
-  const visWorldRight = (hostW - projection.tx) / projection.scale
-  const bakedLeft = baked.originWorldX
-  const bakedRight = baked.originWorldX + baked.widthPx / baked.scale
-
-  if (bakedRight - bakedLeft < visWorldRight - visWorldLeft) {
-    return true
-  }
-  const edgePadWorld =
-    Math.min(96, Math.max(0, baked.widthPx - scoreAreaW) * 0.15) / projection.scale
-  if (visWorldLeft < bakedLeft + edgePadWorld || visWorldRight > bakedRight - edgePadWorld) {
-    return true
-  }
-  if (
-    Number.isFinite(baked.culledWorldLeft) &&
-    Number.isFinite(baked.culledWorldRight) &&
-    (visWorldLeft < baked.culledWorldLeft || visWorldRight > baked.culledWorldRight)
-  ) {
-    return true
-  }
-
-  // 3. Vertical coverage check (guards vertical clipping as condensation or zoom changes)
-  const bakedTopY = -baked.offsetY / baked.scale
-  const bakedBotY = (baked.heightPx - baked.offsetY) / baked.scale
-  const viewH = Math.max(hostH, projection.svgH)
-  const viewTopY = -projection.offsetY / projection.scale
-  const viewBotY = (viewH - projection.offsetY) / projection.scale
-
-  const visibleInkTopY = Math.max(requiredWorldTopY, viewTopY)
-  const visibleInkBotY = Math.min(requiredWorldBottomY, viewBotY)
-  if (visibleInkTopY < visibleInkBotY) {
-    if (visibleInkTopY < bakedTopY - 1e-3 || visibleInkBotY > bakedBotY + 1e-3) {
-      return true
-    }
-  }
-
-  return false
+): string {
+  return `${(originPx / scale).toFixed(4)} ${(-offsetY / scale).toFixed(4)} ${(stripW / scale).toFixed(4)} ${(svgH / scale).toFixed(4)}`
 }
 
 /**
@@ -355,7 +205,6 @@ interface ViewportLayout {
   playheadX: number
   topLineY: number
   stripW: number
-  windowOriginPx: number
   windowInitialized: boolean
   lastTx: number
 }
@@ -411,7 +260,6 @@ interface WorldScene {
   lastBadgeText: string | null
   lastWorldX: number
   layout: ViewportLayout
-  bakedStrip: BakedStripState
 }
 
 const PLAYHEAD_BADGE_TOP_PX = 2
@@ -610,14 +458,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 }) => {
   const { controller, actions, surface } = useFermata()
   const captureCoordinator = useCaptureCoordinator()
-  const captureSettings = useCaptureSettings()
   const isCaptureSurface = surface === 'capture'
-  const scrollFraming: ScrollFramingMode = isCaptureSurface
-    ? (captureSettings?.scrollFraming ?? ui.scrollFraming ?? 'directed')
-    : ui.scrollFraming
-  const overviewStaffPx: number | null = isCaptureSurface
-    ? (captureSettings?.overviewStaffPx ?? ui.overviewStaffPx ?? null)
-    : ui.overviewStaffPx
+  const { scrollFraming, overviewStaffPx } = ui
   const activeRecording = actions.getActiveRecording() ??
     ui.recordings.find(r => r.id === ui.activeRecordingId) ?? null
   const effectiveSegments = activeRecording ? activeRecording.segments : bundle.defaultAlignment.segments
@@ -664,7 +506,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const sceneRef = useRef<WorldScene | null>(null)
   const playheadBadgeRef = useRef<HTMLDivElement | null>(null)
   const engraveGenRef = useRef(0)
-  const zoomSettleTimerRef = useRef<number | null>(null)
   const activeRef = useRef(active)
   activeRef.current = active
   const interactionStateRef = useRef<InteractionState>('idle')
@@ -704,163 +545,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     activeMotifId: ui.activeMotifId,
   }
 
-  const clearZoomSettleTimer = useCallback(() => {
-    if (zoomSettleTimerRef.current !== null) {
-      window.clearTimeout(zoomSettleTimerRef.current)
-      zoomSettleTimerRef.current = null
-    }
-  }, [])
-
-  const syncStripWindow = useCallback(
-    (
-      scene: WorldScene,
-      projection: { scale: number; tx: number; offsetY: number; svgH: number },
-      forceCull = false,
-      forceRebake = false
-    ) => {
-      const { layout, bakedStrip, stripSvg, measures, condenseLayout, condenseVersion } = scene
-      const scoreAreaW = Math.max(1, layout.hostW - layout.gutterWidth)
-      const requiredWorldTopY = Math.min(condenseLayout.worldTopY, condenseLayout.inkWorldTopY)
-      const requiredWorldBottomY = Math.max(
-        condenseLayout.worldBottomY,
-        condenseLayout.inkWorldBottomY
-      )
-
-      const shouldRebake =
-        forceRebake ||
-        needsInteractiveStripRebake({
-          baked: bakedStrip,
-          projection,
-          hostW: layout.hostW,
-          hostH: layout.hostH,
-          gutterWidth: layout.gutterWidth,
-          stripW: layout.stripW,
-          requiredWorldTopY,
-          requiredWorldBottomY,
-        })
-
-      if (shouldRebake) {
-        const visLeftPx = layout.gutterWidth - projection.tx
-        const slack = Math.max(0, layout.stripW - scoreAreaW)
-        // Forward-biased hysteresis: 25% slack behind, 75% ahead (re-centers once every ~15-30s)
-        const targetOriginPx = Math.round(visLeftPx - slack * 0.25)
-        const originWorldX = targetOriginPx / projection.scale
-
-        bakedStrip.initialized = true
-        bakedStrip.scale = projection.scale
-        bakedStrip.originWorldX = originWorldX
-        bakedStrip.offsetY = projection.offsetY
-        bakedStrip.widthPx = layout.stripW
-        bakedStrip.heightPx = projection.svgH
-        bakedStrip.culledWorldLeft = originWorldX - 64 / projection.scale
-        bakedStrip.culledWorldRight = originWorldX + (layout.stripW + 64) / projection.scale
-
-        layout.windowOriginPx = targetOriginPx
-        layout.windowInitialized = true
-
-        stripSvg.setAttribute('width', String(bakedStrip.widthPx))
-        stripSvg.setAttribute('height', String(bakedStrip.heightPx))
-        stripSvg.setAttribute(
-          'viewBox',
-          formatStripViewBox(
-            targetOriginPx,
-            bakedStrip.offsetY,
-            bakedStrip.widthPx,
-            bakedStrip.heightPx,
-            bakedStrip.scale,
-            false
-          )
-        )
-      }
-
-      if (shouldRebake || forceCull) {
-        // Virtualize out-of-window measures via Comment-anchored DOM detach/attach,
-        // stamping the latest vertical condensation layout BEFORE re-inserting detached nodes (M10).
-        const stripWorldLeft = bakedStrip.culledWorldLeft
-        const stripWorldRight = bakedStrip.culledWorldRight
-
-        syncAnchoredVirtualList(
-          measures,
-          (m) => m.geom.inkRight >= stripWorldLeft && m.geom.inkLeft <= stripWorldRight,
-          (m) => applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
-        )
-
-        if (forceCull) {
-          for (let i = 0; i < measures.length; i++) {
-            const m = measures[i]
-            if (m.attached && m.binding.appliedVersion !== condenseVersion) {
-              applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
-            }
-          }
-        }
-      }
-
-      // GPU-composited sliding/scaling strip transform (zero SVG DOM repaint on intermediate zoom/pan frames)
-      const { ratio, dx, dy } = computeInteractiveStripTransform(
-        projection,
-        bakedStrip,
-        layout.gutterWidth
-      )
-      if (Math.abs(ratio - 1) <= 1e-6 && Math.abs(dy) <= 1e-3) {
-        stripSvg.style.transform = `translate3d(${dx.toFixed(2)}px, 0, 0)`
-      } else {
-        stripSvg.style.transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${ratio.toFixed(6)})`
-      }
-    },
-    []
-  )
-
-  const scheduleZoomSettle = useCallback(
-    (resetExisting: boolean) => {
-      if (resetExisting) {
-        clearZoomSettleTimer()
-      } else if (zoomSettleTimerRef.current !== null) {
-        return
-      }
-      zoomSettleTimerRef.current = window.setTimeout(() => {
-        zoomSettleTimerRef.current = null
-        const scene = sceneRef.current
-        if (
-          !scene ||
-          !activeRef.current ||
-          controller.isDeterministic() ||
-          isCaptureSurface ||
-          interactionStateRef.current === 'drag'
-        ) {
-          return
-        }
-        const { layout, bakedStrip } = scene
-        if (layout.hostW <= 0 || layout.scale <= 0) return
-        if (
-          bakedStrip.initialized &&
-          bakedStrip.scale > 0 &&
-          Math.abs(layout.scale / bakedStrip.scale - 1) > 1e-5
-        ) {
-          syncStripWindow(
-            scene,
-            {
-              scale: layout.scale,
-              tx: layout.lastTx,
-              offsetY: layout.offsetY,
-              svgH: layout.svgH,
-            },
-            false,
-            true
-          )
-        }
-        scene.gutter.settleScaleMetrics(layout.scale)
-      }, INTERACTIVE_ZOOM_SETTLE_MS)
-    },
-    [clearZoomSettleTimer, controller, isCaptureSurface, syncStripWindow]
-  )
-
   const renderVisualState = useCallback(
     (
       worldX: number,
       tick: number,
       forceHighlightRefresh: boolean,
-      deterministic: boolean,
-      forceCull = false,
       explicitMeasure?: number,
       timeSec?: number,
       passIndex = 1,
@@ -871,266 +560,96 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const { layout, timemap, noteIndex, gutter } = scene
       if (layout.hostW <= 0 || layout.scale <= 0) return
 
-      if (deterministic || isCaptureSurface) {
-        // Strict canonical deterministic commit order for capture frames:
-        // 1. Sample condensation weights & CompactedVerticalLayout
-        // 2. Compute CanonicalFrameProjection (scale, svgH, offsetY, scrollTop, playheadX, tx)
-        // 3. Update stageEl, stripSvg height/viewBox (4-decimal) & comment-anchored SVG virtualization + bindings
-        // 4. Update gutter via scale-aware placement & sync fixed playhead, set host.scrollTop = projection.scrollTop
-        clearZoomSettleTimer()
-        scene.bakedStrip.initialized = false
-        const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
-        let directedOmissions: readonly OmittedStaffGap[] | undefined
-        let projection: {
-          scale: number
-          svgH: number
-          offsetY: number
-          scrollTop: number
-          playheadX: number
-          tx: number
-          visLeftPx: number
-          visRightPx: number
+      // One exact frame path for playback, scrubbing and capture, so a given time draws the same
+      // pixels in preview and export: sample framing, then write stage, strip viewBox, culled
+      // measures, condensation, gutter and playhead.
+      // A pointer drag freezes the current framing so scrubbing stays steady.
+      const frozen = interactionStateRef.current === 'drag'
+      let directedOmissions: readonly OmittedStaffGap[] | undefined
+      let { scale, svgH, offsetY, playheadX } = layout
+      if (!frozen && scrollFraming === 'directed' && scene.directedPlan) {
+        const sampled = samplePresentationPlan(
+          scene.directedPlan,
+          timeSec ?? controller.getFrame().timeSec
+        )
+        // Reference check: stationary shot bodies reuse the same layout object.
+        if (sampled.layout !== scene.condenseLayout) {
+          scene.condenseVersion += 1
+          scene.condenseLayout = sampled.layout
         }
-
-        if (scrollFraming === 'directed' && scene.directedPlan) {
-          const sampled = samplePresentationPlan(scene.directedPlan, effectiveTimeSec)
-          // Exact reference check preserves 100% history-independent determinism on transition frames
-          // while skipping redundant vertical re-application across stationary shot bodies.
-          if (sampled.layout !== scene.condenseLayout) {
-            scene.condenseVersion += 1
-            scene.condenseLayout = sampled.layout
-          }
-          directedOmissions = sampled.omissions
-          const tx = sampled.playheadX - worldX * sampled.scale
-          projection = {
-            scale: sampled.scale,
-            svgH: sampled.svgH,
-            offsetY: sampled.offsetY,
-            scrollTop: 0,
-            playheadX: sampled.playheadX,
-            tx,
-            visLeftPx: layout.gutterWidth - tx,
-            visRightPx: layout.hostW - tx,
-          }
-        } else {
-          if (!scene.condenseLayout.isIdentity) {
-            scene.condenseVersion += 1
-            scene.condenseLayout = buildIdentityFrameLayout(
-              scene.staffGeoms.length,
-              scene.origWorldTopY,
-              scene.origWorldBottomY
-            )
-          }
-          const scale = scene.baseScale
-          const playheadX = scene.basePlayheadX
-          const verticalPadPx = PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX
-          const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
-          const svgH = Math.max(layout.hostH, Math.ceil(fullWorldH * scale + verticalPadPx))
-          const offsetY = computeCenteredOffsetY(
-            scene.condenseLayout,
-            scale,
-            svgH,
-            PLAYHEAD_TOP_PAD_PX,
-            PLAYHEAD_BOTTOM_PAD_PX
+        directedOmissions = sampled.omissions
+        scale = sampled.scale
+        svgH = sampled.svgH
+        offsetY = sampled.offsetY
+        playheadX = sampled.playheadX
+      } else if (!frozen) {
+        if (!scene.condenseLayout.isIdentity) {
+          scene.condenseVersion += 1
+          scene.condenseLayout = buildIdentityFrameLayout(
+            scene.staffGeoms.length,
+            scene.origWorldTopY,
+            scene.origWorldBottomY
           )
-          const tx = playheadX - worldX * scale
-          projection = {
-            scale,
-            svgH,
-            offsetY,
-            scrollTop: 0,
-            playheadX,
-            tx,
-            visLeftPx: layout.gutterWidth - tx,
-            visRightPx: layout.hostW - tx,
-          }
         }
-
-        layout.scale = projection.scale
-        layout.svgH = projection.svgH
-        layout.offsetY = projection.offsetY
-        layout.playheadX = projection.playheadX
-        layout.topLineY = PLAYHEAD_LINE_TOP_PX
-        layout.lastTx = projection.tx
-        layout.windowOriginPx = projection.visLeftPx
-        layout.windowInitialized = true
-        scene.lastWorldX = worldX
-
-        scene.stageEl.style.height = `${projection.svgH}px`
-        scene.stripSvg.setAttribute('height', String(projection.svgH))
-        scene.stripSvg.setAttribute(
-          'viewBox',
-          formatStripViewBox(
-            projection.visLeftPx,
-            projection.offsetY,
-            layout.stripW,
-            projection.svgH,
-            projection.scale,
-            true
-          )
+        scale = scene.baseScale
+        playheadX = scene.basePlayheadX
+        const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
+        svgH = Math.max(
+          layout.hostH,
+          Math.ceil(fullWorldH * scale + PLAYHEAD_TOP_PAD_PX + PLAYHEAD_BOTTOM_PAD_PX)
         )
-        scene.stripSvg.style.transform = 'none'
-
-        const stripWorldLeft = (projection.visLeftPx - 64) / projection.scale
-        const stripWorldRight = (projection.visRightPx + 64) / projection.scale
-        const { condenseLayout, condenseVersion } = scene
-
-        syncAnchoredVirtualList(
-          scene.measures,
-          (m) => m.geom.inkRight >= stripWorldLeft && m.geom.inkLeft <= stripWorldRight,
-          (m) => applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
-        )
-
-        applyCondensationToSystem(scene.systemBinding, condenseLayout, condenseVersion)
-        for (let i = 0; i < scene.measures.length; i++) {
-          const m = scene.measures[i]
-          if (m.attached) {
-            applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
-          }
-        }
-
-        gutter.updateScaleAndPlacement(
-          projection.scale,
-          projection.offsetY,
-          projection.svgH,
-          condenseLayout,
-          { exactMetrics: true }
-        )
-        gutter.updateOmissions(
-          directedOmissions,
-          projection.scale,
-          projection.offsetY,
-          projection.svgH,
-          condenseLayout
-        )
-        layout.lastGutterOffsetY = projection.offsetY
-        syncFixedPlayheadEl(
-          scene.playheadLineEl,
-          playheadBadgeRef.current,
-          projection.playheadX,
-          projection.svgH
-        )
-        if (hostRef.current) {
-          hostRef.current.scrollTop = projection.scrollTop
-        }
-      } else if (scrollFraming === 'directed' && scene.directedPlan) {
-        if (interactionStateRef.current === 'drag') {
-          // Freeze scale, vertical framing, and condensation mid-drag so pointer-locked scrubbing stays steady
-          const tx = layout.playheadX - worldX * layout.scale
-          layout.lastTx = tx
-          syncStripWindow(
-            scene,
-            { scale: layout.scale, tx, offsetY: layout.offsetY, svgH: layout.svgH },
-            forceCull
-          )
-          scene.lastWorldX = worldX
-        } else {
-          const effectiveTimeSec = timeSec ?? controller.getFrame().timeSec
-          let condenseChanged = false
-          const sampled = samplePresentationPlan(scene.directedPlan, effectiveTimeSec)
-          const directedOmissions = sampled.omissions
-          if (frameLayoutsDiffer(sampled.layout, scene.condenseLayout)) {
-            scene.condenseVersion += 1
-            scene.condenseLayout = sampled.layout
-            condenseChanged = true
-          }
-          const tx = sampled.playheadX - worldX * sampled.scale
-          const projection = {
-            scale: sampled.scale,
-            svgH: sampled.svgH,
-            offsetY: sampled.offsetY,
-            scrollTop: 0,
-            playheadX: sampled.playheadX,
-            tx,
-            visLeftPx: layout.gutterWidth - tx,
-            visRightPx: layout.hostW - tx,
-          }
-
-          const scaleChanged = Math.abs(projection.scale - layout.scale) > 1e-5
-          const svgHChanged = projection.svgH !== layout.svgH
-          const gutterOffsetChanged =
-            !Number.isFinite(layout.lastGutterOffsetY) ||
-            Math.abs(projection.offsetY - layout.lastGutterOffsetY) > 0.01
-          const playheadChanged = Math.abs(projection.playheadX - layout.playheadX) > 0.05
-
-          layout.scale = projection.scale
-          layout.svgH = projection.svgH
-          layout.offsetY = projection.offsetY
-          layout.playheadX = projection.playheadX
-          layout.topLineY = PLAYHEAD_LINE_TOP_PX
-          layout.lastTx = projection.tx
-          scene.lastWorldX = worldX
-
-          if (svgHChanged) {
-            scene.stageEl.style.height = `${projection.svgH}px`
-          }
-
-          syncStripWindow(scene, projection, forceCull)
-
-          if (condenseChanged) {
-            const { condenseLayout, condenseVersion } = scene
-            applyCondensationToSystem(scene.systemBinding, condenseLayout, condenseVersion)
-            for (let i = 0; i < scene.measures.length; i++) {
-              const m = scene.measures[i]
-              if (m.attached && m.binding.appliedVersion !== condenseVersion) {
-                applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
-              }
-            }
-          }
-
-          const scaleDriftedFromBaked =
-            scene.bakedStrip.initialized &&
-            scene.bakedStrip.scale > 0 &&
-            Math.abs(projection.scale / scene.bakedStrip.scale - 1) > 1e-5
-
-          if (scaleChanged || svgHChanged || gutterOffsetChanged || condenseChanged) {
-            gutter.updateScaleAndPlacement(
-              projection.scale,
-              projection.offsetY,
-              projection.svgH,
-              scene.condenseLayout,
-              { exactMetrics: !(scaleChanged || scaleDriftedFromBaked) }
-            )
-            layout.lastGutterOffsetY = projection.offsetY
-          }
-          gutter.updateOmissions(
-            directedOmissions,
-            projection.scale,
-            projection.offsetY,
-            projection.svgH,
-            scene.condenseLayout
-          )
-
-          if (scaleChanged) {
-            scheduleZoomSettle(true)
-          } else if (scaleDriftedFromBaked) {
-            scheduleZoomSettle(false)
-          }
-
-          if (svgHChanged || playheadChanged) {
-            syncFixedPlayheadEl(
-              scene.playheadLineEl,
-              playheadBadgeRef.current,
-              projection.playheadX,
-              projection.svgH
-            )
-          }
-          if (hostRef.current && hostRef.current.scrollTop !== projection.scrollTop) {
-            hostRef.current.scrollTop = projection.scrollTop
-          }
-        }
-      } else {
-        // Interactive Overview mode: all staves preserved at fixed focal length or fit-all panorama
-        gutter.updateOmissions(undefined, layout.scale, layout.offsetY, layout.svgH, scene.condenseLayout)
-        const tx = layout.playheadX - worldX * layout.scale
-        layout.lastTx = tx
-        scene.lastWorldX = worldX
-        syncStripWindow(
-          scene,
-          { scale: layout.scale, tx, offsetY: layout.offsetY, svgH: layout.svgH },
-          forceCull
+        offsetY = computeCenteredOffsetY(
+          scene.condenseLayout,
+          scale,
+          svgH,
+          PLAYHEAD_TOP_PAD_PX,
+          PLAYHEAD_BOTTOM_PAD_PX
         )
       }
+      const tx = playheadX - worldX * scale
+      const visLeftPx = layout.gutterWidth - tx
+      const visRightPx = layout.hostW - tx
+
+      layout.scale = scale
+      layout.svgH = svgH
+      layout.offsetY = offsetY
+      layout.playheadX = playheadX
+      layout.topLineY = PLAYHEAD_LINE_TOP_PX
+      layout.lastTx = tx
+      layout.windowInitialized = true
+      scene.lastWorldX = worldX
+
+      scene.stageEl.style.height = `${svgH}px`
+      scene.stripSvg.setAttribute('height', String(svgH))
+      scene.stripSvg.setAttribute(
+        'viewBox',
+        formatStripViewBox(visLeftPx, offsetY, layout.stripW, svgH, scale)
+      )
+
+      const stripWorldLeft = (visLeftPx - 64) / scale
+      const stripWorldRight = (visRightPx + 64) / scale
+      const { condenseLayout, condenseVersion } = scene
+
+      syncAnchoredVirtualList(
+        scene.measures,
+        (m) => m.geom.inkRight >= stripWorldLeft && m.geom.inkLeft <= stripWorldRight,
+        (m) => applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
+      )
+
+      applyCondensationToSystem(scene.systemBinding, condenseLayout, condenseVersion)
+      for (let i = 0; i < scene.measures.length; i++) {
+        const m = scene.measures[i]
+        if (m.attached) {
+          applyCondensationToMeasure(m.binding, condenseLayout, condenseVersion)
+        }
+      }
+
+      gutter.updateScaleAndPlacement(scale, offsetY, svgH, condenseLayout)
+      if (!frozen) {
+        gutter.updateOmissions(directedOmissions, scale, offsetY, svgH, condenseLayout)
+      }
+      layout.lastGutterOffsetY = offsetY
+      syncFixedPlayheadEl(scene.playheadLineEl, playheadBadgeRef.current, playheadX, svgH)
 
       // 3. Diffed 60-120fps active-note and shared-chord-stem highlighting
       const stateIdx = isTerminal ? -2 : findLastIndexAtOrBefore(timemap.soundingStates, tick)
@@ -1162,22 +681,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         }
       }
     },
-    [
-      clearZoomSettleTimer,
-      controller,
-      isCaptureSurface,
-      scheduleZoomSettle,
-      scrollFraming,
-      syncStripWindow,
-    ]
+    [controller, scrollFraming]
   )
 
   // Stage 5: Synchronous, stateless 60-120fps frame application
   const applyFrameToDom = useCallback(
     (
       frame: RenderFrame,
-      forceHighlightRefresh = false,
-      forceCull = false
+      forceHighlightRefresh = false
     ) => {
       const scene = sceneRef.current
       if (!scene) return
@@ -1188,7 +699,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         if (timeline.totalPerfTicks !== scene.projection.totalPerfTicks ||
             timelineKey(bundle.meter, timeline) !== scene.projection.segmentsKey) {
           gestureControlRef.current.cancel()
-          clearZoomSettleTimer()
           return
         }
         scene.checkedTimeline = timeline
@@ -1200,8 +710,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         cameraX,
         frame.perfTick,
         forceHighlightRefresh,
-        controller.isDeterministic(),
-        forceCull,
         frame.m,
         frame.timeSec,
         frame.passIndex,
@@ -1223,7 +731,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         })
       }
     },
-    [bundle.meter, captureCoordinator, clearZoomSettleTimer, controller, musicXml, renderVisualState]
+    [bundle.meter, captureCoordinator, controller, musicXml, renderVisualState]
   )
 
   const commitViewportLayout = useCallback(
@@ -1241,8 +749,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         verticalPadPx: number
       },
       directedPlan: PresentationPlan | null,
-      planKey: string | null,
-      markScoreReady: boolean
+      planKey: string | null
     ) => {
       const {
         hostW, hostH, gutterWidth, scoreAreaW, fitAllScale,
@@ -1323,13 +830,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         }
       }
 
-      const stripW = isCaptureSurface
-        ? Math.max(1, Math.round(scoreAreaW))
-        : computeStripWidth(scoreAreaW, window.devicePixelRatio || 1)
+      const stripW = Math.max(1, Math.round(scoreAreaW))
       const topLineY = PLAYHEAD_LINE_TOP_PX
 
-      clearZoomSettleTimer()
-      scene.bakedStrip.initialized = false
       scene.layout = {
         hostW,
         hostH,
@@ -1341,13 +844,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         playheadX,
         topLineY,
         stripW,
-        windowOriginPx: scene.layout.windowOriginPx,
         windowInitialized: false,
         lastTx: scene.layout.lastTx,
       }
 
       scene.stageEl.style.width = `${hostW}px`
       scene.stageEl.style.height = `${svgH}px`
+      // Stage stays hidden from scene mount until its first committed (directed) layout.
+      scene.stageEl.style.visibility = ''
       scene.clipEl.style.left = `${gutterWidth}px`
 
       scene.stripSvg.setAttribute('width', String(stripW))
@@ -1364,18 +868,17 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (gx !== null && interactionStateRef.current !== 'idle') {
         const perfTick = scene.exactCamera.tickAtX(gx)
         const occ = findOccurrenceAtPerfTick(scene.projection, perfTick)
-        renderVisualState(gx, perfTick, true, false, true, occ?.urtextM, undefined, occ?.passIndex ?? 1)
+        renderVisualState(gx, perfTick, true, occ?.urtextM, undefined, occ?.passIndex ?? 1)
       } else {
-        applyFrameToDom(controller.getFrame(), true, true)
+        applyFrameToDom(controller.getFrame(), true)
       }
-      if (activeRef.current && markScoreReady) {
+      if (activeRef.current) {
         window.__fermataScoreReady = true
       }
     },
     [
       applyFrameToDom,
       captureCoordinator,
-      clearZoomSettleTimer,
       controller,
       effectiveAlignment,
       effectiveDurationSec,
@@ -1422,7 +925,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         clearDirectorResizeTimer()
         directorPlanGenRef.current += 1
         directorPlanPendingRef.current = false
-        commitViewportLayout(scene, dims, null, null, true)
+        commitViewportLayout(scene, dims, null, null)
         return
       }
 
@@ -1508,7 +1011,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         clearDirectorResizeTimer()
         directorPlanGenRef.current += 1
         directorPlanPendingRef.current = false
-        commitViewportLayout(scene, dims, scene.directedPlan, planKey, true)
+        commitViewportLayout(scene, dims, scene.directedPlan, planKey)
         return
       }
 
@@ -1548,7 +1051,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           console.warn(`[ScoreDirector:${diag.code}] ${diag.message}`)
         }
         directorPlanPendingRef.current = false
-        commitViewportLayout(scene, dims, directedPlan, planKey, true)
+        commitViewportLayout(scene, dims, directedPlan, planKey)
       }
 
       // Synchronous path when Worker is unavailable (jsdom / Vitest tests, or after Worker infra failure)
@@ -1610,7 +1113,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
             }
             directorPlanPendingRef.current = false
             window.__fermataDirectorPlan = { plan: directedPlan, cameraKnots: scene.exactCamera.knots, workerMs: performance.now() - dispatchedAtMs }
-            commitViewportLayout(scene, dims, directedPlan, planKey, true)
+            commitViewportLayout(scene, dims, directedPlan, planKey)
           })
           .catch((err) => {
             if (
@@ -1626,35 +1129,26 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
               runSyncFallback()
             } catch (syncErr) {
               directorPlanPendingRef.current = false
-              if (isCaptureSurface && captureCoordinator) {
-                captureCoordinator.reportScoreError(
-                  syncErr instanceof Error ? syncErr.message : 'DIRECTOR_PLAN_FAILED'
-                )
-              }
+              captureCoordinator?.reportScoreError(
+                syncErr instanceof Error ? syncErr.message : 'DIRECTOR_PLAN_FAILED'
+              )
             }
           })
       }
 
-      if (isCaptureSurface) {
-        // Deterministic capture surface: zero debounce, gate reportScoreAck until Worker finishes!
-        directorPlanPendingRef.current = true
-        if (activeRef.current) window.__fermataScoreReady = false
-        captureCoordinator?.reportScorePending()
-        dispatchWorkerJob()
-      } else {
-        // Interactive playback: render immediate lightweight preview on first mount (zero UI freeze!),
-        // and debounce viewport resize drags so stale intermediate sizes are cancelled before planning.
-        if (!scene.directedPlan && scene.layout.hostW === 0) {
-          commitViewportLayout(scene, dims, null, null, false)
-        }
-        if (trigger === 'resize') {
-          directorResizeTimerRef.current = setTimeout(() => {
-            directorResizeTimerRef.current = null
-            dispatchWorkerJob()
-          }, DIRECTOR_RESIZE_DEBOUNCE_MS)
-        } else {
+      // Preview and capture both wait for the directed plan: no undirected first frame, and
+      // acks / __fermataScoreReady stay pending until commitViewportLayout lands the plan.
+      // Resize drags are debounced so stale intermediate sizes never reach the planner.
+      directorPlanPendingRef.current = true
+      if (activeRef.current) window.__fermataScoreReady = false
+      captureCoordinator?.reportScorePending()
+      if (trigger === 'resize') {
+        directorResizeTimerRef.current = setTimeout(() => {
+          directorResizeTimerRef.current = null
           dispatchWorkerJob()
-        }
+        }, DIRECTOR_RESIZE_DEBOUNCE_MS)
+      } else {
+        dispatchWorkerJob()
       }
     },
     [
@@ -1667,7 +1161,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       effectiveAlignment,
       effectiveDurationSec,
       effectiveGlobalDelayMs,
-      isCaptureSurface,
       scrollFraming,
     ]
   )
@@ -1690,7 +1183,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     let cancelled = false
     const gen = ++engraveGenRef.current
     gestureControlRef.current.cancel()
-    clearZoomSettleTimer()
     window.__fermataScoreReady = false
     if (playheadBadgeRef.current) playheadBadgeRef.current.style.visibility = 'hidden'
     setLoading(Boolean(projection))
@@ -1727,18 +1219,11 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     return () => {
       cancelled = true
     }
-  }, [active, musicXml, verifyRoster, sourceMeterKey, projectionState, clearZoomSettleTimer])
-
-  useEffect(() => {
-    if (!active) {
-      clearZoomSettleTimer()
-    }
-  }, [active, clearZoomSettleTimer])
+  }, [active, musicXml, verifyRoster, sourceMeterKey, projectionState])
 
   // Unmount-only teardown so hiding the view preserves the keep-alive SVG & geometry cache
   useEffect(() => {
     return () => {
-      clearZoomSettleTimer()
       clearDirectorResizeTimer()
       directorPlanGenRef.current += 1
       if (sceneRef.current) releaseDirectorWorkerScene(sceneRef.current.directorSessionKey)
@@ -1748,7 +1233,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (activeRef.current) window.__fermataScoreReady = false
       mountRef.current?.replaceChildren()
     }
-  }, [clearZoomSettleTimer])
+  }, [clearDirectorResizeTimer])
 
   // Stage 2: Imperatively mount SVG once while visible & index all invariant world-space geometry
   useEffect(() => {
@@ -1793,6 +1278,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     stageEl.className = 'fm-score-stage'
     stageEl.style.width = '1200px'
     stageEl.style.height = '480px'
+    stageEl.style.visibility = 'hidden'
 
     // Behind-score vertical playhead hairline (GPU-composited)
     const playheadLineEl = document.createElement('div')
@@ -2614,11 +2100,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         playheadX: 400,
         topLineY: PLAYHEAD_LINE_TOP_PX,
         stripW: 2048,
-        windowOriginPx: 0,
         windowInitialized: false,
         lastTx: 0,
       },
-      bakedStrip: createEmptyBakedStripState(),
     }
 
     mountedVersionRef.current = engraveVersion
@@ -2674,7 +2158,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     })
 
     scene.motifPainted = applyPersistentMotifPaint(nextColorMap, scene.motifPainted, scene.noteIndex)
-    applyFrameToDom(controller.getFrame(), true, false)
+    applyFrameToDom(controller.getFrame(), true)
   }, [
     sceneVersion,
     bundle.motifs,
@@ -2836,7 +2320,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       visualWorldX = clamped
       const perfTick = cur.exactCamera.tickAtX(clamped, bias)
       const occ = findOccurrenceAtPerfTick(cur.projection, perfTick)
-      renderVisualState(clamped, perfTick, false, false, false, occ?.urtextM, undefined, occ?.passIndex ?? 1)
+      renderVisualState(clamped, perfTick, false, occ?.urtextM, undefined, occ?.passIndex ?? 1)
 
       if (throttleMs !== null && performance.now() - lastAudioSeekMs >= throttleMs) {
         commitAudioSeek(cur, clamped, bias)
@@ -3101,8 +2585,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         if (Math.abs(rawDelta) <= 6) return
         dragging = true
         syncInteractionState()
-        // Freeze any pending zoom settle while pointer dragging so gestures stay calm
-        clearZoomSettleTimer()
         // Subtract only the 6px deadzone so coalesced fast drags preserve their real movement
         startClientX = rawDownClientX + Math.sign(rawDelta) * 6
         lastDragClientX = startClientX
@@ -3201,7 +2683,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         void controller.play()
       }
     }
-  }, [active, isBroadcast, sceneVersion, actions, controller, applyFrameToDom, clearZoomSettleTimer, renderVisualState])
+  }, [active, isBroadcast, sceneVersion, actions, controller, applyFrameToDom, renderVisualState])
 
   const displayError = error === 'SCORE_RENDER_FAILED' ? t('score.renderFailed') : error
   const badgeDigits = Math.max(2, String(Math.max(0, bundle.meter.totalMeasures)).length)

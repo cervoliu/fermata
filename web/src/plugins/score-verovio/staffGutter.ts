@@ -85,11 +85,8 @@ export interface StaffGutterController {
     scale: number,
     offsetY: number,
     svgH: number,
-    layout: Pick<FrameLayout, 'deltaY' | 'opacity' | 'visible'>,
-    opts?: { exactMetrics?: boolean }
+    layout: Pick<FrameLayout, 'deltaY' | 'opacity' | 'visible'>
   ) => void
-  /** Force exact icon/label/signature metrics on visible rows once interactive zoom settles. */
-  settleScaleMetrics: (scale: number) => void
   /** Render quiet Urtext omission indicators (`⋮ +N`) for omitted sounding staves in directed mode. */
   updateOmissions: (
     omissions: readonly OmittedStaffGap[] | undefined,
@@ -1091,7 +1088,7 @@ export function createStaffGutterController(
       ? row.events[row.lastEventIdx]
       : row.events[0] ?? null
 
-  const syncScaleMetricsIfNeeded = (nextScale: number, _exactMetrics: boolean) => {
+  const syncScaleMetricsIfNeeded = (nextScale: number) => {
     if (!Number.isFinite(nextScale) || nextScale <= 0) return
     if (nextScale === curScale && allRowsFittedAtCurScale) return
     if (nextScale !== curScale) {
@@ -1211,16 +1208,11 @@ export function createStaffGutterController(
     scale: number,
     offsetY: number,
     svgH: number,
-    layout: Pick<FrameLayout, 'deltaY' | 'opacity' | 'visible'>,
-    opts?: { exactMetrics?: boolean }
+    layout: Pick<FrameLayout, 'deltaY' | 'opacity' | 'visible'>
   ) => {
     syncGutterHeight(svgH)
     applyRowPlacement(scale, offsetY, layout)
-    syncScaleMetricsIfNeeded(scale, opts?.exactMetrics ?? true)
-  }
-
-  const settleScaleMetrics = (scale: number) => {
-    syncScaleMetricsIfNeeded(scale, true)
+    syncScaleMetricsIfNeeded(scale)
   }
 
   let lastOmissionKey = ''
@@ -1404,7 +1396,6 @@ export function createStaffGutterController(
     computePreferredWidth,
     updateLayout,
     updateScaleAndPlacement,
-    settleScaleMetrics,
     updateOmissions,
     updateLabels,
     updateForTick,

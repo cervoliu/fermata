@@ -125,24 +125,6 @@ export interface RenderSessionSnapshot {
   createdAt: string
 }
 
-export interface CaptureSettings {
-  edition: ScoreEdition
-  mode: ScoreScrollMode
-  scrollFraming: ScrollFramingMode
-  overviewStaffPx: number | null
-}
-
-export function resolveCaptureSettingsFromSnapshot(
-  snapshot: RenderSessionSnapshot
-): CaptureSettings {
-  return {
-    edition: snapshot.score.edition,
-    mode: snapshot.score.mode,
-    scrollFraming: snapshot.settings.scrollFraming,
-    overviewStaffPx: snapshot.settings.overviewStaffPx,
-  }
-}
-
 export type ExportResolution = '1080p' | '4k'
 export type ExportFps = 30 | 60
 export type ExportVideoCodec = 'h264' | 'hevc'

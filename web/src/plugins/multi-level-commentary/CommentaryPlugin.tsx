@@ -11,7 +11,7 @@ import {
 } from './commentarySchedule'
 
 export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
-  const { controller, surface = 'interactive' } = useFermata()
+  const { controller } = useFermata()
   const { t } = useLocale()
   const interactive = useCommentaryInteractive()
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
@@ -19,9 +19,8 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
   const hoveredRef = useRef(false)
   const lastReportedRef = useRef<{ occKey: string; visible: boolean } | null>(null)
 
-  const isCapture = surface === 'capture'
   const isBroadcast = ui.mode === 'broadcast'
-  const allowInteractive = !isBroadcast && !isCapture
+  const allowInteractive = !isBroadcast
   const autoHideOverlayActive = ui.commentaryAutoHide && ui.scrollMode === 'scroll'
 
   const activeRec = ui.recordings.find((r) => r.id === ui.activeRecordingId)

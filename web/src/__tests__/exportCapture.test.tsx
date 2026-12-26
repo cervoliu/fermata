@@ -4,7 +4,6 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { PlaybackController } from '../core/playbackController'
 import { acquireFullScoreXml, buildFullScoreCacheKey, evictFullScoreCacheKey } from '../core/scoreResources'
 import type { AppUIState, MovementBundle, RecordingSlot } from '../core/types'
-import { resolveCaptureSettingsFromSnapshot } from '../export/contracts'
 import { resolveEditorialSettings } from '../export/presets'
 import {
   buildRenderSessionSnapshotFromPrepared,
@@ -125,12 +124,6 @@ describe('export/snapshot & CaptureCoordinator', () => {
     expect(built.snapshot.schemaVersion).toBe(4)
     expect(built.snapshot.settings.scrollFraming).toBe('directed')
     expect(built.snapshot.settings.overviewStaffPx).toBeNull()
-    expect(resolveCaptureSettingsFromSnapshot(built.snapshot)).toEqual({
-      edition: 'condensed',
-      mode: 'scroll',
-      scrollFraming: 'directed',
-      overviewStaffPx: null,
-    })
     expect(built.snapshot.locale).toBe('zh-CN')
     expect(built.snapshot.score.edition).toBe('condensed')
     expect(built.snapshot.score.normalizedForDisplay).toBe(true)

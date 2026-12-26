@@ -51,7 +51,6 @@ import {
 } from '../plugins/score-verovio/verovioToolkit'
 import {
   AnchoredVirtualItem,
-  computeStripWidth,
   syncAnchoredVirtualList,
 } from '../plugins/score-verovio/ContinuousScoreView'
 import type { AlignmentPoint, MeterSpec, MotifDef } from '../core/types'
@@ -1249,7 +1248,7 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
     expect(ch.classList.contains('fm-chord-active')).toBe(true)
   })
 
-  it('enforces zero stroke-bbox reflow in active note CSS and bounds computeStripWidth across DPR/viewports', () => {
+  it('enforces zero stroke-bbox reflow in active note CSS', () => {
     const css = fs.readFileSync(path.join(REPO_ROOT, 'web/src/index.css'), 'utf8')
     const blocks = Array.from(css.matchAll(/([^{}]+)\{([^{}]+)\}/g)).map((m) => ({
       selectors: m[1]
@@ -1293,22 +1292,6 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
     expect(css).toContain('.note.fm-note-active path:not([fill="none"])')
     expect(css).toContain('.note.fm-note-motif path:not([fill="none"])')
     expect(css).toContain('.beam.fm-beam-motif > polygon')
-
-    // computeStripWidth bounds: >= scoreAreaW + 128, forward slack <= 1024, and <= 10240 device px
-    for (const [scoreAreaW, dpr] of [
-      [880, 2],
-      [1250, 2],
-      [2360, 2],
-      [2360, 3],
-      [600, 1],
-    ] as const) {
-      const w = computeStripWidth(scoreAreaW, dpr)
-      expect(w).toBeGreaterThanOrEqual(scoreAreaW + 128)
-      expect(w - scoreAreaW).toBeLessThanOrEqual(1024)
-      if (scoreAreaW + 128 <= Math.floor(10240 / dpr)) {
-        expect(w * dpr).toBeLessThanOrEqual(10240)
-      }
-    }
   })
 })
 
