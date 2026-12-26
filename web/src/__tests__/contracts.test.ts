@@ -396,6 +396,32 @@ describe('Continuous Scroll Camera, Gutter & SVG Engraving contracts', () => {
     expect(findMeasureAtMusicalX(measures, 150)?.mNum).toBe(1)
   })
 
+  it('thins written-out ornament onsets closer than a 32nd so the camera never jerks', () => {
+    const meter: MeterSpec = { numerator: 2, denominator: 4, totalMeasures: 2 }
+    const measures: MeasureGeom[] = [
+      { mNum: 1, printedLabel: '1', svgId: 'm1', left: 0, contentLeft: 0, right: 400, inkLeft: 0, inkRight: 400 },
+      { mNum: 2, printedLabel: '2', svgId: 'm2', left: 400, contentLeft: 400, right: 800, inkLeft: 400, inkRight: 800 },
+    ]
+    // Mahler 2/II m.5: 128th rest + dotted 64th (tick 255) and a 64th-triplet note (tick 260) crowd beat 1.5
+    const knots = buildCameraKnots(
+      measures,
+      [
+        { tick: 0, mNum: 1, x: 10, hasRealAttack: true },
+        { tick: 240, mNum: 1, x: 146, hasRealAttack: true },
+        { tick: 255, mNum: 1, x: 170, hasRealAttack: true },
+        { tick: 260, mNum: 1, x: 197, hasRealAttack: true },
+        { tick: 300, mNum: 1, x: 216, hasRealAttack: true },
+        { tick: 945, mNum: 1, x: 390, hasRealAttack: true }, // trailing ornament just before the barline
+        { tick: 960, mNum: 2, x: 410, hasRealAttack: true },
+      ],
+      meter
+    )
+    expect(knots.map((k) => k.tick)).toEqual([0, 240, 300, 960, 1920])
+    for (let i = 1; i < knots.length; i++) {
+      expect(knots[i].tick - knots[i - 1].tick).toBeGreaterThanOrEqual(60)
+    }
+  })
+
   it('engraves synthetic study score as 1 continuous system with exact 9 canonical measures and 5 key-signature transitions', async () => {
     const [{ default: createVerovioModule }, { VerovioToolkit }] = await Promise.all([
       import('verovio/wasm'),

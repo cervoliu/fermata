@@ -1,4 +1,4 @@
-import { AlignmentPoint, MeterSpec } from '../../core/types'
+import { AlignmentPoint, MeterSpec, TICKS_PER_QUARTER } from '../../core/types'
 import {
   barBeatToTick, hasPickupMeasure, timeToTick, totalMovementTicks,
 } from '../../core/tickMapper'
@@ -96,6 +96,8 @@ export function medianFinite(values: readonly number[]): number | null {
  *   (avoiding centered whole-measure rests misplacing the bar start).
  * - Exactly one terminal knot at totalMovementTicks(meter) mapped to the final measure's right boundary.
  * - Duplicate ticks merged; X normalized non-decreasing across the full continuous system.
+ * - Knots closer than a 32nd note are thinned (bar starts win), so written-out ornaments
+ *   never jerk the camera through a few px in a few milliseconds.
  */
 export function buildCameraKnots(
   measures: readonly MeasureGeom[],
@@ -117,9 +119,11 @@ export function buildCameraKnots(
 
   const maxTick = totalMovementTicks(meter)
   const collected: CameraKnot[] = []
+  const barStarts = new Set<number>()
 
   for (const m of measures) {
     const barStart = barBeatToTick(m.mNum, 1, meter)
+    barStarts.add(barStart)
     const barOnsets = onsetsByMeasure.get(m.mNum) ?? []
     const realAttacks = barOnsets.filter((o) => o.hasRealAttack && o.x !== null && Number.isFinite(o.x))
 
@@ -175,7 +179,26 @@ export function buildCameraKnots(
     }
   }
 
-  return normalized
+  return thinKnots(normalized, barStarts)
+}
+
+const MIN_KNOT_GAP_TICKS = TICKS_PER_QUARTER / 8
+
+/** Drop knots closer than MIN_KNOT_GAP_TICKS to the previous kept one; first and terminal knots always stay, and a bar start replaces a near non-bar-start predecessor. */
+function thinKnots(knots: CameraKnot[], barStarts: ReadonlySet<number>): CameraKnot[] {
+  const out: CameraKnot[] = []
+  knots.forEach((k, i) => {
+    const prev = out[out.length - 1]
+    const isLast = i === knots.length - 1
+    if (!prev || k.tick - prev.tick >= MIN_KNOT_GAP_TICKS) {
+      out.push(k)
+    } else if ((isLast || barStarts.has(k.tick)) && out.length > 1 && !barStarts.has(prev.tick)) {
+      out[out.length - 1] = k
+    } else if (isLast) {
+      out.push(k)
+    }
+  })
+  return out
 }
 
 // Attach segment access to the lookup itself. A camera that overrides
