@@ -53,6 +53,7 @@ import {
 } from './staffGutter'
 import {
   applyActiveHighlights,
+  adoptEmbeddedFonts,
   engraveContinuousScore,
   extractFallbackStaffLabels,
   isValidCoord,
@@ -1215,9 +1216,10 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         )
 
         if (!result || cancelled || engraveGenRef.current !== gen) return
+        const svg = await adoptEmbeddedFonts(result.svg)
         const binding = await prepareScoreRoster(projection.musicXml, verifyRoster)
         if (cancelled || engraveGenRef.current !== gen) return
-        engravedRef.current = { ...result, sourceMusicXml: musicXml, sourceMeterKey, verifyRoster, projection, binding }
+        engravedRef.current = { ...result, svg, sourceMusicXml: musicXml, sourceMeterKey, verifyRoster, projection, binding }
         setLoading(false)
         setEngraveVersion((v) => v + 1)
       } catch (err) {

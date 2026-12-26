@@ -662,6 +662,36 @@ export function isValidCoord(v: number): boolean {
 }
 
 /** Extract ordered (xmlId, data-n) pairs from Verovio SVG without attribute-order assumptions. */
+const EMBEDDED_FONT_FACE_RE = /@font-face\s*\{[^}]*\}/g
+const adoptedFonts = new Map<string, Promise<unknown>>()
+
+/**
+ * Verovio embeds its SMuFL text font (Leipzig) as an `@font-face` data URL inside the SVG. Left
+ * there, the face only starts loading when the SVG is mounted, so a first page load measures the
+ * score with fallback glyph metrics while a reload (font already decoded) does not. Register those
+ * faces in `document.fonts`, wait until they have loaded, and return the SVG without the rules.
+ */
+export async function adoptEmbeddedFonts(svg: string): Promise<string> {
+  const rules = svg.match(EMBEDDED_FONT_FACE_RE)
+  if (!rules) return svg
+  await Promise.all(
+    rules.map((rule) => {
+      const family = /font-family:\s*'([^']+)'/.exec(rule)?.[1]
+      const src = /src:\s*(url\([^)]*\)(?:\s*format\([^)]*\))?)/.exec(rule)?.[1]
+      if (!family || !src) throw new Error(`Unreadable @font-face in Verovio SVG: ${rule.slice(0, 80)}`)
+      let loaded = adoptedFonts.get(family)
+      if (!loaded) {
+        const face = new FontFace(family, src)
+        document.fonts.add(face)
+        loaded = face.load()
+        adoptedFonts.set(family, loaded)
+      }
+      return loaded
+    })
+  )
+  return svg.replace(EMBEDDED_FONT_FACE_RE, '')
+}
+
 export function extractSvgMeasureHeaders(svg: string): MeasureHeader[] {
   const out: MeasureHeader[] = []
   const tagRegex = /<g\b[^>]*\bclass="measure"[^>]*>/g
