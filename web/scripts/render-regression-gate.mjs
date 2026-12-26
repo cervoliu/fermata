@@ -123,9 +123,8 @@ function extractMxlXml(zip, strFromU8) {
   return entry ? strFromU8(zip[entry]) : null
 }
 
+/** A prepared (canonical) score, as prepare_score.py emits: no SMuFL PUA glyph text, native <metronome>. */
 function buildStressFixtureXml() {
-  const puaBrace = String.fromCharCode(0xe000)
-  const puaQuarter = String.fromCharCode(0xeca5)
   const parts = [
     { id: 'P1', name: 'Flute', clef: 'G', line: 2, oct: 5, active: (m) => m <= 6 || m >= 13 },
     { id: 'P2', name: 'Oboe', clef: 'G', line: 2, oct: 4, active: (m) => m >= 5 && m <= 12 },
@@ -150,15 +149,12 @@ function buildStressFixtureXml() {
             : ''
         let dirs = ''
         if (idx === 0 && (m === 1 || m === 9)) {
-          dirs += `<direction placement="above"><direction-type><words font-weight="bold">Allegro ${puaQuarter} = 120</words></direction-type></direction>`
+          dirs += `<direction placement="above"><direction-type><words font-weight="bold">Allegro </words></direction-type><direction-type><metronome parentheses="no"><beat-unit>quarter</beat-unit><per-minute>120</per-minute></metronome></direction-type></direction>`
         }
         if (p.active(m) && (m === 1 || m === 5 || m === 9 || m === 13)) {
           dirs += `<direction placement="below"><direction-type><dynamics><mf/></dynamics></direction-type></direction>`
           dirs += `<direction placement="below"><direction-type><words font-style="italic">espressivo</words></direction-type></direction>`
           dirs += `<direction placement="below"><direction-type><wedge type="crescendo"/></direction-type></direction>`
-        }
-        if (idx === 0 && m === 2) {
-          dirs += `<direction placement="below"><direction-type><words font-family="Leland Text">${puaBrace}</words></direction-type></direction>`
         }
         let body = ''
         if (p.active(m)) {
