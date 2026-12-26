@@ -3,6 +3,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { resolveExportPaths } from './server/export/outputStore'
+import { fermataCodeHashPlugin } from './server/codeHashPlugin'
 import { fermataWorksPlugin } from './server/worksPlugin'
 
 function buildFsDenyPatterns(webRoot: string): string[] {
@@ -37,6 +38,7 @@ export default defineConfig({
     react(),
     tailwindcss(),
     fermataWorksPlugin(),
+    fermataCodeHashPlugin(),
   ],
   resolve: {
     alias: {

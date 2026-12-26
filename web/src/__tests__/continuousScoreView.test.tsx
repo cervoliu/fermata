@@ -49,7 +49,7 @@ it('unfolds fit-peak, seeks pass two and rejects incompatible frames during reco
     },
     actions: { getActiveRecording: () => recording, seekPerfTick },
   } as unknown as ReturnType<typeof useFermata>)
-  const bundle = { meter, defaultAlignment: { segments: taken }, motifs: [] } as unknown as MovementBundle
+  const bundle = { work: { workId: 'test' }, movementId: '1', meter, defaultAlignment: { segments: taken }, motifs: [] } as unknown as MovementBundle
   const render = () => act(async () => {
     const ui = {
       scrollFraming: 'overview',

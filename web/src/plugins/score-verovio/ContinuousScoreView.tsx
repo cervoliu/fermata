@@ -90,6 +90,7 @@ import {
   planDirectedInWorker,
   releaseDirectorWorkerScene,
 } from './directorClient'
+import { hashableJson, sha256Hex, withScoreCache } from './scoreResultCache'
 import {
   OmittedStaffGap,
   PresentationPlan,
@@ -464,6 +465,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     ui.recordings.find(r => r.id === ui.activeRecordingId) ?? null
   const effectiveSegments = activeRecording ? activeRecording.segments : bundle.defaultAlignment.segments
   const sourceMeterKey = meterSpecKey(bundle.meter)
+  const cacheSlot = `${bundle.work.workId}/${bundle.movementId}/${edition}`
   const verifyRoster = edition === 'full' && Boolean(bundle.motifStaffRosterHash || bundle.direction)
   const projectionState = useMemo(() => {
     try {
@@ -1071,33 +1073,41 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           return
         }
         const dispatchedAtMs = performance.now()
-        planDirectedInWorker(
-          {
-            sessionKey: scene.directorSessionKey,
-            modelData: passageModel.serializableData,
-            inkGeometry: scene.inkGeometry,
-            staffGeoms: scene.staffGeoms,
-            measureGeoms: scene.measureGeoms,
-            cameraKnots: scene.exactCamera.knots,
-            medianStaffHeight: scene.medianStaffHeight,
-            origWorldTopY: scene.origWorldTopY,
-            origWorldBottomY: scene.origWorldBottomY,
-            openingHeaderUnits: scene.openingHeaderUnits,
+        const workerScene = {
+          sessionKey: scene.directorSessionKey,
+          modelData: passageModel.serializableData,
+          inkGeometry: scene.inkGeometry,
+          staffGeoms: scene.staffGeoms,
+          measureGeoms: scene.measureGeoms,
+          cameraKnots: scene.exactCamera.knots,
+          medianStaffHeight: scene.medianStaffHeight,
+          origWorldTopY: scene.origWorldTopY,
+          origWorldBottomY: scene.origWorldBottomY,
+          openingHeaderUnits: scene.openingHeaderUnits,
+        }
+        const workerParams = {
+          sessionKey: scene.directorSessionKey,
+          alignment: effectiveAlignment,
+          durationSec: effectiveDurationSec,
+          globalDelayMs: effectiveGlobalDelayMs,
+          meter: bundle.meter,
+          hostW,
+          hostH,
+          gutterWidth,
+          topPadPx: PLAYHEAD_TOP_PAD_PX,
+          bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+          form: bundle.form,
+          direction: bundle.direction,
+        }
+        withScoreCache(
+          'director',
+          cacheSlot,
+          () => {
+            const { sessionKey: _scene, ...sceneInputs } = workerScene
+            const { sessionKey: _params, ...paramInputs } = workerParams
+            return sha256Hex(hashableJson([sceneInputs, paramInputs]))
           },
-          {
-            sessionKey: scene.directorSessionKey,
-            alignment: effectiveAlignment,
-            durationSec: effectiveDurationSec,
-            globalDelayMs: effectiveGlobalDelayMs,
-            meter: bundle.meter,
-            hostW,
-            hostH,
-            gutterWidth,
-            topPadPx: PLAYHEAD_TOP_PAD_PX,
-            bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
-            form: bundle.form,
-            direction: bundle.direction,
-          }
+          () => planDirectedInWorker(workerScene, workerParams)
         )
           .then((directedPlan) => {
             if (
@@ -1155,6 +1165,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       bundle.direction,
       bundle.form,
       bundle.meter,
+      cacheSlot,
       captureCoordinator,
       clearDirectorResizeTimer,
       commitViewportLayout,
@@ -1196,7 +1207,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
     void (async () => {
       try {
-        const result = await engraveContinuousScore(projection.musicXml, projection.meter)
+        const result = await withScoreCache(
+          'engrave',
+          cacheSlot,
+          () => sha256Hex(`${JSON.stringify(projection.meter)}\0${projection.musicXml}`),
+          () => engraveContinuousScore(projection.musicXml, projection.meter)
+        )
 
         if (!result || cancelled || engraveGenRef.current !== gen) return
         const binding = await prepareScoreRoster(projection.musicXml, verifyRoster)
@@ -1219,7 +1235,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     return () => {
       cancelled = true
     }
-  }, [active, musicXml, verifyRoster, sourceMeterKey, projectionState])
+  }, [active, musicXml, verifyRoster, sourceMeterKey, projectionState, cacheSlot])
 
   // Unmount-only teardown so hiding the view preserves the keep-alive SVG & geometry cache
   useEffect(() => {
