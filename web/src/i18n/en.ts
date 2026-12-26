@@ -2,6 +2,7 @@ export const EN_MESSAGES = {
   'app.loading': 'Loading score & listening guide…',
   'app.loadError': 'Failed to load work bundle',
   'app.close': 'Dismiss',
+  'shell.snapshotCopied': 'Snapshot of this moment copied',
   'app.demoHint': '(Drop local FLAC / WAV / MP3 / M4A to switch to a real recording)',
   'app.emptyTitle': 'No work bundles loaded',
   'app.emptyEnvHint': 'Set FERMATA_WORKS_DIR=/path/to/works in your shell or web/.env.local to browse local works.',

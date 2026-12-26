@@ -9,6 +9,7 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'app.loading': '正在载入曲谱与导赏…',
   'app.loadError': '加载作品包失败',
   'app.close': '关闭',
+  'shell.snapshotCopied': '已复制当前时刻的快照',
   'app.demoHint': '（拖入本地 FLAC/WAV/MP3/M4A 即自动对齐真实录音）',
   'app.emptyTitle': '尚未挂载任何作品包',
   'app.emptyEnvHint': '在终端或 web/.env.local 中设置 FERMATA_WORKS_DIR=/path/to/works 即可浏览本地作品集。',

@@ -14,6 +14,7 @@ import { CalibratorDrawer } from './CalibratorDrawer'
 import { FermataMark } from './FermataMark'
 import { MotifLegend } from './MotifLegend'
 import { SettingsPanel } from './SettingsPanel'
+import { buildWorkbenchSnapshot } from './workbenchSnapshot'
 
 /**
  * Quiet editorial measure readout in the masthead (Page mode only).
@@ -114,7 +115,7 @@ const TransportTimeReadout: React.FC = React.memo(() => {
 export const FermataShell: React.FC = () => {
   const { bundle, catalog, controller, ui, surface = 'interactive', scoreBridge, actions } =
     useFermata()
-  const { t } = useLocale()
+  const { t, locale } = useLocale()
   const isCapture = surface === 'capture'
 
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -293,6 +294,43 @@ export const FermataShell: React.FC = () => {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [actions, anyPopoverOpen, controller, isBroadcast, isCapture, bundle.form, bundle.meter])
+
+  // Cmd/Ctrl+C with nothing selected copies a snapshot of the current frame for agent feedback.
+  const [snapshotCopied, setSnapshotCopied] = useState(false)
+  useEffect(() => {
+    if (isCapture) return
+    let hideTimer = 0
+    const onCopy = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
+      if (!window.getSelection()?.isCollapsed) return
+      e.preventDefault()
+      e.clipboardData?.setData(
+        'text/plain',
+        buildWorkbenchSnapshot({
+          bundle,
+          ui,
+          frame: controller.getFrame(),
+          recording: actions.getActiveRecording(),
+          locale,
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          scoreArea: (() => {
+            const host = document.querySelector<HTMLElement>('.fermata-verovio-host')
+            return host ? { width: host.clientWidth, height: host.clientHeight } : null
+          })(),
+          origin: window.location.origin,
+        })
+      )
+      setSnapshotCopied(true)
+      window.clearTimeout(hideTimer)
+      hideTimer = window.setTimeout(() => setSnapshotCopied(false), 1600)
+    }
+    document.addEventListener('copy', onCopy)
+    return () => {
+      document.removeEventListener('copy', onCopy)
+      window.clearTimeout(hideTimer)
+    }
+  }, [actions, bundle, controller, isCapture, locale, ui])
 
   // Persistent component tree across Workbench <-> Broadcast (never remounts ScoreVerovioPlugin)
   return (
@@ -604,6 +642,14 @@ export const FermataShell: React.FC = () => {
             hasBeatmapPlugin={auxPlugins.some((p) => p.id === 'orchestra-beatmap')}
             hasLyricsPlugin={auxPlugins.some((p) => p.id === 'vocal-lyrics')}
           />
+      )}
+      {snapshotCopied && (
+        <div
+          role="status"
+          className="pointer-events-none fixed bottom-14 left-1/2 z-50 -translate-x-1/2 rounded border border-[var(--fm-hairline-strong)] bg-[var(--fm-paper-elevated)] px-3.5 py-2 text-[12px] text-[var(--fm-ink-secondary)]"
+        >
+          {t('shell.snapshotCopied')}
+        </div>
       )}
     </div>
     </CommentaryInteractiveContext.Provider>

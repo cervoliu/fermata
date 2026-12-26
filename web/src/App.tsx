@@ -39,6 +39,7 @@ import { useLocale } from './i18n/context'
 import type { MovementLocaleOverlay, WorkLocaleOverlay } from './i18n/types'
 import { FermataMark } from './layout/FermataMark'
 import { FermataShell } from './layout/FermataShell'
+import { recordingStem } from './layout/workbenchSnapshot'
 
 function readInitialWorkTarget(): { baseUrl: string; movementId: string } | null {
   try {
@@ -52,6 +53,19 @@ function readInitialWorkTarget(): { baseUrl: string; movementId: string } | null
     // ignore
   }
   return null
+}
+
+/** One-shot `rec` (recording stem) and `t` (seconds) from a workbench snapshot link; removed from the URL once read. */
+function takeLinkedPosition(): { rec: string | null; t: number | null } {
+  const u = new URL(window.location.href)
+  const rec = u.searchParams.get('rec')
+  const rawT = u.searchParams.get('t')
+  if (rec === null && rawT === null) return { rec: null, t: null }
+  u.searchParams.delete('rec')
+  u.searchParams.delete('t')
+  window.history.replaceState(null, '', u.toString())
+  const t = rawT === null ? NaN : Number(rawT)
+  return { rec, t: Number.isFinite(t) ? t : null }
 }
 
 function readStoredNum(key: string, fallback: number, min: number, max: number): number {
@@ -208,6 +222,8 @@ export const App: React.FC = () => {
     readInitialWorkTarget()
   )
   const [workReloadNonce, setWorkReloadNonce] = useState(0)
+  const [linkedPosition] = useState(takeLinkedPosition)
+  const linkedPositionRef = useRef<{ rec: string | null; t: number | null } | null>(linkedPosition)
   const [baseBundle, setBaseBundle] = useState<MovementBundle | null>(null)
   const [scoreBridge, setScoreBridge] = useState<ScoreShellBridge | null>(null)
   const [overlays, setOverlays] = useState<{
@@ -463,11 +479,18 @@ export const App: React.FC = () => {
 
         const workSlots = discovered.map((rec) => createWorkRecordingSlot(rec, loaded))
         const allRecordings = [...workSlots, demoSlot]
-        const initialSlot = workSlots.find((s) => s.alignmentTarget) ?? demoSlot
+        // A snapshot link applies once, to the first movement that loads
+        const linked = linkedPositionRef.current
+        linkedPositionRef.current = null
+        const initialSlot =
+          (linked?.rec ? workSlots.find((s) => recordingStem(s) === linked.rec) : undefined) ??
+          workSlots.find((s) => s.alignmentTarget) ??
+          demoSlot
 
         controllerRef.current?.dispose()
         const ctrl = new PlaybackController(loaded.meter, initialSlot)
         controllerRef.current = ctrl
+        if (linked?.t != null) ctrl.seekTime(linked.t)
 
         setBaseBundle(loaded)
         if (warnings.length > 0) {
