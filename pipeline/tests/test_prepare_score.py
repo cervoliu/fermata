@@ -157,6 +157,9 @@ def test_hygiene(tmp_path, capsys):
         direction("<words>..</words>")
         + direction("<words>\ue002</words>")
         + direction("<words>hidden</words>").replace("<direction ", '<direction print-object="no" ')
+        # Same label entered twice at different sizes (Mahler 9/III m.59 "Btb.") is one mark.
+        + direction('<words font-size="12">Btb.</words>')
+        + direction("<words>Btb.</words>")
     )
     xml = score([bar + note, rest()]).replace(
         "</attributes>", "<measure-style><multiple-rest>2</multiple-rest></measure-style></attributes>"
@@ -165,7 +168,7 @@ def test_hygiene(tmp_path, capsys):
     assert [t.text for t in root.iter("text")] == ["sing"]
     assert [d.tag for d in root.findall(".//dynamics/*")] == ["f", "fff"]
     assert root.find(".//sound[@dynamics='90']") is not None
-    assert not root.findall(".//words") and not root.findall(".//multiple-rest")
+    assert [w.text for w in root.iter("words")] == ["Btb."] and not root.findall(".//multiple-rest")
 
 
 def consumers(path):

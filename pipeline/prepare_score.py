@@ -385,7 +385,7 @@ def visual(e):
         tuple(
             (k, v)
             for k, v in sorted(e.items())
-            if k not in {"default-x", "default-y", "relative-x", "relative-y", "id"}
+            if k not in {"default-x", "default-y", "relative-x", "relative-y", "id", "font-size"}
         ),
         tuple(map(visual, e)),
     )
