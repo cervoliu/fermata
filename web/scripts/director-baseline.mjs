@@ -17,6 +17,7 @@
  *   node scripts/director-baseline.mjs --out ../docs/director-baseline.json
  *   node scripts/director-baseline.mjs --compare ../docs/director-baseline.json [--json]
  * Compare exits 1 when any fingerprint differs or a movement is missing/new; workerMs is never compared.
+ * Fingerprints include Chrome-measured text layout, so compare warns when the Chrome version differs.
  */
 import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
@@ -262,7 +263,8 @@ function compare(baseline, current, partial) {
     rows.push({ movement: name, status, workerMs: [b.workerMs, a.workerMs], ...(Object.keys(changes).length ? { changes } : {}) })
   }
   for (const name of after.keys()) if (!before.has(name)) rows.push({ movement: name, status: 'new' })
-  return { baseline: { commit: baseline.commit, dirty: baseline.dirty }, current: { commit: current.commit, dirty: current.dirty }, identical: rows.every((r) => r.status === 'same'), rows }
+  const side = (r) => ({ commit: r.commit, dirty: r.dirty, browser: r.browser })
+  return { baseline: side(baseline), current: side(current), browserChanged: baseline.browser !== current.browser, identical: rows.every((r) => r.status === 'same'), rows }
 }
 
 function printRecord(rec) {
@@ -281,6 +283,10 @@ function printRecord(rec) {
 
 function printCompare(cmp) {
   console.log(`baseline ${cmp.baseline.commit}${cmp.baseline.dirty ? '+dirty' : ''} → current ${cmp.current.commit}${cmp.current.dirty ? '+dirty' : ''}`)
+  if (cmp.browserChanged) {
+    // Gutter labels and other text are measured by Chrome, so a Chrome update alone can move the plan.
+    console.log(`WARNING Chrome ${cmp.baseline.browser} → ${cmp.current.browser}: re-record the baseline on the old code with this Chrome before trusting "changed".`)
+  }
   for (const r of cmp.rows) {
     const ms = r.workerMs ? `  workerMs ${r.workerMs[0]}→${r.workerMs[1]}` : ''
     console.log(`${r.status.padEnd(15)} ${r.movement}${ms}`)
