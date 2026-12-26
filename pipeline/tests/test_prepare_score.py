@@ -325,6 +325,11 @@ def test_transfer_and_conflict(tmp_path, capsys):
     src = tmp_path / "conflict.xml"
     src.write_text(xml.replace('tempo="80"', 'tempo="90"'))
     invoke(capsys, src, None, "--check", code=4)
+    # Same mark split into <words> with spaces in other places still merges (Mahler 9/IV m.126).
+    split = direction("<words>Tempo I. </words><words>(breit)</words>")
+    top = direction("<words>Tempo I.</words><words>(breit</words><words>)</words>", '<sound tempo="30"/>')
+    root = process(tmp_path, capsys, score([top + rest()], [split + rest()]))
+    assert len(root.findall(".//direction")) == 1
 
 
 def test_fractional_promotion_preserves_divisions(tmp_path, capsys):

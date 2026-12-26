@@ -441,6 +441,10 @@ def merge(target, other):
     other.bar.remove(other.d)
 
 
+def label(d):
+    return " ".join(" ".join(w.text or "" for w in d.findall("direction-type/words")).split())
+
+
 def collect(m, pid, div, groups):
     seen = {}
     for d, start, _, unit in list(timeline(m, div)):
@@ -457,9 +461,10 @@ def collect(m, pid, div, groups):
             merge(seen[key], mark)
             continue
         seen[key] = mark
-        text = " ".join("".join(w.text or "" for w in d.findall("direction-type/words")).split())
+        text = label(d)
         if placement != "below" and text and pure(d):
-            groups[int(m.attrib["number"]), onset, text].append(mark)
+            # Engravers split one mark into several <words> with spaces anywhere, so match without them.
+            groups[int(m.attrib["number"]), onset, text.replace(" ", "")].append(mark)
 
 
 def promote(bar, div, source, pid):
@@ -496,7 +501,7 @@ def systems(root, groups, top, args):
     candidates = []
     roster = extract_score_roster(root, classify_part).part_by_id
     first = root.find("part").attrib["id"]
-    for (number, onset, text), marks in groups.items():
+    for (number, onset, key), marks in groups.items():
         ids = list(dict.fromkeys(mark.pid for mark in marks))
         if len(ids) < 2:
             continue
@@ -504,7 +509,7 @@ def systems(root, groups, top, args):
             dict(
                 measure=number,
                 onset=str(onset),
-                text=text,
+                text=label(marks[0].d),
                 partIds=ids,
                 partNames=[roster[i].label if i in roster else i for i in ids],
                 families=[roster[i].family if i in roster else "unknown" for i in ids],
@@ -513,7 +518,7 @@ def systems(root, groups, top, args):
         )
         upper = [x for x in marks if x.pid == first and x.d.findtext("staff", "1") == "1"]
         lower = [x for x in marks if x.pid != first]
-        approved = text in args.approved.get(str(number), [])
+        approved = key in {t.replace(" ", "") for t in args.approved.get(str(number), [])}
         target = next((x for x in upper if tempo(x.d)), None)
         if not target:
             if not approved or not lower:
