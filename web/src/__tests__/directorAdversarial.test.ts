@@ -35,6 +35,7 @@ import {
   maskIsSubset,
   maskToBlocks,
   packedConfigKey,
+  readabilityAtPx,
   type HardClause,
   solveMandatoryCoresBnB,
 } from '../plugins/score-verovio/directorEvidence'
@@ -337,7 +338,8 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       for (const mask of masks) {
         for (const tierPx of [18, 24, 32]) {
           const exact = evalAtomsReward(tl, tl.knotAtomIdx[k], tl.knotAtomIdx[k + 1], mask, tierPx, DEFAULT_DIRECTOR_PARAMS)
-          const merged = evalKnotMergedReward(tl, k, mask, tierPx, DEFAULT_DIRECTOR_PARAMS)
+          const [music, blank] = evalKnotMergedReward(tl, k, mask, DEFAULT_DIRECTOR_PARAMS)
+          const merged = readabilityAtPx(tierPx, DEFAULT_DIRECTOR_PARAMS) * music - blank
           expect(Math.abs(exact - merged)).toBeLessThan(1e-12)
         }
       }

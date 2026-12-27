@@ -22,7 +22,6 @@ import {
 } from './occurrencePassageModel'
 import {
   DIRECTED_MIN_STAFF_PX,
-  DIRECTED_TIER_STAFF_PX,
   type Placement,
   type PlacementSolver,
 } from './placementSolver'
@@ -64,6 +63,7 @@ import {
   maskAnd,
   maskOr,
   maskAdd,
+  maskBig,
   maskEq,
   maskHas,
   maskKey,
@@ -104,7 +104,8 @@ interface PlanDirectedPresentationInput {
 interface TransitionConfig {
   readonly id: number
   readonly mask: Mask
-  readonly tierPx: number
+  /** Whole-pixel staff size the rows were placed at. */
+  readonly px: number
   readonly scale: number
   readonly placement: Placement
   readonly screenY: Float64Array
@@ -151,11 +152,11 @@ interface TransitionPrefix {
 }
 
 interface SharedDpCaches {
-  readonly knotRewCache: Map<bigint, number>
+  readonly knotRewCache: Map<bigint, readonly [music: number, blank: number]>
   readonly shotCfgCache: Map<bigint, CertifiedConfig | null>
   readonly positions: Map<number, CertifiedConfig[]>
   nextPosition: number
-  readonly anchors: Map<number, Map<number, CertifiedConfig | null>>
+  readonly anchors: Map<number, Map<bigint, CertifiedConfig | null>>
   readonly transCache?: Map<number, Map<number, Map<number, TransitionPrefix>>>
   dynId: number
 }
@@ -252,14 +253,38 @@ export function createSharedDpCaches(): SharedDpCaches {
   return { positions: new Map(), nextPosition: 0, anchors: new Map(), knotRewCache: new Map(), shotCfgCache: new Map(), transCache: new Map(), dynId: 1 }
 }
 
-function knotRewBigKey(k: number, tierPx: number, m: Mask): bigint {
-  // Disjoint bitfields: mask [0..63], tierPx [64..71], knot k [72..]
-  return (BigInt(k) << 72n) | packedConfigKey(tierPx, m)
+export function shotCfgBigKey(i: number, j: number, m: Mask): bigint {
+  // Disjoint bitfields: mask [0..63], j [64..95], i [96..]
+  return (BigInt(i) << 96n) | (BigInt(j) << 64n) | maskBig(m)
 }
 
-export function shotCfgBigKey(i: number, j: number, tierPx: number, m: Mask): bigint {
-  // Disjoint bitfields: mask [0..63], tierPx [64..71], j [72..103], i [104..]
-  return (BigInt(i) << 104n) | (BigInt(j) << 72n) | packedConfigKey(tierPx, m)
+function knotTerms(shared: SharedDpCaches, tl: KnotTimeline, k: number, m: Mask, params: DirectorParams) {
+  // Disjoint bitfields: mask [0..63], knot k [64..]
+  const key = (BigInt(k) << 64n) | maskBig(m)
+  let v = shared.knotRewCache.get(key)
+  if (!v) shared.knotRewCache.set(key, v = evalKnotMergedReward(tl, k, m, params))
+  return v
+}
+
+/**
+ * Largest whole-pixel staff size in [DIRECTED_MIN_STAFF_PX, topPx] at which `blocks` fit over
+ * the x-span, with the dependency closure taken at that size's window. A smaller size only
+ * widens the window, so the stack never gets shorter: step down to what the height allows.
+ */
+function maxFitPx(solver: PlacementSolver, blocks: readonly number[], x0: number, x1: number, topPx: number) {
+  const unit = solver.scaleForTier(1)
+  for (let px = topPx; px >= DIRECTED_MIN_STAFF_PX;) {
+    const scale = solver.scaleForTier(px)
+    const win = solver.worldWindowForXSpan(x0, x1, scale)
+    const closed = solver.hasDependencies ? solver.depClose(blocks, win).blocks : blocks
+    const h = solver.hardHeightForWindow(closed, win)
+    // A short visible staff fixes the scale from below; a smaller size cannot help.
+    const lifted = solver.visibleFloor ? Math.max(scale, solver.visibleFloor(closed)) : scale
+    if (h * lifted <= solver.availH + 1e-6) return { px, blocks: closed, win }
+    if (lifted > scale) return null
+    px = Math.min(px - 1, Math.floor((solver.availH + 1e-6) / (h * unit) + 1e-9))
+  }
+  return null
 }
 
 function zoomSeconds(a: number, b: number): number {
@@ -497,7 +522,7 @@ export function evaluateDagTransitionEdge(
   const tFadeOut = t1 - t0
   const tGlide = t2 - t1
   const tFadeIn = t3 - t2
-  const sameTier = fromCfg.tierPx === toCfg.tierPx
+  const samePx = fromCfg.px === toCfg.px
 
   let transReward = 0
   let afterAtomIdx = aStart
@@ -522,11 +547,11 @@ export function evaluateDagTransitionEdge(
         // Even a sub-picosecond overlap is charged by the settled head.
         if (hi0 <= lo0) continue
         if (kind === 3) {
-          transReward += integrateStatic(at, toBlocks, toCfg.tierPx, params, lo0, hi0)
+          transReward += integrateStatic(at, toBlocks, toCfg.px, params, lo0, hi0)
         } else if (kind === 1) {
-          transReward += sameTier
-            ? integrateStatic(at, retainedBlocks, fromCfg.tierPx, params, lo0, hi0)
-            : integrateZoom(at, retainedBlocks, fromCfg.tierPx, toCfg.tierPx, params, t1, tGlide, lo0, hi0)
+          transReward += samePx
+            ? integrateStatic(at, retainedBlocks, fromCfg.px, params, lo0, hi0)
+            : integrateZoom(at, retainedBlocks, fromCfg.px, toCfg.px, params, t1, tGlide, lo0, hi0)
         } else {
           const cuts = [lo0, hi0]
           addFadeCuts(cuts, at, kind === 0 ? fromBlocks : toBlocks, retainedMask,
@@ -547,14 +572,14 @@ export function evaluateDagTransitionEdge(
                   const b = fromBlocks[bi]
                   alphaBuf[b] = maskHas(retainedMask, b) ? 1 : fade
                 }
-                rate = evalAtomRateContinuous(at, fromBlocks, alphaBuf, fromCfg.tierPx, params, tq)
+                rate = evalAtomRateContinuous(at, fromBlocks, alphaBuf, fromCfg.px, params, tq)
               } else {
                 const fade = smootherstep((lo - t2 + offset) / tFadeIn)
                 for (let bi = 0; bi < toBlocks.length; bi++) {
                   const b = toBlocks[bi]
                   alphaBuf[b] = maskHas(retainedMask, b) ? 1 : fade
                 }
-                rate = evalAtomRateContinuous(at, toBlocks, alphaBuf, toCfg.tierPx, params, tq)
+                rate = evalAtomRateContinuous(at, toBlocks, alphaBuf, toCfg.px, params, tq)
               }
               acc += GL4_WEIGHTS[q] * rate
             }
@@ -570,11 +595,11 @@ export function evaluateDagTransitionEdge(
       ? ((10 / 7) * cert.sumSqRetainedDispPx) / (tGlide * MOTION_MAX_VEL_PX_SEC * MOTION_MAX_VEL_PX_SEC)
       : 0
   const swapCnt = maskSymDiffPopcnt(fromCfg.mask, toCfg.mask)
-  const zoomNorm = Math.abs(log2Positive(toCfg.tierPx / fromCfg.tierPx)) / log2Positive(32 / 18)
+  const zoomNorm = Math.abs(log2Positive(toCfg.px / fromCfg.px)) / log2Positive(32 / 18)
   // A change costs only what it disturbs: rows the reader is following
   // move (saturating at about one staff), rows swap, the zoom changes.
   // A same-row swap that moves nothing costs only its swap term.
-  const shift = cert.maxRetainedDispPx / toCfg.tierPx
+  const shift = cert.maxRetainedDispPx / toCfg.px
   // Discourage an attention-grabbing fade into dead space. Only the
   // excess before the first sounding instant counts. Credit the actual
   // time spent gliding, since the arriving staff is invisible then.
@@ -619,11 +644,13 @@ export function evaluateDagTransitionEdge(
 }
 
 /**
- * Single-pass topological Semi-Markov DAG DP over candidate `(mask, tierPx)` states.
+ * Single-pass topological Semi-Markov DAG DP over candidate row sets. An edge keeps the
+ * incoming staff size (a hold or an in-place swap) or places its rows afresh at the largest
+ * whole-pixel size that fits them over the edge, so each row set is valued at the size it allows.
  * Enforces full-edge `depClose` BEFORE clause validation, scoring, dominance, hold reuse, and pruning.
  */
 export function runSemiMarkovDagDp(
-  candByKnot: Array<Array<{ mask: Mask; tierPx: number }>>,
+  candByKnot: ReadonlyArray<ReadonlyArray<{ readonly mask: Mask }>>,
   model: OccurrencePassageModel,
   tl: KnotTimeline,
   solver: PlacementSolver,
@@ -638,15 +665,15 @@ export function runSemiMarkovDagDp(
   tl = planningTimeline(tl)
   const K = tl.K
   const B = tl.B
-  const { knotRewCache, shotCfgCache, transCache } = shared
+  const { shotCfgCache, transCache } = shared
+  const topPx = Math.max(...params.tiersPx)
+  const rOf = Array.from({ length: topPx + 1 }, (_, px) => readabilityAtPx(px, params))
+  // Candidate generation labels row sets with sizes only as height budgets.
+  const masksByKnot = candByKnot.map(list => [...new Map(list.map(c => [maskBig(c.mask), c.mask])).values()])
 
-  const getKnotRew = (k: number, mask: Mask, tierPx: number): number => {
-    const key = knotRewBigKey(k, tierPx, mask)
-    let v = knotRewCache.get(key)
-    if (v !== undefined) return v
-    v = evalKnotMergedReward(tl, k, mask, tierPx, params)
-    knotRewCache.set(key, v)
-    return v
+  const getKnotRew = (k: number, mask: Mask, px: number): number => {
+    const [music, blank] = knotTerms(shared, tl, k, mask, params)
+    return rOf[px] * music - blank
   }
 
   // The hash selects a bucket only. Compare the original Float64 transform
@@ -655,11 +682,11 @@ export function runSemiMarkovDagDp(
   const transform = new Float64Array(2)
   const bits = new Uint32Array(transform.buffer)
   const scalar = new Float32Array(transform.buffer)
-  function config(P: Placement, tierPx: number): CertifiedConfig {
+  function config(P: Placement, px: number): CertifiedConfig {
     const mask = blocksToMask(P.blocks)
-    const packed = packedConfigKey(tierPx, mask)
+    const packed = packedConfigKey(px, mask)
     const blocks = model.roster.blocks
-    let hash = Math.imul(mask.lo, 31) ^ mask.hi ^ tierPx
+    let hash = Math.imul(mask.lo, 31) ^ mask.hi ^ px
     transform[0] = P.scale
     transform[1] = P.offsetY
     for (let k = 0; k < 4; k++) hash = Math.imul(hash ^ bits[k], 16777619)
@@ -681,23 +708,23 @@ export function runSemiMarkovDagDp(
       break
     }
     // Keep the actual placement, including its own shot window and hidden rows.
-    const cfg = { id: shared.dynId++, mask, packed, posId: posId ?? shared.nextPosition++, tierPx, scale: P.scale,
+    const cfg = { id: shared.dynId++, mask, packed, posId: posId ?? shared.nextPosition++, px, scale: P.scale,
       placement: P, screenY: computePlacementScreenY(P, model.staffGeoms) }
     if (posId === undefined) bucket.push(cfg)
     return cfg
   }
 
-  function anchored(from: CertifiedConfig, to: CertifiedConfig) {
+  // `key` identifies the edge span and closed rows; the anchor fixes the size.
+  function anchored(from: CertifiedConfig, key: bigint, blocks: readonly number[], win: readonly [number, number]) {
     if (!solver.placeFixedAnchored) return null
     let targets = shared.anchors.get(from.posId)
     if (!targets) shared.anchors.set(from.posId, targets = new Map())
-    const hit = targets.get(to.id)
+    const hit = targets.get(key)
     if (hit !== undefined) return hit
-    const { blocks, worldWindow } = to.placement
-    const p = solver.placeFixedAnchored(blocks,to.scale,worldWindow,from.placement)
-    const value = p && verifyPlacementSubsetStrict(p, blocks, worldWindow, solver,
-      model.staffGeoms, model.roster.blocks).ok ? config(p,to.tierPx) : null
-    targets.set(to.id, value)
+    const p = solver.placeFixedAnchored(blocks, solver.scaleForTier(from.px), win, from.placement)
+    const value = p && verifyPlacementSubsetStrict(p, blocks, win, solver,
+      model.staffGeoms, model.roster.blocks).ok ? config(p, from.px) : null
+    targets.set(key, value)
     return value
   }
 
@@ -707,39 +734,37 @@ export function runSemiMarkovDagDp(
     const ev = evaluateDagTransitionEdge(from, to, tStart, tEnd, tl, aStart, aEnd,
       solver, model, worldXAtSec, params, horizon ? timing : undefined)
     const headSettled = ev.transEndAtomIdx > aStart
-      ? evalAtomsReward(tl, aStart, ev.transEndAtomIdx, to.mask, to.tierPx, params, to.placement.blocks)
+      ? evalAtomsReward(tl, aStart, ev.transEndAtomIdx, to.mask, to.px, params, to.placement.blocks)
       : 0
     return { ...ev, headSettled, totalTrans: timing.totalTrans, finish: timing.finish }
   }
 
-  const getShotCfg = (i: number, j: number, mask: Mask, tierPx: number): CertifiedConfig | null => {
-    const key = shotCfgBigKey(i, j, tierPx, mask)
+  // The largest size at which `raw` fits over [i, j), and its closed rows there.
+  const fits = new Map<bigint, ReturnType<typeof maxFitPx>>()
+  const getFit = (i: number, j: number, raw: Mask) => {
+    const key = shotCfgBigKey(i, j, raw)
+    let fit = fits.get(key)
+    if (fit === undefined) {
+      const a0 = tl.knotAtomIdx[i], a1 = tl.knotAtomIdx[j]
+      fits.set(key, fit = maxFitPx(solver, maskToBlocks(raw, B), tl.atoms[a0].x0, tl.atoms[a1 - 1].x1, topPx))
+    }
+    return fit
+  }
+
+  // Fresh placement of `raw` over [i, j) at the largest size that fits it.
+  const getShotCfg = (i: number, j: number, raw: Mask): CertifiedConfig | null => {
+    const key = shotCfgBigKey(i, j, raw)
     const cached = shotCfgCache.get(key)
     if (cached !== undefined) return cached
-
-    const scale = solver.scaleForTier(tierPx)
-    const a0 = tl.knotAtomIdx[i], a1 = tl.knotAtomIdx[j]
-    const spanW = solver.worldWindowForXSpan(tl.atoms[a0].x0, tl.atoms[a1 - 1].x1, scale)
-    const rawBlocks = maskToBlocks(mask, B)
-    const closedBlocks = solver.hasDependencies ? solver.depClose(rawBlocks, spanW).blocks : rawBlocks
-    const closedMask = solver.hasDependencies ? blocksToMask(closedBlocks) : mask
-
-    for (let k = i; k < j; k++) {
-      if (tl.knotClauses[k].length > 0 && !satisfiesClauses(closedMask, tl.knotClauses[k])) {
-        shotCfgCache.set(key, null)
-        return null
-      }
+    const fit = getFit(i, j, raw)
+    let cfg: CertifiedConfig | null = null
+    if (fit) {
+      const closedMask = blocksToMask(fit.blocks)
+      let ok = true
+      for (let k = i; k < j && ok; k++) ok = satisfiesClauses(closedMask, tl.knotClauses[k])
+      const P = ok ? solver.placeFixed(fit.blocks, solver.scaleForTier(fit.px), fit.win) : null
+      if (P) cfg = config(P, fit.px)
     }
-    if (!solver.fitsFixed(closedBlocks, scale, spanW)) {
-      shotCfgCache.set(key, null)
-      return null
-    }
-    const P = solver.placeFixed(closedBlocks, scale, spanW)
-    if (!P) {
-      shotCfgCache.set(key, null)
-      return null
-    }
-    const cfg = config(P, tierPx)
     shotCfgCache.set(key, cfg)
     return cfg
   }
@@ -756,9 +781,10 @@ export function runSemiMarkovDagDp(
   const statesByKnot: Array<Map<StateKey, DpState>> = Array.from({ length: K + 1 }, () => new Map())
   const bestPosScore: Array<Map<number, number>> = Array.from({ length: K + 1 }, () => new Map())
 
-  // At most maxPosPerMask positions survive finalizeFrontier. Once that
-  // many distinct positions dominate an upper bound, no new position with
-  // that bound can enter the frontier, even if anchoring succeeds.
+  // At most maxPosPerMask positions of one row set survive finalizeFrontier,
+  // whatever their sizes. Once that many distinct positions dominate an upper
+  // bound, no new position with that bound can enter the frontier, even if
+  // anchoring succeeds.
   const leaders = Array.from({length: K+1}, () => new Map<bigint, DpState[]>())
 
   // A different summation order can move equal paths by a few ulps.
@@ -768,7 +794,7 @@ export function runSemiMarkovDagDp(
 
   const relaxState = (j: number, cfg: CertifiedConfig, sc: number, prevKnot: number, prevKey: StateKey,
     edge: DagEdge, motionEnd = edge.cert.t3) => {
-    const mBig = cfg.packed
+    const mBig = maskBig(cfg.mask)
     // Pending fades can only hold. Distinct finishes may straddle another
     // knot, so neither may displace a settled position or the other fade.
     const pending = motionEnd > tl.knotSec[j]
@@ -805,7 +831,7 @@ export function runSemiMarkovDagDp(
     const kept: Array<[StateKey, DpState]> = []
     for (const e of map.entries()) {
       if (e[1].motionEnd > tl.knotSec[i]) { kept.push(e); continue }
-      const mBig = e[1].cfg.packed
+      const mBig = maskBig(e[1].cfg.mask)
       const list = byMask.get(mBig) ?? []
       list.push(e)
       byMask.set(mBig, list)
@@ -822,12 +848,11 @@ export function runSemiMarkovDagDp(
   // Opening shots 0 -> j
   for (let j = 1; j <= Math.min(K, maxLookbackKnots); j++) {
     if (tl.knotSec[j] - tl.knotSec[0] > params.maxLookbackSec && j > 1) break
-    const cands = candByKnot[j]
-    for (let c = 0; c < cands.length; c++) {
-      const shotCfg = getShotCfg(0, j, cands[c].mask, cands[c].tierPx)
+    for (const raw of masksByKnot[j]) {
+      const shotCfg = getShotCfg(0, j, raw)
       if (!shotCfg) continue
       let rew = 0
-      for (let k = 0; k < j; k++) rew += getKnotRew(k, shotCfg.mask, shotCfg.tierPx)
+      for (let k = 0; k < j; k++) rew += getKnotRew(k, shotCfg.mask, shotCfg.px)
       const holdCert: ThreePhaseCertification = {
         valid: true, mode: 'hold', t0: tl.knotSec[0], t1: tl.knotSec[0], t2: tl.knotSec[0], t3: tl.knotSec[0],
         maxRetainedDispPx: 0, sumSqRetainedDispPx: 0, minGapMarginPx: 999, maxInkDeficitPx: 0,
@@ -870,7 +895,7 @@ export function runSemiMarkovDagDp(
   }
 
   // After the longest possible glide the target is stationary. Only the
-  // affected prefix can recover blank cost or benefit from a larger tier.
+  // affected prefix can recover blank cost or benefit from a larger size.
   const headEnd = new Int32Array(K)
   const maxScale = Math.max(solver.scaleForTier(32),
     solver.visibleFloor?.(model.roster.blocks.map(b => b.id)) ?? 0)
@@ -916,7 +941,9 @@ export function runSemiMarkovDagDp(
     return ok
   }
 
-  const runningRew = new Map<bigint, { lastJ: number; rew: number; headRew: number; blank: number }>()
+  // Readability-free static terms of one closed row set from the start knot.
+  interface Running { lastJ: number; music: number; blank: number; headMusic: number; headBlank: number; toBlank: number }
+  const runningRew = new Map<bigint, Running>()
   const runningClauseFail = new Set<bigint>()
 
   for (let i = 1; i < K; i++) {
@@ -935,7 +962,7 @@ export function runSemiMarkovDagDp(
       const win = solver.worldWindowForXSpan(tl.knotX[i], tl.knotX[i+1], cfg.scale)
       if (!verifyPlacementSubsetStrict(cfg.placement, cfg.placement.blocks, win, solver,
           model.staffGeoms, model.roster.blocks, cfg.screenY).ok) continue
-      const reward = getKnotRew(i, cfg.mask, cfg.tierPx)
+      const reward = getKnotRew(i, cfg.mask, cfg.px)
       const cert: ThreePhaseCertification = {
         valid: true, mode: 'hold', t0: tStart, t1: tStart, t2: tStart, t3: tStart,
         maxRetainedDispPx: 0, sumSqRetainedDispPx: 0, minGapMarginPx: 999, maxInkDeficitPx: 0,
@@ -956,75 +983,91 @@ export function runSemiMarkovDagDp(
       const aEnd = tl.knotAtomIdx[j]
       const x0 = tl.atoms[aStart].x0
       const x1 = tl.atoms[aEnd - 1].x1
-      const cands = candByKnot[j]
+      const head = Math.min(j, headEnd[i])
+      const movingSlack = entrySlack[head] - entrySlack[i]
 
-      for (let c = 0; c < cands.length; c++) {
-        const rawCm = cands[c].mask
-        const ct = cands[c].tierPx
-        const cm = solver.hasDependencies
-          ? blocksToMask(solver.depClose(maskToBlocks(rawCm, B), solver.worldWindowForXSpan(x0, x1, solver.scaleForTier(ct))).blocks)
-          : rawCm
-        const mBig = packedConfigKey(ct, cm)
-
-        if (runningClauseFail.has(mBig)) continue
-
-        const entry = runningRew.get(mBig)
-        const startK = entry ? entry.lastJ : i
-        let segRew = entry ? entry.rew : 0
-        const head = Math.min(j, headEnd[i])
-        let headRew = entry?.headRew ?? 0
-        let ok = true
-        for (let k = startK; k < j; k++) {
-          if (tl.knotClauses[k].length > 0 && !satisfiesClauses(cm, tl.knotClauses[k])) { ok = false; break }
-          segRew += getKnotRew(k, cm, ct)
-          if (k + 1 === head) headRew = segRew
+      // Terms over [i, j), or null if the rows miss a hard clause. Once the
+      // prefix is complete its terms are fixed for this start, even if j skips.
+      const segment = (cm: Mask): Running | null => {
+        const key = maskBig(cm)
+        if (runningClauseFail.has(key)) return null
+        const entry = runningRew.get(key)
+        if (entry?.lastJ === j) return entry
+        const run = entry ?? { lastJ: i, music: 0, blank: 0, headMusic: 0, headBlank: 0, toBlank: 0 }
+        const headKnown = !!entry && entry.lastJ >= head
+        for (let k = run.lastJ; k < j; k++) {
+          if (!satisfiesClauses(cm, tl.knotClauses[k])) { runningClauseFail.add(key); return null }
+          const [music, blank] = knotTerms(shared, tl, k, cm, params)
+          run.music += music
+          run.blank += blank
+          if (k + 1 === head) { run.headMusic = run.music; run.headBlank = run.blank }
         }
-        if (!ok) { runningClauseFail.add(mBig); continue }
-        // Once the prefix is complete its reward and blank penalty are
-        // fixed for this (start, closed roster, tier), even if j skips.
-        const toBlank = entry && entry.lastJ >= head ? entry.blank : exactToBlank(aStart, tl.knotAtomIdx[head], cm)
-        runningRew.set(mBig, { lastJ: j, rew: segRew, headRew, blank: toBlank })
-        const segMusicNonNeg = Math.max(0, headRew + toBlank)
-        const rTo = readabilityAtPx(ct, params)
-        const maxZoomBoost = ct < 32 ? ((r32 - rTo) / rTo) * segMusicNonNeg : 0
-        const movingSlack = entrySlack[head] - entrySlack[i]
-        const maxPossibleSlack = fadeMusicSlack + toBlank + maxZoomBoost + movingSlack
+        if (!headKnown) run.toBlank = exactToBlank(aStart, tl.knotAtomIdx[head], cm)
+        run.lastJ = j
+        runningRew.set(key, run)
+        return run
+      }
 
-        const top = leaders[j].get(mBig)
-        // A short row can lift two different tiers to one physical scale.
-        const targetScale = solver.visibleFloor
-          ? Math.max(solver.scaleForTier(ct), solver.visibleFloor(maskToBlocks(cm,B))) : solver.scaleForTier(ct)
-        let lazyShotCfg: CertifiedConfig | null | undefined = undefined
-        let lazyShotBest = -1e18
-
-        for (let fp = 0; fp < frontier.length; fp++) {
-          const [prevKey, prevSt] = frontier[fp]
-          const fromCfg = prevSt.cfg
-          const sameR = maskEq(fromCfg.mask, cm)
-          const sameT = fromCfg.tierPx === ct
-          const pending = prevSt.motionEnd > tStart
-          if (pending && !(sameR && sameT)) continue
-          const sameScale = Math.abs(fromCfg.scale - targetScale) <= 1e-6
-
-          const canAnchor = sameT && !sameR && !!solver.placeFixedAnchored
-          // Exact O(1) placement-aware early skip for non-hold transitions sharing `(i, j, cm, ct)` placement `lazyShotCfg`!
-          if (!canAnchor && (!sameR || !sameT) && lazyShotCfg !== undefined) {
-            if (!lazyShotCfg) continue
-            if (prevSt.score + segRew + maxPossibleSlack <= lazyShotBest + 1e-9) continue
+      for (const raw of masksByKnot[j]) {
+        const rawBlocks = maskToBlocks(raw, B)
+        const closures = new Map<number, Mask>()
+        const closeAt = (px: number): Mask => {
+          if (!solver.hasDependencies) return raw
+          let m = closures.get(px)
+          if (!m) {
+            const win = solver.worldWindowForXSpan(x0, x1, solver.scaleForTier(px))
+            closures.set(px, m = blocksToMask(solver.depClose(rawBlocks, win).blocks))
           }
+          return m
+        }
+        const fit = getFit(i, j, raw)
+        const fitPx = fit?.px ?? 0
+        const fitMask = fit && blocksToMask(fit.blocks)
+        let fresh: CertifiedConfig | null | undefined = undefined
+        let freshBest = -1e18
+        const resolveFresh = (): CertifiedConfig | null => {
+          if (fresh === undefined) {
+            fresh = getShotCfg(i, j, raw)
+            if (fresh) {
+              if (fresh.packed !== packedConfigKey(fresh.px, closeAt(fresh.px))) throw new Error('Unstable placement dependency closure')
+              freshBest = bestPosScore[j].get(fresh.posId) ?? -1e18
+            }
+          }
+          return fresh
+        }
 
-          if (top && top.length === maxPosPerMask && prevSt.score + segRew + maxPossibleSlack < top[top.length-1].score - 1e-9) break
-          if (!sameR || !sameT) {
+        const tryEdge = (prevKey: StateKey, prevSt: DpState, px: number, cm: Mask,
+          resolve: () => CertifiedConfig | null, isFresh: boolean) => {
+          const fromCfg = prevSt.cfg
+          const seg = segment(cm)
+          if (!seg) return
+          const rTo = rOf[px]
+          const segRew = rTo * seg.music - seg.blank
+          const segMusicNonNeg = Math.max(0, rTo * seg.headMusic - seg.headBlank + seg.toBlank)
+          const maxZoomBoost = px < 32 ? ((r32 - rTo) / rTo) * segMusicNonNeg : 0
+          const bound = prevSt.score + segRew + fadeMusicSlack + seg.toBlank + maxZoomBoost + movingSlack
+          // Exact O(1) placement-aware early skip for transitions sharing the fresh placement.
+          if (isFresh && fresh !== undefined && (!fresh || bound <= freshBest + 1e-9)) return
+          const top = leaders[j].get(maskBig(cm))
+          const worst = top && top.length === maxPosPerMask ? top[top.length - 1].score : -Infinity
+          if (bound < worst - 1e-9) return
+
+          const sameR = maskEq(fromCfg.mask, cm)
+          // A short row can lift two different sizes to one physical scale.
+          const targetScale = solver.visibleFloor
+            ? Math.max(solver.scaleForTier(px), solver.visibleFloor(maskToBlocks(cm, B))) : solver.scaleForTier(px)
+          const sameScale = Math.abs(fromCfg.scale - targetScale) <= 1e-6
+          if (!sameR || fromCfg.px !== px) {
             const retM = maskAnd(fromCfg.mask, cm)
-            if (!allowDisjoint && !retM.lo && !retM.hi) continue
+            if (!allowDisjoint && !retM.lo && !retM.hi) return
             const hasOut = !maskEq(retM, fromCfg.mask)
             const hasIn = !maskEq(retM, cm)
             const minDur =
               (hasOut ? MOTION_FADE_SEC : 0) +
               (hasIn ? MOTION_FADE_SEC : 0) +
               (!sameScale && maskPopcnt(retM) > 0 ? MOTION_FADE_SEC : 0)
-            if (minDur > dur + 1e-9) continue
-            if (hasOut && !checkFadeOutCached(i, fromCfg)) continue
+            if (minDur > dur + 1e-9) return
+            if (hasOut && !checkFadeOutCached(i, fromCfg)) return
           }
 
           const lbCost =
@@ -1032,42 +1075,18 @@ export function runSemiMarkovDagDp(
               ? 0
               : EVENT_SHARE * params.tauEvent +
                 params.tauSwap * maskSymDiffPopcnt(fromCfg.mask, cm) +
-                params.tauZoom * (Math.abs(log2Positive(ct / fromCfg.tierPx)) / log2Positive(32 / 18))
+                params.tauZoom * (Math.abs(log2Positive(px / fromCfg.px)) / log2Positive(32 / 18))
+          if (bound - lbCost < worst - 1e-9) return
 
-          if (top && top.length === maxPosPerMask &&
-              prevSt.score + segRew + maxPossibleSlack - lbCost < top[top.length-1].score - 1e-9) continue
-
-          // Zero-motion hold fast-path (already verified `fromCfg.mask === closedMask`!)
-          let effectiveToCfg: CertifiedConfig | null = null
-          if (sameR && sameT) {
-            const spanW = solver.worldWindowForXSpan(x0, x1, fromCfg.scale)
-            const holdOk = verifyPlacementSubsetStrict(
-              fromCfg.placement, fromCfg.placement.blocks, spanW, solver, model.staffGeoms, model.roster.blocks, fromCfg.screenY
-            ).ok
-            if (holdOk) effectiveToCfg = fromCfg
-          }
-          if (!effectiveToCfg) {
-            if (pending) continue
-            if (lazyShotCfg === undefined) {
-              lazyShotCfg = getShotCfg(i, j, cm, ct)
-              if (lazyShotCfg) {
-                if (lazyShotCfg.packed !== mBig) throw new Error('Unstable placement dependency closure')
-                lazyShotBest = bestPosScore[j].get(lazyShotCfg.posId) ?? -1e18
-              }
-            }
-            if (!lazyShotCfg) continue
-            effectiveToCfg = canAnchor ? anchored(fromCfg,lazyShotCfg) ?? lazyShotCfg : lazyShotCfg
-          }
-
+          const toCfg = resolve()
+          if (!toCfg) return
           // Exact placement-aware admissible pruning: ONLY compare against best score of the
-          // IDENTICAL `(tierPx, mask, posKey)` state (guaranteed identical future feasibility!).
-          const destFullKey = effectiveToCfg.posId
-          const existingPosBest =
-            effectiveToCfg === lazyShotCfg ? lazyShotBest : (bestPosScore[j].get(destFullKey) ?? -1e18)
-          const pairZoomBoost =
-            fromCfg.tierPx > ct ? ((readabilityAtPx(fromCfg.tierPx, params) - rTo) / rTo) * segMusicNonNeg : 0
-          const pairSlack = effectiveToCfg === fromCfg ? 0 : fadeMusicSlack + toBlank + pairZoomBoost + movingSlack
-          if (prevSt.score + segRew + pairSlack - lbCost <= existingPosBest + 1e-9) continue
+          // IDENTICAL `(px, mask, posKey)` state (guaranteed identical future feasibility!).
+          const destFullKey = toCfg.posId
+          const existingPosBest = toCfg === fresh ? freshBest : (bestPosScore[j].get(destFullKey) ?? -1e18)
+          const pairZoomBoost = fromCfg.px > px ? ((rOf[fromCfg.px] - rTo) / rTo) * segMusicNonNeg : 0
+          const pairSlack = toCfg === fromCfg ? 0 : fadeMusicSlack + seg.toBlank + pairZoomBoost + movingSlack
+          if (prevSt.score + segRew + pairSlack - lbCost <= existingPosBest + 1e-9) return
 
           // Cache only the motion and the settled prefix it replaces.
           // Segment reward belongs to this endpoint and DP pass.
@@ -1077,28 +1096,59 @@ export function runSemiMarkovDagDp(
             if (!targets) transitions.set(fromCfg.posId, targets = new Map())
             tc = targets.get(destFullKey)
             if (!tc) {
-              tc = transitionPrefix(fromCfg, effectiveToCfg, tStart, tl.knotSec[K], aStart, tl.atoms.length, true)
+              tc = transitionPrefix(fromCfg, toCfg, tStart, tl.knotSec[K], aStart, tl.atoms.length, true)
               targets.set(destFullKey, tc)
             }
             // Glide timing depends on the absolute endpoint. Even the duration
             // guard must use the local certificate, including rejected glides.
             if (tEnd < tl.knotSec[K] && (tc.cert.mode === 'zoomGlide' || tc.cert.mode === 'fixedZoomGlide')) {
               tc = undefined
-            } else if (tc.totalTrans > dur + 1e-9 || tc.finish > tEnd) continue
+            } else if (tc.totalTrans > dur + 1e-9 || tc.finish > tEnd) return
           }
           // A knot may split the final affine run or a fade may overhang it.
           if (!tc || aEnd < tc.transEndAtomIdx || tc.cert.t3 > tEnd) {
-            tc = transitionPrefix(fromCfg, effectiveToCfg, tStart, tEnd, aStart, aEnd, false)
+            tc = transitionPrefix(fromCfg, toCfg, tStart, tEnd, aStart, aEnd, false)
           }
-          if (!tc.valid) continue
+          if (!tc.valid) return
           const motionEnd = tc.cert.mode === 'hold' ? prevSt.motionEnd : tc.cert.t3
           const edgeRew = tc.cert.mode === 'hold' ? segRew : tc.transReward + (segRew - tc.headSettled) - tc.cost
           const candSc = prevSt.score + edgeRew
-          relaxState(j, effectiveToCfg, candSc, i, prevKey, {
+          relaxState(j, toCfg, candSc, i, prevKey, {
             i, j, t0: tStart, t1: tEnd,
-            fromConfig: fromCfg, toConfig: effectiveToCfg, cert: tc.cert, edgeWeight: edgeRew,
+            fromConfig: fromCfg, toConfig: toCfg, cert: tc.cert, edgeWeight: edgeRew,
           }, motionEnd)
-          if (motionEnd <= tEnd && effectiveToCfg === lazyShotCfg && candSc > lazyShotBest) lazyShotBest = candSc
+          if (motionEnd <= tEnd && toCfg === fresh && candSc > freshBest) freshBest = candSc
+        }
+
+        for (let fp = 0; fp < frontier.length; fp++) {
+          const [prevKey, prevSt] = frontier[fp]
+          const fromCfg = prevSt.cfg
+          const pending = prevSt.motionEnd > tStart
+          // Keep the incoming size: hold the same rows, or swap rows in place.
+          // Other rows that do not fit at the incoming size can only be placed afresh.
+          const inMask = closeAt(fromCfg.px)
+          const sameR = maskEq(fromCfg.mask, inMask)
+          if (pending && !sameR) continue
+          if (sameR || fromCfg.px <= fitPx) {
+            const resolveInherit = (): CertifiedConfig | null => {
+              if (sameR) {
+                const spanW = solver.worldWindowForXSpan(x0, x1, fromCfg.scale)
+                return verifyPlacementSubsetStrict(fromCfg.placement, fromCfg.placement.blocks, spanW,
+                  solver, model.staffGeoms, model.roster.blocks, fromCfg.screenY).ok ? fromCfg : null
+              }
+              const win = solver.worldWindowForXSpan(x0, x1, solver.scaleForTier(fromCfg.px))
+              return anchored(fromCfg, shotCfgBigKey(i, j, inMask), maskToBlocks(inMask, B), win)
+            }
+            // At the same size a fresh placement only stands in for a failed hold or swap.
+            if (fromCfg.px === fitPx) {
+              tryEdge(prevKey, prevSt, fitPx, inMask, () => resolveInherit() ?? (pending ? null : resolveFresh()), false)
+              continue
+            }
+            tryEdge(prevKey, prevSt, fromCfg.px, inMask, resolveInherit, false)
+          }
+          // Or place the rows afresh at the largest size they fit.
+          if (pending || !fitMask) continue
+          tryEdge(prevKey, prevSt, fitPx, fitMask, resolveFresh, true)
         }
       }
     }
@@ -1235,17 +1285,14 @@ function solveAutoGapConfigGraph(
 
   const maxLbKnots = 8
   const shared = createSharedDpCaches()
-  const getKnotRewFast = (kIdx: number, m: Mask, tierPx: number): number => {
-    const key = knotRewBigKey(kIdx, tierPx, m)
-    let v = shared.knotRewCache.get(key)
-    if (v !== undefined) return v
-    v = evalKnotMergedReward(tl, kIdx, m, tierPx, params)
-    shared.knotRewCache.set(key, v)
-    return v
-  }
-  const evalKnotSpanCached = (kLo: number, kHi: number, m: Mask, tierPx: number): number => {
+  const topPx = Math.max(...params.tiersPx)
+  const evalKnotSpanCached = (kLo: number, kHi: number, m: Mask, px: number): number => {
+    const r = readabilityAtPx(px, params)
     let s = 0
-    for (let kk = kLo; kk < kHi; kk++) s += getKnotRewFast(kk, m, tierPx)
+    for (let kk = kLo; kk < kHi; kk++) {
+      const [music, blank] = knotTerms(shared, tl, kk, m, params)
+      s += r * music - blank
+    }
     return s
   }
 
@@ -1646,7 +1693,7 @@ function solveAutoGapConfigGraph(
   // including its hold endpoints, then re-open nearby timing choices.
   const refined = candByKnot.map(() => [] as { mask: Mask; tierPx: number }[])
   for (const e of dp.edges) {
-    refined[e.j].push(e.toConfig)
+    refined[e.j].push({ mask: e.toConfig.mask, tierPx: e.toConfig.px })
     if (e.cert.mode === 'hold') continue
     // Reconsider the best scored ensemble at actual reachable boundaries.
     for (const tier of params.tiersPx) {
@@ -1679,7 +1726,7 @@ function solveAutoGapConfigGraph(
       for (let ei = 0; ei < edges.length; ei++) {
         const e = edges[ei]
         const m = e.toConfig.mask
-        const t = e.toConfig.tierPx
+        const t = e.toConfig.px
         const scale = solver.scaleForTier(t)
         const clean = pruneRest(m, tl.knotAtomIdx[e.i], tl.knotAtomIdx[e.j])
         if (!maskEq(m,clean) && maskPopcnt(clean) &&
@@ -1753,7 +1800,7 @@ function solveAutoGapConfigGraph(
       while (i < K && tl.knotSec[i] < release - 1e-9) i++
       const from = dp.edges.find(e => e.j >= i)?.toConfig
       if (!from || tl.knotSec[i] > release + 3) continue
-      if (!refined[i].some(c => c.tierPx === from.tierPx && maskEq(c.mask,from.mask))) refined[i].push(from)
+      if (!refined[i].some(c => c.tierPx === from.px && maskEq(c.mask,from.mask))) refined[i].push({ mask: from.mask, tierPx: from.px })
       let j = i+1
       while (j < K && tl.knotSec[j+1] <= arrival - 2.4) j++
       if (j >= K || tl.knotSec[j] <= release) continue
@@ -1834,10 +1881,10 @@ function solveAutoGapConfigGraph(
     // Prefer a readable >=18px fit of top active blocks before allowing below-min overview
     const fallbackP =
       (allActiveBlocks.length > 0
-        ? solver.fit(span.seqStart, span.seqEnd, allActiveBlocks, { targetStaffPx: DIRECTED_TIER_STAFF_PX[1], allowBelowMin: false })
+        ? solver.fit(span.seqStart, span.seqEnd, allActiveBlocks, { targetStaffPx: topPx, allowBelowMin: false })
         : null) ??
       (allActiveBlocks.length > 0
-        ? solver.fit(span.seqStart, span.seqEnd, allActiveBlocks, { targetStaffPx: DIRECTED_TIER_STAFF_PX[1], allowBelowMin: true })
+        ? solver.fit(span.seqStart, span.seqEnd, allActiveBlocks, { targetStaffPx: topPx, allowBelowMin: true })
         : null) ??
       solver.fitOverview(span.seqStart, span.seqEnd)
     return [{
@@ -1849,39 +1896,43 @@ function solveAutoGapConfigGraph(
 
   // Revisit the actual, coalesced winning intervals. A block that was
   // profitable in a proposal window can have negative marginal utility
-  // across the settled shot. Keep all profitable lines fixed and refill
-  // the vacancy. Re-certify both neighbors before accepting a change.
+  // across the settled shot, once valued at the size its absence allows.
+  // Keep all profitable lines fixed and offer the reduced rows both as they
+  // are and with the vacancy refilled. Re-certify both neighbors before
+  // accepting a change.
   const polish = candByKnot.map(() => [] as { mask: Mask; tierPx: number }[])
   let changed = false, start = 0
   for (let n = 0; n < dp.edges.length; n++) {
     const e = dp.edges[n], next = dp.edges[n+1]
-    polish[e.j].push(e.toConfig)
+    polish[e.j].push({ mask: e.toConfig.mask, tierPx: e.toConfig.px })
     if (next && next.cert.mode === 'hold' && next.toConfig === e.toConfig) continue
     const first = start
     const i = dp.edges[first].i, j = e.j
     start = n+1
-    const { mask, tierPx, scale } = e.toConfig
+    const { mask, px, scale } = e.toConfig
     const a0 = tl.knotAtomIdx[i], a1 = tl.knotAtomIdx[j]
     const win = solver.worldWindowForXSpan(tl.knotX[i],tl.knotX[j],scale)
     const clauses = collectKnotRangeClauses(tl,i,j)
-    let seed = mask, score = evalKnotSpanCached(i,j,mask,tierPx)
+    const value = (m: Mask) => {
+      const fit = maxFitPx(solver, maskToBlocks(m,B), tl.atoms[a0].x0, tl.atoms[a1-1].x1, topPx)
+      return fit ? evalKnotSpanCached(i,j,m,fit.px) : -Infinity
+    }
+    let seed = mask, score = value(mask)
     for (const b of e.toConfig.placement.blocks) {
       if (tl.prefRest[a1*B+b] === tl.prefRest[a0*B+b]) continue
       const ids = maskToBlocks(seed,B).filter(id => id !== b)
       if (!ids.length) continue
       const reduced = blocksToMask(solver.depClose(ids,win).blocks)
       if (!satisfiesClauses(reduced,clauses)) continue
-      const value = evalKnotSpanCached(i,j,reduced,tierPx)
-      if (value > score + 1e-6) { seed = reduced; score = value }
+      const v = value(reduced)
+      if (v > score + 1e-6) { seed = reduced; score = v }
     }
     if (maskEq(seed,mask)) continue
-    complete(seed,seed,a0,a1,tierPx,win,m => {
+    complete(seed,seed,a0,a1,px,win,m => {
       if (maskEq(m,mask)) return
       for (let s = first; s <= n; s++) {
         const kj = dp.edges[s].j
-        if (!polish[kj].some(c => c.tierPx === tierPx && maskEq(c.mask, m))) {
-          polish[kj].push({ mask:m, tierPx })
-        }
+        if (!polish[kj].some(c => maskEq(c.mask, m))) polish[kj].push({ mask:m, tierPx:px })
       }
       changed = true
     })
@@ -2120,9 +2171,9 @@ function solveAuthoredShotPlacement(
     }
   }
 
-  // Pick the highest locked tier in {32, 24, 18} that fits `finalBlocks` cleanly
-  for (const tierPx of [32, 24, 18] as const) {
-    const s = solver.scaleForTier(tierPx)
+  // Take the largest whole-pixel size up to the top tier that fits `finalBlocks` cleanly
+  for (let px = Math.max(...params.tiersPx); px >= DIRECTED_MIN_STAFF_PX; px--) {
+    const s = solver.scaleForTier(px)
     const w = solver.worldWindowForXSpan(x0, x1, s)
     const p = solver.placeFixed(finalBlocks, s, w, [seqStart, seqEnd])
     if (p) return { placement: p, primaryBlocks, intent: 'focus' }
@@ -2283,50 +2334,6 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     seqEnd: M - 1,
   }
 
-  // Planning picks rows on coarse tiers. Each automatic shot then takes the largest
-  // whole-pixel staff size up to the top tier that still fits its rows, so spare
-  // height goes into larger notes instead of wider gaps. Shots joined by in-place
-  // swaps share one size and keep their row slots, so those swaps stay in place.
-  const plannedTimeline = [...rawTimeline]
-  const enlarged = new Set<number>()
-  const groupOf: (readonly [number, number])[] = []
-  const topTierPx = Math.max(...params.tiersPx)
-  const fillable = (seg: RawScheduledShot) => seg.source === 'auto' && seg.intent !== 'overview'
-  for (let i = 0; i < rawTimeline.length; ) {
-    let j = i
-    while (j + 1 < rawTimeline.length && rawTimeline[j + 1].preCertified?.mode === 'inPlaceSwap') j++
-    const group = rawTimeline.slice(i, j + 1)
-    const span = [i, j] as const
-    for (let k = i; k <= j; k++) groupOf[k] = span
-    if (group.every(fillable)) {
-      for (let px = topTierPx; px > group[0].placement.staffPx + 0.5; px--) {
-        const scale = solver.scaleForTier(px)
-        const placed: Placement[] = []
-        for (const seg of group) {
-          const win = solver.worldWindowForXSpan(worldXAtSec(seg.startSec), worldXAtSec(seg.endSec), scale)
-          const prev = placed[placed.length - 1]
-          const p = prev && solver.placeFixedAnchored
-            ? solver.placeFixedAnchored(seg.placement.blocks, scale, win, prev, [seg.seqStart, seg.seqEnd])
-            : solver.placeFixed(seg.placement.blocks, scale, win, [seg.seqStart, seg.seqEnd])
-          if (!p) break
-          placed.push(p)
-        }
-        if (placed.length < group.length) continue
-        placed.forEach((p, k) => { rawTimeline[i + k] = { ...rawTimeline[i + k], placement: p }; enlarged.add(i + k) })
-        break
-      }
-    }
-    i = j + 1
-  }
-  // A planned certificate holds only for the sizes it was certified at. An in-place
-  // swap inside a group that grew together has no glide, so its timing still holds.
-  const sameGroup = (i: number) => groupOf[i] !== undefined && groupOf[i] === groupOf[i - 1]
-  for (let i = 0; i < rawTimeline.length; i++) {
-    if (rawTimeline[i].preCertified && !sameGroup(i) && (enlarged.has(i) || enlarged.has(i - 1))) {
-      rawTimeline[i] = { ...rawTimeline[i], preCertified: undefined }
-    }
-  }
-
   // 3. Build `PlannedShot[]` + `preCertified` transition map and compile `MotionRun[]`
   const preCertified = new Map<number, ThreePhaseCertification>()
   const shots: PlannedShot[] = rawTimeline.map((seg, idx) => {
@@ -2380,27 +2387,6 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
 
   const compile = () => compileMotionRuns(shots, model.staffGeoms, model.roster.blocks, solver, worldXAtSec, preCertified)
   let compiled = compile()
-  // An enlarged shot that leaves no smooth transition goes back to its planned size.
-  for (;;) {
-    const revert = new Set<number>()
-    for (const c of compiled.promotedCutShotIndices) {
-      for (const k of [c - 1, c]) {
-        if (!enlarged.has(k)) continue
-        for (let g = groupOf[k][0]; g <= groupOf[k][1]; g++) revert.add(g)
-      }
-    }
-    if (revert.size === 0) break
-    for (const k of revert) {
-      enlarged.delete(k)
-      rawTimeline[k] = plannedTimeline[k]
-      shots[k] = { ...shots[k], placement: plannedTimeline[k].placement }
-    }
-    for (const k of [...revert].flatMap((r) => [r, r + 1])) {
-      const cert = plannedTimeline[k]?.preCertified
-      if (cert && !enlarged.has(k) && !enlarged.has(k - 1)) preCertified.set(k, cert)
-    }
-    compiled = compile()
-  }
   // Check the compiler's actual lead or shifted fallback. Pin each unsafe
   // boundary once, then let the compiler serialize any subsequent J-cuts.
   if (authoredItems.length) {

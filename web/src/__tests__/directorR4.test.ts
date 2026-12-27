@@ -10,6 +10,7 @@ import {
 import {
   blocksToMask, buildGapEvidenceAndKnots, buildWorldXAtSec, DEFAULT_DIRECTOR_PARAMS,
   entranceAverage, evalAtomRateContinuous, evalAtomsReward, evalKnotMergedReward, generateTopMSubsetsExactOrGuided, maskToBlocks, planningTimeline,
+  readabilityAtPx,
 } from '../plugins/score-verovio/directorEvidence'
 import {
   createSharedDpCaches, evaluateDagTransitionEdge, improvesPolish, planDirectedPresentation, runSemiMarkovDagDp, shotCfgBigKey,
@@ -385,7 +386,7 @@ describe('Director soundness under changes of geometry and time partition', () =
       const plan = planDirectedPresentation(scene)
       expect(plan.diagnostics).toEqual([])
       expect(plan.shots[0].placement.blocks).toEqual([1,2])
-      // Planned at 18 px when tight; filling then grows it as far as the two rows allow.
+      // Planned at the largest whole-pixel size the two rows allow.
       if (height === 130) {
         expect(plan.shots[0].placement.staffPx).toBeGreaterThanOrEqual(18)
         expect(plan.shots[0].placement.staffPx).toBeLessThan(24)
@@ -405,23 +406,32 @@ describe('Director soundness under changes of geometry and time partition', () =
   })
 
   it('bounds the upshift by the static destination and accepts a profitable downshift', () => {
-    const {model,solver,world} = mixedScene(['--','--','-G'])
-    const params = {...DEFAULT_DIRECTOR_PARAMS,tauEvent:0,tauZoom:0,lambdaMotion:0}
-    const tl = buildGapEvidenceAndKnots(model,solver,0,8,world,params,[3.35])
-    const mask = blocksToMask([2])
-    function solve(tierPx: number, allowStatic: boolean) {
-      const cands = Array.from({length:tl.K+1},(_,k) =>
-        tl.knotSec[k]===3.35 ? [{mask,tierPx}] : k===tl.K ? [{mask,tierPx:24}] : [])
-      return runSemiMarkovDagDp(cands,model,tl,solver,world,params,allowStatic ? tl.K : tl.K-1,
+    // Tall ink in one bar holds every shot whose window reaches it below 32 px.
+    function solve(tallBar: number, cut: number, allowStatic: boolean) {
+      const scene = stage(['C'.repeat(12)])
+      scene.inkTable.topPad[tallBar] += 12000
+      const solver = geometry(scene)
+      const {model,world} = scene
+      const params = {...DEFAULT_DIRECTOR_PARAMS,tauEvent:0,tauZoom:0,lambdaMotion:0}
+      const tl = buildGapEvidenceAndKnots(model,solver,0,48,world,params,[cut])
+      const mask = blocksToMask([0])
+      const cands = Array.from({length:tl.K+1},(_,k) => tl.knotSec[k]===cut || k===tl.K ? [{mask}] : [])
+      const dp = runSemiMarkovDagDp(cands,model,tl,solver,world,params,allowStatic ? tl.K : tl.K-1,
         createSharedDpCaches(),1,false,false)
+      const at = (px: number) => evalAtomsReward(tl,0,tl.atoms.length,mask,px,params)
+      return {dp,at}
     }
-    const staticScore = evalAtomsReward(tl,0,tl.atoms.length,mask,24,params)
-    const up = solve(18,false)
+    const {dp:up,at} = solve(0,18,false)
     expect(up.ok).toBe(true)
-    expect(up.totalObjective).toBeLessThanOrEqual(staticScore + 1e-10)
-    expect(solve(18,true).totalObjective).toBeCloseTo(staticScore,10)
-    const down = solve(32,true)
-    expect(down.totalObjective).toBeGreaterThan(staticScore)
+    const [small,big] = up.edges.map(e => e.toConfig.px)
+    expect(small).toBeLessThan(32)
+    expect(big).toBe(32)
+    expect(up.totalObjective).toBeLessThanOrEqual(at(32) + 1e-10)
+    // A static shot is held to the smaller size throughout, so the upshift still wins.
+    expect(solve(0,18,true).dp.totalObjective).toBeCloseTo(up.totalObjective,10)
+    const {dp:down,at:downAt} = solve(11,12,true)
+    expect(down.edges.map(e => e.toConfig.px)).toEqual([32,small])
+    expect(down.totalObjective).toBeGreaterThan(downAt(small))
     expect(down.edges.at(-1)?.cert.mode).toBe('zoomGlide')
   })
 
@@ -482,7 +492,7 @@ describe('Director soundness under changes of geometry and time partition', () =
     const scale = solver.scaleForTier(18), win = solver.worldWindowForXSpan(world(0),world(8),scale)
     const from = solver.placeFixed([0,1],scale,win)!
     const to = solver.placeFixedAnchored!([0,2],scale,win,from)!
-    const config = (p: typeof from,id:number) => ({id,placement:p,mask:blocksToMask(p.blocks),tierPx:18,
+    const config = (p: typeof from,id:number) => ({id,placement:p,mask:blocksToMask(p.blocks),px:18,
       scale,screenY:computePlacementScreenY(p,model.staffGeoms),posKey:String(id)})
     const start = reverse ? 4 : 3.4
     const left = config(from,1), right = config(to,2)
@@ -579,7 +589,7 @@ describe('Director soundness under changes of geometry and time partition', () =
     const from = solver.placeFixed([0,1],scale,win)!
     const to = solver.placeFixedAnchored!([0,2],scale,win,from)!
     const config = (placement: typeof from, id: number) => ({
-      id, placement, mask:blocksToMask(placement.blocks), tierPx:18, scale,
+      id, placement, mask:blocksToMask(placement.blocks), px:18, scale,
       screenY:computePlacementScreenY(placement,model.staffGeoms),
     })
     const left = config(from,1), right = config(to,2)
@@ -633,7 +643,7 @@ describe('Director soundness under changes of geometry and time partition', () =
     const config = (tierPx: number, ids: number[]) => {
       const scale = solver.scaleForTier(tierPx)
       const placement = solver.placeFixed(ids,scale,solver.worldWindowForXSpan(world(0),world(8),scale))!
-      return {id:ids.length,placement,tierPx,scale,mask:blocksToMask(ids),
+      return {id:ids.length,placement,px:tierPx,scale,mask:blocksToMask(ids),
         screenY:computePlacementScreenY(placement,model.staffGeoms)}
     }
     const from = config(18,[0,1,2]), to = config(tier,[0,1])
@@ -773,7 +783,7 @@ describe('Director soundness under changes of geometry and time partition', () =
     const config = (tierPx:number, ids:number[]) => {
       const scale = solver.scaleForTier(tierPx)
       const placement = solver.placeFixed(ids,scale,solver.worldWindowForXSpan(world(0),world(8),scale))!
-      return {id:ids.length,placement,tierPx,scale,mask:blocksToMask(ids),
+      return {id:ids.length,placement,px:tierPx,scale,mask:blocksToMask(ids),
         screenY:computePlacementScreenY(placement,model.staffGeoms)}
     }
     const from = config(18,[0,1,2]), to = config(tier,[0,1])
@@ -797,7 +807,10 @@ describe('Director soundness under changes of geometry and time partition', () =
       const exact = (1-params.eta)*(3.4+.125*width*width/2) + params.eta*3.4*(2+.125*(crossing-2.3))
       expect(Math.abs(reward-exact)).toBeLessThan(1e-14)
       let merged = 0
-      for (let i=k; i<end; i++) merged += evalKnotMergedReward(tl,i,to.mask,18,params)
+      for (let i=k; i<end; i++) {
+        const [music, blank] = evalKnotMergedReward(tl,i,to.mask,params)
+        merged += readabilityAtPx(18,params)*music - blank
+      }
       const edge = evaluateDagTransitionEdge(from,to,0,8,tl,0,tl.atoms.length,solver,model,world,params)
       expect(edge.valid).toBe(true)
       expect(edge.cert.mode).toBe(tier===18 ? 'fixedZoomGlide' : 'zoomGlide')
@@ -818,7 +831,7 @@ describe('Director soundness under changes of geometry and time partition', () =
     const scale = solver.scaleForTier(18), win = solver.worldWindowForXSpan(world(0),world(8),scale)
     const from = solver.placeFixed(kind === 'retained' ? [0,1] : [0],scale,win)!
     const to = solver.placeFixedAnchored!([0,1,2],scale,win,from)!
-    const config = (p: typeof from,id:number) => ({id,placement:p,mask:blocksToMask(p.blocks),tierPx:18,
+    const config = (p: typeof from,id:number) => ({id,placement:p,mask:blocksToMask(p.blocks),px:18,
       scale,screenY:computePlacementScreenY(p,model.staffGeoms),posKey:String(id)})
     const rewards = [1,32,128].map(n=>{
       const times = Array.from({length:n+1},(_,i)=>4+.6*i/n)
@@ -850,7 +863,7 @@ describe('Hard-clause grazing at a swap', () => {
     const from = solver.placeFixed([0,1], scale, win)!
     const to = solver.placeFixedAnchored!([0,2], scale, win, from)!
     const config = (placement: typeof from, id: number) => ({
-      id, placement, mask: blocksToMask(placement.blocks), tierPx: 18, scale,
+      id, placement, mask: blocksToMask(placement.blocks), px: 18, scale,
       screenY: computePlacementScreenY(placement, model.staffGeoms),
     })
     const start = 2.8000000000014
@@ -885,7 +898,7 @@ describe('Hard-clause grazing at a swap', () => {
       const from = solver.placeFixed([0,1], scale, win)!
       const to = solver.placeFixedAnchored!([0,2], scale, win, from)!
       const config = (placement: typeof from, id: number) => ({
-        id, placement, mask: blocksToMask(placement.blocks), tierPx: 18, scale,
+        id, placement, mask: blocksToMask(placement.blocks), px: 18, scale,
         screenY: computePlacementScreenY(placement, model.staffGeoms),
       })
       const left = config(from, 1), right = config(to, 2)
@@ -943,7 +956,7 @@ describe('Motion across a destination knot', () => {
     const scale = solver.scaleForTier(18), win = solver.worldWindowForXSpan(world(0), world(8), scale)
     const from = solver.placeFixed([0,1], scale, win)!
     const to = solver.placeFixedAnchored!([0,2], scale, win, from)!
-    const config = (placement: typeof from, id: number) => ({ id, placement, scale, tierPx: 18,
+    const config = (placement: typeof from, id: number) => ({ id, placement, scale, px: 18,
       mask: blocksToMask(placement.blocks), screenY: computePlacementScreenY(placement, model.staffGeoms) })
     const left = config(from, 1), right = config(to, 2)
     const timeline = (cuts: number[], end = 8) =>
@@ -952,7 +965,7 @@ describe('Motion across a destination knot', () => {
       evaluateDagTransitionEdge(left, right, start, end, tl, tl.knotAtomIdx[tl.knotSec.indexOf(start)],
         tl.knotAtomIdx[tl.knotSec.indexOf(end)], geometry, model, world, params)
     const solve = (tl: ReturnType<typeof timeline>, ends: number[],
-      last: Pick<typeof right, 'mask' | 'tierPx'> = right, carry = false, limit = 8) => {
+      last: Pick<typeof right, 'mask'> = right, carry = false, limit = 8) => {
       const candidates = Array.from(tl.knotSec, (t, i) =>
         t === start ? [left] : i === tl.K ? [last] : ends.includes(t) ? [right] : [])
       return runSemiMarkovDagDp(candidates, model, tl, solver, world, { ...params, maxLookbackSec: limit },
@@ -1002,7 +1015,7 @@ describe('Motion across a destination knot', () => {
     expect(split.edges[2].toConfig).toBe(split.edges[1].toConfig)
     expect(edge(tl, 4).transEndAtomIdx).toBe(edge(tl, 8).transEndAtomIdx)
     expect(split.totalObjective).toBeCloseTo(merged.totalObjective, 12)
-    const next = { tierPx: 18, mask: blocksToMask([0,1,2]) }
+    const next = { mask: blocksToMask([0,1,2]) }
     // No shortcut from start to 8. A second fade may start exactly at t3.
     for (const end of [4, mid, finish]) {
       expect(solve(tl, [end], next, false, 4).ok).toBe(end === finish)
@@ -1027,7 +1040,7 @@ describe('Motion across a destination knot', () => {
     const { solve, timeline, edge } = swap('disjoint')
     const tl = timeline([4, finish-5e-13, finish])
     expect(edge(tl, 4).valid).toBe(true)
-    const next = { tierPx: 18, mask: blocksToMask([0,1,2]) }
+    const next = { mask: blocksToMask([0,1,2]) }
     const dp = solve(tl, [4], next, true, 4)
     expect(dp.ok).toBe(true)
     expect(dp.edges.some(e => e.cert.t3 > e.t1)).toBe(true)
@@ -1109,7 +1122,7 @@ describe('Position and window reuse', () => {
   it('keeps adjacent shot starts distinct at and above the 16-bit knot limit', () => {
     const mask = blocksToMask([0, 63])
     for (const end of [65536, 0xffffffff]) {
-      expect(shotCfgBigKey(65534, end, 18, mask)).not.toBe(shotCfgBigKey(65535, end, 18, mask))
+      expect(shotCfgBigKey(65534, end, mask)).not.toBe(shotCfgBigKey(65535, end, mask))
     }
   })
 
@@ -1120,7 +1133,7 @@ describe('Position and window reuse', () => {
     const cfg = (blocks: number[], tierPx: number) => {
       const scale = solver.scaleForTier(tierPx)
       const placement = solver.placeFixed(blocks, scale, solver.worldWindowForXSpan(world(0), world(8), scale))!
-      return { id: 1, mask: blocksToMask(blocks), placement, tierPx, scale,
+      return { id: 1, mask: blocksToMask(blocks), placement, px: tierPx, scale,
         screenY: computePlacementScreenY(placement, model.staffGeoms) }
     }
     const from = cfg([0,1], 18)

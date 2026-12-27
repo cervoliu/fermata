@@ -53,7 +53,7 @@ export function maskIsSubset(sub: Mask, sup: Mask): boolean {
 export function maskKey(m: Mask): string {
   return `${(m.hi >>> 0).toString(16)}:${(m.lo >>> 0).toString(16)}`
 }
-function maskBig(m: Mask): bigint {
+export function maskBig(m: Mask): bigint {
   return (BigInt(m.hi >>> 0) << 32n) | BigInt(m.lo >>> 0)
 }
 /** Collision-free packed `(tierPx, mask)` key across all 64 supported block bits. */
@@ -338,22 +338,24 @@ export function evalAtomsReward(
   return total
 }
 
+/** Readability-free parts of a knot's static reward: at staff size px it is
+ * `readabilityAtPx(px) * music - blank`, since the rate is affine in readability. */
 export function evalKnotMergedReward(
   tl: KnotTimeline,
   k: number,
   mask: Mask,
-  tierPx: number,
   params: DirectorParams
-): number {
+): readonly [music: number, blank: number] {
   const blocks = maskToBlocks(mask, tl.B)
-  if (blocks.length === 0) return -1e9
+  if (blocks.length === 0) return [0, 1e9]
   const sAtoms = tl.knotScoreAtoms[k]
-  let total = 0
+  let one = 0, zero = 0
   for (let i = 0; i < sAtoms.length; i++) {
     const at = sAtoms[i]
-    total += integrateStatic(at, blocks, tierPx, params)
+    one += weightedAtomRate(at, blocks, null, 1, params, 0, at.sSec)
+    zero += weightedAtomRate(at, blocks, null, 0, params, 0, at.sSec)
   }
-  return total
+  return [one - zero, -zero]
 }
 
 /**
