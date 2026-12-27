@@ -382,3 +382,25 @@ describe('directorClient off-thread Worker bridge', () => {
     expect(trace).toEqual(['planWithScene:A', 'planWithScene:B', 'planWithScene:A'])
   })
 })
+
+describe('director worker queue', () => {
+  it('answers a plan request replaced by a later one for the same scene without computing it', async () => {
+    const posted: DirectorWorkerResponse[] = []
+    const scope = { onmessage: null as ((e: { data: DirectorWorkerRequest }) => void) | null, postMessage: (m: DirectorWorkerResponse) => posted.push(m) }
+    vi.stubGlobal('self', scope)
+    vi.resetModules()
+    await import('../plugins/score-verovio/director.worker')
+    const plan = (id: number, sessionKey: string) =>
+      ({ id, kind: 'plan', params: { sessionKey, modelRev: 1 } }) as unknown as DirectorWorkerRequest
+    for (const req of [plan(1, 's'), plan(2, 'other'), plan(3, 's'), plan(4, 's')]) scope.onmessage!({ data: req })
+    await vi.waitFor(() => expect(posted).toHaveLength(4))
+    // Unknown scenes answer cacheMiss; only the newest request per session gets that far.
+    expect(posted).toEqual([
+      { id: 1, ok: false, superseded: true },
+      { id: 2, ok: false, cacheMiss: true },
+      { id: 3, ok: false, superseded: true },
+      { id: 4, ok: false, cacheMiss: true },
+    ])
+    vi.unstubAllGlobals()
+  })
+})

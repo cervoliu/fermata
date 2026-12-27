@@ -123,6 +123,7 @@ export async function planDirectedInWorker(
     const id = nextReqId++
     const resp = await dispatchRaw({ id, kind: 'plan', params: { ...params, modelRev: cached.modelRev } })
     if (resp.ok) return resp.plan
+    if ('superseded' in resp) throw new Error('DIRECTOR_WORKER_SUPERSEDED')
     if (!resp.cacheMiss) throw new Error(resp.error)
     if (uploadedBySession.get(scene.sessionKey)?.modelRev === cached.modelRev) {
       uploadedBySession.delete(scene.sessionKey)
@@ -139,31 +140,29 @@ export async function planDirectedInWorker(
   const modelRev = nextModelRev++
   uploadedBySession.set(scene.sessionKey, { modelData: scene.modelData, modelRev })
   const id = nextReqId++
+  const forget = () => {
+    if (uploadedBySession.get(scene.sessionKey)?.modelRev === modelRev) uploadedBySession.delete(scene.sessionKey)
+  }
+  let resp: DirectorWorkerResponse
   try {
-    const resp = await dispatchRaw({
+    resp = await dispatchRaw({
       id,
       kind: 'planWithScene',
       scene: { ...scene, modelRev },
       params: { ...params, modelRev },
     })
-    if (resp.ok) {
-      if ((sessionRev.get(scene.sessionKey) ?? 0) !== revAtStart) {
-        if (uploadedBySession.get(scene.sessionKey)?.modelRev === modelRev) {
-          uploadedBySession.delete(scene.sessionKey)
-        }
-      }
-      return resp.plan
-    }
-    if (uploadedBySession.get(scene.sessionKey)?.modelRev === modelRev) {
-      uploadedBySession.delete(scene.sessionKey)
-    }
-    throw new Error(resp.cacheMiss ? 'DIRECTOR_WORKER_CACHE_MISS' : resp.error)
   } catch (err) {
-    if (uploadedBySession.get(scene.sessionKey)?.modelRev === modelRev) {
-      uploadedBySession.delete(scene.sessionKey)
-    }
+    forget()
     throw err
   }
+  if (resp.ok) {
+    if ((sessionRev.get(scene.sessionKey) ?? 0) !== revAtStart) forget()
+    return resp.plan
+  }
+  // A superseded upload still landed in the Worker's scene cache, so keep it on record.
+  if ('superseded' in resp) throw new Error('DIRECTOR_WORKER_SUPERSEDED')
+  forget()
+  throw new Error(resp.cacheMiss ? 'DIRECTOR_WORKER_CACHE_MISS' : resp.error)
 }
 
 export function releaseDirectorWorkerScene(sessionKey: string): void {

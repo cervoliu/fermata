@@ -68,6 +68,7 @@ export type DirectorWorkerRequest =
 export type DirectorWorkerResponse =
   | { readonly id: number; readonly ok: true; readonly plan: PresentationPlan }
   | { readonly id: number; readonly ok: false; readonly cacheMiss: true }
+  | { readonly id: number; readonly ok: false; readonly superseded: true }
   | { readonly id: number; readonly ok: false; readonly cacheMiss?: false; readonly error: string }
 
 interface WorkerScope {
@@ -139,19 +140,24 @@ function executePlan(
   })
 }
 
-workerScope.onmessage = (ev: MessageEvent<DirectorWorkerRequest>) => {
-  const req = ev.data
-  if (!req) return
+// Requests pile up while a long plan runs. Take them one per task, so everything that
+// arrived meanwhile is queued first, and answer a plan request that a later one for the
+// same scene session replaces without computing it.
+const queue: DirectorWorkerRequest[] = []
 
+function handle(req: DirectorWorkerRequest): void {
   if (req.kind === 'releaseScene') {
     sceneCache.delete(req.sessionKey)
     return
   }
-
+  if (req.kind === 'planWithScene') putScene(req.scene)
+  if (queue.some((q) => q.kind !== 'releaseScene' && q.params.sessionKey === req.params.sessionKey)) {
+    workerScope.postMessage({ id: req.id, ok: false, superseded: true })
+    return
+  }
   try {
     let scene: DirectorWorkerScenePayload | undefined
     if (req.kind === 'planWithScene') {
-      putScene(req.scene)
       scene = req.scene
     } else {
       scene = getScene(req.params.sessionKey)
@@ -169,4 +175,15 @@ workerScope.onmessage = (ev: MessageEvent<DirectorWorkerRequest>) => {
       error: err instanceof Error ? err.message : 'DIRECTOR_WORKER_PLAN_FAILED',
     })
   }
+}
+
+function drain(): void {
+  handle(queue.shift()!)
+  if (queue.length) setTimeout(drain, 0)
+}
+
+workerScope.onmessage = (ev: MessageEvent<DirectorWorkerRequest>) => {
+  if (!ev.data) return
+  queue.push(ev.data)
+  if (queue.length === 1) setTimeout(drain, 0)
 }
