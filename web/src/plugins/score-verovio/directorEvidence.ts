@@ -121,7 +121,7 @@ export const DEFAULT_DIRECTOR_PARAMS: DirectorParams = {
   tiersPx: DIRECTED_TIER_STAFF_PX,
   readabilityByTier: { 18: 1.0, 24: 1.12, 32: 1.17 },
   eta: 0.18,
-  lambdaBlank: 0.475,
+  lambdaBlank: 0,
   lambdaMotion: 0.80,
   tauEvent: 35,
   tauSwap: 1,

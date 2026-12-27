@@ -82,9 +82,6 @@ import {
   type Mask,
 } from './directorEvidence'
 
-// Reorienting attention has a fixed cost even at zero displacement.
-const EVENT_SHARE = 0.84
-
 interface PlanDirectedPresentationInput {
   readonly model: OccurrencePassageModel
   readonly solver: PlacementSolver
@@ -642,7 +639,7 @@ export function evaluateDagTransitionEdge(
   const cost =
     params.tauCut * cut +
     params.tauEvent * .12 * (early + late) +
-    params.tauEvent * (EVENT_SHARE + (1 - EVENT_SHARE) * shift / (1 + shift)) +
+    params.tauEvent * shift / (1 + shift) +
     params.tauSwap * swapCnt +
     params.tauZoom * zoomNorm +
     params.lambdaMotion * motionIntegral
@@ -1080,8 +1077,7 @@ export function runSemiMarkovDagDp(
           const lbCost =
             sameR && sameScale
               ? 0
-              : EVENT_SHARE * params.tauEvent +
-                params.tauSwap * maskSymDiffPopcnt(fromCfg.mask, cm) +
+              : params.tauSwap * maskSymDiffPopcnt(fromCfg.mask, cm) +
                 params.tauZoom * (Math.abs(log2Positive(px / fromCfg.px)) / log2Positive(32 / 18))
           if (bound - lbCost < worst - 1e-9) return
 

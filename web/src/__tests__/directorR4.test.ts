@@ -150,9 +150,9 @@ describe('Performance-time rests and spare height', () => {
     expect(rest(2)/charged(2)).toBeGreaterThan(rest(0)/charged(0))
     expect(tl.atoms.filter(a=>a.sSec>=4 && a.eSec<=8).every(a=>!a.excessRest[0])).toBe(true)
     expect(tl.atoms.filter(a=>a.sSec>=21.5 && a.eSec<=24).every(a=>!a.excessRest[0])).toBe(true)
-    for (const tier of DEFAULT_DIRECTOR_PARAMS.tiersPx) {
-      expect(evalAtomsReward(tl,0,tl.atoms.length,blocksToMask([2]),tier,DEFAULT_DIRECTOR_PARAMS))
-        .toBeCloseTo(-rest(2)*DEFAULT_DIRECTOR_PARAMS.lambdaBlank,10)
+    const priced = {...DEFAULT_DIRECTOR_PARAMS,lambdaBlank:1}
+    for (const tier of priced.tiersPx) {
+      expect(evalAtomsReward(tl,0,tl.atoms.length,blocksToMask([2]),tier,priced)).toBeCloseTo(-rest(2),10)
     }
   })
 
@@ -170,9 +170,9 @@ describe('Performance-time rests and spare height', () => {
     const scene = stage(['C'.repeat(40),'E'.repeat(40),'-'.repeat(16)+'G'.repeat(8)+'-'.repeat(16)])
     const plan = planDirectedPresentation(scene)
     expect(plan.diagnostics).toEqual([])
-    expect(plan.shots.some(s=>s.transition.incoming.includes(2) && !s.transition.outgoing.length)).toBe(true)
     expect(plan.shots.every(s=>s.placement.blocks.includes(0) && s.placement.blocks.includes(1))).toBe(true)
-    expect(samplePresentationPlan(plan,72).layout.opacity[2]).toBe(1)
+    // With room to spare at full size the phrase's row may wait in place; it must show throughout.
+    for (let t = 64; t < 96; t += .5) expect(samplePresentationPlan(plan,t).layout.opacity[2]).toBe(1)
   })
 
   it('swaps to an active ff line, returns after a long rest and stays safe at 60 Hz', () => {
@@ -1222,11 +1222,13 @@ describe('Audit must-fix regressions', () => {
       'E'.repeat(9) + '-'.repeat(21),
       '-'.repeat(16) + 'A'.repeat(14),
       ...Array.from({ length: 8 }, () => '-'.repeat(30)),
-    ], 145, 4)
+    ], 120, 4)
     const nt = scene.model.noteTable
     for (let i = 0; i < nt.count; i++) if (nt.blockIdx[i] === 0) nt.flags[i] |= NOTE_FLAG_PROMINENCE
-    const plan60 = planDirectedPresentation({ ...scene, params: { maxLookbackSec: 60, tauEvent: 500 } })
-    const plan150 = planDirectedPresentation({ ...scene, params: { maxLookbackSec: 150, tauEvent: 500 } })
+    // Only two rows fit, and swaps are prohibitive, so one coalesced hold spans all 120 s.
+    const plan60 = planDirectedPresentation({ ...scene, params: { maxLookbackSec: 60, tauSwap: 500 } })
+    const plan150 = planDirectedPresentation({ ...scene, params: { maxLookbackSec: 150, tauSwap: 500 } })
+    expect(plan60.shots).toHaveLength(1)
     expect(plan60.shots.map(s => s.placement.blocks)).toEqual(plan150.shots.map(s => s.placement.blocks))
     expect(plan60.shots[0].placement.blocks).toEqual([0, 2])
   })

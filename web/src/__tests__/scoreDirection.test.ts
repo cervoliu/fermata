@@ -237,7 +237,9 @@ describe('Performed motif handoffs', () => {
       ['authored', 0, handoff], ['auto', handoff, 9600],
       ['authored', 9600, 17760], ['auto', 17760, 19200],
     ])
-    expect(plan.shots[1].placement.blocks).toEqual([1, 2, 3])
+    // A resting row may stay only while it costs no size.
+    expect(plan.shots[1].placement.blocks).toEqual(expect.arrayContaining([1, 2, 3]))
+    expect(plan.shots[1].placement.staffPx).toBeCloseTo(32, 10)
     expect(samplePresentationPlan(plan, 19).layout.opacity[3]).toBe(1)
     const unverified = planDirectedPresentation({ ...fixture(''), direction })
     expect(unverified.authored).toBe(false)

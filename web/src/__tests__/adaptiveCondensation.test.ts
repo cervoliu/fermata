@@ -373,9 +373,11 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
     const briefVisibleCount = Array.from(briefSoloFrame.layout.visible).reduce((a, b) => a + b, 0)
     expect(briefVisibleCount).toBeGreaterThan(1)
 
-    // During long 30s solo (m.24 -> t = 47s), Flute gets its own focused 1-staff closeup
+    // During long 30s solo (m.24 -> t = 47s), Flute is shown at full size. Resting staves
+    // that cost no size may stay.
     const longSoloFrame = samplePresentationPlan(plan, 47)
-    expect(Array.from(longSoloFrame.layout.visible)).toEqual([1, 0, 0, 0])
+    expect(longSoloFrame.layout.visible[0]).toBe(1)
+    expect(longSoloFrame.scale).toBeCloseTo(solver.scaleForTier(32), 10)
   })
 
   it('Pure condensation protects outgoing release and perspective-weighted Phase 2 stays collision-free at 60fps', () => {
