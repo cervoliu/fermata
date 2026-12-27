@@ -43,7 +43,7 @@ export const MotifLegend: React.FC = React.memo(() => {
   }
 
   return (
-    <div className="font-serif-editorial flex flex-wrap items-center justify-end gap-x-4 gap-y-0.5 text-[12px] tracking-[0.015em]">
+    <div className="font-serif-editorial flex min-w-0 items-center justify-end gap-x-4 overflow-hidden text-[12px] tracking-[0.015em]">
       {bundle.motifs.map((motif) => {
         const isSelected = ui.activeMotifId === motif.id
         const dimmed = Boolean(ui.activeMotifId && !isSelected)
