@@ -633,7 +633,14 @@ export function evaluateDagTransitionEdge(
     }
     late += idle / (2 + idle)
   }
+  // Taking away a line the reader may be following costs what that line is worth.
+  let cut = 0
+  const atStart = tl.atoms[aStart]
+  for (const b of fromCfg.placement.blocks) {
+    if (!maskHas(retainedMask, b) && atStart.sounding[b]) cut += atStart.v[b]
+  }
   const cost =
+    params.tauCut * cut +
     params.tauEvent * .12 * (early + late) +
     params.tauEvent * (EVENT_SHARE + (1 - EVENT_SHARE) * shift / (1 + shift)) +
     params.tauSwap * swapCnt +

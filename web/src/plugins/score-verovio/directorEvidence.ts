@@ -108,6 +108,7 @@ export interface DirectorParams {
   readonly tauEvent: number
   readonly tauSwap: number
   readonly tauZoom: number
+  readonly tauCut: number
   /** Optional observation boundaries. Never introduce a decision or a new attack. */
   readonly evidenceTimes?: readonly number[]
   readonly maxKnotDurSec: number
@@ -125,6 +126,8 @@ export const DEFAULT_DIRECTOR_PARAMS: DirectorParams = {
   tauEvent: 35,
   tauSwap: 1,
   tauZoom: 10.0,
+  // Fading out a still-sounding line of salience ~1.5 costs about the former fixed transition fee (0.84 · 35).
+  tauCut: 20,
   maxKnotDurSec: 4.0,
   maxLookbackSec: 60.0,
   beamWidth: 7,
