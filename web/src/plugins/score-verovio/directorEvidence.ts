@@ -731,20 +731,22 @@ export function buildGapEvidenceAndKnots(
         const isTop = Number.isFinite(meanMidi[b]) && meanMidi[b] >= maxMidi - 1.0 ? 1 : 0
         const isBot = Number.isFinite(meanMidi[b]) && meanMidi[b] <= minMidi + 1.0 ? 1 : 0
         const relDyn = dynN > 0 && dynMax[a][b] >= 0 ? (dynMax[a][b] - meanDyn) / 2.0 : 0
+        // Weights through expressive markings are fitted to human main-melody annotations (ADR-1);
+        // the rest keep their former effect after the common rescaling below.
         rawScore[b] =
-          0.30 * Math.min(1, ent / 3.0) +
-          0.25 * Math.min(1, pvar / 8.0) +
-          0.25 * cont4 +
-          1.25 * isTop +
-          0.12 * isBot +
-          0.22 * ((fl & NOTE_FLAG_SLUR) ? 1 : 0) +
-          0.15 * clamp(relDyn, -1, 1.5) +
-          0.35 * ((fl & NOTE_FLAG_PROMINENCE) || model.barProm[seq * B + b] ? 1 : 0) +
-          0.38 * ((fl & NOTE_FLAG_EXPRESSIVE) || model.barExpr[seq * B + b] ? 1 : 0) +
-          0.70 * ((fl & NOTE_FLAG_SOLO) || model.barSolo[seq * B + b] ? 1 : 0) -
-          0.28 * ((fl & NOTE_FLAG_PIZZ) ? 1 : 0) -
-          0.18 * ((fl & NOTE_FLAG_TREMOLO) ? 1 : 0) -
-          (isUnp ? 0.45 : 0)
+          1.15 * Math.min(1, ent / 3.0) +
+          1.82 * Math.min(1, pvar / 8.0) +
+          1.09 * cont4 +
+          3.10 * isTop -
+          0.14 * isBot +
+          1.76 * ((fl & NOTE_FLAG_SLUR) ? 1 : 0) +
+          0.79 * clamp(relDyn, -1, 1.5) +
+          0.84 * ((fl & NOTE_FLAG_PROMINENCE) || model.barProm[seq * B + b] ? 1 : 0) +
+          0.59 * ((fl & NOTE_FLAG_EXPRESSIVE) || model.barExpr[seq * B + b] ? 1 : 0) +
+          1.68 * ((fl & NOTE_FLAG_SOLO) || model.barSolo[seq * B + b] ? 1 : 0) -
+          0.67 * ((fl & NOTE_FLAG_PIZZ) ? 1 : 0) -
+          0.43 * ((fl & NOTE_FLAG_TREMOLO) ? 1 : 0) -
+          (isUnp ? 1.08 : 0)
       }
       // A bounded independent score prior keeps a soft melodic line valuable
       // even when masked. Do not z-clip the physical component.
@@ -784,7 +786,8 @@ export function buildGapEvidenceAndKnots(
       for (const b of active) {
         const dyn = dynMax[a][b]
         contrast[b] = dyn < 0 ? .25 : 1 / (1 + .5 * (strongest - dyn))
-        const value = .62 * v[b] + .6 * physical[b]
+        // Scaled so the mean salience of a sounding line stays where the planner costs expect it.
+        const value = .26 * v[b] + .135 * physical[b]
         v[b] = Math.round(value * 16384) / 16384
       }
     }

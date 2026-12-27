@@ -533,7 +533,7 @@ describe('Director soundness under changes of geometry and time partition', () =
   it.each(['in','out'])('splits a changing unison leader during fade-%s', direction => {
     const scores = fadeScores(stage(['CC','C-','-C']),direction === 'out')
     expectInvariant(scores)
-    if (direction === 'in') expect(scores[0].credit).toBeCloseTo(1.793077502571,10)
+    if (direction === 'in') expect(scores[0].credit).toBeCloseTo(1.786202238863,10)
   })
 
   it.each(['in','out'])('preserves tied-unison credit across rebuilt fade-%s partitions', direction => {
@@ -541,7 +541,7 @@ describe('Director soundness under changes of geometry and time partition', () =
     expect([...scene.model.noteTable.flags]).toEqual([0,NOTE_FLAG_TIE_STOP,0,0])
     const scores = fadeScores(scene, direction === 'out')
     expectInvariant(scores)
-    expect(scores[0].credit).toBeCloseTo(direction === 'in' ? 1.793097702985 : 1.832618488798, 10)
+    expect(scores[0].credit).toBeCloseTo(direction === 'in' ? 1.786209762701 : 1.825721351922, 10)
   })
 
   it('ends the attack once when the pulse endpoint and a cut coincide within 1e-12', () => {
