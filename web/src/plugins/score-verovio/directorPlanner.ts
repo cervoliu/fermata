@@ -147,13 +147,16 @@ interface TransitionPrefix {
   readonly finish: number
 }
 
+// Shared by every DP pass over one gap. Positions and knot terms persist.
+// Placements and transitions are memoized only while their start knot is
+// open: later passes almost never ask for them again, and keeping them all
+// grew the heap with every pass and every extra staff-size tier.
 interface SharedDpCaches {
   readonly knotRewCache: Map<bigint, readonly [music: number, blank: number]>
-  readonly shotCfgCache: Map<bigint, CertifiedConfig | null>
   readonly positions: Map<number, CertifiedConfig[]>
   nextPosition: number
-  readonly anchors: Map<number, Map<bigint, CertifiedConfig | null>>
-  readonly transCache?: Map<number, Map<number, Map<number, TransitionPrefix>>>
+  /** Transition prefixes from the open start knot, by source then target position. */
+  readonly transCache?: Map<number, Map<number, TransitionPrefix>>
   dynId: number
 }
 
@@ -246,7 +249,7 @@ function integrateZoom(
 }
 
 export function createSharedDpCaches(): SharedDpCaches {
-  return { positions: new Map(), nextPosition: 0, anchors: new Map(), knotRewCache: new Map(), shotCfgCache: new Map(), transCache: new Map(), dynId: 1 }
+  return { positions: new Map(), nextPosition: 0, knotRewCache: new Map(), transCache: new Map(), dynId: 1 }
 }
 
 export function shotCfgBigKey(i: number, j: number, m: Mask): bigint {
@@ -668,7 +671,7 @@ export function runSemiMarkovDagDp(
   tl = planningTimeline(tl)
   const K = tl.K
   const B = tl.B
-  const { shotCfgCache, transCache } = shared
+  const { transCache: transitions } = shared
   const topPx = Math.max(...params.tiersPx)
   const rOf = Array.from({ length: topPx + 1 }, (_, px) => readabilityAtPx(px, params))
   // Candidate generation labels row sets with sizes only as height budgets.
@@ -717,11 +720,13 @@ export function runSemiMarkovDagDp(
     return cfg
   }
 
-  // `key` identifies the edge span and closed rows; the anchor fixes the size.
+  // Anchored swaps from the open start knot. `key` identifies the edge span
+  // and closed rows; the anchor fixes the size.
+  const anchors = new Map<number, Map<bigint, CertifiedConfig | null>>()
   function anchored(from: CertifiedConfig, key: bigint, blocks: readonly number[], win: readonly [number, number]) {
     if (!solver.placeFixedAnchored) return null
-    let targets = shared.anchors.get(from.posId)
-    if (!targets) shared.anchors.set(from.posId, targets = new Map())
+    let targets = anchors.get(from.posId)
+    if (!targets) anchors.set(from.posId, targets = new Map())
     const hit = targets.get(key)
     if (hit !== undefined) return hit
     const p = solver.placeFixedAnchored(blocks, solver.scaleForTier(from.px), win, from.placement)
@@ -755,21 +760,14 @@ export function runSemiMarkovDagDp(
   }
 
   // Fresh placement of `raw` over [i, j) at the largest size that fits it.
+  // A pass asks for each (i, j, raw) once.
   const getShotCfg = (i: number, j: number, raw: Mask): CertifiedConfig | null => {
-    const key = shotCfgBigKey(i, j, raw)
-    const cached = shotCfgCache.get(key)
-    if (cached !== undefined) return cached
     const fit = getFit(i, j, raw)
-    let cfg: CertifiedConfig | null = null
-    if (fit) {
-      const closedMask = blocksToMask(fit.blocks)
-      let ok = true
-      for (let k = i; k < j && ok; k++) ok = satisfiesClauses(closedMask, tl.knotClauses[k])
-      const P = ok ? solver.placeFixed(fit.blocks, solver.scaleForTier(fit.px), fit.win) : null
-      if (P) cfg = config(P, fit.px)
-    }
-    shotCfgCache.set(key, cfg)
-    return cfg
+    if (!fit) return null
+    const closedMask = blocksToMask(fit.blocks)
+    for (let k = i; k < j; k++) if (!satisfiesClauses(closedMask, tl.knotClauses[k])) return null
+    const P = solver.placeFixed(fit.blocks, solver.scaleForTier(fit.px), fit.win)
+    return P && config(P, fit.px)
   }
 
   type StateKey = number | string
@@ -954,8 +952,6 @@ export function runSemiMarkovDagDp(
     if (frontier.length === 0) continue
     const tStart = tl.knotSec[i]
     const aStart = tl.knotAtomIdx[i]
-    let transitions = transCache?.get(i)
-    if (transCache && !transitions) transCache.set(i, transitions = new Map())
     const fadeMusicSlack = exactMaxFadeOutMusic[i]
     // A reachable placement can survive a scoring-window change without
     // being regenerated. Carry the leader directly across one interval.
@@ -978,6 +974,8 @@ export function runSemiMarkovDagDp(
     runningRew.clear()
     runningClauseFail.clear()
     fadeOutOkCache.clear()
+    anchors.clear()
+    transitions?.clear()
 
     for (let j = i + 1; j <= Math.min(K, i + maxLookbackKnots); j++) {
       const tEnd = tl.knotSec[j]
