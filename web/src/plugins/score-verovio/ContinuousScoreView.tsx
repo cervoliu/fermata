@@ -943,6 +943,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       // Build or O(1)-rebind main-thread `OccurrencePassageModel` (DOMParser only exists on main thread)
       const focusMeta = focusMetaRef.current
       let passageModel: OccurrencePassageModel
+      let timingRebound = false
       const cached = scene.passageModelCache
       if (
         cached &&
@@ -958,6 +959,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         ) {
           passageModel = cached.model
         } else {
+          timingRebound = true
           passageModel = rebindPassageModelTiming(
             cached.model,
             effectiveAlignment,
@@ -1150,11 +1152,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
       // Preview and capture both wait for the directed plan: no undirected first frame, and
       // acks / __fermataScoreReady stay pending until commitViewportLayout lands the plan.
-      // Resize drags are debounced so stale intermediate sizes never reach the planner.
+      // Resize drags and calibration edits (new timing on the same scene) are debounced so
+      // stale intermediate inputs never reach the planner.
       directorPlanPendingRef.current = true
       if (activeRef.current) window.__fermataScoreReady = false
       captureCoordinator?.reportScorePending()
-      if (trigger === 'resize') {
+      if (trigger === 'resize' || timingRebound) {
         directorResizeTimerRef.current = setTimeout(() => {
           directorResizeTimerRef.current = null
           dispatchWorkerJob()
