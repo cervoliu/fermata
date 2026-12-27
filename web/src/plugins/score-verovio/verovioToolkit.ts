@@ -204,8 +204,11 @@ export function runContinuousEngraving(
   meter: MeterSpec
 ): ContinuousEngraveResult {
   tk.setOptions(CONTINUOUS_VEROVIO_OPTIONS)
-  const ok = tk.loadData(musicXml)
-  if (!ok) throw new Error('SCORE_RENDER_FAILED')
+  if (!tk.loadData(musicXml)) throw new Error('SCORE_RENDER_FAILED')
+  // The MusicXML import puts every dynamic and hairpin in one vertical group. In a single
+  // movement-long system that aligns them all to the lowest point anywhere in the movement,
+  // so each staff looks far taller than it is. Without the groups each mark sits by its notes.
+  if (!tk.loadData(tk.getMEI().replace(/ vgrp="[^"]*"/g, ''))) throw new Error('SCORE_RENDER_FAILED')
 
   const svg = tk.renderToSVG(1)
   if (!svg || !svg.includes('<svg')) {

@@ -216,6 +216,18 @@ describe('Verovio WASM continuous engraving', () => {
     return result
   }
 
+  it('places each dynamic by its own notes, not at the lowest point of the movement', () => {
+    const low = (id: string, step: string, octave: number) =>
+      `<direction placement="below"><direction-type><dynamics><p/></dynamics></direction-type></direction>
+      <note id="${id}"><pitch><step>${step}</step><octave>${octave}</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>`
+    const p = project({ meter: common, musicXml: score([opening + low('a', 'C', 3), low('b', 'C', 5), low('c', 'C', 5), low('d', 'C', 5)]), segments: [[1, 4]] })
+    const { svg } = engrave(p)
+    const ys = Array.from(new DOMParser().parseFromString(svg, 'image/svg+xml').querySelectorAll('g.dynam use'),
+      u => Number(/translate\([^,]+,\s*([-\d.]+)\)/.exec(u.getAttribute('transform') ?? '')?.[1]))
+    expect(ys).toHaveLength(4)
+    expect(Math.max(...ys.slice(1))).toBeLessThan(ys[0])
+  })
+
   it('gives both passes distinct measure, attack and sounding IDs', () => {
     const musicXml = score([opening + note('n1'), note('n2'), '<note id="r"><rest/><duration>4</duration><type>whole</type></note>', note('n4')])
     const p = project({ meter: common, musicXml, segments: [[1, 2], [1, 4]] })
@@ -279,6 +291,7 @@ describe('Verovio WASM continuous engraving', () => {
       const m = /translate\([^,]+,\s*([+-]?[\d.]+)\)|y="([+-]?[\d.]+)"/.exec(u.getAttribute('transform') ?? `y="${u.getAttribute('y') ?? ''}"`)
       return m ? Number(m[1] ?? m[2]) : Number.NaN
     })
+    console.log('DBG', (svg.match(/class="dynam"/g) ?? []).length, svg.match(/<g[^>]*class="dynam"[\s\S]{0,400}/)?.[0])
     expect(ys).toHaveLength(4)
     expect(ys[0]).toBe(ys[2])
     expect(ys[1]).toBe(ys[3])
