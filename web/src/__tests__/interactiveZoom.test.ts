@@ -107,8 +107,9 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
     const opacity = Float32Array.from([1, 0, 1])
     const visible = Uint8Array.from([1, 0, 1])
 
-    // Initial layout caches em-width for all rows; row 1 is hidden (opacity 0)
-    gutter.updateLayout(192, 900, 0.06, 100, { deltaY, opacity, visible })
+    // Initial layout caches em-width for all rows; row 1 is hidden (opacity 0). The gutter is
+    // wide enough that the long labels keep their staff-relative size instead of the floor.
+    gutter.updateLayout(320, 900, 0.06, 100, { deltaY, opacity, visible })
     const initialRow1Font = gutter.rows[1].labelText.getAttribute('font-size')
     expect(gutter.rows[1].rowGroup.style.display).toBe('none')
     getTextLenSpy.mockClear()

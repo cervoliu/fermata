@@ -65,6 +65,7 @@ import {
   computeCenteredOffsetY,
   computePlayheadXForScale,
   createPlacementSolver,
+  DIRECTED_TIER_STAFF_PX,
   FrameLayout,
   MeasureInkTable,
 } from './placementSolver'
@@ -903,7 +904,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const hostH = Math.max(1, Math.floor(host.clientHeight))
       if (hostW <= 1 || hostH <= 1) return
 
-      const baseGutterW = hostW < 520 ? 84 : hostW < 760 ? 152 : 192
+      // Wide stages give the gutter room for labels that scale with the staff (240 px at 1920).
+      const baseGutterW = hostW < 520 ? 84 : hostW < 760 ? 152 : Math.max(192, Math.round(hostW * 0.125))
       const maxGutterW =
         hostW < 520 ? baseGutterW : baseGutterW + scene.gutter.extraSignatureWidth
 
@@ -916,8 +918,10 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         (Math.floor(Math.max(0.001, Math.min(maxScale, availH / fullWorldH)) * 1e6) / 1e6).toFixed(6)
       )
 
+      // Size the gutter for the largest directed staff so its glyphs fit at every size.
+      const topTierScale = DIRECTED_TIER_STAFF_PX[DIRECTED_TIER_STAFF_PX.length - 1] / safeMedianH
       const gutterWidth =
-        hostW < 520 ? baseGutterW : scene.gutter.computePreferredWidth(fitAllScale, maxGutterW)
+        hostW < 520 ? baseGutterW : scene.gutter.computePreferredWidth(Math.max(fitAllScale, topTierScale), maxGutterW)
       const scoreAreaW = Math.max(80, hostW - gutterWidth)
       const dims = {
         hostW, hostH, gutterWidth, scoreAreaW, fitAllScale,
