@@ -15,9 +15,9 @@ import type {
   DirectorWorkerScenePayload,
 } from '../plugins/score-verovio/director.worker'
 import { buildOccurrencePassageModel, hydratePassageModel } from '../plugins/score-verovio/occurrencePassageModel'
-import { buildDefaultMeasureInkTable, createPlacementSolver } from '../plugins/score-verovio/placementSolver'
+import { buildDefaultMeasureInkTable } from '../plugins/score-verovio/placementSolver'
 import { buildSyntheticSceneInkGeometry } from '../plugins/score-verovio/staffInkProfiles'
-import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
+import { runDirectedPlanning } from '../plugins/score-verovio/directorPlanner'
 import type { StaffGeom } from '../plugins/score-verovio/staffGutter'
 import type { MeasureGeom } from '../plugins/score-verovio/scrollCamera'
 
@@ -76,7 +76,7 @@ function makeFixture() {
     coarse: inkTable,
     medianStaffHeight: 720,
   })
-  return { meter, staffGeoms, measureGeoms, inkTable, inkGeometry, alignment, model }
+  return { meter, inkGeometry, alignment, model }
 }
 
 describe('directorClient off-thread Worker bridge', () => {
@@ -124,30 +124,7 @@ describe('directorClient off-thread Worker bridge', () => {
             msg.params.durationSec,
             msg.params.globalDelayMs,
           )
-          const solver = createPlacementSolver({
-            staffGeoms: scene.staffGeoms,
-            blocks: hydrated.roster.blocks,
-            measureGeoms: scene.measureGeoms,
-            inkTable: scene.inkGeometry.coarse,
-            inkGeometry: scene.inkGeometry,
-            medianStaffHeight: scene.medianStaffHeight,
-            origWorldTopY: scene.origWorldTopY,
-            origWorldBottomY: scene.origWorldBottomY,
-            hostH: msg.params.hostH,
-            topPadPx: msg.params.topPadPx,
-            bottomPadPx: msg.params.bottomPadPx,
-            openingHeaderUnits: scene.openingHeaderUnits,
-          })
-          const plan = planDirectedPresentation({
-            model: hydrated,
-            solver,
-            meter: msg.params.meter,
-            hostH: msg.params.hostH,
-            topPadPx: msg.params.topPadPx,
-            bottomPadPx: msg.params.bottomPadPx,
-            origWorldTopY: scene.origWorldTopY,
-            origWorldBottomY: scene.origWorldBottomY,
-          })
+          const plan = runDirectedPlanning({ ...scene, ...msg.params, model: hydrated })
           this.onmessage?.({ data: { id: msg.id, ok: true, plan } } as MessageEvent<DirectorWorkerResponse>)
         })
       }
@@ -156,16 +133,14 @@ describe('directorClient off-thread Worker bridge', () => {
     globalThis.Worker = FakeWorker as unknown as typeof Worker
     expect(canUseDirectorWorker()).toBe(true)
 
-    const { meter, staffGeoms, measureGeoms, inkGeometry, alignment, model } = makeFixture()
+    const { meter, inkGeometry, alignment, model } = makeFixture()
     const scenePayload: DirectorWorkerScenePayload = {
       sessionKey: 'scene-A',
       modelData: model.serializableData,
       inkGeometry,
-      staffGeoms,
-      measureGeoms,
       medianStaffHeight: 720,
       origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[1].bottomY + 800,
+      origWorldBottomY: model.staffGeoms[1].bottomY + 800,
       openingHeaderUnits: 200,
     }
     const baseParams: DirectorWorkerPlanParams = {
@@ -210,16 +185,14 @@ describe('directorClient off-thread Worker bridge', () => {
         }
       }
       globalThis.Worker = SilentWorker as unknown as typeof Worker
-      const { meter, staffGeoms, measureGeoms, inkGeometry, alignment, model } = makeFixture()
+      const { meter, inkGeometry, alignment, model } = makeFixture()
       const scenePayload: DirectorWorkerScenePayload = {
         sessionKey: 'scene-timeout',
         modelData: model.serializableData,
         inkGeometry,
-        staffGeoms,
-        measureGeoms,
         medianStaffHeight: 720,
         origWorldTopY: 400,
-        origWorldBottomY: staffGeoms[1].bottomY + 800,
+        origWorldBottomY: model.staffGeoms[1].bottomY + 800,
         openingHeaderUnits: 200,
       }
       const params: DirectorWorkerPlanParams = {
@@ -266,16 +239,14 @@ describe('directorClient off-thread Worker bridge', () => {
     }
 
     globalThis.Worker = DeferredWorker as unknown as typeof Worker
-    const { meter, staffGeoms, measureGeoms, inkGeometry, alignment, model } = makeFixture()
+    const { meter, inkGeometry, alignment, model } = makeFixture()
     const scenePayload: DirectorWorkerScenePayload = {
       sessionKey: 'scene-race',
       modelData: model.serializableData,
       inkGeometry,
-      staffGeoms,
-      measureGeoms,
       medianStaffHeight: 720,
       origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[1].bottomY + 800,
+      origWorldBottomY: model.staffGeoms[1].bottomY + 800,
       openingHeaderUnits: 200,
     }
     const params: DirectorWorkerPlanParams = {
@@ -341,18 +312,16 @@ describe('directorClient off-thread Worker bridge', () => {
     }
 
     globalThis.Worker = FifoDeferredWorker as unknown as typeof Worker
-    const { meter, staffGeoms, measureGeoms, inkGeometry, alignment, model } = makeFixture()
+    const { meter, inkGeometry, alignment, model } = makeFixture()
     const modelA = Object.assign({ ...model.serializableData }, { __tag: 'A' })
     const modelB = Object.assign({ ...model.serializableData }, { __tag: 'B' })
     const makeScene = (md: typeof modelA): DirectorWorkerScenePayload => ({
       sessionKey: 'scene-aba',
       modelData: md,
       inkGeometry,
-      staffGeoms,
-      measureGeoms,
       medianStaffHeight: 720,
       origWorldTopY: 400,
-      origWorldBottomY: staffGeoms[1].bottomY + 800,
+      origWorldBottomY: model.staffGeoms[1].bottomY + 800,
       openingHeaderUnits: 200,
     })
     const params: DirectorWorkerPlanParams = {

@@ -6,15 +6,13 @@
  * only a few KB instead of re-cloning multi-megabyte `SceneInkGeometry` Float32 profiles.
  */
 import type { AlignmentPoint, DirectionFile, FormSection, MeterSpec } from '../../core/types'
-import type { StaffGeom } from './staffGutter'
-import type { CameraKnot, MeasureGeom } from './scrollCamera'
+import type { CameraKnot } from './scrollCamera'
 import type { SceneInkGeometry } from './staffInkProfiles'
-import { createPlacementSolver } from './placementSolver'
 import {
   hydratePassageModel,
   type SerializablePassageModelData,
 } from './occurrencePassageModel'
-import { planDirectedPresentation } from './directorPlanner'
+import { runDirectedPlanning } from './directorPlanner'
 import type { PresentationPlan } from './trajectorySampler'
 
 export interface DirectorWorkerScenePayload {
@@ -23,8 +21,6 @@ export interface DirectorWorkerScenePayload {
   readonly modelRev?: number
   readonly modelData: SerializablePassageModelData
   readonly inkGeometry: SceneInkGeometry
-  readonly staffGeoms: readonly StaffGeom[]
-  readonly measureGeoms: readonly MeasureGeom[]
   readonly cameraKnots?: readonly CameraKnot[]
   readonly medianStaffHeight: number
   readonly origWorldTopY: number
@@ -100,46 +96,6 @@ function getScene(sessionKey: string): DirectorWorkerScenePayload | undefined {
   return hit
 }
 
-function executePlan(
-  scene: DirectorWorkerScenePayload,
-  params: DirectorWorkerPlanParams
-): PresentationPlan {
-  const model = hydratePassageModel(
-    scene.modelData,
-    params.alignment,
-    params.durationSec,
-    params.globalDelayMs
-  )
-  const solver = createPlacementSolver({
-    staffGeoms: scene.staffGeoms,
-    blocks: model.roster.blocks,
-    measureGeoms: scene.measureGeoms,
-    inkTable: scene.modelData.inkTable,
-    inkGeometry: scene.inkGeometry,
-    familyByBlock: model.roster.familyByBlock,
-    medianStaffHeight: scene.medianStaffHeight,
-    origWorldTopY: scene.origWorldTopY,
-    origWorldBottomY: scene.origWorldBottomY,
-    hostH: params.hostH,
-    topPadPx: params.topPadPx,
-    bottomPadPx: params.bottomPadPx,
-    openingHeaderUnits: scene.openingHeaderUnits,
-  })
-  return planDirectedPresentation({
-    model,
-    solver,
-    meter: params.meter,
-    hostH: params.hostH,
-    topPadPx: params.topPadPx,
-    bottomPadPx: params.bottomPadPx,
-    origWorldTopY: scene.origWorldTopY,
-    origWorldBottomY: scene.origWorldBottomY,
-    form: params.form,
-    direction: params.direction,
-    cameraKnots: scene.cameraKnots,
-  })
-}
-
 // Requests pile up while a long plan runs. Take them one per task, so everything that
 // arrived meanwhile is queued first, and answer a plan request that a later one for the
 // same scene session replaces without computing it.
@@ -166,7 +122,14 @@ function handle(req: DirectorWorkerRequest): void {
         return
       }
     }
-    const plan = executePlan(scene, req.params)
+    const { params } = req
+    const model = hydratePassageModel(
+      scene.modelData,
+      params.alignment,
+      params.durationSec,
+      params.globalDelayMs
+    )
+    const plan = runDirectedPlanning({ ...scene, ...params, model })
     workerScope.postMessage({ id: req.id, ok: true, plan })
   } catch (err) {
     workerScope.postMessage({

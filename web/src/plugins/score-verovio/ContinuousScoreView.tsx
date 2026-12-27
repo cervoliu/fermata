@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlignmentPoint,
-  CommentaryEntry,
   MotifDef,
   PluginProps,
   ScoreEdition,
@@ -63,7 +62,6 @@ import {
 import {
   buildIdentityFrameLayout,
   computeCenteredOffsetY,
-  createPlacementSolver,
   DIRECTED_TIER_STAFF_PX,
   directedMaxScale,
   FrameLayout,
@@ -88,7 +86,7 @@ import {
   OccurrencePassageModel,
   rebindPassageModelTiming,
 } from './occurrencePassageModel'
-import { planDirectedPresentation } from './directorPlanner'
+import { runDirectedPlanning } from './directorPlanner'
 import {
   canUseDirectorWorker,
   planDirectedInWorker,
@@ -205,10 +203,8 @@ interface ViewportLayout {
   svgH: number
   scale: number
   offsetY: number
-  lastGutterOffsetY: number
   gutterWidth: number
   playheadX: number
-  topLineY: number
   stripW: number
   windowInitialized: boolean
   lastTx: number
@@ -241,7 +237,6 @@ interface WorldScene {
   passageModelCache: {
     motifs: readonly MotifDef[] | undefined
     motifStaffRosterHash: string | undefined
-    commentary: readonly CommentaryEntry[] | undefined
     partStaffMap: PartStaffMap
     alignment: readonly AlignmentPoint[]
     durationSec: number
@@ -263,7 +258,6 @@ interface WorldScene {
   activeNoteIds: Set<string>
   lastStateIdx: number
   lastBadgeText: string | null
-  lastWorldX: number
   layout: ViewportLayout
 }
 
@@ -533,22 +527,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const partStaffMap = useMemo(() => buildPartStaffMap(musicXml), [musicXml])
   const fallbackLabels = useMemo(() => extractFallbackStaffLabels(musicXml), [musicXml])
   const focusMetaRef = useRef({
-    commentary: bundle.commentary,
-    commentaryLevel: ui.commentaryLevel,
     motifs: bundle.motifs,
     motifStaffRosterHash: bundle.motifStaffRosterHash,
     partStaffMap,
-    showMotifOverlay: ui.showMotifOverlay,
-    activeMotifId: ui.activeMotifId,
   })
   focusMetaRef.current = {
-    commentary: bundle.commentary,
-    commentaryLevel: ui.commentaryLevel,
     motifs: bundle.motifs,
     motifStaffRosterHash: bundle.motifStaffRosterHash,
     partStaffMap,
-    showMotifOverlay: ui.showMotifOverlay,
-    activeMotifId: ui.activeMotifId,
   }
 
   const renderVisualState = useCallback(
@@ -570,9 +556,10 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       // pixels in preview and export: sample framing, then write stage, strip viewBox, culled
       // measures, condensation, gutter and playhead.
       // A pointer drag freezes the current framing so scrubbing stays steady.
-      const frozen = interactionStateRef.current === 'drag'
+      const frozen = interactionStateRef.current === 'drag' && layout.windowInitialized
       let directedOmissions: readonly OmittedStaffGap[] | undefined
-      let { scale, svgH, offsetY, playheadX } = layout
+      const playheadX = scene.basePlayheadX
+      let { scale, svgH, offsetY } = layout
       if (!frozen && scrollFraming === 'directed' && scene.directedPlan) {
         const sampled = samplePresentationPlan(
           scene.directedPlan,
@@ -597,7 +584,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           )
         }
         scale = scene.baseScale
-        playheadX = scene.basePlayheadX
         const fullWorldH = Math.max(1, scene.origWorldBottomY - scene.origWorldTopY)
         svgH = Math.max(
           layout.hostH,
@@ -619,10 +605,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       layout.svgH = svgH
       layout.offsetY = offsetY
       layout.playheadX = playheadX
-      layout.topLineY = PLAYHEAD_LINE_TOP_PX
       layout.lastTx = tx
       layout.windowInitialized = true
-      scene.lastWorldX = worldX
 
       scene.stageEl.style.height = `${svgH}px`
       scene.stripSvg.setAttribute('height', String(svgH))
@@ -653,7 +637,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       if (!frozen) {
         gutter.updateOmissions(directedOmissions, scale, offsetY, svgH, condenseLayout)
       }
-      layout.lastGutterOffsetY = offsetY
       syncFixedPlayheadEl(scene.playheadLineEl, playheadBadgeRef.current, playheadX, svgH)
 
       // 3. Diffed 60-120fps active-note and shared-chord-stem highlighting
@@ -689,6 +672,24 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     [controller, scrollFraming]
   )
 
+  const isSceneCurrent = useCallback(
+    (scene: WorldScene) => {
+      // setRecording/updateAlignment publish synchronously, before React can replace the scene.
+      if (scene.sourceMusicXml !== musicXml) return false
+      const timeline = controller.getTimeline()
+      if (scene.checkedTimeline !== timeline) {
+        if (timeline.totalPerfTicks !== scene.projection.totalPerfTicks ||
+            timelineKey(bundle.meter, timeline) !== scene.projection.segmentsKey) {
+          gestureControlRef.current.cancel()
+          return false
+        }
+        scene.checkedTimeline = timeline
+      }
+      return true
+    },
+    [bundle.meter, controller, musicXml]
+  )
+
   // Stage 5: Synchronous, stateless 60-120fps frame application
   const applyFrameToDom = useCallback(
     (
@@ -696,18 +697,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       forceHighlightRefresh = false
     ) => {
       const scene = sceneRef.current
-      if (!scene) return
-      // setRecording/updateAlignment publish synchronously, before React can replace the scene.
-      if (scene.sourceMusicXml !== musicXml) return
-      const timeline = controller.getTimeline()
-      if (scene.checkedTimeline !== timeline) {
-        if (timeline.totalPerfTicks !== scene.projection.totalPerfTicks ||
-            timelineKey(bundle.meter, timeline) !== scene.projection.segmentsKey) {
-          gestureControlRef.current.cancel()
-          return
-        }
-        scene.checkedTimeline = timeline
-      }
+      if (!scene || !isSceneCurrent(scene)) return
       const cameraX = scene.timeCamera
         ? scene.timeCamera.cameraXAtTime(frame.timeSec)
         : scene.exactCamera.xAtTick(frame.perfTick)
@@ -736,7 +726,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         })
       }
     },
-    [bundle.meter, captureCoordinator, controller, musicXml, renderVisualState]
+    [captureCoordinator, controller, isSceneCurrent, renderVisualState]
   )
 
   const commitViewportLayout = useCallback(
@@ -749,125 +739,59 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         scoreAreaW: number
         fitAllScale: number
         maxScale: number
-        fullWorldH: number
         safeMedianH: number
-        verticalPadPx: number
       },
       directedPlan: PresentationPlan | null,
       planKey: string | null
     ) => {
+      if (!isSceneCurrent(scene)) return
       const {
         hostW, hostH, gutterWidth, scoreAreaW, fitAllScale,
-        maxScale, fullWorldH, safeMedianH, verticalPadPx,
+        maxScale, safeMedianH,
       } = dims
 
       // A directed view never exceeds the width the plan was made for; wider hosts leave paper.
       const viewW = directedPlan ? Math.min(scoreAreaW, PLAN_VIEW_W) : scoreAreaW
-      let scale = fitAllScale
-      let playheadX: number
-      let svgH = hostH
-      let offsetY = 0
-
-      if (directedPlan) {
-        const initialSample = samplePresentationPlan(directedPlan, controller.getFrame().timeSec)
-        scene.directedPlan = directedPlan
-        scene.appliedPlanKey = planKey
-        scene.condenseVersion += 1
-        scene.condenseLayout = initialSample.layout
-        scale = initialSample.scale
-        playheadX = gutterWidth + playheadOffsetPx(viewW, scene.openingHeaderUnits, directedMaxScale(safeMedianH))
-        svgH = initialSample.svgH
-        offsetY = initialSample.offsetY
-        scene.baseScale = scale
-        scene.basePlayheadX = playheadX
-      } else {
-        scene.directedPlan = null
-        scene.appliedPlanKey = planKey
-        if (!scene.condenseLayout.isIdentity) {
-          scene.condenseVersion += 1
-          scene.condenseLayout = buildIdentityFrameLayout(
-            scene.staffGeoms.length,
-            scene.origWorldTopY,
-            scene.origWorldBottomY
-          )
-        }
-        if (overviewStaffPx !== null && Number.isFinite(overviewStaffPx)) {
-          const fixedScale = Math.max(0.001, Math.min(maxScale, overviewStaffPx / safeMedianH))
-          scale = isCaptureSurface
-            ? Math.min(fixedScale, fitAllScale)
-            : Number(fixedScale.toFixed(6))
-        } else {
-          scale = fitAllScale
-        }
-        playheadX = gutterWidth + playheadOffsetPx(viewW, scene.openingHeaderUnits, scale)
-        svgH = Math.max(hostH, Math.ceil(fullWorldH * scale + verticalPadPx))
-        offsetY = computeCenteredOffsetY(
-          scene.condenseLayout,
-          scale,
-          svgH,
-          PLAYHEAD_TOP_PAD_PX,
-          PLAYHEAD_BOTTOM_PAD_PX
-        )
-        scene.baseScale = scale
-        scene.basePlayheadX = playheadX
+      let baseScale = fitAllScale
+      if (!directedPlan && overviewStaffPx !== null && Number.isFinite(overviewStaffPx)) {
+        const fixedScale = Math.max(0.001, Math.min(maxScale, overviewStaffPx / safeMedianH))
+        baseScale = isCaptureSurface
+          ? Math.min(fixedScale, fitAllScale)
+          : Number(fixedScale.toFixed(6))
       }
+      scene.directedPlan = directedPlan
+      scene.appliedPlanKey = planKey
+      scene.baseScale = baseScale
+      scene.basePlayheadX = gutterWidth + playheadOffsetPx(
+        viewW, scene.openingHeaderUnits, directedPlan ? directedMaxScale(safeMedianH) : baseScale
+      )
 
       if (effectiveAlignment.length >= 2 && effectiveDurationSec > 0) {
-        const planForCamera = scene.directedPlan
-        const fallbackScale = scene.baseScale
         scene.timeCamera = createTimeScrollCamera({
           exactCamera: scene.exactCamera,
           alignment: effectiveAlignment,
           durationSec: effectiveDurationSec,
           globalDelayMs: effectiveGlobalDelayMs,
-          scaleAtTimeSec: planForCamera
-            ? (tSec) => samplePresentationPlan(planForCamera, tSec).scale
-            : () => fallbackScale,
+          scaleAtTimeSec: directedPlan
+            ? (tSec) => samplePresentationPlan(directedPlan, tSec).scale
+            : () => baseScale,
           maxDriftPx: FIXED_PLAYHEAD_MAX_DRIFT_PX,
         })
       } else {
         scene.timeCamera = null
       }
 
-      applyCondensationToSystem(scene.systemBinding, scene.condenseLayout, scene.condenseVersion)
-      for (let i = 0; i < scene.measures.length; i++) {
-        const m = scene.measures[i]
-        if (m.attached) {
-          applyCondensationToMeasure(m.binding, scene.condenseLayout, scene.condenseVersion)
-        }
-      }
-
       const stripW = Math.max(1, Math.round(viewW))
-      const topLineY = PLAYHEAD_LINE_TOP_PX
-
-      scene.layout = {
-        hostW,
-        hostH,
-        svgH,
-        scale,
-        offsetY,
-        lastGutterOffsetY: offsetY,
-        gutterWidth,
-        playheadX,
-        topLineY,
-        stripW,
-        windowInitialized: false,
-        lastTx: scene.layout.lastTx,
-      }
-
+      const { layout } = scene
+      Object.assign(layout, { hostW, hostH, gutterWidth, stripW })
       scene.stageEl.style.width = `${hostW}px`
-      scene.stageEl.style.height = `${svgH}px`
-      // Stage stays hidden from scene mount until its first committed (directed) layout.
       scene.stageEl.style.visibility = ''
       scene.clipEl.style.left = `${gutterWidth}px`
       scene.clipEl.style.right = `${Math.max(0, hostW - gutterWidth - stripW)}px`
-
       scene.stripSvg.setAttribute('width', String(stripW))
-      scene.stripSvg.setAttribute('height', String(svgH))
 
-      syncFixedPlayheadEl(scene.playheadLineEl, playheadBadgeRef.current, playheadX, svgH)
-
-      scene.gutter.updateLayout(gutterWidth, svgH, scale, offsetY, scene.condenseLayout)
+      // Initialize width against the current framing, which stays frozen during a drag.
+      scene.gutter.updateLayout(gutterWidth, layout.svgH, layout.scale, layout.offsetY, scene.condenseLayout)
 
       geometryRevisionRef.current += 1
       captureCoordinator?.notifyLayoutInvalidated()
@@ -892,6 +816,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       effectiveDurationSec,
       effectiveGlobalDelayMs,
       isCaptureSurface,
+      isSceneCurrent,
       overviewStaffPx,
       renderVisualState,
     ]
@@ -929,7 +854,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const scoreAreaW = Math.max(80, hostW - gutterWidth)
       const dims = {
         hostW, hostH, gutterWidth, scoreAreaW, fitAllScale,
-        maxScale, fullWorldH, safeMedianH, verticalPadPx,
+        maxScale, safeMedianH,
       }
 
       if (scrollFraming !== 'directed' || effectiveAlignment.length < 2) {
@@ -949,7 +874,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         cached &&
         cached.motifs === focusMeta.motifs &&
         cached.motifStaffRosterHash === focusMeta.motifStaffRosterHash &&
-        cached.commentary === focusMeta.commentary &&
         cached.partStaffMap === focusMeta.partStaffMap
       ) {
         if (
@@ -988,14 +912,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           partStaffMap: focusMeta.partStaffMap,
           motifs: focusMeta.motifs,
           motifStaffRosterHash: focusMeta.motifStaffRosterHash,
-          commentary: focusMeta.commentary,
           soundingStates: scene.timemap.soundingStates,
           noteToStaffIdx: scene.noteToStaffIdx,
         })
         scene.passageModelCache = {
           motifs: focusMeta.motifs,
           motifStaffRosterHash: focusMeta.motifStaffRosterHash,
-          commentary: focusMeta.commentary,
           partStaffMap: focusMeta.partStaffMap,
           alignment: effectiveAlignment,
           durationSec: effectiveDurationSec,
@@ -1026,35 +948,28 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         return
       }
 
+      const sceneInputs = {
+        inkGeometry: scene.inkGeometry,
+        cameraKnots: scene.exactCamera.knots,
+        medianStaffHeight: scene.medianStaffHeight,
+        origWorldTopY: scene.origWorldTopY,
+        origWorldBottomY: scene.origWorldBottomY,
+        openingHeaderUnits: scene.openingHeaderUnits,
+      }
+      const paramInputs = {
+        alignment: effectiveAlignment,
+        durationSec: effectiveDurationSec,
+        globalDelayMs: effectiveGlobalDelayMs,
+        meter: bundle.meter,
+        hostH,
+        topPadPx: PLAYHEAD_TOP_PAD_PX,
+        bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+        form: bundle.form,
+        direction: bundle.direction,
+      }
+
       const runSyncFallback = () => {
-        const solver = createPlacementSolver({
-          staffGeoms: scene.staffGeoms,
-          blocks: passageModel.roster.blocks,
-          measureGeoms: scene.measureGeoms,
-          inkTable: scene.inkTable,
-          inkGeometry: scene.inkGeometry,
-          familyByBlock: passageModel.roster.familyByBlock,
-          medianStaffHeight: scene.medianStaffHeight,
-          origWorldTopY: scene.origWorldTopY,
-          origWorldBottomY: scene.origWorldBottomY,
-          hostH,
-          topPadPx: PLAYHEAD_TOP_PAD_PX,
-          bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
-          openingHeaderUnits: scene.openingHeaderUnits,
-        })
-        const directedPlan = planDirectedPresentation({
-          model: passageModel,
-          solver,
-          meter: bundle.meter,
-          hostH,
-          topPadPx: PLAYHEAD_TOP_PAD_PX,
-          bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
-          origWorldTopY: scene.origWorldTopY,
-          origWorldBottomY: scene.origWorldBottomY,
-          form: bundle.form,
-          direction: bundle.direction,
-          cameraKnots: scene.exactCamera.knots,
-        })
+        const directedPlan = runDirectedPlanning({ ...sceneInputs, ...paramInputs, model: passageModel })
         for (const diag of directedPlan.diagnostics) {
           console.warn(`[ScoreDirector:${diag.code}] ${diag.message}`)
         }
@@ -1079,39 +994,15 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           return
         }
         const dispatchedAtMs = performance.now()
-        const workerScene = {
-          sessionKey: scene.directorSessionKey,
-          modelData: passageModel.serializableData,
-          inkGeometry: scene.inkGeometry,
-          staffGeoms: scene.staffGeoms,
-          measureGeoms: scene.measureGeoms,
-          cameraKnots: scene.exactCamera.knots,
-          medianStaffHeight: scene.medianStaffHeight,
-          origWorldTopY: scene.origWorldTopY,
-          origWorldBottomY: scene.origWorldBottomY,
-          openingHeaderUnits: scene.openingHeaderUnits,
-        }
-        const workerParams = {
-          sessionKey: scene.directorSessionKey,
-          alignment: effectiveAlignment,
-          durationSec: effectiveDurationSec,
-          globalDelayMs: effectiveGlobalDelayMs,
-          meter: bundle.meter,
-          hostH,
-          topPadPx: PLAYHEAD_TOP_PAD_PX,
-          bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
-          form: bundle.form,
-          direction: bundle.direction,
-        }
+        const sessionKey = scene.directorSessionKey
         withScoreCache(
           'director',
           cacheSlot,
-          () => {
-            const { sessionKey: _scene, ...sceneInputs } = workerScene
-            const { sessionKey: _params, ...paramInputs } = workerParams
-            return sha256Hex(hashableJson([sceneInputs, paramInputs]))
-          },
-          () => planDirectedInWorker(workerScene, workerParams)
+          () => sha256Hex(hashableJson([passageModel.serializableData, sceneInputs, paramInputs])),
+          () => planDirectedInWorker(
+            { sessionKey, modelData: passageModel.serializableData, ...sceneInputs },
+            { sessionKey, ...paramInputs }
+          )
         )
           .then((directedPlan) => {
             if (
@@ -2110,17 +2001,14 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       activeNoteIds: new Set(),
       lastStateIdx: -1,
       lastBadgeText: null,
-      lastWorldX: Number.NaN,
       layout: {
         hostW: 0,
         hostH: 0,
         svgH: 480,
         scale: 0.055,
         offsetY: 0,
-        lastGutterOffsetY: Number.NaN,
         gutterWidth: 192,
         playheadX: 400,
-        topLineY: PLAYHEAD_LINE_TOP_PX,
         stripW: 2048,
         windowInitialized: false,
         lastTx: 0,

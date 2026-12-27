@@ -16,7 +16,7 @@ import {
   rebindPassageModelTiming,
 } from '../plugins/score-verovio/occurrencePassageModel'
 import { planDirectedPresentation } from '../plugins/score-verovio/directorPlanner'
-import { buildWorldXAtSec } from '../plugins/score-verovio/directorEvidence'
+import { buildGapEvidenceAndKnots, buildWorldXAtSec, DEFAULT_DIRECTOR_PARAMS } from '../plugins/score-verovio/directorEvidence'
 import {
   compileMotionRuns,
   MOTION_FADE_SEC,
@@ -375,14 +375,26 @@ describe('Directed Score v3 four-layer architecture', () => {
     expect(model.roster.blocks[3]).toMatchObject({ topology: 'divisi', startStaff: 4, endStaff: 4, canonicalRef: 'P4#1' })
     expect(model.roster.blocks[4]).toMatchObject({ topology: 'divisi', startStaff: 5, endStaff: 5, canonicalRef: 'P4#2' })
 
-    const fluteQ = model.melodicScore[3 * model.staffCount + 0]
-    const harpOstinatoQ = model.melodicScore[3 * model.staffCount + 2]
-    const triQ = model.melodicScore[3 * model.staffCount + 6]
-    expect(fluteQ).toBeGreaterThan(harpOstinatoQ)
-    expect(fluteQ).toBeGreaterThan(triQ * 2)
+    const solver = createPlacementSolver({
+      staffGeoms, blocks: model.roster.blocks, measureGeoms: model.measureGeoms, inkTable: model.inkTable,
+      medianStaffHeight: 720, openingHeaderUnits: 200, hostH: 480, topPadPx: 8, bottomPadPx: 12,
+      origWorldTopY: 400, origWorldBottomY: staffGeoms[7].bottomY + 800,
+    })
+    const { atoms } = buildGapEvidenceAndKnots(model, solver, 9, 12, buildWorldXAtSec(model), DEFAULT_DIRECTOR_PARAMS)
+    expect(atoms.length).toBeGreaterThan(0)
+    const { onsetTick, offTick, concertMidi, blockIdx } = model.noteTable
+    for (const { v, clusterId, sSec, eSec } of atoms) {
+      expect(clusterId[0]).toBe(clusterId[1]) // flute and transposed clarinet
+      expect(v[0]).toBeGreaterThan(v[2]) // harp ostinato
+      expect(v[0]).toBeGreaterThan(v[5] * 2) // triangle
 
-    expect(model.lowerContourFrac[3 * model.staffCount + 7]).toBeCloseTo(1, 2)
-    expect(model.upperContourFrac[3 * model.staffCount + 0]).toBeCloseTo(1, 2)
+      const tick = model.perfTickAtSec((sSec + eSec) / 2)
+      const pitched = Array.from(onsetTick.keys()).filter(i =>
+        onsetTick[i] <= tick && tick < offTick[i] && concertMidi[i] >= 0)
+      const pitches = pitched.map(i => concertMidi[i])
+      expect(concertMidi[pitched.find(i => blockIdx[i] === 6)!]).toBe(Math.min(...pitches)) // contrabass
+      expect(concertMidi[pitched.find(i => blockIdx[i] === 0)!]).toBe(Math.max(...pitches)) // flute
+    }
   })
 
   it('Layer 3: enforces per-instrument motif requirements, bass outer contour, sparse direction.json v2 overrides, and repeat unfolding', () => {
@@ -639,7 +651,7 @@ describe('Directed Score v3 four-layer architecture', () => {
 
       const rebound = rebindPassageModelTiming(model, makeLinearAlignment(4, 5), 20, 500)
       expect(parseSpy).toHaveBeenCalledTimes(1)
-      expect(rebound.melodicScore).toBe(model.melodicScore)
+      expect(rebound.noteTable).toBe(model.noteTable)
       expect(rebound.durationSec).toBe(20)
       expect(rebound.secAtPerfTick(1920)).toBeCloseTo(4.5, 4)
     } finally {
@@ -693,12 +705,6 @@ describe('ADR-1..5: Objective salience, label invariance, tutti clustering & 3-p
       meter,
     })
 
-    // In bar 3 (seq = 2), moving melody MUST decisively beat static whole-note pedal purely from objective features
-    const vlnQ = model.melodicScore[2 * model.staffCount + 0]
-    const hornPedalQ = model.melodicScore[2 * model.staffCount + 1]
-    expect(vlnQ).toBeGreaterThan(hornPedalQ * 1.8)
-
-    // In bars 5..8 (t = 12..24s), exposed Timpani solo MUST surface when everyone else rests
     const solver = createPlacementSolver({
       staffGeoms,
       blocks: model.roster.blocks,
@@ -712,6 +718,11 @@ describe('ADR-1..5: Objective salience, label invariance, tutti clustering & 3-p
       bottomPadPx: 12,
       openingHeaderUnits: 200,
     })
+    const { atoms } = buildGapEvidenceAndKnots(model, solver, 6, 9, buildWorldXAtSec(model), DEFAULT_DIRECTOR_PARAMS)
+    expect(atoms.length).toBeGreaterThan(0)
+    for (const { v } of atoms) expect(v[0]).toBeGreaterThan(v[1] * 1.8)
+
+    // In bars 5..8 the exposed timpani solo must surface.
     const plan = planDirectedPresentation({
       model,
       solver,

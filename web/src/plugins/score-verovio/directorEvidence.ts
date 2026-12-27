@@ -436,16 +436,15 @@ export function buildGapEvidenceAndKnots(
   }
 
   // Exact motif cue endpoints (always mandatory knots!)
-  const activeMotifs: Array<{ sSec: number; eSec: number; id: string; reqSets: readonly (readonly number[])[] }> = []
+  const activeMotifs: Array<{ sSec: number; eSec: number; id: string; exactStaves: boolean; reqSets: readonly (readonly number[])[] }> = []
   for (const c of model.cues) {
-    if (c.kind !== 'motif') continue
     const cs = model.secAtPerfTick(c.perfTickStart)
     const ce = model.secAtPerfTick(c.perfTickEnd)
     if (ce <= tStart || cs >= tEnd) continue
     const clS = clamp(cs, tStart, tEnd)
     const clE = clamp(ce, tStart, tEnd)
     if (clE <= clS) continue
-    activeMotifs.push({ sSec: clS, eSec: clE, id: c.id, reqSets: c.requirementBlockSets })
+    activeMotifs.push({ sSec: clS, eSec: clE, id: c.id, exactStaves: c.exactStaves === true, reqSets: c.requirementBlockSets })
     mandatoryTimesRaw.push(clS, clE)
   }
 
@@ -815,17 +814,15 @@ export function buildGapEvidenceAndKnots(
     for (const c of activeMotifs) {
       // Exact cue knots bound every positive piece, including the first and last.
       if (sSec < c.sSec || eSec > c.eSec) continue
-      // ADR-2 ratified `explicit_tutti_cluster_or`:
-      //   1. Any explicit multi-block OR-set (`rs.length > 1`) is ALWAYS preserved verbatim!
-      //   2. Only when a single cue has >= 2 singleton sets (tutti `occ.staves` expansion), group
-      //      synchronously sounding singletons by their instantaneous per-atom doubling cluster!
+      // ADR-2 explicit_tutti_cluster_or applies only to exact-staff singletons.
       const singletons: number[] = []
       for (let ri = 0; ri < c.reqSets.length; ri++) {
         const rs = [...c.reqSets[ri]].sort((x, y) => x - y)
-        if (rs.length > 1) {
-          clauses.push({ id: `${c.id}#or${ri}`, source: 'motif', blocks: rs })
-        } else if (rs.length === 1) {
+        if (rs.length === 0) continue
+        if (c.exactStaves && rs.length === 1) {
           singletons.push(rs[0])
+        } else {
+          clauses.push({ id: `${c.id}#or${ri}`, source: 'motif', blocks: rs })
         }
       }
       if (singletons.length === 1) {

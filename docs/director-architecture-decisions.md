@@ -12,15 +12,15 @@
 
 | 阶段 | 在哪跑 | 代码 | 产出 |
 |---|---|---|---|
-| 1. 乐段模型 | 主线程（需要 DOMParser） | `occurrencePassageModel.ts` · `buildOccurrencePassageModel` | 不依赖显示名的谱表名单（大谱表拓扑按 GM 音色 / 乐器音色 / 高低音谱号判定）、480-TPQ 音符表（力度、突出/表情/Solo/pizz/tremolo/连线/延音/无音高标记）、每小节熵与音高多样性、动机 cue |
-| 2. 规划 | Web Worker | `director.worker.ts` → `placementSolver.ts` · `createPlacementSolver` → `directorPlanner.ts` · `planDirectedPresentation` | `PresentationPlan`：镜头、运动段、诊断 |
-| 3. 运动编译 | Worker 内 | `staffMotion.ts` · `compileMotionRuns` | 经过认证的三阶段运动段 |
+| 1. 乐段模型 | 主线程（需要 DOMParser） | `occurrencePassageModel.ts` · `buildOccurrencePassageModel` | 不依赖显示名的谱表名单（大谱表拓扑按 GM 音色 / 乐器音色 / 高低音谱号判定）、480-TPQ 音符表（力度、突出/表情/Solo/pizz/tremolo/连线/延音/无音高标记）、每小节熵与音高多样性、动机 cue（同起点按 `cue.weight` 降序、终点和 ID 确定顺序） |
+| 2. 规划 | Web Worker，失败时回退主线程 | `directorPlanner.ts` · `runDirectedPlanning` → `createPlacementSolver` → `planDirectedPresentation` | `PresentationPlan`：镜头、运动段、诊断 |
+| 3. 运动编译 | 规划线程 | `staffMotion.ts` · `compileMotionRuns` | 经过认证的三阶段运动段 |
 | 4. 逐帧采样 | 主线程，每帧 | `trajectorySampler.ts` · `samplePresentationPlan` | 每条谱表的 Y、透明度、缩放 |
 | 5. 相机 | 主线程 | `scrollCamera.ts` · `createTimeScrollCamera` | 固定蓝线、实时时域平滑的横向滚动 |
 
 - **Worker 与回退**：`directorClient.ts` 超时 120 s（大乐章规划可能接近一分钟，导出等待首帧就绪也是 120 s）；失败时在主线程同步规划。Worker 内有 3 个场景的 LRU 缓存；只换录音/延迟时 `rebindPassageModelTiming` O(1) 重绑时间。
-- **预览**：只有谱面区高度或对齐校准变化才重新规划（两者都防抖 180 ms），宽度变化只重排横向；Worker 排队时，同一场景较早的规划请求被较新的取代，直接回复 superseded 而不计算；过期回复按代号丢弃；舞台在第一份规划提交前保持隐藏。
-- **导出**：不防抖；`__fermataScoreReady` 在规划完成前为 false，捕获 ack 等待规划就绪，保证逐帧确定。
+- **重排**：谱面区高度或对齐校准变化时重新规划，单改宽度只重排横向；Worker 排队时，同一场景较早的规划请求被较新的取代，直接回复 superseded 而不计算；过期回复按代号丢弃；舞台在第一份规划提交前保持隐藏。
+- **预览与导出**：首次挂载（含捕获首帧）立即提交规划请求，窗口缩放或对齐时间重绑触发的重规划防抖 180 ms。规划提交前 `__fermataScoreReady` 为 false，捕获等首帧绘制后再 ack。总览模式下，预览支持放大超出视口高度以检查总谱，导出限制在全谱适配比例内避免上下裁切。
 - **诊断**只 `console.warn`，不进 CLI 输出。
 
 ---
@@ -59,16 +59,16 @@
 - 过渡期间的收益精确积分：淡入淡出用 GL4，缩放用 GL3，在 24 px 交叉点切分。
 
 **搜索**：
-- **决策节点**：乐章首尾、曲式段起点、动机结束、突出音结束；显著到达前 2.45 s 与 1.3 s 的 J-cut 引导节点；再等分到每段 ≤ 4.0 s。
+- **决策节点**：乐章首尾、曲式段起点、动机与突出音区间的起点和终点都是必选节点；显著到达前 2.45 s 与 1.3 s 的 J-cut 引导节点；再等分到每段 ≤ 4.0 s。
 - **候选构型**：分支定界求必选核心；在约 11.5 / 32.7 / 60 s 的后向窗与 11.5 s 前向窗里取 Top-M 子集；承接前一构型及其去休止变体；活跃块 ≤ 8（或 B ≤ 10）时加入全员静态视图。束宽 7，搜索耗尽时依次放宽到 10/12/16/24。
-- **半马尔可夫 DP**（`runSemiMarkovDagDp`）：构型就是一组行；字号不是搜索维度，而是这组行在这条边的时间跨度内放得下的最大整数像素（18 至最高档，`maxFitPx`）。保持与原地替换沿用前一构型的字号。决策点收益按与字号无关的（音乐, 空白）两项缓存，边收益为 `r(h)·Σ音乐 − Σ空白`。束搜索每组行只保留一个状态。每条边最多跨 8 个节点、60 s；带排版感知的可容许剪枝。18/24/32 只在生成候选时作为“能放几行”的高度预算。
+- **半马尔可夫 DP**（`runSemiMarkovDagDp`）：构型就是一组行；字号不是搜索维度，而是这组行在这条边的时间跨度内放得下的最大整数像素（默认 18–32 px，`maxFitPx`；可见行的最小谱高可抬高实际缩放，求解器上限 44 px）。保持与原地替换沿用前一构型的字号。决策点收益按与字号无关的（音乐, 空白）两项缓存，边收益为 `r(h)·Σ音乐 − Σ空白`。束搜索每组行先保留 1 个位置，搜索耗尽时随束宽 12/16/24 放宽到 2/3/4 个。每条边最多跨 8 个节点、60 s；带排版感知的可容许剪枝。18/24/32 在生成候选时作为“能放几行”的高度预算。
 - **之后**：Phase B 在精化图上重跑（±4 节点平移、≤ 14 s，48 节点回看）；**打磨**删掉边际收益为负的块并回填空间，每个缩减后的行组按它自己能放的最大字号比较（只接受原始收益更高且运动不增加的结果）；**到达延后**把过渡推迟到进入谱表的第一个起音。过渡总时长不设上限，镜头长度只由过渡代价与收益决定。
 
 ## ADR-4：参数（`directorEvidence.ts` · `DEFAULT_DIRECTOR_PARAMS` 等）
 
 | 参数 | 值 | 位置 |
 |---|---|---|
-| 候选高度预算 / 下限 / 字号上限 | 18, 24, 32 / 18 / 44 px | `placementSolver.ts` |
+| 候选高度预算 / 下限 / 默认搜索上限 / 求解器上限 | 18, 24, 32 / 18 / 32 / 44 px | `DEFAULT_DIRECTOR_PARAMS.tiersPx`、`placementSolver.ts` |
 | r(18 / 24 / 29 / 32) | 1.00 / 1.30 / 1.36 / 1.36 | `DEFAULT_DIRECTOR_PARAMS` |
 | η | 0.18 | 同上 |
 | λB, λM | 0.15, 0.80 | 同上 |
@@ -87,7 +87,7 @@
 - **单调锁焦排版**（`placementSolver.ts`）：`placeFixed(R, s, W)` 按目标档位自己的视口判断，放不下返回 `null`，不静默降档；规则性系数只在锁焦后的 `expandSpareHeadroom` 美学余量阶段生效；刚性跨谱表依赖间距保证零碰撞和加块/扩窗双重单调。墨水几何用 16/128/1024 三级分块缓存（`staffInkProfiles.ts`）。
 - **锚定换人**：`placeFixedAnchored` 在同档换人时保持留下来的谱表 Y 不变。
 - **三阶段运动**（`staffMotion.ts`）：① 淡出（源布局冻结）→ ② 滑移（只有保留行可见，五次插值；位移 ≤ 1e-9 px 才算原位换）→ ③ 淡入（目标布局冻结）。认证器与 60 fps 采样器逐帧等价。只有同档时才允许不相交换人；DP 要求保留集非空（回退路径除外）。人工/未预认证边界由编译器补一个在 T 结束的 J-cut。
-- **Worker**：规划完全在 Worker；导出等规划就绪再 ack。
+- **Worker**：优先在 Worker 规划，不可用或失败时在主线程同步规划。导出等规划就绪再 ack。
 - **取景框**（`placementSolver.ts` · `PLAN_VIEW_W`、`playheadOffsetPx`）：规划按 1788 px 宽的谱面区算（1920 舞台减去最窄 gutter 132），蓝线在其 30% 处（开头谱号调号放不下时最多推到 45%），蓝线前后这两段宽度加相机漂移余量决定墨水避让看哪些小节。渲染时取景框宽度为 `min(宿主宽 − gutter, 1788)`，蓝线按同一规则放，所以实际看到的总是规划取景框的子集；更宽的宿主右侧留白不画。
 - **相机**：用规划给出的 `scale(t)` 构造固定蓝线时域相机，网格 20–30 ms，帧间漂移 ≤ 9.5 px。
 
@@ -112,5 +112,3 @@
 
 - 大量手调常数只有提交说明作依据：先验权重、0.62/0.6 混合比、readiness 常数、宽限时间、引导节点、打断代价 τC = 20（按旧固定换镜成本标定）、λB = 0.15；可读性曲线 18/24/29 的取值来自 2026-12-27 的人工视频对比。
 - `SEARCH_LIMIT_REACHED` 的安全布局可能低于 18 px；无可行过渡时提升为硬切（`NO_FEASIBLE_TRANSITION`）。
-- 预览与导出仍各有一条渲染分支（`ContinuousScoreView.tsx` · `renderVisualState`），预览首帧是未导播布局——违反「预览 = 导出」，待收敛。
-- 已计算但导播不用的数据：解说 cue、`melodicScore`、轮廓与起音数组（只有测试用）、`cue.weight`、`familyBlockIds`。

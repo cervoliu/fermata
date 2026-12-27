@@ -46,7 +46,7 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
   vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1200)
   vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(600)
-  const plan = vi.spyOn(director, 'planDirectedPresentation')
+  const plan = vi.spyOn(director, 'runDirectedPlanning')
   await engraveContinuousScore(musicXml, meter)
   const expectedHash = createHash('sha256').update('P8:2:divisi:0:horn').digest('hex').slice(0, 16)
   const timeline = buildPerformanceTimeline(meter)

@@ -21,10 +21,12 @@ import {
   type OccurrencePassageModel,
 } from './occurrencePassageModel'
 import {
+  createPlacementSolver,
   DIRECTED_MIN_STAFF_PX,
   type Placement,
   type PlacementSolver,
 } from './placementSolver'
+import type { SceneInkGeometry } from './staffInkProfiles'
 import type { CameraKnot } from './scrollCamera'
 import {
   computeOmittedGapsForMask,
@@ -95,6 +97,30 @@ interface PlanDirectedPresentationInput {
   readonly direction?: DirectionFile
   readonly cameraKnots?: readonly CameraKnot[]
   readonly params?: Partial<DirectorParams>
+}
+
+export function runDirectedPlanning(input: Omit<PlanDirectedPresentationInput, 'solver'> & {
+  readonly inkGeometry: SceneInkGeometry
+  readonly medianStaffHeight: number
+  readonly openingHeaderUnits: number
+}): PresentationPlan {
+  const { model } = input
+  const solver = createPlacementSolver({
+    staffGeoms: model.staffGeoms,
+    measureGeoms: model.measureGeoms,
+    inkTable: model.inkTable,
+    blocks: model.roster.blocks,
+    familyByBlock: model.roster.familyByBlock,
+    inkGeometry: input.inkGeometry,
+    medianStaffHeight: input.medianStaffHeight,
+    openingHeaderUnits: input.openingHeaderUnits,
+    origWorldTopY: input.origWorldTopY,
+    origWorldBottomY: input.origWorldBottomY,
+    hostH: input.hostH,
+    topPadPx: input.topPadPx,
+    bottomPadPx: input.bottomPadPx,
+  })
+  return planDirectedPresentation({ ...input, solver })
 }
 
 interface TransitionConfig {
@@ -2137,7 +2163,7 @@ function solveAuthoredShotPlacement(
         // be outweighed by a long shot or a very strong entrance.
         const required = coreWithPrimary.filter(c => c.source !== 'motif')
         for (const c of model.cues) {
-          if (c.kind !== 'motif' || c.perfTickEnd <= span.perfTickStart || c.perfTickStart >= span.perfTickEnd) continue
+          if (c.perfTickEnd <= span.perfTickStart || c.perfTickStart >= span.perfTickEnd) continue
           const cueSpan = {
             seqStart: Math.max(span.seqStart, c.seqStart),
             seqEnd: Math.min(span.seqEnd, c.seqEnd),

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
+import type { SemanticTarget } from '../core/types'
 import * as evidence from '../plugins/score-verovio/directorEvidence'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import {
@@ -59,6 +60,38 @@ function stage(lines: string[], hostH = 480, seconds = 4, tied = false) {
   const tl = buildGapEvidenceAndKnots(model,solver,0,model.durationSec,world,DEFAULT_DIRECTOR_PARAMS)
   return { ...view,model,solver,meter,world,tl,inkTable,modelInput }
 }
+
+describe('Semantic motif hard clauses', () => {
+  it.each<{ name: string; target: SemanticTarget; staves?: string[]; violin?: string; expected: number[][] }>([
+    { name: 'ignores stale exact staves and keeps brass alternatives together',
+      target: { families: ['brass'] }, staves: ['P0'], expected: [[2, 3]] },
+    { name: 'requires the condensed woodwind staff without exact staves',
+      target: { families: ['woodwinds'] }, expected: [[1]] },
+    { name: 'requires violin I and condensed woodwinds without expanding the strings',
+      target: { families: ['woodwinds', 'strings_high'], instruments: ['violin_1'] }, expected: [[0], [1]] },
+    { name: 'requires both violin I and woodwinds in unison', violin: 'D',
+      target: { families: ['woodwinds', 'strings_high'], instruments: ['violin_1'] }, expected: [[0], [1]] },
+    { name: 'requires resting violin I while woodwinds sound', violin: '-',
+      target: { families: ['woodwinds', 'strings_high'], instruments: ['violin_1'] }, expected: [[0], [1]] },
+    { name: 'leaves ensemble unconstrained', target: { families: ['ensemble'] }, expected: [] },
+  ])('$name', ({ target, staves, violin = 'C', expected }) => {
+    const scene = stage([violin, 'D', 'E', 'F', 'G'])
+    const model = buildOccurrencePassageModel({
+      ...scene.modelInput, rosterHash: 'current', motifStaffRosterHash: 'stale',
+      partStaffMap: {
+        byInstrument: new Map([['violin_1', [0]]]),
+        byFamily: new Map([['brass', [3, 2, 3]], ['woodwinds', [1]], ['strings_high', [0, 4]]]),
+      },
+      motifs: [{ id: 'm', code: 'a', name: 'cue', color: '#aaaaaa', description: '',
+        occurrences: [{ id: 'c', staves, target, start: { m: 1 }, end: { m: 2 }, tickStart: 0, tickEnd: 1920 }] }],
+    })
+    const { atoms } = buildGapEvidenceAndKnots(model, scene.solver, 0, model.durationSec, scene.world, DEFAULT_DIRECTOR_PARAMS)
+    expect(atoms.length).toBeGreaterThan(0)
+    for (const atom of atoms) {
+      expect(atom.clauses.filter(c => c.source === 'motif').map(c => c.blocks)).toEqual(expected)
+    }
+  })
+})
 
 describe('Inline radiation and auditory excitation', () => {
   it('covers the full descriptive table and modern ordinary and articulated grids under 15 KB', () => {
@@ -667,8 +700,8 @@ describe('Director soundness under changes of geometry and time partition', () =
 
   it('keeps an interior sliver of a sustained motif from creating a spurious decision', () => {
     const {model,solver,world} = stage(['CC','C-','-E'])
-    const cue = {kind:'motif' as const, id:'cue', perfTickStart:0, perfTickEnd:3840,
-      seqStart:0, seqEnd:1, weight:1, requirementBlockSets:[[0,1]], familyBlockIds:[]}
+    const cue = {id:'cue', perfTickStart:0, perfTickEnd:3840,
+      seqStart:0, seqEnd:1, weight:1, requirementBlockSets:[[0,1]]}
     for (const t of [4.6-5e-13,4.6+5e-13]) {
       const tl = buildGapEvidenceAndKnots({...model,cues:[cue]},solver,0,8,world,DEFAULT_DIRECTOR_PARAMS,[t])
       const sliver = tl.atoms.find(a=>a.sSec === Math.min(t,4.6))!
@@ -699,8 +732,8 @@ describe('Director soundness under changes of geometry and time partition', () =
 
   it('keeps physical scores and clusters independent of mandatory, ceiling and motif knots', () => {
     const {model,solver,world,tl} = stage(['CCCC-----','-C------C','---G-----','----A---G'])
-    const cue = {kind:'motif' as const, id:'cue', perfTickStart:1234, perfTickEnd:6765,
-      seqStart:0, seqEnd:3, weight:1, requirementBlockSets:[[0,1]], familyBlockIds:[]}
+    const cue = {id:'cue', perfTickStart:1234, perfTickEnd:6765,
+      seqStart:0, seqEnd:3, weight:1, requirementBlockSets:[[0,1]]}
     const build = (m = model, params = DEFAULT_DIRECTOR_PARAMS, cuts: number[] = []) =>
       buildGapEvidenceAndKnots(m,solver,0,m.durationSec,world,params,cuts)
     for (const other of [
@@ -869,8 +902,8 @@ describe('Hard-clause grazing at a swap', () => {
     const start = 2.8000000000014
     const points = [4, 4 + 6e-13, 4 + 8e-13, 4 + 1.4e-12]
     const cue = (i: number, blocks: number[]) => ({
-      kind: 'motif' as const, id: String(i), perfTickStart: 1920+i, perfTickEnd: 1921+i,
-      seqStart: 1, seqEnd: 1, weight: 1, requirementBlockSets: [blocks], familyBlockIds: [],
+      id: String(i), perfTickStart: 1920+i, perfTickEnd: 1921+i,
+      seqStart: 1, seqEnd: 1, weight: 1, requirementBlockSets: [blocks],
     })
     for (const middle of [[2,1], [2,0], [2], []]) {
       const cues = [cue(0, [1,2]), cue(2, [1,2])]
@@ -888,8 +921,8 @@ describe('Hard-clause grazing at a swap', () => {
     for (const tied of [false, true]) {
       const scene = stage([source === 'unique' ? 'C-' : 'CC', 'C-', '-E'], 480, 4, tied)
       const { solver, world } = scene
-      const cue = { kind: 'motif' as const, id: 'incoming', perfTickStart: 1920, perfTickEnd: 3840,
-        seqStart: 1, seqEnd: 1, weight: 1, requirementBlockSets: [[2]], familyBlockIds: [] }
+      const cue = { id: 'incoming', perfTickStart: 1920, perfTickEnd: 3840,
+        seqStart: 1, seqEnd: 1, weight: 1, requirementBlockSets: [[2]] }
       const model = { ...scene.model, cues: source === 'motif' ? [cue] : [] }
       const notes = model.noteTable
       if (source === 'prominence') notes.flags[notes.blockIdx.indexOf(2)] |= NOTE_FLAG_PROMINENCE
@@ -934,8 +967,8 @@ describe('Motion across a destination knot', () => {
   const start = 2.8000000000014
   const finish = start + .6 + .6
   const params = DEFAULT_DIRECTOR_PARAMS
-  const outgoing = { kind: 'motif' as const, id: 'opening', perfTickStart: 0, perfTickEnd: 960,
-    seqStart: 0, seqEnd: 0, weight: 1, requirementBlockSets: [[1]], familyBlockIds: [] }
+  const outgoing = { id: 'opening', perfTickStart: 0, perfTickEnd: 960,
+    seqStart: 0, seqEnd: 0, weight: 1, requirementBlockSets: [[1]] }
 
   function swap(kind: 'unique' | 'prominence' | 'motif' | 'or' | 'free' | 'disjoint', tied = false) {
     const scene = stage([kind === 'unique' ? 'C-' : 'CC', 'C-', '-E'], 480, 4, tied)
