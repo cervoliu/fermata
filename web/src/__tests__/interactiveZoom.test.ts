@@ -5,6 +5,11 @@ import {
   StaffSignatureEvent,
 } from '../plugins/score-verovio/staffGutter'
 
+type TextMetricsMock = {
+  getComputedTextLength: () => number
+  getSubStringLength: (start: number, n: number) => number
+}
+
 describe('staffGutter interactive zoom metric throttling & exact placement', () => {
   function makeGutterFixture(staffCount = 6) {
     const stageEl = document.createElement('div')
@@ -35,11 +40,12 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
 
     const gutter = createStaffGutterController(stageEl, null, 'zoom-test', staffGeoms, timelines)
 
-    // Spy on getComputedTextLength across all row <text> elements
+    // Spy on getComputedTextLength across all row <text> elements (~4.3 px per character at 12 px)
     const getTextLenSpy = vi.fn(() => 95)
     for (const row of gutter.rows) {
-      ;(row.labelText as unknown as { getComputedTextLength: () => number }).getComputedTextLength =
-        getTextLenSpy
+      const el = row.labelText as unknown as TextMetricsMock
+      el.getComputedTextLength = getTextLenSpy
+      el.getSubStringLength = (_start, n) => (n * 95) / 22
     }
 
     return { stageEl, staffGeoms, gutter, getTextLenSpy }
@@ -167,6 +173,35 @@ describe('staffGutter interactive zoom metric throttling & exact placement', () 
 
     gutter.updateScaleAndPlacement(0.045, 104, 900, { deltaY, opacity, visible })
     expect(getTextLenSpy.mock.calls.length).toBe(0)
+
+    stageEl.remove()
+  })
+
+  it('wraps a long label onto two lines at its staff size instead of shrinking every row', () => {
+    const { stageEl, staffGeoms, gutter } = makeGutterFixture(2)
+    const pxPerChar = 95 / 22
+    for (const row of gutter.rows) {
+      const el = row.labelText as unknown as TextMetricsMock
+      el.getComputedTextLength = () => (row.labelText.textContent ?? '').length * pxPerChar
+      el.getSubStringLength = (_start, n) => n * pxPerChar
+    }
+    gutter.updateLabels(['Horn 1–4 in F (1)', 'Viola'])
+    const deltaY = new Float32Array(staffGeoms.length)
+    const opacity = new Float32Array(staffGeoms.length).fill(1)
+    const visible = new Uint8Array(staffGeoms.length).fill(1)
+    // 240 px leaves ~88 px for the label: too narrow for the horn on one line at 21.6 px.
+    gutter.updateLayout(240, 900, 0.06, 100, { deltaY, opacity, visible })
+
+    const [horn, viola] = gutter.rows
+    expect(Array.from(horn.labelText.children, (t) => t.textContent)).toEqual(['Horn 1–4', 'in F (1)'])
+    expect(viola.labelText.children.length).toBe(0)
+    expect(horn.labelText.getAttribute('font-size')).toBe('21.6')
+    expect(viola.labelText.getAttribute('font-size')).toBe('21.6')
+
+    // A wider gutter fits the horn on one line again.
+    gutter.updateLayout(400, 900, 0.06, 100, { deltaY, opacity, visible })
+    expect(horn.labelText.children.length).toBe(0)
+    expect(horn.labelText.textContent).toBe('Horn 1–4 in F (1)')
 
     stageEl.remove()
   })

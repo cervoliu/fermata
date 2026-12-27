@@ -881,6 +881,10 @@ export function createStaffGutterController(
   const LABEL_REF_FONT_SIZE = 12
   const SIG_REF_MINI_H = 20
   const rowEmWidth = new Float64Array(rows.length).fill(Number.NaN)
+  /** Em-width of the wider line when the label is wrapped onto two lines (= rowEmWidth if it cannot wrap). */
+  const rowWrapEmWidth = new Float64Array(rows.length).fill(Number.NaN)
+  const rowLabel = rows.map((row) => row.labelText.textContent ?? '')
+  const rowWrapped = new Uint8Array(rows.length)
   const rowSigRenderedEvent: Array<StaffSignatureEvent | null> = new Array(rows.length).fill(null)
   const rowSigBuilt = new Uint8Array(rows.length)
 
@@ -895,19 +899,57 @@ export function createStaffGutterController(
   const computeSigScale = (row: GutterRowHandle, scale: number): number =>
     staffPxOf(row, scale) / SIG_REF_MINI_H
 
+  /** Where a long label wraps: before its transposition ("Horn 1–4 | in F (1)"), else at the space nearest the middle. */
+  const wrapBreakOf = (txt: string): number => {
+    const inIdx = txt.indexOf(' in ')
+    if (inIdx > 0) return inIdx
+    let best = -1
+    for (let i = txt.indexOf(' '); i >= 0; i = txt.indexOf(' ', i + 1)) {
+      if (best < 0 || Math.abs(i - txt.length / 2) < Math.abs(best - txt.length / 2)) best = i
+    }
+    return best
+  }
+
+  const setLabelLines = (row: GutterRowHandle, wrap: boolean) => {
+    const i = row.staffIdx
+    if (rowWrapped[i] === (wrap ? 1 : 0)) return
+    rowWrapped[i] = wrap ? 1 : 0
+    const txt = rowLabel[i]
+    if (!wrap) {
+      row.labelText.textContent = txt
+      return
+    }
+    const brk = wrapBreakOf(txt)
+    row.labelText.textContent = ''
+    for (const line of [txt.slice(0, brk), txt.slice(brk + 1)]) {
+      const tspan = document.createElementNS(SVG_NS, 'tspan')
+      tspan.textContent = line
+      row.labelText.appendChild(tspan)
+    }
+  }
+
   const measureRowEmWidth = (row: GutterRowHandle): number => {
     const cached = rowEmWidth[row.staffIdx]
     if (Number.isFinite(cached)) return cached
     // Never cache 0 while a row is hidden (display:none returns 0 in real browsers); retry on reveal.
     if (row.rowGroup.style.display === 'none') return 0
-    const txt = (row.labelText.textContent ?? '').trim()
-    if (!txt) return 0
+    const txt = rowLabel[row.staffIdx]
+    if (!txt.trim()) return 0
     try {
+      setLabelLines(row, false)
       row.labelText.setAttribute('font-size', String(LABEL_REF_FONT_SIZE))
       const textW = row.labelText.getComputedTextLength()
       if (Number.isFinite(textW) && textW > 0) {
         const em = textW / LABEL_REF_FONT_SIZE
+        const brk = wrapBreakOf(txt)
         rowEmWidth[row.staffIdx] = em
+        rowWrapEmWidth[row.staffIdx] =
+          brk < 0
+            ? em
+            : Math.max(
+                row.labelText.getSubStringLength(0, brk),
+                row.labelText.getSubStringLength(brk + 1, txt.length - brk - 1)
+              ) / LABEL_REF_FONT_SIZE
         return em
       }
       return 0
@@ -922,21 +964,22 @@ export function createStaffGutterController(
   const ICON_TO_LABEL_GAP = 10
   let curIconColLeftX = ICON_MIN_LEFT_X
 
-  // All rows share one label size at a given scale: staff-relative, capped so the longest label fits.
-  let curLabelFont = 12
-  const computeLabelFont = (scale: number): number => {
-    let font = labelFontFor(fiveLineH * scale)
-    for (let i = 0; i < rows.length; i++) {
-      const em = rowEmWidth[i]
-      if (!Number.isFinite(em) || em <= 0) continue
-      const row = rows[i]
-      const iconSize = iconSizeFor(staffPxOf(row, scale))
-      const scaledSigW = showSignatures ? sigColWidth * computeSigScale(row, scale) : 0
-      const labelRightX = showSignatures ? curGutterW - 4 - scaledSigW - 6 : curGutterW - 10
-      const maxLabelW = Math.max(36, labelRightX - (ICON_MIN_LEFT_X + iconSize + 7))
-      font = Math.min(font, maxLabelW / em)
-    }
-    return Math.max(9, font)
+  // Each label takes its staff-relative size. One that does not fit wraps onto two lines (once the
+  // staff is tall enough to hold them) and shrinks only as far as it must, never below 9 px.
+  const fitLabel = (row: GutterRowHandle, scale: number) => {
+    const staffPx = staffPxOf(row, scale)
+    const iconSize = iconSizeFor(staffPx)
+    // Account for scaled signature width so enlarged mini-staves/clefs NEVER overlap instrument labels
+    const scaledSigW = showSignatures ? sigColWidth * computeSigScale(row, scale) : 0
+    const rightX = showSignatures ? curGutterW - 4 - scaledSigW - 6 : curGutterW - 10
+    const maxW = Math.max(36, rightX - (ICON_MIN_LEFT_X + iconSize + 7))
+    const em = rowEmWidth[row.staffIdx]
+    const target = labelFontFor(staffPx)
+    if (!(em * target > maxW)) return { rightX, font: target, wrap: false, width: em * target }
+    const wrap = target > 9 && rowWrapEmWidth[row.staffIdx] < em
+    const lineEm = wrap ? rowWrapEmWidth[row.staffIdx] : em
+    const font = Math.max(9, Math.min(target, maxW / lineEm))
+    return { rightX, font, wrap, width: lineEm * font }
   }
 
   const computeIconColumnLeftX = (scale: number): number => {
@@ -946,12 +989,8 @@ export function createStaffGutterController(
       const em = rowEmWidth[i]
       if (!Number.isFinite(em) || em <= 0) continue
       const row = rows[i]
-      const staffPx = staffPxOf(row, scale)
-      const iconSize = iconSizeFor(staffPx)
-      const scaledSigW = showSignatures ? sigColWidth * computeSigScale(row, scale) : 0
-      const labelRightX = showSignatures ? curGutterW - 4 - scaledSigW - 6 : curGutterW - 10
-      const renderedW = em * curLabelFont
-      const candidate = labelRightX - renderedW - ICON_TO_LABEL_GAP - iconSize
+      const fit = fitLabel(row, scale)
+      const candidate = fit.rightX - fit.width - ICON_TO_LABEL_GAP - iconSizeFor(staffPxOf(row, scale))
       if (candidate < minCandidate) minCandidate = candidate
     }
     if (!Number.isFinite(minCandidate)) return ICON_MIN_LEFT_X
@@ -972,16 +1011,22 @@ export function createStaffGutterController(
       row.iconUse.style.display = 'none'
     }
 
-    // Account for scaled signature width so enlarged mini-staves/clefs NEVER overlap instrument labels
-    const scaledSigW = showSignatures ? sigColWidth * computeSigScale(row, scale) : 0
-    const labelRightX = showSignatures ? curGutterW - 4 - scaledSigW - 6 : curGutterW - 10
-
     measureRowEmWidth(row)
-    const fontSize = curLabelFont
-
-    row.labelText.setAttribute('x', labelRightX.toFixed(1))
-    row.labelText.setAttribute('font-size', fontSize.toFixed(1))
-    row.labelText.setAttribute('y', (fontSize * 0.34).toFixed(1))
+    const { rightX, font, wrap } = fitLabel(row, scale)
+    setLabelLines(row, wrap)
+    row.labelText.setAttribute('x', rightX.toFixed(1))
+    row.labelText.setAttribute('font-size', font.toFixed(1))
+    const baseline = font * 0.34
+    if (!wrap) {
+      row.labelText.setAttribute('y', baseline.toFixed(1))
+      return
+    }
+    // Two lines centred on the staff, 1.1 em apart.
+    const [first, second] = row.labelText.children
+    first.setAttribute('x', rightX.toFixed(1))
+    first.setAttribute('y', (baseline - font * 0.55).toFixed(1))
+    second.setAttribute('x', rightX.toFixed(1))
+    second.setAttribute('y', (baseline + font * 0.55).toFixed(1))
   }
 
   const applyRowSignatureTransform = (row: GutterRowHandle, scale: number) => {
@@ -1111,7 +1156,6 @@ export function createStaffGutterController(
 
     // Cached em-width & geometric signature transforms make continuous per-frame updates O(S)
     // with zero synchronous DOM text reads or node allocations in both interactive and capture modes.
-    curLabelFont = computeLabelFont(nextScale)
     const nextIconColLeftX = computeIconColumnLeftX(nextScale)
     const iconColChanged = nextIconColLeftX !== curIconColLeftX
     curIconColLeftX = nextIconColLeftX
@@ -1208,7 +1252,6 @@ export function createStaffGutterController(
       measureRowEmWidth(row)
       if (!Number.isFinite(rowEmWidth[i])) hasUnmeasured = true
     }
-    curLabelFont = computeLabelFont(scale)
     curIconColLeftX = computeIconColumnLeftX(scale)
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]
@@ -1363,13 +1406,14 @@ export function createStaffGutterController(
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]
       const next = labels[i] ?? row.geom.label
-      if (row.labelText.textContent !== next) {
+      if (rowLabel[i] !== next) {
+        rowLabel[i] = next
+        rowWrapped[i] = 0
         row.labelText.textContent = next
         rowEmWidth[i] = Number.NaN
       }
       measureRowEmWidth(row)
     }
-    curLabelFont = computeLabelFont(curScale)
     curIconColLeftX = computeIconColumnLeftX(curScale)
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]
