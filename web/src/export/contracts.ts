@@ -26,6 +26,18 @@ export type ExportPresetId =
 
 export type EditorialCardScope = 'work' | 'movement'
 
+export interface CoverCardSpec {
+  scope: EditorialCardScope
+  composer?: string
+  workTitle: string
+  movementTitle?: string
+  recordingCredit?: string
+}
+
+export interface FermataCoverBridge {
+  renderCover(card: CoverCardSpec): Promise<{ ready: true }>
+}
+
 export interface TitleCardSpec {
   scope?: EditorialCardScope
   durationSec: number
@@ -397,6 +409,7 @@ declare global {
     __renderAt?: (timeSec: number) => RenderFrame
     __fermataScoreReady?: boolean
     __fermataCapture?: FermataCaptureBridge
+    __fermataCover?: FermataCoverBridge
     __fermataPrep?: FermataCliPrepBridge
   }
 }

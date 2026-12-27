@@ -10,6 +10,7 @@ import {
 } from '../export/snapshot'
 import { SegmentedRadio } from '../layout/SegmentedRadio'
 import { CaptureCoordinator } from '../render/CaptureCoordinator'
+import { CoverApp } from '../render/CoverApp'
 import { EditorialOverlays } from '../render/EditorialOverlays'
 
 const SAMPLE_XML = `<?xml version="1.0" encoding="UTF-8"?>
@@ -594,4 +595,41 @@ describe('export/snapshot & CaptureCoordinator', () => {
     }
   })
 
+})
+
+it('commits borderless work and movement covers before awaiting Newsreader', async () => {
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  const load = vi.fn(async () => {
+    expect(container.querySelector('[data-fermata-cover-card]')).toBeTruthy()
+    return []
+  })
+  const fonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+  Object.defineProperty(document, 'fonts', { configurable: true, value: { load, ready: Promise.resolve() } })
+  try {
+    await act(() => root.render(<CoverApp />))
+    await act(async () => {
+      expect(await window.__fermataCover!.renderCover({
+        scope: 'work', workTitle: 'Symphony', recordingCredit: 'A / B ／ C',
+      })).toEqual({ ready: true })
+    })
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('h1')?.classList.contains('text-[132px]')).toBe(true)
+    expect(container.textContent).toContain('B · C')
+    expect(container.querySelector('[data-fermata-title-card]')).toBeNull()
+    const movement = {
+      scope: 'movement' as const, workTitle: '曲'.repeat(16), movementTitle: 'I. First', tempoMarking: 'Hidden',
+    }
+    await act(async () => { await window.__fermataCover!.renderCover(movement) })
+    expect(container.querySelector('h1')?.classList.contains('text-[98px]')).toBe(true)
+    expect(container.textContent).toContain('I. First')
+    expect(container.textContent).not.toContain('Hidden')
+    expect(container.querySelector('[class*="hairline"]')).toBeNull()
+  } finally {
+    await act(() => root.unmount())
+    container.remove()
+    if (fonts) Object.defineProperty(document, 'fonts', fonts)
+    else Reflect.deleteProperty(document, 'fonts')
+  }
 })

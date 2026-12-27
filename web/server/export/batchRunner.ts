@@ -18,6 +18,7 @@ import {
   formatExportEtaRange,
 } from '../../src/export/framePlan'
 import {
+  buildCoverCardSpec,
   buildEditorialSettingsForExport,
   editorialForWorkMovement,
   resolveSharedWorkRecordingCredit,
@@ -29,6 +30,8 @@ import {
   resolveCanonicalWorkAudioRefFromDiskPath,
   resolveWorkRecordingAudioPath,
 } from '../workAlignment'
+import { captureCoverPagePng } from './browserDriver'
+import { deriveCoverFilename, writeCoverPngAtomically } from './cover'
 import { computeWorkerBudget, probeExportHealth } from './capabilities'
 import { CheckpointStore, sha256FileAsync } from './checkpointStore'
 import { prepareMovementSessionViaBrowser } from './cliPrep'
@@ -139,6 +142,7 @@ export interface RunBatchParams {
   presetId: ExportPresetId
   editorial?: ExportEditorialSettings
   editorialFlags?: EditorialFlagOverrides
+  coverOverride?: boolean
   output?: BatchOutputSpec
   continueOnError?: boolean
   items?: BatchItemSpec[]
@@ -645,12 +649,12 @@ function resolveEffectiveEditorial(params: {
   })
 }
 
-function safeBestEffortCleanup(fn: () => void, label: string, log: (msg: string) => void): void {
+function bestEffortPostCommit(fn: () => void, label: string, log: (msg: string) => void): void {
   try {
     fn()
   } catch (err) {
     log(
-      `[fermata-export] Warning: post-commit cleanup failed (${label}): ${err instanceof Error ? err.message : String(err)}`
+      `[fermata-export] Warning: post-commit step failed (${label}): ${err instanceof Error ? err.message : String(err)}`
     )
   }
 }
@@ -776,6 +780,10 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
 
           return {
             itemId,
+            ...(resolvedOutput.kind === 'split' ? {
+              generateCover: params.coverOverride ?? (itemScope.kind === 'full'),
+              recordingCredit: params.editorialFlags?.recordingCredit,
+            } : {}),
             jobId: buildCliItemJobId(runId, idx),
             label: spec.recordingLabel || chapterTitleOverride || spec.movementId || itemId,
             chapterTitle: chapterTitleOverride || spec.movementId || `Part ${idx + 1}`,
@@ -802,6 +810,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         })
       )
 
+      let workOutput: CliWorkOutputPlan | undefined
       if (resolvedOutput.kind === 'chaptered') {
         const labelHints = await Promise.all(
           items.map((it) => resolveNodeRecordingLabelHint(params.webRoot, it))
@@ -821,19 +830,16 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         for (let i = 0; i < items.length; i++) {
           items[i].prepSpec.editorial = editorialForWorkMovement(workEditorial, i, items.length)
         }
+        workOutput = {
+          outputFilename: resolvedOutput.filename,
+          title: resolvedOutput.title,
+          artist: resolvedOutput.artist,
+          album: resolvedOutput.album,
+          recordingCredit: sharedCredit,
+          generateCover: params.coverOverride ?? true,
+          status: 'pending',
+        }
       }
-
-      const workOutput: CliWorkOutputPlan | undefined =
-        resolvedOutput.kind === 'chaptered'
-          ? {
-              ...(resolvedOutput.filename ? { outputFilename: resolvedOutput.filename } : {}),
-              ...(resolvedOutput.title ? { title: resolvedOutput.title } : {}),
-              ...(resolvedOutput.artist ? { artist: resolvedOutput.artist } : {}),
-              ...(resolvedOutput.album ? { album: resolvedOutput.album } : {}),
-              ...(resolvedOutput.recordingCredit ? { recordingCredit: resolvedOutput.recordingCredit } : {}),
-              status: 'pending',
-            }
-          : undefined
 
       state = {
         stateVersion: CLI_RUN_STATE_VERSION,
@@ -855,6 +861,30 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
       saveCliRunState(runPaths, state)
     }
 
+    const origin = server.origin
+    async function publishCover(output: CliWorkOutputPlan | CliRunItemState) {
+      if (!output.generateCover) return
+      const artifact = output.artifact!
+      const target = deriveCoverFilename(artifact.path)
+      if (artifact.cover && fs.existsSync(target)) return
+      try {
+        const png = await captureCoverPagePng({
+          browserPath: browser.executablePath!,
+          origin,
+          card: output.coverCard!,
+          deviceScaleFactor: state.resolution === '4k' ? 2 : 1,
+        })
+        artifact.cover = writeCoverPngAtomically(target, png)
+        delete artifact.coverWarning
+        log(`[fermata-export] Cover ready: ${target}`)
+      } catch (err) {
+        delete artifact.cover
+        artifact.coverWarning = err instanceof Error ? err.message : String(err)
+        log(`[fermata-export] Warning: cover failed for ${artifact.filename}: ${artifact.coverWarning}`)
+      }
+      bestEffortPostCommit(() => saveCliRunState(runPaths, state), 'save cover result', log)
+    }
+
     const ac = new AbortController()
     const onExternalAbort = () => ac.abort()
     params.signal?.addEventListener('abort', onExternalAbort, { once: true })
@@ -865,6 +895,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
       if (state.outputMode === 'chaptered') {
         const workOutput = state.workOutput!
         if (await isCompletedArtifactIntact(workOutput)) {
+          await publishCover(workOutput)
           log(`[fermata-export] Skipping already completed full-work MP4: ${workOutput.artifact!.path}`)
           return state
         }
@@ -956,6 +987,9 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             fps: state.fps,
             jobId: `exp_${state.runId.replace(/^run_/, '')}`,
           })
+        }
+        if (workOutput.generateCover) {
+          workOutput.coverCard ??= buildCoverCardSpec(firstSnap.movement, 'work', workOutput.recordingCredit ?? '')
         }
         workOutput.status = 'rendering'
         workOutput.error = undefined
@@ -1077,8 +1111,9 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             ...(res.artifact.chapterWarnings ? { chapterWarnings: res.artifact.chapterWarnings } : {}),
           }
           saveCliRunState(runPaths, state)
+          await publishCover(workOutput)
 
-          safeBestEffortCleanup(
+          bestEffortPostCommit(
             () => {
               for (const it of state.items) {
                 checkpoints.deleteCheckpoint(it.jobId)
@@ -1128,6 +1163,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         const { prepSpec } = item
 
         if (await isCompletedArtifactIntact(item)) {
+          await publishCover(item)
           log(`[fermata-export] [${i + 1}/${state.items.length}] Skipping completed: ${item.label}`)
           continue
         }
@@ -1198,6 +1234,14 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
               ? `${workTitle} (${prepSpec.recordingLabel})`
               : workTitle
             item.chapterTitle = prepSpec.chapterTitleOverride || session.snapshot.movement.title
+          }
+
+          if (item.generateCover) {
+            const { movement, recording, editorial } = session.snapshot
+            item.coverCard ??= buildCoverCardSpec(movement, 'movement', recording.label, {
+              ...editorial?.titleCard,
+              recordingCredit: item.recordingCredit ?? editorial?.titleCard?.recordingCredit,
+            })
           }
 
           if (!item.plan) {
@@ -1307,8 +1351,9 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             }
             item.error = undefined
             saveCliRunState(runPaths, state)
+            await publishCover(item)
 
-            safeBestEffortCleanup(
+            bestEffortPostCommit(
               () => {
                 checkpoints.deleteCheckpoint(item.jobId)
                 sessions.deleteInternal(session.sessionId)

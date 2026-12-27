@@ -216,6 +216,11 @@ cd web && npm run dev
      - 默认直接合成**单个**内嵌 `FFMETADATA1` 章节与连续 48 kHz 无缝音频的完整 MP4，并伴生 `<成片名>.chapters.txt`（可直接粘贴至 YouTube 简介 / B 站章节分段；零散乐章 MP4 不会污染输出目录）；可用 `--output <full.mp4>` 指定输出文件名，用 `--no-cards` / `--no-title-card` / `--no-outro-card` 关闭默认整曲片头/片尾；
      - 不传音频参数时默认等价 `--recording auto`（仅当乐章内恰有 1 版已对齐且无冲突的录音时自动选中；多版本时需显式指定 `--recording <stem>`，0 版或未对齐直接快速报错；确实需要无声演示时钟导出时必须显式传 `--silent`）；
      - 长作品按 ~10s 分片并行渲染并落盘每乐章检查点，支持中断后**断点续传**（`resume --run <runId>`）；成片默认输出到 `recordings/exports/`（或 `FERMATA_EXPORTS_DIR`）。
+     - 整曲和完整乐章默认在 MP4 旁生成同分辨率的 `*.cover.png`，独立于 `--no-cards`。用 `--no-cover` 关闭，样片或小节片段用 `--cover` 开启。封面失败时保留成片，检查 `artifact.coverWarning`，用 `resume --run <runId>` 补齐缺失的封面。
+     - 单独出封面只需作品元数据、已构建的前端与 Chromium。省略 `--movement` 出整曲封面。用 `--recording-credit` 指定署名（斜线分隔，空字符串隐藏），省略时核对默认对齐文件的署名。可用 `--output <file.png>` 指定文件。
+       ```bash
+       node web/dist-cli/fermata-export.mjs cover --work <work-id> --movement <mvt> --locale zh-CN --resolution 4k --out-dir recordings/exports --json
+       ```
 2. **按需逐乐章分 P 导出（显式 opt-in）**：
    - 如确需为每个乐章输出独立 MP4（且各自附带乐章级片头/片尾），在 CLI 传入 `--split-movements`：
      ```bash

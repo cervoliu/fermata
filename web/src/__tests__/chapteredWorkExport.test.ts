@@ -32,6 +32,7 @@ import {
   scoreFrameMediaTimeSec,
 } from '../export/framePlan'
 import {
+  buildCoverCardSpec,
   buildEditorialSettingsForExport,
   editorialForWorkMovement,
   resolveDefaultEditorialPolicy,
@@ -568,4 +569,23 @@ describe('chaptered full-work default export architecture', () => {
     45_000
   )
 
+})
+
+it('shares normalized cover text with video titles while keeping movement tempo video-only', () => {
+  const bundle = {
+    work: { workId: 'demo', composer: 'Composer · dates / alias', title: 'Work', movements: [] },
+    title: 'Movement', tempoMarking: 'Allegro',
+  }
+  for (const scope of ['work', 'movement'] as const) {
+    const card = buildCoverCardSpec(bundle, scope, ' Credit ')
+    const video = resolveEditorialSettings({
+      bundle, recordingLabel: ' Credit ', editorial: { titleCard: { scope, durationSec: 3 } },
+    })
+    expect(card).toEqual({
+      scope, composer: 'Composer', workTitle: 'Work', recordingCredit: 'Credit',
+      ...(scope === 'movement' ? { movementTitle: 'Movement' } : {}),
+    })
+    expect(video?.titleCard).toMatchObject(card)
+    expect(video?.titleCard?.tempoMarking).toBe(scope === 'work' ? undefined : 'Allegro')
+  }
 })

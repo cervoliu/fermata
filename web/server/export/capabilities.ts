@@ -150,7 +150,7 @@ async function checkPlaywrightCoreLoadable(): Promise<{ ok: true } | { ok: false
   }
 }
 
-async function discoverBrowser(): Promise<DiscoveredBrowser> {
+export async function discoverBrowser(): Promise<DiscoveredBrowser> {
   // 1. Explicit env override
   const envPath = process.env.FERMATA_BROWSER_PATH?.trim()
   if (envPath && (await isExecutableFile(envPath))) {

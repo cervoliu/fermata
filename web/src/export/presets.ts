@@ -6,6 +6,7 @@ import {
 } from '../core/types'
 import type {
   AttributionSpec,
+  CoverCardSpec,
   EditorialCardScope,
   ExportEditorialSettings,
   ExportPresetId,
@@ -264,6 +265,25 @@ export function resolveSharedWorkRecordingCredit(
   return normalized.length === 1 ? normalized[0] : ''
 }
 
+export function buildCoverCardSpec(
+  bundle: { work: { composer: string; title: string }; title: string },
+  scope: EditorialCardScope,
+  recordingLabel: string,
+  overrides?: Partial<CoverCardSpec>
+): CoverCardSpec {
+  const composer = bundle.work.composer.split(' / ')[0].split(' · ')[0].trim()
+  const recordingCredit = cleanOptionalText(overrides?.recordingCredit, recordingLabel)
+  return {
+    scope,
+    composer: cleanRequiredText(overrides?.composer, composer),
+    workTitle: cleanRequiredText(overrides?.workTitle, bundle.work.title),
+    ...(scope === 'movement'
+      ? { movementTitle: cleanRequiredText(overrides?.movementTitle, bundle.title) }
+      : {}),
+    ...(recordingCredit ? { recordingCredit } : {}),
+  }
+}
+
 /**
  * Freeze all optional title/outro/attribution text fields into concrete strings so
  * render fingerprints and resume runs never depend on future default-template changes.
@@ -276,35 +296,19 @@ export function resolveEditorialSettings(params: {
   const { bundle, recordingLabel, editorial } = params
   if (!editorial) return undefined
 
-  const composerDefault = bundle.work.composer.split(' / ')[0].split(' · ')[0].trim()
-
   let titleCard: TitleCardSpec | undefined
   if (editorial.titleCard) {
     const scope: EditorialCardScope = editorial.titleCard.scope ?? 'movement'
     const durationSec = Math.max(0.5, Math.min(15, editorial.titleCard.durationSec))
     const rawFade = editorial.titleCard.fadeOutSec ?? DEFAULT_TITLE_CARD_FADEOUT_SEC
     const fadeOutSec = Math.max(0, Math.min(durationSec * 0.5, rawFade))
-    const recordingCredit = cleanOptionalText(editorial.titleCard.recordingCredit, recordingLabel)
-    if (scope === 'work') {
-      titleCard = {
-        scope: 'work',
-        durationSec,
-        fadeOutSec,
-        composer: cleanRequiredText(editorial.titleCard.composer, composerDefault),
-        workTitle: cleanRequiredText(editorial.titleCard.workTitle, bundle.work.title),
-        ...(recordingCredit ? { recordingCredit } : {}),
-      }
-    } else {
-      titleCard = {
-        scope: 'movement',
-        durationSec,
-        fadeOutSec,
-        composer: cleanRequiredText(editorial.titleCard.composer, composerDefault),
-        workTitle: cleanRequiredText(editorial.titleCard.workTitle, bundle.work.title),
-        movementTitle: cleanRequiredText(editorial.titleCard.movementTitle, bundle.title),
-        tempoMarking: cleanOptionalText(editorial.titleCard.tempoMarking, bundle.tempoMarking ?? ''),
-        ...(recordingCredit ? { recordingCredit } : {}),
-      }
+    titleCard = {
+      ...buildCoverCardSpec(bundle, scope, recordingLabel, editorial.titleCard),
+      durationSec,
+      fadeOutSec,
+      ...(scope === 'movement'
+        ? { tempoMarking: cleanOptionalText(editorial.titleCard.tempoMarking, bundle.tempoMarking ?? '') }
+        : {}),
     }
   }
 

@@ -25,6 +25,7 @@ import {
   readBundleRenderRecipe,
   type PortableRenderRecipe,
 } from '../export/sessionStore'
+import { generateStandaloneCover } from '../export/cover'
 import { discoverMovementRecordings } from '../workAlignment'
 import { getAudioFileStem } from '../workPaths'
 import { listWorksCatalog } from '../worksPlugin'
@@ -121,6 +122,7 @@ export function parseEditorialFlagOverrides(
 function formatHelp(): string {
   return [
     'Usage:',
+    '  fermata-export cover --work <id> [--movement <mvt>] [--locale <locale>] [--recording-credit <text>] [--resolution 1080p|4k] [--out-dir <dir>] [--output <file.png>] [--json]',
     '  fermata-export inspect [--work <workId>]',
     '  fermata-export batch --work <workId> --movements <all|m1,m2> [--recording <stem|auto> | --audio-dir <dir> | --silent] [--output <full.mp4> | --split-movements]',
     '  fermata-export batch --manifest <batch.json> [options]',
@@ -136,13 +138,13 @@ function formatHelp(): string {
     '',
     'Options:',
     '  --work <id>            Work ID from bundled or FERMATA_WORKS_DIR catalog',
-    '  --movement <id>        Exact movement ID inside work.json (render mode)',
+    '  --movement <id>        Exact movement ID inside work.json (render or cover)',
     '  --movements <list>     Comma-separated movement IDs or "all" (batch mode)',
     '  --recording <stem|auto> Select recording from movements/<mvt>/audio/ (default: "auto", requiring exactly 1 aligned recording)',
     '  --silent               Explicitly export using the silent demo clock instead of a real recording',
     '  --manifest <file>      Batch manifest JSON file (batch mode)',
     '  --audio-dir <dir>      Legacy external directory of <movementId>.{flac,wav,mp3,m4a} files (batch shorthand)',
-    '  --output <file.mp4>    Explicit output filename for chaptered full-work MP4',
+    '  --output <file>        Chaptered work MP4 or standalone cover PNG',
     '  --split-movements      Export independent per-movement MP4s instead of a single chaptered MP4',
     '  --continue-on-error    Continue remaining split batch items when one fails',
     '  --bundle <dir>         Render directly from a portable session directory',
@@ -150,7 +152,7 @@ function formatHelp(): string {
     '  --audio <file>         Explicit external recording audio file (FLAC/WAV/MP3/M4A)',
     '  --alignment <file>     Explicit alignment JSON (otherwise reads work alignments/<stem>.json + .override.json)',
     '  --label <text>         Recording label override',
-    '  --recording-credit <t> Work-level title/outro recording credit override (empty string suppresses credit)',
+    '  --recording-credit <t> Title, outro and cover credit override (empty string suppresses credit)',
     '  --locale <code>        Locale code (default: en)',
     '  --preset <id>          concert-score | condensed-commentary | clean-paged (default: concert-score)',
     '  --edition <ed>         condensed | full',
@@ -166,6 +168,7 @@ function formatHelp(): string {
     '  --no-title-card        Disable title card',
     '  --outro-card           Force Urtext outro card ON',
     '  --no-outro-card        Disable outro card',
+    '  --cover / --no-cover  Write a sibling .cover.png (default for full exports, independent of --no-cards)',
     '  --no-cards             Disable both title and outro cards',
     '  --title-duration <sec> Title card duration in seconds (0.5–15, default 3.0)',
     '  --outro-duration <sec> Outro card duration in seconds (0.5–15, default 2.5)',
@@ -311,6 +314,8 @@ export async function runCliMain(argv: string[]): Promise<number> {
       'no-title-card': { type: 'boolean' },
       'outro-card': { type: 'boolean' },
       'no-outro-card': { type: 'boolean' },
+      cover: { type: 'boolean' },
+      'no-cover': { type: 'boolean' },
       'no-cards': { type: 'boolean' },
       'title-duration': { type: 'string' },
       'outro-duration': { type: 'string' },
@@ -382,6 +387,26 @@ export async function runCliMain(argv: string[]): Promise<number> {
       return { filename: base, outDir: resolvedDir }
     }
     return { filename: base, outDir: explicitOutDir }
+  }
+
+  if (values.cover && values['no-cover']) throw new Error('Cannot combine --cover with --no-cover.')
+  const coverOverride = values['no-cover'] ? false : values.cover
+
+  if (command === 'cover') {
+    if (!values.work) throw new Error('cover requires --work <id>.')
+    const { filename, outDir } = resolveOutputFlagPaths(values.output, values['out-dir'])
+    const result = await generateStandaloneCover({
+      webRoot,
+      workId: values.work,
+      movementId: values.movement,
+      locale: values.locale as LocaleCode,
+      recordingCredit: values['recording-credit'],
+      resolution: parseResolutionFlag(values.resolution ?? '1080p'),
+      outDir,
+      output: filename,
+    })
+    process.stdout.write(`${values.json ? JSON.stringify(result, null, 2) : result.path}\n`)
+    return 0
   }
 
   const ac = new AbortController()
@@ -516,6 +541,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
         locale: (values.locale || 'en') as LocaleCode,
         presetId,
         editorialFlags,
+        coverOverride,
         output: { kind: 'split' },
         items: [item],
         signal: ac.signal,
@@ -576,6 +602,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
           presetId: mf.presetId ?? presetId,
           editorial: mf.editorial,
           editorialFlags,
+          coverOverride,
           output: explicitOutput,
           continueOnError: values['continue-on-error'] || mf.continueOnError,
           items: mf.items,
@@ -648,6 +675,7 @@ export async function runCliMain(argv: string[]): Promise<number> {
         locale: (values.locale || 'en') as LocaleCode,
         presetId,
         editorialFlags,
+        coverOverride,
         output: outputSpec,
         continueOnError: values['continue-on-error'],
         items,

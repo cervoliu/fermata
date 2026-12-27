@@ -2,6 +2,7 @@ import type {
   CaptureReady,
   CaptureReceipt,
   CaptureRequest,
+  CoverCardSpec,
   FermataCaptureBridge,
   FramePlan,
 } from '../../src/export/contracts'
@@ -75,6 +76,97 @@ export function shouldAttachWorkerToken(
   )
 }
 
+async function launchChromium(executablePath: string, timeout = 20_000) {
+  let playwright: typeof import('playwright-core')
+  try {
+    playwright = await import('playwright-core')
+  } catch (err) {
+    throw new Error(
+      `playwright-core is not installed (${err instanceof Error ? err.message : String(err)}). Run npm install in web/.`
+    )
+  }
+
+  return playwright.chromium.launch({
+    headless: true,
+    executablePath,
+    chromiumSandbox: true,
+    timeout,
+    args: [
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--font-render-hinting=none',
+    ],
+  })
+}
+
+async function captureContext(
+  browser: import('playwright-core').Browser,
+  allowedOrigin: string,
+  plan: Pick<FramePlan, 'viewportWidth' | 'viewportHeight' | 'deviceScaleFactor'>,
+  worker?: { sessionId: string; workerToken: string }
+) {
+  const viewport = { width: plan.viewportWidth, height: plan.viewportHeight }
+  const context = await browser.newContext({
+    viewport,
+    screen: viewport,
+    deviceScaleFactor: plan.deviceScaleFactor,
+    colorScheme: 'light',
+    reducedMotion: 'reduce',
+    serviceWorkers: 'block',
+  })
+
+  // Strictly isolate network to exact local origin (no remote webfont races across parallel workers);
+  // attach worker token ONLY on the two exact GET hydration endpoints for this session.
+  await context.route('**/*', async (route) => {
+    const req = route.request()
+    const reqUrl = req.url()
+    if (!isAllowedCaptureRequestUrl(reqUrl, allowedOrigin)) {
+      await route.abort('blockedbyclient')
+      return
+    }
+    if (worker && shouldAttachWorkerToken(reqUrl, req.method(), allowedOrigin, worker.sessionId)) {
+      await route.continue({
+        headers: {
+          ...req.headers(),
+          'x-fermata-worker-token': worker.workerToken,
+        },
+      })
+      return
+    }
+    await route.continue()
+  })
+  return context
+}
+
+export async function captureCoverPagePng(params: {
+  browserPath: string
+  origin: string
+  card: CoverCardSpec
+  deviceScaleFactor: 1 | 2
+}): Promise<Buffer> {
+  const { browserPath, origin, card, deviceScaleFactor } = params
+  const browser = await launchChromium(browserPath)
+  try {
+    const context = await captureContext(browser, origin, {
+      viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor,
+    })
+    const page = await context.newPage()
+    await page.goto(`${origin}/?cover=1`, { waitUntil: 'domcontentloaded' })
+    await page.waitForFunction(() => Boolean((globalThis as Pick<Window, '__fermataCover'>).__fermataCover))
+    await page.evaluate((spec) =>
+      (globalThis as Pick<Window, '__fermataCover'>).__fermataCover!.renderCover(spec), card)
+    const png = await page.screenshot({ type: 'png', scale: 'device' })
+    const dimensions = parsePngDimensions(png)
+    if (dimensions?.width !== 1920 * deviceScaleFactor || dimensions.height !== 1080 * deviceScaleFactor) {
+      throw new Error('Unexpected cover PNG dimensions.')
+    }
+    return png
+  } finally {
+    await browser.close()
+  }
+}
+
 export async function launchCaptureBrowser(params: {
   browser: DiscoveredBrowser
   plan: FramePlan
@@ -91,30 +183,8 @@ export async function launchCaptureBrowser(params: {
     throw new Error('No compatible Chromium browser available for headless capture.')
   }
 
-  let playwright: typeof import('playwright-core')
-  try {
-    playwright = await import('playwright-core')
-  } catch (err) {
-    throw new Error(
-      `playwright-core is not installed (${err instanceof Error ? err.message : String(err)}). Run npm install in web/.`
-    )
-  }
-
-  const originUrl = new URL(params.serverOrigin)
-  const allowedOrigin = originUrl.origin
-
-  const browser = await playwright.chromium.launch({
-    headless: true,
-    executablePath: params.browser.executablePath,
-    chromiumSandbox: true,
-    timeout: params.launchTimeoutMs ?? 20_000,
-    args: [
-      '--disable-background-timer-throttling',
-      '--disable-backgrounding-occluded-windows',
-      '--disable-renderer-backgrounding',
-      '--font-render-hinting=none',
-    ],
-  })
+  const allowedOrigin = new URL(params.serverOrigin).origin
+  const browser = await launchChromium(params.browser.executablePath, params.launchTimeoutMs)
 
   if (params.signal?.aborted) {
     await browser.close().catch(() => {})
@@ -127,42 +197,7 @@ export async function launchCaptureBrowser(params: {
   params.signal?.addEventListener('abort', onLaunchAbort, { once: true })
 
   try {
-    const context = await browser.newContext({
-      viewport: {
-        width: params.plan.viewportWidth,
-        height: params.plan.viewportHeight,
-      },
-      screen: {
-        width: params.plan.viewportWidth,
-        height: params.plan.viewportHeight,
-      },
-      deviceScaleFactor: params.plan.deviceScaleFactor,
-      colorScheme: 'light',
-      reducedMotion: 'reduce',
-      serviceWorkers: 'block',
-    })
-
-    // Strictly isolate network to exact local origin (no remote webfont races across parallel workers);
-    // attach worker token ONLY on the two exact GET hydration endpoints for this session.
-    await context.route('**/*', async (route) => {
-      const req = route.request()
-      const reqUrl = req.url()
-      if (!isAllowedCaptureRequestUrl(reqUrl, allowedOrigin)) {
-        await route.abort('blockedbyclient')
-        return
-      }
-      if (shouldAttachWorkerToken(reqUrl, req.method(), allowedOrigin, params.sessionId)) {
-        await route.continue({
-          headers: {
-            ...req.headers(),
-            'x-fermata-worker-token': params.workerToken,
-          },
-        })
-        return
-      }
-      await route.continue()
-    })
-
+    const context = await captureContext(browser, allowedOrigin, params.plan, params)
     const page = await context.newPage()
     const pageErrors: string[] = []
     page.on('pageerror', (err) => {

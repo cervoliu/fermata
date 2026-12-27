@@ -6,26 +6,32 @@ import '@fontsource/newsreader/600.css'
 import '@fontsource/newsreader/400-italic.css'
 import '@fontsource/jetbrains-mono/400.css'
 import '@fontsource/jetbrains-mono/500.css'
-import { LocaleProvider } from './i18n/context'
-import { App } from './App'
-import { CliPrepApp } from './render/CliPrepApp'
-import { RenderSessionApp } from './render/RenderSessionApp'
+import { CoverApp } from './render/CoverApp'
 import './index.css'
 
 const params = new URLSearchParams(window.location.search)
 const renderSessionId = params.get('renderSession')?.trim()
-const isCliPrep = params.get('cliPrep') === '1'
+const root = ReactDOM.createRoot(document.getElementById('root')!)
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  renderSessionId ? (
-    <RenderSessionApp sessionId={renderSessionId} />
-  ) : isCliPrep ? (
-    <CliPrepApp />
-  ) : (
-    <React.StrictMode>
-      <LocaleProvider>
-        <App />
-      </LocaleProvider>
-    </React.StrictMode>
-  )
-)
+async function mount() {
+  if (params.get('cover') === '1') {
+    root.render(<CoverApp />)
+  } else if (renderSessionId) {
+    const { RenderSessionApp } = await import('./render/RenderSessionApp')
+    root.render(<RenderSessionApp sessionId={renderSessionId} />)
+  } else if (params.get('cliPrep') === '1') {
+    const { CliPrepApp } = await import('./render/CliPrepApp')
+    root.render(<CliPrepApp />)
+  } else {
+    const [{ App }, { LocaleProvider }] = await Promise.all([import('./App'), import('./i18n/context')])
+    root.render(
+      <React.StrictMode>
+        <LocaleProvider>
+          <App />
+        </LocaleProvider>
+      </React.StrictMode>
+    )
+  }
+}
+
+void mount()

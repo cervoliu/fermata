@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { ScoreEdition, ScoreScrollMode } from '../../src/core/types'
 import type {
+  CoverCardSpec,
   ExportChapterSummary,
   ExportEditorialSettings,
   ExportEncoder,
@@ -52,7 +53,18 @@ export interface CliPendingItemArtifact {
   durationSec: number
 }
 
-export interface CliRunItemState {
+interface CoverPlan {
+  generateCover?: boolean
+  coverCard?: CoverCardSpec
+  recordingCredit?: string
+}
+
+interface CoverResult {
+  cover?: { filename: string; path: string; bytes: number }
+  coverWarning?: string
+}
+
+export interface CliRunItemState extends CoverPlan {
   itemId: string
   jobId: string
   label: string
@@ -69,7 +81,7 @@ export interface CliRunItemState {
   renderFingerprint?: string
   status: CliRunItemStatus
   pendingArtifact?: CliPendingItemArtifact
-  artifact?: {
+  artifact?: CoverResult & {
     filename: string
     path: string
     bytes: number
@@ -81,12 +93,11 @@ export interface CliRunItemState {
 
 export type CliChapterSummary = ExportChapterSummary
 
-export interface CliWorkOutputPlan {
+export interface CliWorkOutputPlan extends CoverPlan {
   outputFilename?: string
   title?: string
   artist?: string
   album?: string
-  recordingCredit?: string
   status: 'pending' | 'rendering' | 'synthesizing' | 'publishing' | 'completed' | 'failed'
   pendingArtifact?: {
     filename: string
@@ -100,7 +111,7 @@ export interface CliWorkOutputPlan {
     chaptersFilename: string
     chapterWarnings?: string[]
   }
-  artifact?: {
+  artifact?: CoverResult & {
     filename: string
     path: string
     bytes: number

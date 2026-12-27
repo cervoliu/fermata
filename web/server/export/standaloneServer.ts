@@ -114,7 +114,7 @@ interface StandaloneRenderServer {
 export async function startStandaloneRenderServer(params: {
   webRoot: string
   distDir?: string
-  sessions: SessionStore
+  sessions?: SessionStore
 }): Promise<StandaloneRenderServer> {
   const resolvedWebRoot = path.resolve(params.webRoot)
   const resolvedDistDir = path.resolve(params.distDir ?? path.join(resolvedWebRoot, 'dist'))
@@ -158,6 +158,10 @@ export async function startStandaloneRenderServer(params: {
 
     // Worker-only capability-gated render hydration endpoints (identical to exportPlugin.ts)
     if (pathname.startsWith('/api/export/render/')) {
+      if (!params.sessions) {
+        sendJson(res, 404, { error: 'Render session not found' })
+        return
+      }
       if (method !== 'GET') {
         sendJson(res, 405, { error: 'GET required' })
         return

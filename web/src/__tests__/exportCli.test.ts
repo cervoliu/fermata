@@ -5,12 +5,17 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { afterEach, describe, expect, it } from 'vitest'
-import { resolveOutputSettingsWithRecipe } from '../../server/cli/fermata-export'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as capabilities from '../../server/export/capabilities'
+import * as worker from '../../server/export/exportWorker'
+import * as driver from '../../server/export/browserDriver'
+import { deriveCoverFilename, generateStandaloneCover, resolveWorkCoverCard, writeCoverPngAtomically } from '../../server/export/cover'
+import { runCliMain, resolveOutputSettingsWithRecipe } from '../../server/cli/fermata-export'
 import {
   expandWorkMovementsToBatchItems,
   loadBatchManifest,
   reconcilePendingPublications,
+  runCliBatchOrSingle,
 } from '../../server/export/batchRunner'
 import {
   readBundleRenderRecipe,
@@ -1031,4 +1036,198 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
     }
     expect(validateRenderSessionSnapshot(badCardSnap).ok).toBe(false)
   })
+})
+
+describe('cover export', () => {
+  it('reads declared translations and shared labels without score or audio', () => {
+    const webRoot = makeTempDir('fermata-cover-')
+    const work = path.join(webRoot, 'public/works/demo')
+    const write = (file: string, data: unknown) => {
+      const target = path.join(work, file)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, JSON.stringify(data))
+    }
+    const manifest = {
+      title: 'Work', composer: 'Composer', movements: ['m1', 'm2'].map((id) => ({
+        id, title: id, paths: { alignment: 'alignments/demo.alignment.json' },
+      })),
+    }
+    write('work.json', manifest)
+    write('i18n/zh-CN.json', { title: '作品', composer: '作曲家 / Alias' })
+    write('movements/m1/i18n/zh-CN.json', { movement: { title: '第一乐章' } })
+    const source = { workId: 'demo', locale: 'zh-CN' as const }
+    expect(resolveWorkCoverCard(webRoot, source)).toEqual({
+      scope: 'work', workTitle: 'Work', composer: 'Composer',
+    })
+    write('work.json', { ...manifest, locales: ['zh-CN'] })
+    const first = { ...source, movementId: 'm1' }
+    write('movements/m1/alignments/demo.alignment.json', { label: 'Demo Clock (Allegro)' })
+    expect(resolveWorkCoverCard(webRoot, first).recordingCredit).toBeUndefined()
+    write('movements/m1/alignments/test.override.json', { label: 'Override' })
+    write('movements/m1/alignments/test.json', { label: ' A ' })
+    expect(resolveWorkCoverCard(webRoot, source).recordingCredit).toBeUndefined()
+    expect(resolveWorkCoverCard(webRoot, first)).toEqual({
+      scope: 'movement', composer: '作曲家', workTitle: '作品', movementTitle: '第一乐章', recordingCredit: 'A',
+    })
+    write('movements/m2/alignments/test.json', { label: 'A' })
+    expect(resolveWorkCoverCard(webRoot, source).recordingCredit).toBe('A')
+    expect(resolveWorkCoverCard(webRoot, { ...source, recordingCredit: '' }).recordingCredit).toBeUndefined()
+    write('movements/m2/alignments/test.json', { label: 'B' })
+    expect(resolveWorkCoverCard(webRoot, source).recordingCredit).toBeUndefined()
+    write('movements/m1/alignments/second.json', { label: 'A' })
+    expect(resolveWorkCoverCard(webRoot, first).recordingCredit).toBeUndefined()
+    expect(resolveWorkCoverCard(webRoot, { ...first, recordingCredit: 'Manual' }).recordingCredit).toBe('Manual')
+    expect(() => resolveWorkCoverCard(webRoot, { ...source, movementId: 'm3' })).toThrow(/m3/)
+  })
+
+  it('generates a standalone 4K cover without session hydration or video probes', async () => {
+    const webRoot = makeTempDir('fermata-cover-only-')
+    const workDir = path.join(webRoot, 'public/works/demo')
+    fs.mkdirSync(workDir, { recursive: true })
+    fs.writeFileSync(path.join(workDir, 'work.json'), JSON.stringify({
+      composer: 'Composer', title: 'Work', movements: [{ id: 'm1', title: 'Movement' }],
+    }))
+    fs.mkdirSync(path.join(webRoot, 'dist'))
+    fs.writeFileSync(path.join(webRoot, 'dist/index.html'), '<html></html>')
+    const browser = vi.spyOn(capabilities, 'discoverBrowser').mockResolvedValue({
+      available: true, executablePath: 'chrome',
+    })
+    const health = vi.spyOn(capabilities, 'probeExportHealth')
+    const capture = vi.spyOn(driver, 'captureCoverPagePng').mockImplementation(async ({ origin, deviceScaleFactor }) => {
+      expect(deviceScaleFactor).toBe(2)
+      expect((await fetch(`${origin}/?cover=1`)).status).toBe(200)
+      expect((await fetch(`${origin}/api/export/render/test`)).status).toBe(404)
+      return Buffer.from('png')
+    })
+    try {
+      const result = await generateStandaloneCover({
+        webRoot, workId: 'demo', movementId: 'm1', locale: 'en', resolution: '4k', outDir: webRoot,
+      })
+      expect(health).not.toHaveBeenCalled()
+      expect(result).toMatchObject({
+        filename: 'demo_m1_4k.cover.png', width: 3840, height: 2160, bytes: 3, scope: 'movement',
+      })
+      expect(fs.readFileSync(result.path, 'utf8')).toBe('png')
+    } finally {
+      capture.mockRestore()
+      health.mockRestore()
+      browser.mockRestore()
+    }
+  })
+
+  it('atomically replaces the sibling and rejects conflicting flags', async () => {
+    const dir = makeTempDir('fermata-cover-write-')
+    const target = path.join(dir, deriveCoverFilename('work.v2.MP4'))
+    fs.writeFileSync(target, 'old')
+    expect(writeCoverPngAtomically(target, Buffer.from('new'))).toEqual({
+      filename: 'work.v2.cover.png', path: target, bytes: 3,
+    })
+    expect(fs.readdirSync(dir)).toEqual(['work.v2.cover.png'])
+    expect(fs.readFileSync(target, 'utf8')).toBe('new')
+    for (const command of ['render', 'batch']) {
+      await expect(runCliMain([command, '--cover', '--no-cover'])).rejects.toThrow(/--cover with --no-cover/)
+    }
+    await expect(runCliMain(['cover', '--work', 'demo', '--output', 'demo.mp4'])).rejects.toThrow(/png/)
+  })
+})
+
+it('resumes a verified MP4 with frozen cover text, tolerates capture failure and repairs a missing PNG', async () => {
+  const webRoot = makeTempDir('fermata-cover-resume-')
+  const stateDir = path.join(webRoot, 'state')
+  const runId = buildCliRunId()
+  const paths = getCliRunPaths(stateDir, runId)
+  ensureCliRunDirs(paths)
+  fs.mkdirSync(path.join(webRoot, 'dist'))
+  fs.writeFileSync(path.join(webRoot, 'dist/index.html'), '<html></html>')
+  const mp4 = path.join(webRoot, 'work.mp4')
+  fs.writeFileSync(mp4, 'video')
+  const card = { scope: 'work' as const, workTitle: 'Frozen title' }
+  const params = {
+    webRoot, stateDir, resumeRunId: runId, resolution: '4k', fps: 30, encoder: 'libx264',
+    scope: { kind: 'full' }, locale: 'en', presetId: 'concert-score', log: vi.fn(),
+  } as const
+  saveCliRunState(paths, {
+    stateVersion: 3, runId, createdAt: '', updatedAt: '', outDir: webRoot,
+    resolution: '4k', fps: 30, encoder: 'libx264', scope: { kind: 'full' },
+    outputMode: 'chaptered', items: [], continueOnError: false,
+    workOutput: {
+      status: 'completed', generateCover: true, coverCard: card,
+      artifact: {
+        filename: 'work.mp4', path: mp4, bytes: 5, durationSec: 1,
+        sha256: crypto.createHash('sha256').update('video').digest('hex'),
+        chapters: [], chaptersText: '', chaptersFilename: '',
+      },
+    },
+  })
+  const health = vi.spyOn(capabilities, 'probeExportHealth').mockResolvedValue({
+    health: { available: true, ffmpeg: { encoders: ['libx264'] } },
+    browser: { available: true, executablePath: 'chrome' },
+  } as Awaited<ReturnType<typeof capabilities.probeExportHealth>>)
+  const capture = vi.spyOn(driver, 'captureCoverPagePng')
+    .mockRejectedValueOnce(new Error('capture failed'))
+    .mockResolvedValue(Buffer.from('png'))
+  try {
+    const failed = await runCliBatchOrSingle(params)
+    expect(failed.workOutput?.status).toBe('completed')
+    expect(failed.workOutput?.artifact?.coverWarning).toBe('capture failed')
+    const repaired = await runCliBatchOrSingle(params)
+    expect(capture).toHaveBeenCalledWith(expect.objectContaining({ card, deviceScaleFactor: 2 }))
+    expect(repaired.workOutput?.artifact?.coverWarning).toBeUndefined()
+    expect(repaired.workOutput?.artifact?.cover?.filename).toBe('work.cover.png')
+    await runCliBatchOrSingle(params)
+    expect(capture).toHaveBeenCalledTimes(2)
+    fs.unlinkSync(deriveCoverFilename(mp4))
+    await runCliBatchOrSingle(params)
+    expect(capture).toHaveBeenCalledTimes(3)
+    expect(fs.readFileSync(mp4, 'utf8')).toBe('video')
+  } finally {
+    health.mockRestore()
+    capture.mockRestore()
+  }
+})
+
+it('uses each split scope and explicit cover overrides independently of video cards', async () => {
+  const webRoot = makeTempDir('fermata-split-cover-')
+  fs.mkdirSync(path.join(webRoot, 'dist'))
+  fs.writeFileSync(path.join(webRoot, 'dist/index.html'), '<html></html>')
+  const sessions = new SessionStore(path.join(webRoot, 'sessions'))
+  const displayXml = '<score-partwise version="3.1"/>'
+  const sealed = sessions.sealFromLocalFiles({ snapshot: makeSnapshot(displayXml), displayXml })
+  const bundleDir = path.join(webRoot, 'bundle')
+  sessions.exportBundle(sealed.sessionId, bundleDir)
+  const health = vi.spyOn(capabilities, 'probeExportHealth').mockResolvedValue({
+    health: { available: true, ffmpeg: { encoders: ['libx264'] } },
+    browser: { available: true, executablePath: 'chrome' },
+  } as Awaited<ReturnType<typeof capabilities.probeExportHealth>>)
+  const capture = vi.spyOn(driver, 'captureCoverPagePng').mockResolvedValue(Buffer.from('png'))
+  const render = vi.spyOn(worker, 'runExportWorker').mockImplementation(async ({ filename, session }) => {
+    expect(session.snapshot.editorial).toBeUndefined()
+    return {
+      ok: true, kind: 'published', sha256: 'hash', artifact: { filename, bytes: 1, durationSec: 12 },
+      progress: { totalFrames: 1, capturedFrames: 1, submittedFrames: 1, percentage: 100 },
+    }
+  })
+  try {
+    for (const coverOverride of [undefined, true, false]) {
+      const state = await runCliBatchOrSingle({
+        webRoot, stateDir: path.join(webRoot, 'state'), outDir: path.join(webRoot, 'out'),
+        resolution: '1080p', fps: 30, encoder: 'libx264', scope: { kind: 'full' },
+        locale: 'en', presetId: 'concert-score', log: vi.fn(), coverOverride,
+        editorialFlags: { titleCard: false, outroCard: false, recordingCredit: 'Custom' },
+        items: [{ bundleDir }, { bundleDir, scope: { kind: 'preview', startSec: 0 } }],
+      })
+      expect(state.items.map((item) => item.generateCover)).toEqual([coverOverride ?? true, coverOverride ?? false])
+      for (const item of state.items) {
+        expect(Boolean(item.artifact?.cover)).toBe(item.generateCover)
+        if (item.generateCover) expect(item.coverCard).toMatchObject({
+          scope: 'movement', movementTitle: 'I. Allegro', recordingCredit: 'Custom',
+        })
+      }
+    }
+    expect(capture).toHaveBeenCalledTimes(3)
+  } finally {
+    health.mockRestore()
+    capture.mockRestore()
+    render.mockRestore()
+  }
 })
