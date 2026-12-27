@@ -119,9 +119,9 @@ export interface DirectorParams {
 
 export const DEFAULT_DIRECTOR_PARAMS: DirectorParams = {
   tiersPx: DIRECTED_TIER_STAFF_PX,
-  readabilityByTier: { 18: 1.0, 24: 1.12, 32: 1.17 },
+  readabilityByTier: { 18: 1.0, 24: 1.30, 29: 1.36, 32: 1.36 },
   eta: 0.18,
-  lambdaBlank: 0,
+  lambdaBlank: 0.15,
   lambdaMotion: 0.80,
   tauEvent: 35,
   tauSwap: 1,
@@ -187,17 +187,20 @@ export function entranceAverage(start: number, end: number, readiness: number): 
   return ((r - l) * (2 - (l + r) / 4) + 36 * readiness * onset) / (end - start)
 }
 
-/** Continuous concave readability efficiency curve (ADR-4). */
+/** Continuous concave readability efficiency curve (ADR-4): log-interpolated
+ * between the tabulated sizes, clamped outside them. */
+const readabilityKeys = new WeakMap<object, number[]>()
 export function readabilityAtPx(px: number, params: DirectorParams): number {
-  const r18 = params.readabilityByTier[18] ?? 1.0
-  const r24 = params.readabilityByTier[24] ?? 1.12
-  const r32 = params.readabilityByTier[32] ?? 1.17
-  if (px <= 18) return r18
-  if (px === 24) return r24
-  if (px >= 32) return r32
-  if (px <= 24) return r18 + ((r24 - r18) * log2Positive(px / 18)) / log2Positive(24 / 18)
-  if (px <= 32) return r24 + ((r32 - r24) * log2Positive(px / 24)) / log2Positive(32 / 24)
-  return r32
+  const r = params.readabilityByTier
+  let keys = readabilityKeys.get(r)
+  if (!keys) readabilityKeys.set(r, keys = Object.keys(r).map(Number).sort((a, b) => a - b))
+  if (px <= keys[0]) return r[keys[0]]
+  for (let i = 1; i < keys.length; i++) {
+    const lo = keys[i - 1], hi = keys[i]
+    if (px === hi) return r[hi]
+    if (px < hi) return r[lo] + ((r[hi] - r[lo]) * log2Positive(px / lo)) / log2Positive(hi / lo)
+  }
+  return r[keys[keys.length - 1]]
 }
 
 /** Exact instantaneous reward rate [voice] at atom `at` for continuous `alphaByBlock` and `staffPx`. */
