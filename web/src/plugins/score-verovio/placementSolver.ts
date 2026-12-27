@@ -102,9 +102,7 @@ interface PlacementSolverInput {
   readonly medianStaffHeight: number
   readonly origWorldTopY: number
   readonly origWorldBottomY: number
-  readonly hostW: number
   readonly hostH: number
-  readonly gutterWidth: number
   readonly topPadPx: number
   readonly bottomPadPx: number
   readonly openingHeaderUnits: number
@@ -133,7 +131,6 @@ interface WindowGapContext {
 }
 
 export interface PlacementSolver {
-  readonly playheadX: number
   readonly topPadPx: number
   readonly bottomPadPx: number
   readonly hostH: number
@@ -220,21 +217,23 @@ function quantizeScaleFloor(s: number): number {
 }
 
 /**
- * Compute horizontal playhead anchor X for a given viewport and scale, ensuring the opening
- * measure header (clefs, key signature, meter) never collides with the pinned left gutter.
+ * Score-area width the director plans for: the export stage (1920) minus the narrowest gutter (132).
+ * Every rendered directed view is at most this wide, so plans never depend on host width, gutter,
+ * locale or sidebar.
  */
-export function computePlayheadXForScale(
-  gutterWidth: number,
-  scoreAreaW: number,
-  openingHeaderUnits: number,
-  scale: number
-): number {
-  const defaultPlayheadX = gutterWidth + scoreAreaW * 0.3
-  const minPlayheadX = Math.min(
-    gutterWidth + scoreAreaW * 0.45,
-    gutterWidth + Math.max(0, openingHeaderUnits) * scale + 14
-  )
-  return Math.max(defaultPlayheadX, minPlayheadX)
+export const PLAN_VIEW_W = 1920 - 132
+
+/**
+ * Playhead offset from the score area's left edge: 30% in, pushed right (up to 45%) when the
+ * opening header (clefs, key, meter) at `scale` would otherwise reach under the gutter.
+ */
+export function playheadOffsetPx(viewW: number, openingHeaderUnits: number, scale: number): number {
+  return Math.max(viewW * 0.3, Math.min(viewW * 0.45, Math.max(0, openingHeaderUnits) * scale + 14))
+}
+
+/** Largest directed scale; also sizes the playhead offset so the opening header always clears. */
+export function directedMaxScale(medianStaffHeight: number): number {
+  return quantizeScaleFloor(DIRECTED_MAX_STAFF_PX / Math.max(1, medianStaffHeight))
 }
 
 /**
@@ -344,9 +343,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     inkGeometry,
     origWorldTopY,
     origWorldBottomY,
-    hostW,
     hostH,
-    gutterWidth,
     topPadPx,
     bottomPadPx,
     openingHeaderUnits,
@@ -362,7 +359,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   // several ulps for smootherstep overshoot and the final pixel product.
   const scaleForTier = (px: number) => px / safeMedianH * (1 + 32 * Number.EPSILON)
   const minFocusScale = scaleForTier(DIRECTED_MIN_STAFF_PX)
-  const maxFocusScale = quantizeScaleFloor(DIRECTED_MAX_STAFF_PX / safeMedianH)
+  const maxFocusScale = directedMaxScale(safeMedianH)
   // Tiers refer to a standard staff. Only shorter rows actually in the
   // dependency-closed stack can raise its physical readability floor.
   const shortFloors = staffGeoms.some(s => s.height > 0 && s.height < safeMedianH)
@@ -390,14 +387,11 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   const naturalMarginFloor = Math.round(safeMedianH * NATURAL_MARGIN_FLOOR_RATIO)
   const naturalMarginCap = Math.round(safeMedianH * 1.5)
 
-  // One fixed playheadX per plan (computed at maxFocusScale so opening header never collides with gutter).
-  // Widen visible horizontal window by the fixed-playhead camera drift slack so every measure visible
-  // under any valid camera offset C(t) in [E(t) - B/s(t), E(t) + B/s(t)] is included in ink clearance.
-  const scoreAreaW = Math.max(80, hostW - gutterWidth)
-  const playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, openingHeaderUnits, maxFocusScale)
-  const playheadSlackPx = FIXED_PLAYHEAD_MAX_DRIFT_PX
-  const leftPx = Math.max(0, playheadX - gutterWidth) + playheadSlackPx
-  const rightPx = Math.max(0, hostW - playheadX) + playheadSlackPx
+  // Horizontal window around the playhead, in screen px, for the fixed plan view. The camera's
+  // drift slack widens it so every measure visible under any camera offset is cleared.
+  const playheadOffset = playheadOffsetPx(PLAN_VIEW_W, openingHeaderUnits, maxFocusScale)
+  const leftPx = playheadOffset + FIXED_PLAYHEAD_MAX_DRIFT_PX
+  const rightPx = PLAN_VIEW_W - playheadOffset + FIXED_PLAYHEAD_MAX_DRIFT_PX
 
   // Reuse immutable SceneInkGeometry projections when supplied (zero work on resize);
   // otherwise compute coarse per-block projections once for this solver instance.
@@ -1326,7 +1320,6 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   }
 
   return {
-    playheadX,
     topPadPx,
     bottomPadPx,
     hostH,

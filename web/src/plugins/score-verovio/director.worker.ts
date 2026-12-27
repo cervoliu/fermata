@@ -40,9 +40,7 @@ export interface DirectorWorkerPlanParams {
   readonly durationSec: number
   readonly globalDelayMs: number
   readonly meter: MeterSpec
-  readonly hostW: number
   readonly hostH: number
-  readonly gutterWidth: number
   readonly topPadPx: number
   readonly bottomPadPx: number
   readonly form?: readonly FormSection[]
@@ -121,9 +119,7 @@ function executePlan(
     medianStaffHeight: scene.medianStaffHeight,
     origWorldTopY: scene.origWorldTopY,
     origWorldBottomY: scene.origWorldBottomY,
-    hostW: params.hostW,
     hostH: params.hostH,
-    gutterWidth: params.gutterWidth,
     topPadPx: params.topPadPx,
     bottomPadPx: params.bottomPadPx,
     openingHeaderUnits: scene.openingHeaderUnits,
@@ -132,7 +128,6 @@ function executePlan(
     model,
     solver,
     meter: params.meter,
-    hostW: params.hostW,
     hostH: params.hostH,
     topPadPx: params.topPadPx,
     bottomPadPx: params.bottomPadPx,

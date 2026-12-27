@@ -63,11 +63,13 @@ import {
 import {
   buildIdentityFrameLayout,
   computeCenteredOffsetY,
-  computePlayheadXForScale,
   createPlacementSolver,
   DIRECTED_TIER_STAFF_PX,
+  directedMaxScale,
   FrameLayout,
   MeasureInkTable,
+  PLAN_VIEW_W,
+  playheadOffsetPx,
 } from './placementSolver'
 import {
   allocateBlockInkProfiles,
@@ -585,7 +587,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         scale = sampled.scale
         svgH = sampled.svgH
         offsetY = sampled.offsetY
-        playheadX = sampled.playheadX
       } else if (!frozen) {
         if (!scene.condenseLayout.isIdentity) {
           scene.condenseVersion += 1
@@ -612,7 +613,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
       const tx = playheadX - worldX * scale
       const visLeftPx = layout.gutterWidth - tx
-      const visRightPx = layout.hostW - tx
+      const visRightPx = layout.gutterWidth + layout.stripW - tx
 
       layout.scale = scale
       layout.svgH = svgH
@@ -760,8 +761,10 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         maxScale, fullWorldH, safeMedianH, verticalPadPx,
       } = dims
 
+      // A directed view never exceeds the width the plan was made for; wider hosts leave paper.
+      const viewW = directedPlan ? Math.min(scoreAreaW, PLAN_VIEW_W) : scoreAreaW
       let scale = fitAllScale
-      let playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
+      let playheadX: number
       let svgH = hostH
       let offsetY = 0
 
@@ -772,7 +775,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         scene.condenseVersion += 1
         scene.condenseLayout = initialSample.layout
         scale = initialSample.scale
-        playheadX = directedPlan.playheadX
+        playheadX = gutterWidth + playheadOffsetPx(viewW, scene.openingHeaderUnits, directedMaxScale(safeMedianH))
         svgH = initialSample.svgH
         offsetY = initialSample.offsetY
         scene.baseScale = scale
@@ -796,7 +799,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         } else {
           scale = fitAllScale
         }
-        playheadX = computePlayheadXForScale(gutterWidth, scoreAreaW, scene.openingHeaderUnits, scale)
+        playheadX = gutterWidth + playheadOffsetPx(viewW, scene.openingHeaderUnits, scale)
         svgH = Math.max(hostH, Math.ceil(fullWorldH * scale + verticalPadPx))
         offsetY = computeCenteredOffsetY(
           scene.condenseLayout,
@@ -834,7 +837,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         }
       }
 
-      const stripW = Math.max(1, Math.round(scoreAreaW))
+      const stripW = Math.max(1, Math.round(viewW))
       const topLineY = PLAYHEAD_LINE_TOP_PX
 
       scene.layout = {
@@ -857,6 +860,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       // Stage stays hidden from scene mount until its first committed (directed) layout.
       scene.stageEl.style.visibility = ''
       scene.clipEl.style.left = `${gutterWidth}px`
+      scene.clipEl.style.right = `${Math.max(0, hostW - gutterWidth - stripW)}px`
 
       scene.stripSvg.setAttribute('width', String(stripW))
       scene.stripSvg.setAttribute('height', String(svgH))
@@ -1000,9 +1004,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
       const planKey = [
         scene.directorSessionKey,
-        hostW,
         hostH,
-        gutterWidth,
         effectiveDurationSec,
         effectiveGlobalDelayMs,
         getPlanInputId(effectiveAlignment),
@@ -1033,9 +1035,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           medianStaffHeight: scene.medianStaffHeight,
           origWorldTopY: scene.origWorldTopY,
           origWorldBottomY: scene.origWorldBottomY,
-          hostW,
           hostH,
-          gutterWidth,
           topPadPx: PLAYHEAD_TOP_PAD_PX,
           bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
           openingHeaderUnits: scene.openingHeaderUnits,
@@ -1044,7 +1044,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           model: passageModel,
           solver,
           meter: bundle.meter,
-          hostW,
           hostH,
           topPadPx: PLAYHEAD_TOP_PAD_PX,
           bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
@@ -1096,9 +1095,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           durationSec: effectiveDurationSec,
           globalDelayMs: effectiveGlobalDelayMs,
           meter: bundle.meter,
-          hostW,
           hostH,
-          gutterWidth,
           topPadPx: PLAYHEAD_TOP_PAD_PX,
           bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
           form: bundle.form,

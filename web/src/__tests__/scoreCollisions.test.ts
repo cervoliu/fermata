@@ -379,7 +379,7 @@ describe('system-tempo deduplication & zero-drift 3-phase top-anchor motion', ()
     }
     const solver = createPlacementSolver({
       staffGeoms, blocks, measureGeoms, inkTable,
-      hostW: 1600, hostH: 900, gutterWidth: 160, topPadPx: 12, bottomPadPx: 12,
+      hostH: 900, topPadPx: 12, bottomPadPx: 12,
       medianStaffHeight: 720, origWorldTopY: 800, origWorldBottomY: 6000, openingHeaderUnits: 0,
     })
     const pFrom = solver.fit(0, 0, [0, 2], { targetStaffPx: 24 })!
@@ -406,7 +406,7 @@ describe('system-tempo deduplication & zero-drift 3-phase top-anchor motion', ()
     const plan: PresentationPlan = {
       shots, motion: runs, diagnostics: [], authored: false,
       staffCount: 3, staffGeoms, blocks,
-      durationSec: 10, hostW: 1600, hostH: 900, topPadPx: 12, bottomPadPx: 12, playheadX: 400,
+      durationSec: 10, hostH: 900, topPadPx: 12, bottomPadPx: 12, 
       origWorldTopY: 800, origWorldBottomY: 6000,
     }
     const midFadeOut = sampleMotionRun(plan, runs[0], (tr.t0 + tr.t1) * 0.5)

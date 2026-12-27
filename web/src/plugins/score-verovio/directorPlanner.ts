@@ -86,7 +86,6 @@ interface PlanDirectedPresentationInput {
   readonly model: OccurrencePassageModel
   readonly solver: PlacementSolver
   readonly meter: MeterSpec
-  readonly hostW: number
   readonly hostH: number
   readonly topPadPx: number
   readonly bottomPadPx: number
@@ -2198,11 +2197,9 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
   if (M === 0 || model.staffCount === 0) {
     return {
       durationSec: model.durationSec,
-      hostW: input.hostW,
       hostH: input.hostH,
       topPadPx: input.topPadPx,
       bottomPadPx: input.bottomPadPx,
-      playheadX: solver.playheadX,
       staffCount: model.staffCount,
       staffGeoms: model.staffGeoms,
       blocks: model.roster.blocks,
@@ -2452,11 +2449,9 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
 
   return {
     durationSec: model.durationSec,
-    hostW: input.hostW,
     hostH: input.hostH,
     topPadPx: input.topPadPx,
     bottomPadPx: input.bottomPadPx,
-    playheadX: solver.playheadX,
     staffCount: model.staffCount,
     staffGeoms: model.staffGeoms,
     blocks: model.roster.blocks,

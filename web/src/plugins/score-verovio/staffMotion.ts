@@ -697,7 +697,6 @@ export function sampleMotionRun(
     scale: shot.placement.scale,
     offsetY: shot.placement.offsetY,
     svgH: shot.placement.svgH,
-    playheadX: plan.playheadX,
     omissions: shot.omissions,
     activeShotId: shot.id,
     intent: shot.intent,
@@ -726,7 +725,6 @@ function sampleTransition(plan: PresentationPlan, activeTr: CertifiedTransitionS
     scale,
     offsetY: moving ? 0 : activeShot.placement.offsetY,
     svgH: activeShot.placement.svgH,
-    playheadX: plan.playheadX,
     get omissions() {
       if (omissionsMemo) return omissionsMemo
       if (!activeShot.sounding) return activeShot.omissions

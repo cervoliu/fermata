@@ -44,11 +44,11 @@ const fresh = (seconds: number) => buildOccurrencePassageModel({
 
 function observe(model: OccurrencePassageModel) {
   const viewport = {
-    hostW: 1920, hostH: 700, topPadPx: 8, bottomPadPx: 12, origWorldTopY: 400, origWorldBottomY: 4740,
+    hostH: 700, topPadPx: 8, bottomPadPx: 12, origWorldTopY: 400, origWorldBottomY: 4740,
   }
   const solver = createPlacementSolver({
     ...viewport, staffGeoms, measureGeoms, inkTable, blocks: model.roster.blocks,
-    medianStaffHeight: 720, gutterWidth: 180, openingHeaderUnits: 200,
+    medianStaffHeight: 720, openingHeaderUnits: 200,
   })
   const plan = planDirectedPresentation({
     ...viewport, model, meter, solver,

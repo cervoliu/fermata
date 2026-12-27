@@ -68,11 +68,9 @@ export interface DirectionDiagnostic {
 
 export interface PresentationPlan {
   readonly durationSec: number
-  readonly hostW: number
   readonly hostH: number
   readonly topPadPx: number
   readonly bottomPadPx: number
-  readonly playheadX: number
   readonly staffCount: number
   readonly staffGeoms: readonly StaffGeom[]
   readonly blocks: readonly RigidBlock[]
@@ -89,7 +87,6 @@ export interface DirectedFrame {
   readonly scale: number
   readonly offsetY: number
   readonly svgH: number
-  readonly playheadX: number
   readonly omissions: readonly OmittedStaffGap[]
   readonly activeShotId: string
   readonly intent: DirectionShotIntent
@@ -182,7 +179,6 @@ export function samplePresentationPlan(
       scale,
       offsetY: plan.topPadPx - plan.origWorldTopY * scale,
       svgH: plan.hostH,
-      playheadX: plan.playheadX,
       omissions: [],
       activeShotId: 'fallback',
       intent: 'overview',
@@ -235,7 +231,6 @@ export function samplePresentationPlan(
     scale: shot.placement.scale,
     offsetY: shot.placement.offsetY,
     svgH: shot.placement.svgH,
-    playheadX: plan.playheadX,
     omissions: shot.omissions,
     activeShotId: shot.id,
     intent: shot.intent,

@@ -596,7 +596,7 @@ describe('continuous camera corridor', () => {
       }
     })
     const plan: PresentationPlan = {
-      ...geometry, durationSec, playheadX: 0, staffCount: 1, shots, diagnostics: [], authored: true,
+      ...geometry, durationSec, staffCount: 1, shots, diagnostics: [], authored: true,
     }
     const scaleAtTimeSec = (t: number) => samplePresentationPlan(plan, t).scale
     const alignment = alignmentOf([[0, 0], [3000, durationSec]])
@@ -1402,9 +1402,9 @@ const blocks: RigidBlock[] = [{
   id: 0, startStaff: 0, endStaff: 0, topology: 'single', partId: 'P1', canonicalRef: 'P1',
 }]
 const geometry = {
-  staffGeoms, blocks, medianStaffHeight: 720, hostW: 1920, hostH: 960,
+  staffGeoms, blocks, medianStaffHeight: 720, hostH: 960,
   origWorldTopY: 0, origWorldBottomY: 24000, topPadPx: 0, bottomPadPx: 0,
-  gutterWidth: 100, openingHeaderUnits: 0, inkTable: buildDefaultMeasureInkTable(staffGeoms, 1),
+  openingHeaderUnits: 0, inkTable: buildDefaultMeasureInkTable(staffGeoms, 1),
   measureGeoms: [{
     mNum: 1, printedLabel: '1', svgId: 'm1', left: 0, contentLeft: 0,
     right: 1000, inkLeft: 0, inkRight: 1000,
@@ -1475,7 +1475,7 @@ function longPresentationPlan(durationSec: number, shotCount = 112, {
   if (cuts) expect(runs).toHaveLength(0)
   else expect(runs[0].transitions).toHaveLength(shots.length - 1)
   return {
-    ...scene, durationSec, staffCount, playheadX: placementSolver.playheadX,
+    ...scene, durationSec, staffCount, 
     shots, motion: runs, authored: false, diagnostics: [],
   }
 }
@@ -1496,7 +1496,7 @@ function checkGlide(a: number, b: number, start: number, y0: number, y1: number)
   expect(peakQuinticLogZoomFactor(a, b) / duration).toBeLessThanOrEqual(0.45)
   const { runs } = compileMotionRuns(shots, staffGeoms, blocks, solver, world, new Map([[1, cert]]))
   const plan: PresentationPlan = {
-    ...geometry, durationSec: endSec, playheadX: 0, staffCount: 1,
+    ...geometry, durationSec: endSec, staffCount: 1,
     shots, motion: runs, diagnostics: [], authored: false,
   }
   let lastScale = a
@@ -1570,7 +1570,7 @@ describe('affine quintic motion certificates', () => {
     expect(run.transitions.map(tr => tr.toShotIndex)).toEqual([1, holds + 2])
     // Without motion runs, the presentation sampler resolves stationary shots independently.
     const stationary: PresentationPlan = {
-      ...geometry, durationSec: 10 * shots.length, playheadX: 0, staffCount: 1,
+      ...geometry, durationSec: 10 * shots.length, staffCount: 1,
       shots, diagnostics: [], authored: false,
     }
     let reads = 0
@@ -1602,7 +1602,7 @@ describe('affine quintic motion certificates', () => {
     }))
     const { runs } = compileMotionRuns(shots, staffGeoms, blocks, solver, world)
     const plan: PresentationPlan = {
-      ...geometry, durationSec: 4, playheadX: 0, staffCount: 1,
+      ...geometry, durationSec: 4, staffCount: 1,
       shots, motion: runs, diagnostics: [], authored: false,
     }
     const run = runs[0]
@@ -1624,7 +1624,7 @@ describe('affine quintic motion certificates', () => {
       ({ ...shot(scale, 100, 10 * i), endSec: 10 * (i + 1) }))
     const { runs } = compileMotionRuns(shots, staffGeoms, blocks, solver, world)
     const plan: PresentationPlan = {
-      ...geometry, durationSec: 70, playheadX: 0, staffCount: 1,
+      ...geometry, durationSec: 70, staffCount: 1,
       shots, motion: runs, diagnostics: [], authored: false,
     }
     const run = runs[0]

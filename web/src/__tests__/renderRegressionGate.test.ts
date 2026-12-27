@@ -157,7 +157,6 @@ function buildSyntheticScene(
   const inkTable = buildDefaultMeasureInkTable(staffGeoms, occurrences.length)
   const lastStaff = staffGeoms[staffGeoms.length - 1]
   const viewport = {
-    hostW: 1920,
     hostH: 720,
     topPadPx: 10,
     bottomPadPx: 14,
@@ -238,7 +237,6 @@ describe('Layer 1 Render Regression Gate — Director 60fps continuity, repeats 
     inkTable,
     blocks: model.roster.blocks,
     medianStaffHeight: 720,
-    gutterWidth: 180,
     openingHeaderUnits: 200,
   })
   const direction: DirectionFile = {
@@ -294,7 +292,6 @@ describe('Layer 1 Render Regression Gate — Director 60fps continuity, repeats 
       expect(Number.isFinite(frame.scale) && frame.scale > 0).toBe(true)
       expect(Number.isFinite(frame.offsetY)).toBe(true)
       expect(Number.isFinite(frame.svgH) && frame.svgH > 0).toBe(true)
-      expect(Number.isFinite(frame.playheadX)).toBe(true)
 
       // Visible rigid blocks (grand staves) must maintain identical deltaY within <0.5px
       for (const block of grandBlocks) {

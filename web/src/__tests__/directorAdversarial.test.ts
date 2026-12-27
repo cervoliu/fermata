@@ -235,9 +235,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       medianStaffHeight: 720,
       origWorldTopY: 400,
       origWorldBottomY: staves[4].bottomY + 800,
-      hostW: 1920,
       hostH: 220,
-      gutterWidth: 180,
       topPadPx: 8,
       bottomPadPx: 12,
       openingHeaderUnits: 200,
@@ -314,9 +312,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       medianStaffHeight: 720,
       origWorldTopY: 400,
       origWorldBottomY: staves[1].bottomY + 800,
-      hostW: 1920,
       hostH: 700,
-      gutterWidth: 180,
       topPadPx: 8,
       bottomPadPx: 12,
       openingHeaderUnits: 200,
@@ -371,9 +367,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       medianStaffHeight: 720,
       origWorldTopY: 400,
       origWorldBottomY: staves[4].bottomY + 800,
-      hostW: 1920,
       hostH: 121,
-      gutterWidth: 180,
       topPadPx: 8,
       bottomPadPx: 12,
       openingHeaderUnits: 200,
@@ -434,9 +428,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       medianStaffHeight: 720,
       origWorldTopY: 400,
       origWorldBottomY: staves[3].bottomY + 800,
-      hostW: 1920,
       hostH: 700,
-      gutterWidth: 180,
       topPadPx: 8,
       bottomPadPx: 12,
       openingHeaderUnits: 200,
@@ -452,7 +444,6 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       model,
       solver,
       meter,
-      hostW: 1920,
       hostH: 700,
       topPadPx: 8,
       bottomPadPx: 12,
@@ -521,9 +512,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
         medianStaffHeight: 720,
         origWorldTopY: 400,
         origWorldBottomY: staves[3].bottomY + 800,
-        hostW: 1920,
         hostH: 200,
-        gutterWidth: 180,
         topPadPx: 8,
         bottomPadPx: 12,
         openingHeaderUnits: 200,
@@ -532,7 +521,6 @@ describe('ADR-1..7 Adversarial Invariants', () => {
         model,
         solver,
         meter,
-        hostW: 1920,
         hostH: 200,
         topPadPx: 8,
         bottomPadPx: 12,
@@ -601,9 +589,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
           medianStaffHeight: 720,
           origWorldTopY: 400,
           origWorldBottomY: staves[2].bottomY + 800,
-          hostW: 1920,
           hostH: 200,
-          gutterWidth: 180,
           topPadPx: 8,
           bottomPadPx: 12,
           openingHeaderUnits: 200,
@@ -612,7 +598,6 @@ describe('ADR-1..7 Adversarial Invariants', () => {
         model: mainModel,
         solver: makeSolver(),
         meter,
-        hostW: 1920,
         hostH: 200,
         topPadPx: 8,
         bottomPadPx: 12,
@@ -623,7 +608,6 @@ describe('ADR-1..7 Adversarial Invariants', () => {
         model: workerModel,
         solver: makeSolver(),
         meter,
-        hostW: 1920,
         hostH: 200,
         topPadPx: 8,
         bottomPadPx: 12,
@@ -669,9 +653,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       medianStaffHeight: 720,
       origWorldTopY: 400,
       origWorldBottomY: staves[1].bottomY + 800,
-      hostW: 1920,
       hostH: 700,
-      gutterWidth: 180,
       topPadPx: 8,
       bottomPadPx: 12,
       openingHeaderUnits: 200,
@@ -680,7 +662,6 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       model,
       solver,
       meter,
-      hostW: 1920,
       hostH: 700,
       topPadPx: 8,
       bottomPadPx: 12,
@@ -785,7 +766,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
     const solver = createPlacementSolver({
       staffGeoms: staves, blocks: model.roster.blocks, measureGeoms: measures, inkTable: ink,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: staves[2].bottomY + 800,
-      hostW: 1920, hostH: 700, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 700, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     const tl = buildGapEvidenceAndKnots(model, solver, 0, 2, buildWorldXAtSec(model), DEFAULT_DIRECTOR_PARAMS)
     // BOTH halves of the bar MUST retain the explicit OR clause [0, 1] verbatim (NEVER narrowed to [0] and [1]!)
@@ -821,7 +802,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
     const solver = createPlacementSolver({
       staffGeoms: staves, blocks: model.roster.blocks, measureGeoms: measures, inkTable: ink,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: staves[1].bottomY + 800,
-      hostW: 1920, hostH: 700, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 700, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     const tl = buildGapEvidenceAndKnots(model, solver, 0, 2, buildWorldXAtSec(model), DEFAULT_DIRECTOR_PARAMS)
     // On every atom, Oboe (C vs D) and Clarinet (D vs C) have 0 instantaneous PC overlap -> 2 SEPARATE mandatory clauses!
@@ -850,7 +831,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
     const solver = createPlacementSolver({
       staffGeoms: staves, blocks, measureGeoms: measures, inkTable: ink,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: staves[15].bottomY + 800,
-      hostW: 1920, hostH: 100, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 100, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     const singletons: HardClause[] = names.map((_, i) => ({ id: `s${i}`, source: 'prominence', blocks: [i] }))
     const mucRes = solveMandatoryCoresBnB(singletons, solver.scaleForTier(18), [400, 2600], solver, 16, 4, 1500)
@@ -902,11 +883,11 @@ describe('ADR-1..7 Adversarial Invariants', () => {
     const solver = createPlacementSolver({
       staffGeoms: staves, blocks: model.roster.blocks, measureGeoms: measures, inkTable: ink,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: staves[1].bottomY + 800,
-      hostW: 1920, hostH: 700, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 700, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     // P1 #6: two adjacent 0.4s disjoint authored shots (bars 2 & 3 = [4.0,4.4) and [4.4,4.8)) cannot fit 1.2s disjoint swap -> NO_FEASIBLE_TRANSITION!
     const plan = planDirectedPresentation({
-      model, solver, meter, hostW: 1920, hostH: 700, topPadPx: 8, bottomPadPx: 12,
+      model, solver, meter, hostH: 700, topPadPx: 8, bottomPadPx: 12,
       origWorldTopY: 400, origWorldBottomY: staves[1].bottomY + 800,
       direction: {
         schemaVersion: 2, staffRosterHash: hash,
@@ -989,7 +970,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
     const solver = createPlacementSolver({
       staffGeoms: s1, blocks: model.roster.blocks, measureGeoms: m2, inkTable: ink2,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: s1[0].bottomY + 800,
-      hostW: 1920, hostH: 700, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 700, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     const tl = buildGapEvidenceAndKnots(model, solver, 0, 8, buildWorldXAtSec(model), DEFAULT_DIRECTOR_PARAMS)
     for (let k = 0; k < tl.K; k++) {
@@ -1026,10 +1007,10 @@ describe('ADR-1..7 Adversarial Invariants', () => {
     const solver80 = createPlacementSolver({
       staffGeoms: s2, blocks: modelDisj.roster.blocks, measureGeoms: m1, inkTable: ink1,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: s2[1].bottomY + 800,
-      hostW: 1920, hostH: 100, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 100, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     const planDisj = planDirectedPresentation({
-      model: modelDisj, solver: solver80, meter: meter3, hostW: 1920, hostH: 100,
+      model: modelDisj, solver: solver80, meter: meter3, hostH: 100,
       topPadPx: 8, bottomPadPx: 12, origWorldTopY: 400, origWorldBottomY: s2[1].bottomY + 800,
     })
     expect(planDisj.diagnostics.some((d) => d.code === 'INFEASIBLE_REQUIREMENTS')).toBe(false)
@@ -1048,7 +1029,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
     const solverCap8 = createPlacementSolver({
       staffGeoms: staves18, blocks: blocks18, measureGeoms: m1, inkTable: ink18,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: staves18[17].bottomY + 800,
-      hostW: 1920, hostH: 380, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 380, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     const w8: readonly [number, number] = [400, 2600]
     const s18 = solverCap8.scaleForTier(18)
@@ -1079,7 +1060,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
     const solverCap2 = createPlacementSolver({
       staffGeoms: s5, blocks: modelTie.roster.blocks, measureGeoms: m1, inkTable: ink5,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: s5[4].bottomY + 800,
-      hostW: 1920, hostH: 121, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 121, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     const tlTie = buildGapEvidenceAndKnots(modelTie, solverCap2, 0, 2, buildWorldXAtSec(modelTie), DEFAULT_DIRECTOR_PARAMS)
     // Make all 5 blocks have exact equal salience 1.0 in atom 0 so all 2-block subsets containing block 0 tie!
@@ -1109,7 +1090,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       staffGeoms: famStaves, blocks: famBlocks, measureGeoms: famMeasures, inkTable: famInk,
       inkGeometry: famInkGeom, familyByBlock: ['wind', 'brass'],
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: famStaves[1].bottomY + 800,
-      hostW: 1920, hostH: 150, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 150, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     const s24 = famSolverBase.scaleForTier(24)
     const pBar1 = famSolverBase.placeFixed([0, 1], s24, [400, 2200])!
@@ -1126,7 +1107,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       staffGeoms: famStaves, blocks: famBlocks, measureGeoms: famMeasures, inkTable: famInk,
       inkGeometry: famInkGeom, familyByBlock: ['wind', 'brass'],
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: famStaves[1].bottomY + 800,
-      hostW: 1920, hostH: 150, gutterWidth: 180, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
+      hostH: 150, topPadPx: 8, bottomPadPx: 12, openingHeaderUnits: 200,
     })
     const rawGap2 = famSolver.measurePairGapForWorldWindow(0, 1, [2600, 4800])
     const famGap2 = famSolver.measurePairGapWithFamilyForWorldWindow(0, 1, [2600, 4800])

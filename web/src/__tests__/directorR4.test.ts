@@ -52,9 +52,9 @@ function stage(lines: string[], hostH = 480, seconds = 4, tied = false) {
   const modelInput = {projection,meter,staffGeoms,measureGeoms,inkTable,
     alignment,durationSec:bars*seconds,globalDelayMs:0}
   const model = buildOccurrencePassageModel(modelInput)
-  const view = {hostW:1560,hostH,topPadPx:10,bottomPadPx:10,origWorldTopY:0,origWorldBottomY:lines.length*2100}
+  const view = {hostH,topPadPx:10,bottomPadPx:10,origWorldTopY:0,origWorldBottomY:lines.length*2100}
   const solver = createPlacementSolver({...view,staffGeoms,measureGeoms,inkTable,blocks:model.roster.blocks,
-    medianStaffHeight:720,gutterWidth:160,openingHeaderUnits:200})
+    medianStaffHeight:720,openingHeaderUnits:200})
   const world = buildWorldXAtSec(model)
   const tl = buildGapEvidenceAndKnots(model,solver,0,model.durationSec,world,DEFAULT_DIRECTOR_PARAMS)
   return { ...view,model,solver,meter,world,tl,inkTable,modelInput }
@@ -224,7 +224,7 @@ function geometry(scene: ReturnType<typeof stage>, height = 720) {
     ...g, height, centerY:g.topY + height/2, bottomY:g.topY + height,
   }))
   return createPlacementSolver({ ...scene, inkTable, staffGeoms, blocks:model.roster.blocks,
-    measureGeoms:model.measureGeoms, medianStaffHeight:height, gutterWidth:160, openingHeaderUnits:200 })
+    measureGeoms:model.measureGeoms, medianStaffHeight:height, openingHeaderUnits:200 })
 }
 
 describe('Director regression cases', () => {
@@ -363,7 +363,7 @@ function mixedScene(lines: string[], hostH = 480) {
   })
   const model = {...scene.model,staffGeoms}
   const solver = createPlacementSolver({...scene,staffGeoms,blocks:model.roster.blocks,
-    measureGeoms:model.measureGeoms,medianStaffHeight:720,gutterWidth:160,openingHeaderUnits:200})
+    measureGeoms:model.measureGeoms,medianStaffHeight:720,openingHeaderUnits:200})
   return {...scene,model,solver}
 }
 
@@ -408,12 +408,12 @@ describe('Director soundness under changes of geometry and time partition', () =
   it('bounds the upshift by the static destination and accepts a profitable downshift', () => {
     // Tall ink in one bar holds every shot whose window reaches it below 32 px.
     function solve(tallBar: number, cut: number, allowStatic: boolean) {
-      const scene = stage(['C'.repeat(12)])
+      const scene = stage(['C'.repeat(16)])
       scene.inkTable.topPad[tallBar] += 12000
       const solver = geometry(scene)
       const {model,world} = scene
       const params = {...DEFAULT_DIRECTOR_PARAMS,tauEvent:0,tauZoom:0,lambdaMotion:0}
-      const tl = buildGapEvidenceAndKnots(model,solver,0,48,world,params,[cut])
+      const tl = buildGapEvidenceAndKnots(model,solver,0,64,world,params,[cut])
       const mask = blocksToMask([0])
       const cands = Array.from({length:tl.K+1},(_,k) => tl.knotSec[k]===cut || k===tl.K ? [{mask}] : [])
       const dp = runSemiMarkovDagDp(cands,model,tl,solver,world,params,allowStatic ? tl.K : tl.K-1,
@@ -421,15 +421,15 @@ describe('Director soundness under changes of geometry and time partition', () =
       const at = (px: number) => evalAtomsReward(tl,0,tl.atoms.length,mask,px,params)
       return {dp,at}
     }
-    const {dp:up,at} = solve(0,18,false)
+    const {dp:up,at} = solve(0,24,false)
     expect(up.ok).toBe(true)
     const [small,big] = up.edges.map(e => e.toConfig.px)
     expect(small).toBeLessThan(32)
     expect(big).toBe(32)
     expect(up.totalObjective).toBeLessThanOrEqual(at(32) + 1e-10)
     // A static shot is held to the smaller size throughout, so the upshift still wins.
-    expect(solve(0,18,true).dp.totalObjective).toBeCloseTo(up.totalObjective,10)
-    const {dp:down,at:downAt} = solve(11,12,true)
+    expect(solve(0,24,true).dp.totalObjective).toBeCloseTo(up.totalObjective,10)
+    const {dp:down,at:downAt} = solve(15,12,true)
     expect(down.edges.map(e => e.toConfig.px)).toEqual([32,small])
     expect(down.totalObjective).toBeGreaterThan(downAt(small))
     expect(down.edges.at(-1)?.cert.mode).toBe('zoomGlide')
@@ -1065,7 +1065,7 @@ describe('Motion across a destination knot', () => {
     const geometry = { ...scene.modelInput, blocks: model.roster.blocks, medianStaffHeight: 720,
       familyByBlock: model.roster.familyByBlock }
     const inkGeometry = buildSyntheticSceneInkGeometry({ ...geometry, coarse: scene.inkTable })
-    const solver = createPlacementSolver({ ...scene, ...geometry, inkGeometry, gutterWidth: 160, openingHeaderUnits: 200 })
+    const solver = createPlacementSolver({ ...scene, ...geometry, inkGeometry, openingHeaderUnits: 200 })
     return { ...scene, model, solver }
   }
 
@@ -1202,7 +1202,7 @@ describe('Audit must-fix regressions', () => {
     })
     const geometry = { ...scene.modelInput, blocks: model.roster.blocks, medianStaffHeight: 720, familyByBlock: model.roster.familyByBlock }
     const inkGeometry = buildSyntheticSceneInkGeometry({ ...geometry, coarse: scene.inkTable })
-    const solver = createPlacementSolver({ ...scene, ...geometry, inkGeometry, gutterWidth: 160, openingHeaderUnits: 200 })
+    const solver = createPlacementSolver({ ...scene, ...geometry, inkGeometry, openingHeaderUnits: 200 })
     const plan = planDirectedPresentation({
       ...scene, model, solver,
       direction: { schemaVersion: 2, staffRosterHash: rosterHash,
