@@ -131,13 +131,11 @@ type ScoredPath = { readonly edges: readonly {
   cert: Pick<ThreePhaseCertification, 'mode' | 't0' | 't3'>
 }[] }
 
-const duty = (path: ScoredPath) => path.edges.reduce((total,e) => total + (e.cert.t3-e.cert.t0),0)
 const rawObjective = (path: ScoredPath) => path.edges.reduce((sum,e) => sum + e.edgeWeight,0)
 const motionCount = (path: ScoredPath) => path.edges.filter(e => e.cert.mode !== 'hold').length
 
-export function improvesPolish(incumbent: ScoredPath, trial: ScoredPath, budget: number): boolean {
-  // DP totals may include different duty prices. Edge weights never do.
-  return duty(trial) <= budget && motionCount(trial) <= motionCount(incumbent) &&
+export function improvesPolish(incumbent: ScoredPath, trial: ScoredPath): boolean {
+  return motionCount(trial) <= motionCount(incumbent) &&
     rawObjective(trial) > rawObjective(incumbent) + 1e-6
 }
 
@@ -573,8 +571,9 @@ export function evaluateDagTransitionEdge(
       : 0
   const swapCnt = maskSymDiffPopcnt(fromCfg.mask, toCfg.mask)
   const zoomNorm = Math.abs(log2Positive(toCfg.tierPx / fromCfg.tierPx)) / log2Positive(32 / 18)
-  // Fades have a fixed attention cost. Movement adds a continuous
-  // disturbance on the scale of one staff, even before the energy term.
+  // A change costs only what it disturbs: rows the reader is following
+  // move (saturating at about one staff), rows swap, the zoom changes.
+  // A same-row swap that moves nothing costs only its swap term.
   const shift = cert.maxRetainedDispPx / toCfg.tierPx
   // Discourage an attention-grabbing fade into dead space. Only the
   // excess before the first sounding instant counts. Credit the actual
@@ -634,7 +633,6 @@ export function runSemiMarkovDagDp(
   shared: SharedDpCaches,
   maxPosPerMask = 1,
   allowDisjoint = false,
-  dutyPrice = 0,
   carry = true
 ): { ok: boolean; totalObjective: number; edges: DagEdge[]; firstBlockedKnot: number } {
   tl = planningTimeline(tl)
@@ -1072,7 +1070,7 @@ export function runSemiMarkovDagDp(
           if (prevSt.score + segRew + pairSlack - lbCost <= existingPosBest + 1e-9) continue
 
           // Cache only the motion and the settled prefix it replaces.
-          // Segment reward and duty price belong to this endpoint and DP pass.
+          // Segment reward belongs to this endpoint and DP pass.
           let tc: TransitionPrefix | undefined
           if (transitions) {
             let targets = transitions.get(fromCfg.posId)
@@ -1095,7 +1093,7 @@ export function runSemiMarkovDagDp(
           if (!tc.valid) continue
           const motionEnd = tc.cert.mode === 'hold' ? prevSt.motionEnd : tc.cert.t3
           const edgeRew = tc.cert.mode === 'hold' ? segRew : tc.transReward + (segRew - tc.headSettled) - tc.cost
-          const candSc = prevSt.score + edgeRew - dutyPrice * (tc.cert.t3 - tc.cert.t0)
+          const candSc = prevSt.score + edgeRew
           relaxState(j, effectiveToCfg, candSc, i, prevKey, {
             i, j, t0: tStart, t1: tEnd,
             fromConfig: fromCfg, toConfig: effectiveToCfg, cert: tc.cert, edgeWeight: edgeRew,
@@ -1811,7 +1809,7 @@ function solveAutoGapConfigGraph(
       }
     }
     if (added > 0) {
-      const dpNext = runSemiMarkovDagDp(refined, model, tl, solver, worldXAtSec, params, 48, shared, activeMaxPos, false, 0, false)
+      const dpNext = runSemiMarkovDagDp(refined, model, tl, solver, worldXAtSec, params, 48, shared, activeMaxPos, false, false)
       if (dpNext.ok && (disjointFallback || dpNext.totalObjective > dp.totalObjective + 1e-6)) {
         dp = dpNext
         disjointFallback = false
@@ -1847,20 +1845,6 @@ function solveAutoGapConfigGraph(
       intent: fallbackP.isOverviewIdentity ? 'overview' : 'focus',
       ...span, evidence: tl, placement: fallbackP, primaryBlocks: [], explicitCut: false,
     }]
-  }
-
-  // The transition intervals are serialized, so their union is additive.
-  // Reprice the same certified edges if a movement overspends its budget.
-  // Hard coverage still takes precedence in a physically constrained gap.
-  const budget = .07 * (tEnd - tStart)
-  for (const price of [15, 27, 54, 108]) {
-    if (duty(dp) <= budget) break
-    const calmer = runSemiMarkovDagDp(refined, model, tl, solver, worldXAtSec, params,
-      48, shared, activeMaxPos, false, price, false)
-    if (calmer.ok && (disjointFallback || duty(calmer) < duty(dp))) {
-      dp = calmer
-      disjointFallback = false
-    }
   }
 
   // Revisit the actual, coalesced winning intervals. A block that was
@@ -1903,8 +1887,8 @@ function solveAutoGapConfigGraph(
     })
   }
   if (changed) {
-    const trial = runSemiMarkovDagDp(polish,model,tl,solver,worldXAtSec,params,Math.max(48,K),shared,activeMaxPos,false,0,false)
-    if (trial.ok && improvesPolish(dp,trial,budget)) dp = trial
+    const trial = runSemiMarkovDagDp(polish,model,tl,solver,worldXAtSec,params,Math.max(48,K),shared,activeMaxPos,false,false)
+    if (trial.ok && improvesPolish(dp,trial)) dp = trial
   }
 
   // Coalesce consecutive zero-motion hold edges carrying the exact same Placement reference into one PlannedShot
@@ -2299,6 +2283,50 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     seqEnd: M - 1,
   }
 
+  // Planning picks rows on coarse tiers. Each automatic shot then takes the largest
+  // whole-pixel staff size up to the top tier that still fits its rows, so spare
+  // height goes into larger notes instead of wider gaps. Shots joined by in-place
+  // swaps share one size and keep their row slots, so those swaps stay in place.
+  const plannedTimeline = [...rawTimeline]
+  const enlarged = new Set<number>()
+  const groupOf: (readonly [number, number])[] = []
+  const topTierPx = Math.max(...params.tiersPx)
+  const fillable = (seg: RawScheduledShot) => seg.source === 'auto' && seg.intent !== 'overview'
+  for (let i = 0; i < rawTimeline.length; ) {
+    let j = i
+    while (j + 1 < rawTimeline.length && rawTimeline[j + 1].preCertified?.mode === 'inPlaceSwap') j++
+    const group = rawTimeline.slice(i, j + 1)
+    const span = [i, j] as const
+    for (let k = i; k <= j; k++) groupOf[k] = span
+    if (group.every(fillable)) {
+      for (let px = topTierPx; px > group[0].placement.staffPx + 0.5; px--) {
+        const scale = solver.scaleForTier(px)
+        const placed: Placement[] = []
+        for (const seg of group) {
+          const win = solver.worldWindowForXSpan(worldXAtSec(seg.startSec), worldXAtSec(seg.endSec), scale)
+          const prev = placed[placed.length - 1]
+          const p = prev && solver.placeFixedAnchored
+            ? solver.placeFixedAnchored(seg.placement.blocks, scale, win, prev, [seg.seqStart, seg.seqEnd])
+            : solver.placeFixed(seg.placement.blocks, scale, win, [seg.seqStart, seg.seqEnd])
+          if (!p) break
+          placed.push(p)
+        }
+        if (placed.length < group.length) continue
+        placed.forEach((p, k) => { rawTimeline[i + k] = { ...rawTimeline[i + k], placement: p }; enlarged.add(i + k) })
+        break
+      }
+    }
+    i = j + 1
+  }
+  // A planned certificate holds only for the sizes it was certified at. An in-place
+  // swap inside a group that grew together has no glide, so its timing still holds.
+  const sameGroup = (i: number) => groupOf[i] !== undefined && groupOf[i] === groupOf[i - 1]
+  for (let i = 0; i < rawTimeline.length; i++) {
+    if (rawTimeline[i].preCertified && !sameGroup(i) && (enlarged.has(i) || enlarged.has(i - 1))) {
+      rawTimeline[i] = { ...rawTimeline[i], preCertified: undefined }
+    }
+  }
+
   // 3. Build `PlannedShot[]` + `preCertified` transition map and compile `MotionRun[]`
   const preCertified = new Map<number, ThreePhaseCertification>()
   const shots: PlannedShot[] = rawTimeline.map((seg, idx) => {
@@ -2352,6 +2380,27 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
 
   const compile = () => compileMotionRuns(shots, model.staffGeoms, model.roster.blocks, solver, worldXAtSec, preCertified)
   let compiled = compile()
+  // An enlarged shot that leaves no smooth transition goes back to its planned size.
+  for (;;) {
+    const revert = new Set<number>()
+    for (const c of compiled.promotedCutShotIndices) {
+      for (const k of [c - 1, c]) {
+        if (!enlarged.has(k)) continue
+        for (let g = groupOf[k][0]; g <= groupOf[k][1]; g++) revert.add(g)
+      }
+    }
+    if (revert.size === 0) break
+    for (const k of revert) {
+      enlarged.delete(k)
+      rawTimeline[k] = plannedTimeline[k]
+      shots[k] = { ...shots[k], placement: plannedTimeline[k].placement }
+    }
+    for (const k of [...revert].flatMap((r) => [r, r + 1])) {
+      const cert = plannedTimeline[k]?.preCertified
+      if (cert && !enlarged.has(k) && !enlarged.has(k - 1)) preCertified.set(k, cert)
+    }
+    compiled = compile()
+  }
   // Check the compiler's actual lead or shifted fallback. Pin each unsafe
   // boundary once, then let the compiler serialize any subsequent J-cuts.
   if (authoredItems.length) {

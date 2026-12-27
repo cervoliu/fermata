@@ -367,17 +367,14 @@ function mixedScene(lines: string[], hostH = 480) {
 }
 
 describe('Director soundness under changes of geometry and time partition', () => {
-  it('rejects worse raw reward after duty repricing, even when the trial beats the priced total', () => {
-    const path = (weight:number, seconds:number, price:number) => ({
-      totalObjective: weight - price * seconds,
+  it('polish accepts only a higher raw reward without extra motion', () => {
+    const path = (weight:number, seconds:number) => ({
       edges: [{edgeWeight:weight,cert:{mode:'zoomGlide' as const,t0:0,t3:seconds}}],
     })
-    const incumbent = path(100,2,15), worse = path(90,3,0)
-    expect(worse.totalObjective).toBeGreaterThan(incumbent.totalObjective)
-    expect(improvesPolish(incumbent,worse,4)).toBe(false)
-    expect(improvesPolish(incumbent,path(101,3,0),4)).toBe(true)
-    expect(improvesPolish(incumbent,path(101,5,0),4)).toBe(false)
-    expect(improvesPolish(incumbent,{edges:[...incumbent.edges,...worse.edges]},6)).toBe(false)
+    const incumbent = path(100,2)
+    expect(improvesPolish(incumbent,path(90,3))).toBe(false)
+    expect(improvesPolish(incumbent,path(101,3))).toBe(true)
+    expect(improvesPolish(incumbent,{edges:[...incumbent.edges,...path(101,3).edges]})).toBe(false)
   })
 
   it('keeps the hidden short staff out of tier scaling and enforces a visible short staff floor', () => {
@@ -388,7 +385,13 @@ describe('Director soundness under changes of geometry and time partition', () =
       const plan = planDirectedPresentation(scene)
       expect(plan.diagnostics).toEqual([])
       expect(plan.shots[0].placement.blocks).toEqual([1,2])
-      expect(plan.shots[0].placement.staffPx).toBeCloseTo(height===130 ? 18 : 32,10)
+      // Planned at 18 px when tight; filling then grows it as far as the two rows allow.
+      if (height === 130) {
+        expect(plan.shots[0].placement.staffPx).toBeGreaterThanOrEqual(18)
+        expect(plan.shots[0].placement.staffPx).toBeLessThan(24)
+      } else {
+        expect(plan.shots[0].placement.staffPx).toBeCloseTo(32,10)
+      }
       expect(plan.shots[0].placement.scale).toBeLessThanOrEqual(solver.maxFocusScale)
       const short = solver.placeFixed([0],solver.scaleForTier(18),[100,3900])!
       expect(short.scale*360).toBeGreaterThanOrEqual(18)
@@ -410,7 +413,7 @@ describe('Director soundness under changes of geometry and time partition', () =
       const cands = Array.from({length:tl.K+1},(_,k) =>
         tl.knotSec[k]===3.35 ? [{mask,tierPx}] : k===tl.K ? [{mask,tierPx:24}] : [])
       return runSemiMarkovDagDp(cands,model,tl,solver,world,params,allowStatic ? tl.K : tl.K-1,
-        createSharedDpCaches(),1,false,0,false)
+        createSharedDpCaches(),1,false,false)
     }
     const staticScore = evalAtomsReward(tl,0,tl.atoms.length,mask,24,params)
     const up = solve(18,false)
@@ -432,9 +435,10 @@ describe('Director soundness under changes of geometry and time partition', () =
       mStart:21+i,mEnd:21+i,tickStart:(20+i)*1920,tickEnd:(21+i)*1920}))
     const plan = planDirectedPresentation({...scene,solver:geometry(scene),form})
     expect(plan.diagnostics).toEqual([])
-    expect(plan.shots.map(s=>s.placement.blocks)).toEqual([[0,1],[1,2]])
+    // The silent bridge carries the swap; afterwards it may leave, since it never sounds.
+    expect(plan.shots.map(s=>s.placement.blocks).slice(0,2)).toEqual([[0,1],[1,2]])
+    expect(plan.shots.slice(2).every(s=>!s.placement.blocks.includes(0))).toBe(true)
     const motions = plan.motion!.flatMap(m=>m.transitions)
-    expect(motions).toHaveLength(1)
     expect(motions[0].retainedStaffMask[1]).toBe(1)
     expect(motions[0].t3).toBeLessThanOrEqual(12)
   })
@@ -903,7 +907,7 @@ describe('Hard-clause grazing at a swap', () => {
             expect(edge.valid).toBe(valid)
             const candidates = Array.from(tl.knotSec, (t, i) => t === start ? [left] : i === tl.K ? [right] : [])
             const dp = runSemiMarkovDagDp(candidates, model, tl, solver, world, params, tl.K - 1,
-              createSharedDpCaches(), 1, false, 0, false)
+              createSharedDpCaches(), 1, false, false)
             expect(dp.ok).toBe(valid)
             if (dp.ok) expect(dp.edges.map(e => e.cert.mode)).toEqual(['hold', 'inPlaceSwap'])
           }
@@ -952,7 +956,7 @@ describe('Motion across a destination knot', () => {
       const candidates = Array.from(tl.knotSec, (t, i) =>
         t === start ? [left] : i === tl.K ? [last] : ends.includes(t) ? [right] : [])
       return runSemiMarkovDagDp(candidates, model, tl, solver, world, { ...params, maxLookbackSec: limit },
-        tl.K, createSharedDpCaches(), 1, false, 0, carry)
+        tl.K, createSharedDpCaches(), 1, false, carry)
     }
     return { timeline, edge, solve, right, solver, world }
   }
@@ -1141,7 +1145,7 @@ describe('Position and window reuse', () => {
             t === start ? [from] : t === end || i === axis.K ? [to] : [])
           const solve = (caches: ReturnType<typeof createSharedDpCaches>) =>
             runSemiMarkovDagDp(candidates, model, axis, solver, world, { ...params, maxLookbackSec: start + 1e-14 },
-              axis.K, caches, 1, true, 0, false)
+              axis.K, caches, 1, true, false)
           const cached = solve(createSharedDpCaches())
           expect(cached).toStrictEqual(solve({ ...createSharedDpCaches(), transCache: undefined }))
           if (horizon.valid && end >= horizon.cert.t3) {

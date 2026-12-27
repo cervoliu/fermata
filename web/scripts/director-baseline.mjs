@@ -35,7 +35,6 @@ const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const VIEWPORT = { width: 1920, height: 1080 }
 const PRESET = 'concert-score'
 const LOCALE = 'en'
-const DUTY_CAP_PCT = 7
 const READY_TIMEOUT_MS = 300_000
 
 function parseArgs(argv) {
@@ -88,7 +87,7 @@ function freePort() {
 const sha = (text) => crypto.createHash('sha256').update(text).digest('hex').slice(0, 16)
 
 /** Runs in the page. Hashes the committed plan and derives the summary without shipping the plan to Node. */
-async function readCommittedPlan(dutyCapPct) {
+async function readCommittedPlan() {
   const { plan, cameraKnots, workerMs } = window.__fermataDirectorPlan
   const canon = (v) => {
     if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0) ? String(v) : `"${Object.is(v, -0) ? '-0' : v}"`
@@ -129,7 +128,6 @@ async function readCommittedPlan(dutyCapPct) {
     cuts,
     switchesPerMin: r(((moves + cuts) * 60) / dur, 2),
     dutyPct: r((100 * dutySec) / dur, 2),
-    overDutyCap: (100 * dutySec) / dur > dutyCapPct,
     tierPct: Object.fromEntries(Object.entries(tierSec).sort(([a], [b]) => a - b).map(([k, v]) => [k, r((100 * v) / dur)])),
     meanVisibleStaves: r(visibleSec / dur, 2),
     soundingShownPct: r((100 * shownSec) / Math.max(soundingSec, 1e-9), 2),
@@ -174,7 +172,7 @@ async function recordMovement(context, origin, sessions, { workId, movementId },
     if (!(await page.evaluate(() => Boolean(window.__fermataDirectorPlan)))) {
       throw new Error(`no Worker plan committed (${errors.at(-1) ?? 'no console error'})`)
     }
-    const summary = await page.evaluate(readCommittedPlan, DUTY_CAP_PCT)
+    const summary = await page.evaluate(readCommittedPlan)
     if (errors.length > 0) throw new Error(`page errors: ${errors.join(' | ')}`)
     return {
       movement: `${workId}/${movementId}`,
@@ -277,7 +275,7 @@ function printRecord(rec) {
     const diag = Object.entries(m.diagnostics).map(([k, v]) => `${k}×${v}`).join(' ') || '-'
     console.log(
       `${m.movement.padEnd(19)} ${m.fingerprint}  ${String(m.shots).padStart(5)} ${String(m.moves).padStart(5)} ${String(m.cuts).padStart(4)} ` +
-        `${String(m.switchesPerMin).padStart(6)} ${String(m.dutyPct).padStart(5)}${m.overDutyCap ? '!' : ' '} ${tiers.padEnd(24)} ` +
+        `${String(m.switchesPerMin).padStart(6)} ${String(m.dutyPct).padStart(5)}  ${tiers.padEnd(24)} ` +
         `${`${m.meanVisibleStaves}/${m.staves}`.padStart(8)} ${String(m.soundingShownPct).padStart(6)}  ${diag}  ${m.workerMs}`
     )
   }

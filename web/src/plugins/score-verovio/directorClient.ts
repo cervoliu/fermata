@@ -26,7 +26,8 @@ declare global {
   }
 }
 
-const WORKER_TIMEOUT_MS = 30_000
+// Large movements can plan for most of a minute; export waits up to 120 s for the first ready frame.
+const WORKER_TIMEOUT_MS = 120_000
 
 interface PendingJob {
   resolve: (resp: DirectorWorkerResponse) => void

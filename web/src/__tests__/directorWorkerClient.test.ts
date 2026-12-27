@@ -202,7 +202,7 @@ describe('directorClient off-thread Worker bridge', () => {
     expect(cache.has('scene-A')).toBe(false)
   })
 
-  it('rejects its own Promise on 30s Worker timeout and flips canUseDirectorWorker() to false (P0 regression)', async () => {
+  it('rejects its own Promise on 120s Worker timeout and flips canUseDirectorWorker() to false (P0 regression)', async () => {
     vi.useFakeTimers()
     try {
       class SilentWorker {
@@ -244,7 +244,7 @@ describe('directorClient off-thread Worker bridge', () => {
         () => 'resolved',
         (e: Error) => e.message,
       )
-      await vi.advanceTimersByTimeAsync(30_005)
+      await vi.advanceTimersByTimeAsync(120_005)
       expect(await outcome).toBe('DIRECTOR_WORKER_TIMEOUT')
       expect(canUseDirectorWorker()).toBe(false)
     } finally {
