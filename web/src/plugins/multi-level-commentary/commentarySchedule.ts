@@ -16,7 +16,7 @@ export const COMMENTARY_AUTOHIDE_SEC_MAX = 30
 const COMMENTARY_AUTOHIDE_AUTO_MIN_SEC = 8
 const COMMENTARY_AUTOHIDE_AUTO_MAX_SEC = 22
 export const COMMENTARY_AUTOHIDE_FADE_IN_SEC = 0.35
-export const COMMENTARY_AUTOHIDE_FADE_OUT_SEC = 0.65
+export const COMMENTARY_AUTOHIDE_FADE_OUT_SEC = 1.8
 const COMMENTARY_AUTOHIDE_MIN_GAP_SEC = 3.0
 
 interface CommentaryOccurrence {
@@ -86,6 +86,12 @@ export function estimateCommentaryReadSec(
 function smoothstep01(t: number): number {
   const x = Math.max(0, Math.min(1, t))
   return x * x * (3 - 2 * x)
+}
+
+/** Flatter at both ends than smoothstep: the fade-out eases away instead of starting with a drop. */
+function smootherstep01(t: number): number {
+  const x = Math.max(0, Math.min(1, t))
+  return x * x * x * (x * (6 * x - 15) + 10)
 }
 
 interface BuildCommentaryScheduleParams {
@@ -302,7 +308,7 @@ export function sampleCommentaryAtFrame(
 
   const fadeOutEnd = occ.holdSec + COMMENTARY_AUTOHIDE_FADE_OUT_SEC
   if (elapsedSec < fadeOutEnd) {
-    const vis = 1 - smoothstep01((elapsedSec - occ.holdSec) / COMMENTARY_AUTOHIDE_FADE_OUT_SEC)
+    const vis = 1 - smootherstep01((elapsedSec - occ.holdSec) / COMMENTARY_AUTOHIDE_FADE_OUT_SEC)
     return {
       occurrenceIndex: idx,
       occurrence: occ,

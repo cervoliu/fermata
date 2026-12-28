@@ -12,6 +12,8 @@ import {
   sampleCommentaryAtFrame,
 } from './commentarySchedule'
 
+const INK_STYLE = { opacity: 'var(--fm-commentary-ink, 1)' } as const
+
 export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const { controller } = useFermata()
   const { t } = useLocale()
@@ -125,7 +127,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
       if (!el) return
       if (!autoHideOverlayActive) {
         el.style.opacity = '1'
-        el.style.transform = ''
+        el.style.setProperty('--fm-commentary-ink', '1')
         el.style.pointerEvents = 'auto'
         el.dataset.commentaryVisibility = '1.000'
         reportVisibilityIfChanged(activeOccKey, true)
@@ -144,11 +146,10 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
         vis = keepVisibleOnHover ? 1 : (sample?.visibility ?? 0)
       }
       const clamped = Math.max(0, Math.min(1, vis))
-      el.style.opacity = clamped.toFixed(4)
-      el.style.transform =
-        clamped >= 0.999
-          ? 'translate3d(0, 0, 0)'
-          : `translate3d(${((1 - clamped) * 18).toFixed(2)}px, 0, 0)`
+      // Staged dissolve: the text leaves first, then the paper veil lifts off the score,
+      // so card text never ghosts over notation mid-fade. Fade-in runs the same path backwards.
+      el.style.opacity = Math.min(1, clamped / 0.6).toFixed(4)
+      el.style.setProperty('--fm-commentary-ink', Math.max(0, (clamped - 0.4) / 0.6).toFixed(4))
       el.style.pointerEvents = clamped > 0.04 ? 'auto' : 'none'
       el.dataset.commentaryVisibility = clamped.toFixed(3)
       reportVisibilityIfChanged(sample?.occurrence.key ?? activeOccKey, clamped > 0.04)
@@ -234,7 +235,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
       )}
 
       <aside className="font-serif-editorial flex h-full min-h-0 flex-col justify-between bg-[var(--fm-paper)] py-5 pr-7 pl-8">
-        <div ref={scrollContainerRef} className="min-h-0 overflow-y-auto pr-1">
+        <div ref={scrollContainerRef} className="min-h-0 overflow-y-auto pr-1" style={INK_STYLE}>
           {/* Quiet passage eyebrow */}
           <div className="mb-3">
             <span className="text-[12.5px] tracking-[0.04em] text-[var(--fm-ink-muted)]">
@@ -307,7 +308,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
         </div>
 
         {/* Bottom focus parts & historical note */}
-        <div className="mt-6">
+        <div className="mt-6" style={INK_STYLE}>
           <div className="mb-2 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
             {t('commentary.focusParts')}
           </div>
