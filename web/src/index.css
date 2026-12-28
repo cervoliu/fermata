@@ -19,7 +19,7 @@
   --fm-motif-4: #9a6d1f;
   --fm-motif-5: #754c78;
 
-  --fm-font-serif: "Newsreader", "Noto Serif SC", "Songti SC", Georgia, serif;
+  --fm-font-serif: "Newsreader", "Noto Serif SC", "Songti SC", Georgia, "Noto Music", serif;
   --fm-font-sans: "Inter", "Noto Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
   --fm-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -53,6 +53,11 @@ body,
 }
 
 /* Verovio SVG refinement: paged mode responsive fit vs continuous mode sliding-window strip */
+/* Fallback to bundled Noto Music so Unicode musical symbols (U+1D000–U+1D24F, e.g. 𝄓) render instead of tofu */
+.fermata-verovio-host svg g.page-margin {
+  font-family: Times, "Noto Music", serif !important;
+}
+
 .fermata-verovio-host--paged svg {
   display: block;
   width: 100%;

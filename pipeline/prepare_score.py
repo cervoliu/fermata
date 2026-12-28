@@ -26,6 +26,7 @@ LIMIT = 50 * 1024 * 1024
 CONTAINER = "META-INF/container.xml"
 XML = (".musicxml", ".xml")
 PUA = re.compile("[\ue000-\uf8ff]")
+UNRENDERABLE_GLYPH = re.compile("[\ue000-\uf8ff\U000f0000-\U0010ffff\ufffd\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 UNITS = {chr(0xECA2 + i): name for i, name in enumerate("whole half half quarter quarter eighth eighth 16th".split())}
 GLYPH = re.compile(r"([\ueca2-\ueca9])(\uecb7?)")
 INK = {"", "#000", "#000000", "#ff000000", "black"}
@@ -214,10 +215,10 @@ def reject_pua(el, pid=None, number=None):
     if el.tag == "measure":
         number = el.get("number")
     for text in (el.text, el.tail, *el.attrib.values()):
-        match = PUA.search(text or "")
+        match = UNRENDERABLE_GLYPH.search(text or "")
         if match:
             raise Failure(
-                "Residual private-use character",
+                "Unrenderable or private-use character",
                 diagnostics=[dict(partId=pid, measure=number, codepoint=f"U+{ord(match[0]):04X}", text=text)],
             )
     for child in el:

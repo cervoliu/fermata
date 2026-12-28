@@ -286,6 +286,13 @@ def test_failures(tmp_path, capsys):
     assert invoke(capsys, src, out, code=3)["diagnostics"] == [
         dict(partId="P1", measure="1", codepoint="U+E123", text="bad\ue123")
     ]
+    src.write_text(score([direction("<words>bad\ufffd</words>") + rest()]))
+    assert invoke(capsys, src, out, code=3)["diagnostics"] == [
+        dict(partId="P1", measure="1", codepoint="U+FFFD", text="bad\ufffd")
+    ]
+    # Standard Unicode musical symbols (e.g. U+1D113 caesura) are preserved for Noto Music fallback rendering
+    root = process(tmp_path, capsys, score([direction("<words>1.3. a 2</words><words>\U0001d113</words>") + rest()]))
+    assert [w.text for w in root.iter("words")] == ["1.3. a 2", "\U0001d113"]
     invoke(capsys, src, None, code=2)
     src.write_text(score([direction("<words>.</words>", '<offset sound="yes">480</offset><sound tempo="60"/>') + rest()]))
     assert "offset" in invoke(capsys, src, out, code=3)["error"]

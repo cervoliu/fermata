@@ -6,6 +6,7 @@ import '@fontsource/newsreader/600.css'
 import '@fontsource/newsreader/400-italic.css'
 import '@fontsource/jetbrains-mono/400.css'
 import '@fontsource/jetbrains-mono/500.css'
+import '@fontsource/noto-music/music-400.css'
 import { CoverApp } from './render/CoverApp'
 import './index.css'
 
