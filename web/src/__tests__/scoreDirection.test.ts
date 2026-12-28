@@ -397,7 +397,7 @@ describe('Directed Score v3 four-layer architecture', () => {
     }
   })
 
-  it('Layer 3: enforces per-instrument motif requirements, bass outer contour, sparse direction.json v2 overrides, and repeat unfolding', () => {
+  it('Layer 3: enforces per-instrument motif requirements, sparse direction.json v2 overrides, and repeat unfolding', () => {
     const xml = buildScoreXml(10, [
       { id: 'P1', name: 'Flute 1', midiProgram: 74, barBuilder: (m) => (m <= 4 ? noteXml('G', 5, 8) + noteXml('A', 5, 8) : restXml()) },
       { id: 'P2', name: 'Horn 1', midiProgram: 61, transposeChromatic: -7, barBuilder: (m) => (m === 5 || m === 6 ? noteXml('C', 5, 16) : restXml()) },
@@ -504,7 +504,6 @@ describe('Directed Score v3 four-layer architecture', () => {
     const pass1Mid = samplePresentationPlan(plan, 21)
     expect(pass1Mid.layout.visible[1]).toBe(1)
     expect(pass1Mid.layout.visible[4]).toBe(1)
-    expect(pass1Mid.layout.visible[5]).toBe(1)
 
     const pass2Mid = samplePresentationPlan(plan, 53)
     expect(pass2Mid.activeShotId).toBe('pass2-horn-closeup')

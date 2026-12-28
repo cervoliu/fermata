@@ -1162,6 +1162,9 @@ export function runSemiMarkovDagDp(
                 return verifyPlacementSubsetStrict(fromCfg.placement, fromCfg.placement.blocks, spanW,
                   solver, model.staffGeoms, model.roster.blocks, fromCfg.screenY).ok ? fromCfg : null
               }
+              // Anchoring keeps the reader's place while rows trade seats. When rows only
+              // leave, their seats would stay empty, so the rest are placed afresh instead.
+              if (maskPopcnt(inMask) < maskPopcnt(fromCfg.mask)) return null
               const win = solver.worldWindowForXSpan(x0, x1, solver.scaleForTier(fromCfg.px))
               return anchored(fromCfg, shotCfgBigKey(i, j, inMask), maskToBlocks(inMask, B), win)
             }

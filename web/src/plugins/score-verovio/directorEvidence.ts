@@ -109,6 +109,10 @@ export interface DirectorParams {
   readonly tauSwap: number
   readonly tauZoom: number
   readonly tauCut: number
+  /** What a second of a sounding line is worth against camera moves, resting rows and size. */
+  readonly musicWeight: number
+  /** The same for being on screen when a line enters. */
+  readonly entryWeight: number
   /** Optional observation boundaries. Never introduce a decision or a new attack. */
   readonly evidenceTimes?: readonly number[]
   readonly maxKnotDurSec: number
@@ -128,6 +132,9 @@ export const DEFAULT_DIRECTOR_PARAMS: DirectorParams = {
   tauZoom: 10.0,
   // Fading out a still-sounding line of salience ~1.5 costs about the former fixed transition fee (0.84 · 35).
   tauCut: 20,
+  // Showing what plays comes first. At 1 a leading line was often left out to save a camera move.
+  musicWeight: 4,
+  entryWeight: 3,
   maxKnotDurSec: 4.0,
   maxLookbackSec: 60.0,
   beamWidth: 7,
@@ -785,8 +792,7 @@ export function buildGapEvidenceAndKnots(
       for (const b of active) {
         const dyn = dynMax[a][b]
         contrast[b] = dyn < 0 ? .25 : 1 / (1 + .5 * (strongest - dyn))
-        // Scaled so the mean salience of a sounding line stays where the planner costs expect it.
-        const value = .26 * v[b] + .135 * physical[b]
+        const value = params.musicWeight * (.26 * v[b] + .135 * physical[b])
         v[b] = Math.round(value * 16384) / 16384
       }
     }
@@ -920,6 +926,13 @@ export function buildGapEvidenceAndKnots(
       at.entry[b] += (2 - age / 2) * contrast + (a < pulseEnd ? 36 * readiness : 0) + sustain
     }
     previousEntry[b] = time
+  }
+
+  for (const at of atoms) {
+    for (let b = 0; b < B; b++) {
+      at.entry[b] *= params.entryWeight
+      at.entrySlope[b] *= params.entryWeight
+    }
   }
 
   // A prominent re-entry defines a useful exchange interval. During

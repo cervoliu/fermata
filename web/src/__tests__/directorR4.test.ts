@@ -214,7 +214,8 @@ describe('Performance-time rests and spare height', () => {
     const {model,world,solver} = scene
     const plan = planDirectedPresentation(scene)
     expect(plan.diagnostics).toEqual([])
-    expect(plan.shots.map(s=>s.placement.blocks)).toEqual([[0,1],[0,2],[0,1]])
+    // Two rows fit. Across the handover the drone yields while the ending and entering lines both show.
+    expect(plan.shots.map(s=>s.placement.blocks)).toEqual([[0,1],[1,2],[0,2],[0,1]])
     expect(plan.shots.every(s=>s.transition.kind!=='cut')).toBe(true)
     for (let i = 0; i < model.durationSec*60; i++) {
       const t = i/60, f = samplePresentationPlan(plan,t)
@@ -558,7 +559,7 @@ describe('Director soundness under changes of geometry and time partition', () =
   it('integrates moving fade entrance credit independently of attack subdivisions', () => {
     const scene = stage(['CC','C-','-E'])
     const scores = fadeScores(scene,false)
-    expect(scores[0].credit).toBeCloseTo(32.99571428571429,10)
+    expect(scores[0].credit).toBeCloseTo(98.987142857143,10)
     expectInvariant(scores)
     expectInvariant(fadeScores(scene,true))
   })
@@ -566,7 +567,7 @@ describe('Director soundness under changes of geometry and time partition', () =
   it.each(['in','out'])('splits a changing unison leader during fade-%s', direction => {
     const scores = fadeScores(stage(['CC','C-','-C']),direction === 'out')
     expectInvariant(scores)
-    if (direction === 'in') expect(scores[0].credit).toBeCloseTo(1.786202238863,10)
+    if (direction === 'in') expect(scores[0].credit).toBeCloseTo(5.283409160240,10)
   })
 
   it.each(['in','out'])('preserves tied-unison credit across rebuilt fade-%s partitions', direction => {
@@ -574,7 +575,7 @@ describe('Director soundness under changes of geometry and time partition', () =
     expect([...scene.model.noteTable.flags]).toEqual([0,NOTE_FLAG_TIE_STOP,0,0])
     const scores = fadeScores(scene, direction === 'out')
     expectInvariant(scores)
-    expect(scores[0].credit).toBeCloseTo(direction === 'in' ? 1.786209762701 : 1.825721351922, 10)
+    expect(scores[0].credit).toBeCloseTo(direction === 'in' ? 5.283409160240 : 5.402497748005, 10)
   })
 
   it('ends the attack once when the pulse endpoint and a cut coincide within 1e-12', () => {
@@ -584,7 +585,7 @@ describe('Director soundness under changes of geometry and time partition', () =
       const tl = buildGapEvidenceAndKnots(model,solver,0,8,world,params)
       const tail = tl.atoms.find(a => a.sSec < 4.7 && a.eSec > 4.7)!
       const value = tail.entry[2] + (4.7-tail.sSec-tail.dur/2)*tail.entrySlope[2]
-      expect(value).toBeCloseTo(2 - .7/2 + .95, 11)
+      expect(value).toBeCloseTo((2 - .7/2 + .95) * DEFAULT_DIRECTOR_PARAMS.entryWeight, 11)
       // A nearby decision must preserve both the pulse and its exact end.
       const planned = buildGapEvidenceAndKnots(model,solver,0,8,world,params,[4.6 + offset])
       const next = planned.atoms.find(a => a.sSec < 4.7 && a.eSec > 4.7)!
