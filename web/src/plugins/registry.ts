@@ -1,41 +1,54 @@
-import { FermataPlugin, PluginSlot } from '../core/types'
+import type { ComponentType } from 'react'
+import type { AppUIState, FermataPlugin, MovementBundle, PluginProps, PluginSlot } from '../core/types'
 import { ScoreVerovioPlugin } from './score-verovio/ScoreVerovioPlugin'
 import { CommentaryPlugin } from './multi-level-commentary/CommentaryPlugin'
 import { FormTimelinePlugin } from './form-timeline/FormTimelinePlugin'
 import { VocalLyricsPlugin } from './vocal-lyrics/VocalLyricsPlugin'
 
-const PLUGIN_REGISTRY: Record<string, FermataPlugin> = {
-  'score-verovio': {
+const PLUGINS: readonly FermataPlugin[] = [
+  {
     id: 'score-verovio',
     name: 'Verovio Score Engraving',
-    slot: 'stage-main',
-    Component: ScoreVerovioPlugin,
+    views: { 'stage-main': ScoreVerovioPlugin },
   },
-  'vocal-lyrics': {
+  {
     id: 'vocal-lyrics',
     name: 'Vocal / Choral Lyrics Sync',
-    slot: 'stage-aux',
-    Component: VocalLyricsPlugin,
+    views: { 'stage-aux': VocalLyricsPlugin },
   },
-  'multi-level-commentary': {
+  {
     id: 'multi-level-commentary',
     name: 'Multi-Level Commentary',
-    slot: 'side-right',
-    Component: CommentaryPlugin,
+    views: { 'side-right': CommentaryPlugin },
   },
-  'form-timeline': {
+  {
     id: 'form-timeline',
     name: 'Two-Level Form Timeline',
-    slot: 'bottom-timeline',
-    Component: FormTimelinePlugin,
+    views: { 'bottom-timeline': FormTimelinePlugin },
+    captureViews: (bundle) => (bundle.form.length > 0 ? ['form-timeline'] : []),
   },
+]
+
+const PLUGIN_BY_ID = new Map(PLUGINS.map((p) => [p.id, p]))
+
+function enabledPlugins(enabledIds: readonly string[]): FermataPlugin[] {
+  return enabledIds.flatMap((id) => PLUGIN_BY_ID.get(id) ?? [])
 }
 
-export function resolvePluginsForSlot(
-  enabledIds: string[],
-  slot: PluginSlot
-): FermataPlugin[] {
-  return enabledIds
-    .map((id) => PLUGIN_REGISTRY[id])
-    .filter((plugin): plugin is FermataPlugin => Boolean(plugin && plugin.slot === slot))
+export interface SlotView {
+  readonly pluginId: string
+  readonly Component: ComponentType<PluginProps>
+}
+
+/** Views the enabled plugins contribute to `slot`, in `enabledPlugins` order. */
+export function resolveSlotViews(enabledIds: readonly string[], slot: PluginSlot): SlotView[] {
+  return enabledPlugins(enabledIds).flatMap((p) => {
+    const Component = p.views[slot]
+    return Component ? [{ pluginId: p.id, Component }] : []
+  })
+}
+
+/** Capture views every enabled plugin needs ready before a frame is captured. */
+export function resolveCaptureViews(bundle: MovementBundle, ui: AppUIState): string[] {
+  return enabledPlugins(bundle.enabledPlugins).flatMap((p) => p.captureViews?.(bundle, ui) ?? [])
 }

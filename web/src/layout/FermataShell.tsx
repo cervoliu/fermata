@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Film, Pause, Play, Settings2, SlidersHorizontal } from 'lucide-react'
 import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
-import { resolvePluginsForSlot } from '../plugins/registry'
+import { resolveSlotViews } from '../plugins/registry'
 import {
   CommentaryInteractiveContext,
   type CommentaryInteractiveOverride,
@@ -134,19 +134,19 @@ export const FermataShell: React.FC = () => {
   }, [])
 
   const mainPlugins = useMemo(
-    () => resolvePluginsForSlot(bundle.enabledPlugins, 'stage-main'),
+    () => resolveSlotViews(bundle.enabledPlugins, 'stage-main'),
     [bundle.enabledPlugins]
   )
   const auxPlugins = useMemo(
-    () => resolvePluginsForSlot(bundle.enabledPlugins, 'stage-aux'),
+    () => resolveSlotViews(bundle.enabledPlugins, 'stage-aux'),
     [bundle.enabledPlugins]
   )
   const rightPlugins = useMemo(
-    () => resolvePluginsForSlot(bundle.enabledPlugins, 'side-right'),
+    () => resolveSlotViews(bundle.enabledPlugins, 'side-right'),
     [bundle.enabledPlugins]
   )
   const timelinePlugins = useMemo(
-    () => resolvePluginsForSlot(bundle.enabledPlugins, 'bottom-timeline'),
+    () => resolveSlotViews(bundle.enabledPlugins, 'bottom-timeline'),
     [bundle.enabledPlugins]
   )
 
@@ -402,10 +402,9 @@ export const FermataShell: React.FC = () => {
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <main className="flex min-w-0 flex-1 flex-col">
               <div className="relative min-h-0 flex-1">
-                {mainPlugins.map((plugin) => {
-                  const Comp = plugin.Component
-                  return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-                })}
+                {mainPlugins.map(({ pluginId, Component }) => (
+                  <Component key={pluginId} bundle={bundle} ui={ui} />
+                ))}
 
                 {useOverlaySidebar && (
                   <div
@@ -414,20 +413,17 @@ export const FermataShell: React.FC = () => {
                     style={{ width: `${ui.sidebarWidth}px`, maxWidth: '45%' }}
                   >
                     <div className="h-full w-full min-w-0">
-                      {rightPlugins.map((plugin) => {
-                        const Comp = plugin.Component
-                        return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-                      })}
+                      {rightPlugins.map(({ pluginId, Component }) => (
+                        <Component key={pluginId} bundle={bundle} ui={ui} />
+                      ))}
                     </div>
                   </div>
                 )}
               </div>
 
-              {auxPlugins.map((plugin) => {
-                if (plugin.id === 'vocal-lyrics' && !ui.lyricsOpen) return null
-                const Comp = plugin.Component
-                return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-              })}
+              {auxPlugins.map(({ pluginId, Component }) => (
+                <Component key={pluginId} bundle={bundle} ui={ui} />
+              ))}
             </main>
 
             {showSidebar && !useOverlaySidebar && (
@@ -436,10 +432,9 @@ export const FermataShell: React.FC = () => {
                 style={{ width: `${ui.sidebarWidth}px`, maxWidth: '45%' }}
               >
                 <div className="h-full w-full min-w-0">
-                  {rightPlugins.map((plugin) => {
-                    const Comp = plugin.Component
-                    return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-                  })}
+                  {rightPlugins.map(({ pluginId, Component }) => (
+                    <Component key={pluginId} bundle={bundle} ui={ui} />
+                  ))}
                 </div>
               </div>
             )}
@@ -447,10 +442,9 @@ export const FermataShell: React.FC = () => {
 
           {/* Bottom Two-Level Form Timeline */}
           <div className="shrink-0">
-            {timelinePlugins.map((plugin) => {
-              const Comp = plugin.Component
-              return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-            })}
+            {timelinePlugins.map(({ pluginId, Component }) => (
+              <Component key={pluginId} bundle={bundle} ui={ui} />
+            ))}
           </div>
         </div>
       </div>
@@ -639,7 +633,7 @@ export const FermataShell: React.FC = () => {
             onClose={handleCloseSettings}
             triggerRef={settingsBtnRef}
             hasCommentaryPlugin={rightPlugins.length > 0}
-            hasLyricsPlugin={auxPlugins.some((p) => p.id === 'vocal-lyrics')}
+            hasLyricsPlugin={bundle.enabledPlugins.includes('vocal-lyrics')}
           />
       )}
       {snapshotCopied && (

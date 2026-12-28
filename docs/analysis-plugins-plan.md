@@ -1,6 +1,6 @@
 # 分析插件化：计划
 
-> 状态：**计划，未实现**（2026-12-28 讨论定稿）。下文用「文件 · 符号」定位代码，目录 `web/src/` 省略。
+> 状态：**实施中**（2026-12-28 定稿；P0、P1 在 `analysis-plugins` 分支）。下文用「文件 · 符号」定位代码，目录 `web/src/` 省略。
 > 设计图在本机 `recordings/exports/mockups-percussion/`（运行态，不进 git）：`E`/`F` 是乐队条，`G`/`H` 是最左侧分析栏。
 
 ## 目标
@@ -131,10 +131,12 @@ interface FermataPlugin {
 | 阶段 | 内容 | 验证 |
 |---|---|---|
 | P0 | 退役声部呼吸条：插件、数据、生成脚本、UI 状态、预设、导出校验、技能文档 | `npm run typecheck` · `npm test` · `uv run pytest`；导播基线指纹全部一致 |
-| P1 | 契约 v2：多位置视图 + `side-left`、插件数据、插件设置、导出就绪声明；迁移 `form-timeline`、`multi-level-commentary`、`vocal-lyrics` | 同上，再加 `npm run test:render-gate` |
-| P2 | 拆出动机插件；`scoreLayer` 和 `directorCues` 上线；谱面两种视图和导播改为消费这两个接口 | 纯重构：导播基线指纹和渲染门禁都必须逐位一致 |
-| P3 | 左栏：位置模块、动机模块、乐队条；无音高打击乐移出导播，删掉 −1.08 惩罚和声学先验里的独立噪声池 | 导播基线对比：只允许那 9 个有打击乐的乐章出现差异，并抽样导出对比 |
+| P1 | 契约 v2 的前半：插件按位置贡献视图（`views`）、导出就绪由插件声明（`captureViews`）；歌词显隐收回插件内部 | 同上，再加 `npm run test:render-gate` |
+| P2 | 契约 v2 的后半（插件数据、插件设置、设置分区），以动机插件为第一个使用方，同时迁移解说和歌词的数据与设置；拆出动机插件；`scoreLayer` 和 `directorCues` 上线；谱面两种视图和导播改为消费这两个接口 | 纯重构：导播基线指纹和渲染门禁都必须逐位一致 |
+| P3 | 新增 `side-left` 位置；左栏：位置模块、动机模块、乐队条；无音高打击乐移出导播，删掉 −1.08 惩罚和声学先验里的独立噪声池 | 导播基线对比：只允许那 9 个有打击乐的乐章出现差异，并抽样导出对比 |
 | P4 | 子动机：数据格式、校验、匹配、技能文档、括号、左栏展开；先拿一个乐章试写 | 只用于显示：导播基线指纹必须一致 |
+
+调整说明：插件数据、插件设置和 `side-left` 原定在 P1，改为跟各自的第一个使用方同批落地（P2、P3），避免先写出没人用的机制。
 
 导播基线的跑法见 [director-architecture-decisions.md](director-architecture-decisions.md) 的 ADR-7（`web/scripts/director-baseline.mjs` 的 `--out` / `--compare`）。
 

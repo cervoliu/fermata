@@ -456,6 +456,8 @@ export interface PluginProps {
 export interface FermataPlugin {
   id: string
   name: string
-  slot: PluginSlot
-  Component: ComponentType<PluginProps>
+  /** Views this plugin contributes, keyed by the shell slot that renders them. */
+  views: Partial<Record<PluginSlot, ComponentType<PluginProps>>>
+  /** Capture views that must report ready (`CaptureCoordinator.reportViewReady`) before a frame is taken. */
+  captureViews?: (bundle: MovementBundle, ui: AppUIState) => string[]
 }

@@ -12,6 +12,7 @@ import {
 } from '../export/contracts'
 import { LocaleProvider } from '../i18n/context'
 import { FermataShell } from '../layout/FermataShell'
+import { resolveCaptureViews } from '../plugins/registry'
 import { CaptureCoordinator } from './CaptureCoordinator'
 import { CaptureProvider, useCapturePresentation } from './CaptureProvider'
 import { EditorialOverlays } from './EditorialOverlays'
@@ -155,18 +156,10 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
         ownedController = controller
         const ui = buildCaptureUiState(snapshot, virtualSlot)
 
-        const requiredViews: string[] = []
-        if (
-          bundle.enabledPlugins.includes('form-timeline') &&
-          bundle.form.length > 0
-        ) {
-          requiredViews.push('form-timeline')
-        }
-
         coordinator.configure({
           edition: snapshot.score.edition,
           mode: snapshot.score.mode,
-          requiredViews,
+          requiredViews: resolveCaptureViews(bundle, ui),
         })
 
         const bridge = coordinator.buildBridge(controller)

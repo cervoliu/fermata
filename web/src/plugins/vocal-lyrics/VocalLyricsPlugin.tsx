@@ -7,7 +7,7 @@ import { useCaptureCoordinator } from '../../render/CaptureProvider'
  * Composable Vocal/Choral Lyrics Plugin (Audio + Score + Lyrics three-way sync).
  * Enabled declaratively in work.json for vocal movements (e.g. Mahler 2 Mvt. 4/5, Beethoven 9 Mvt. 4).
  */
-export const VocalLyricsPlugin: React.FC<PluginProps> = React.memo(({ bundle }) => {
+export const VocalLyricsPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const captureCoordinator = useCaptureCoordinator()
   const activeIdx = usePlaybackSelector((f) => {
     if (bundle.lyrics.length === 0) return -1
@@ -20,7 +20,7 @@ export const VocalLyricsPlugin: React.FC<PluginProps> = React.memo(({ bundle }) 
 
   const activeLine = activeIdx >= 0 ? bundle.lyrics[activeIdx] : null
 
-  if (!activeLine) return null
+  if (!ui.lyricsOpen || !activeLine) return null
 
   return (
     <div className="bg-[var(--fm-paper-elevated)] px-6 py-2.5 text-center">
