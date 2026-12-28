@@ -18,7 +18,7 @@ import {
 import {
   createSharedDpCaches, evaluateDagTransitionEdge, improvesPolish, planDirectedPresentation, runSemiMarkovDagDp, shotCfgBigKey,
 } from '../plugins/score-verovio/directorPlanner'
-import { buildOccurrencePassageModel, NOTE_FLAG_PROMINENCE, NOTE_FLAG_TIE_STOP, NOTE_FLAG_UNPITCHED } from '../plugins/score-verovio/occurrencePassageModel'
+import { buildOccurrencePassageModel, NOTE_FLAG_PROMINENCE, NOTE_FLAG_TIE_STOP } from '../plugins/score-verovio/occurrencePassageModel'
 import { buildDefaultMeasureInkTable, createPlacementSolver } from '../plugins/score-verovio/placementSolver'
 import {
   certifyThreePhaseTransition, computePlacementScreenY, verifyPlacementSubsetStrict,
@@ -264,29 +264,6 @@ function geometry(scene: ReturnType<typeof stage>, height = 720) {
 }
 
 describe('Director regression cases', () => {
-  it('keeps GM 49 noise out of string pools alongside loud timpani and other percussion', () => {
-    const { roster } = stage(['C','D','E','G']).model
-    const prior = (gm:number) => {
-      const parts = new Map(roster.partById)
-      for (const p of roster.parts.slice(1,3)) {
-        parts.set(p.partId,{ ...p, instrumentSound:'', midiProgram:gm })
-      }
-      return createAcousticPrior({ ...roster, partById:parts })
-    }
-    const drum = { b:1, midi:-1, dyn:3, onTick:0, flags:0, sSec:0 }
-    const cymbal = { ...drum, b:2, midi:61, flags:NOTE_FLAG_UNPITCHED }
-    const timpani = { ...drum, b:3, midi:42, dyn:7 }
-    const violin = { ...drum, b:0, midi:67, dyn:5 }
-    const noise = prior(49), single = prior(1)
-    expect(noise([drum,timpani],0,2)[3]).toBeGreaterThan(.5)
-    for (const notes of [[drum,timpani],[drum,cymbal,timpani,violin]]) {
-      const trace: AcousticGroup[] = []
-      expect([...noise(notes,0,3,trace)]).toEqual([...single(notes,0,3)])
-      expect(trace).toHaveLength(notes.length === 2 ? 2 : 3)
-      if (notes.length > 2) expect(trace[0].shares).toEqual([.5,.5])
-    }
-  })
-
   it('integrates a clipped entrance exactly regardless of subdivision', () => {
     for (const n of [1,4,16]) {
       const dt = 4/n

@@ -400,53 +400,6 @@ export interface ContinuousScoreViewProps extends PluginProps {
   onEngraveError?: (failedMusicXml: string, message: string) => void
 }
 
-const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.memo(({ bundle }) => {
-  const { controller } = useFermata()
-  const resolveMarking = useCallback(
-    (m: number) => {
-      const form = bundle.form ?? []
-      const sec = form.find((s) => m >= s.mStart && m <= s.mEnd)
-      const key = (sec?.key ?? bundle.keySignature ?? '').trim()
-      const rawTempo = (sec?.tempo ?? '').trim()
-      const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '')
-      const mastheadTitleNorm = norm(bundle.title ?? '')
-
-      const parts: string[] = []
-      if (key) parts.push(key)
-      if (rawTempo) {
-        const segs = rawTempo
-          .split(/\s*·\s*/)
-          .map((s) => s.trim())
-          .filter((s) => {
-            if (!s) return false
-            const n = norm(s)
-            return !mastheadTitleNorm.endsWith(n)
-          })
-        if (segs.length > 0) parts.push(segs.join(' · '))
-      }
-      return parts.join(' · ')
-    },
-    [bundle.form, bundle.keySignature, bundle.title, bundle.tempoMarking]
-  )
-
-  const [marking, setMarking] = useState(() => resolveMarking(controller.getFrame().m))
-
-  useEffect(() => {
-    setMarking(resolveMarking(controller.getFrame().m))
-    return controller.subscribe((frame) => {
-      const next = resolveMarking(frame.m)
-      setMarking((prev) => (prev === next ? prev : next))
-    })
-  }, [controller, resolveMarking])
-
-  if (!marking) return null
-  return (
-    <span className="font-serif-editorial pointer-events-none absolute top-0 left-7 block h-[20px] max-w-[520px] truncate text-[13px] leading-[20px] tracking-[0.02em] text-[var(--fm-ink-secondary)]">
-      {marking}
-    </span>
-  )
-})
-
 export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.memo(({
   bundle,
   ui,
@@ -2588,7 +2541,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       <div
         className={`fm-playhead-ruler ${loading || displayError ? 'hidden' : ''}`}
       >
-        <RulerSectionMarking bundle={bundle} />
         <div
           ref={playheadBadgeRef}
           aria-hidden="true"

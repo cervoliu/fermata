@@ -12,7 +12,7 @@
 
 | 阶段 | 在哪跑 | 代码 | 产出 |
 |---|---|---|---|
-| 1. 乐段模型 | 主线程（需要 DOMParser） | `occurrencePassageModel.ts` · `buildOccurrencePassageModel` | 不依赖显示名的谱表名单（大谱表拓扑按 GM 音色 / 乐器音色 / 高低音谱号判定）、480-TPQ 音符表（力度、突出/表情/Solo/pizz/tremolo/连线/延音/无音高标记）、每小节熵与音高多样性、动机 cue（同起点按 `cue.weight` 降序、终点和 ID 确定顺序） |
+| 1. 乐段模型 | 主线程（需要 DOMParser） | `occurrencePassageModel.ts` · `buildOccurrencePassageModel` | 不依赖显示名的谱表名单（大谱表拓扑按 GM 音色 / 乐器音色 / 高低音谱号判定）、480-TPQ 音符表（力度、突出/表情/Solo/pizz/tremolo/连线/延音标记；无音高音符不进音符表，纯打击乐谱表也不计入 `+N` 省略提示的发声掩码，它们由左栏的乐队条插件呈现）、每小节熵与音高多样性、动机 cue（同起点按 `cue.weight` 降序、终点和 ID 确定顺序） |
 | 2. 规划 | Web Worker，失败时回退主线程 | `directorPlanner.ts` · `runDirectedPlanning` → `createPlacementSolver` → `planDirectedPresentation` | `PresentationPlan`：镜头、运动段、诊断 |
 | 3. 运动编译 | 规划线程 | `staffMotion.ts` · `compileMotionRuns` | 经过认证的三阶段运动段 |
 | 4. 逐帧采样 | 主线程，每帧 | `trajectorySampler.ts` · `samplePresentationPlan` | 每条谱表的 Y、透明度、缩放 |
@@ -31,12 +31,12 @@
 
 - **总谱先验** `max(0.08, 0.38 + raw)`，`raw` 是加权和：
   - 正向：区间熵 1.15、音高多样性 1.82、4 s 连续性 1.09、最高声部 3.10、连线 1.76、相对力度 0.79、突出记号 0.84、espress./dolce 0.59、Solo 1.68；
-  - 负向：最低声部 −0.14、pizz −0.67、tremolo −0.43、无音高 −1.08。
-- **声学先验**（`directorAcousticSalience.ts` · `createAcousticPrior`）：按 Weinzierl et al. 2018 的乐器辐射功率与频谱斜率（pp/ff 两档，按力度插值），估算 12 m 自由场下每个音的谐波谱，经耳传递函数与 28 个 ERB 带的 roex 滤波，用 Moore–Glasberg–Baer 部分响度模型算出「同一起音 + 音级」组在全体混响中的响度，组内按激励分给各音，起音 180 ms 内 ×(1 + 0.45·attack)；弦乐按 30/12/10/8 人分摊，无音高打击乐按声部独立噪声池。归一化到「块的总和 = 重复集群数」。认不出乐器时取全部现代乐器的平均。
+  - 负向：最低声部 −0.14、pizz −0.67、tremolo −0.43。
+- **声学先验**（`directorAcousticSalience.ts` · `createAcousticPrior`）：按 Weinzierl et al. 2018 的乐器辐射功率与频谱斜率（pp/ff 两档，按力度插值），估算 12 m 自由场下每个音的谐波谱，经耳传递函数与 28 个 ERB 带的 roex 滤波，用 Moore–Glasberg–Baer 部分响度模型算出「同一起音 + 音级」组在全体混响中的响度，组内按激励分给各音，起音 180 ms 内 ×(1 + 0.45·attack)；弦乐按 30/12/10/8 人分摊。归一化到「块的总和 = 重复集群数」。认不出乐器时取全部现代乐器的平均。
 - **合成**：`v = musicWeight·(0.26·先验 + 0.135·声学)`，量化到 1/16384；入场加分另乘 `entryWeight`。
-- **校准**：先验里从区间熵到 espress. 的权重和声学系数，是对 [Hauptstimme](https://github.com/MarkGotham/Hauptstimme) 人工「主旋律在哪件乐器」标注做成对排序回归得到的（贝多芬 2/I、勃拉姆斯 3 与 4 全部乐章，共 5022 s，与我们同一份 OpenScore 转写）。打分第一的线条与标注吻合率：留一乐章交叉验证从 58% 升到 70%。突出记号、Solo、pizz、tremolo、无音高这些在数据里几乎不出现的项不参与拟合，只随整体缩放保持原来的作用。结论：旋律性（音高变化、连线、连续、最高声部）比声学响度更能说明谁是主旋律。
+- **校准**：先验里从区间熵到 espress. 的权重和声学系数，是对 [Hauptstimme](https://github.com/MarkGotham/Hauptstimme) 人工「主旋律在哪件乐器」标注做成对排序回归得到的（贝多芬 2/I、勃拉姆斯 3 与 4 全部乐章，共 5022 s，与我们同一份 OpenScore 转写）。打分第一的线条与标注吻合率：留一乐章交叉验证从 58% 升到 70%。突出记号、Solo、pizz、tremolo 这些在数据里几乎不出现的项不参与拟合，只随整体缩放保持原来的作用。结论：旋律性（音高变化、连线、连续、最高声部）比声学响度更能说明谁是主旋律。
 - **整体尺度**：`musicWeight` = 4、`entryWeight` = 3 决定一秒在响的线条、一次入场在画面上，相对一次转场、一行休止谱表、小一号字号值多少。两者为 1 时，主导线条常因省一次转场而被藏；现值下，15 个乐章里排前三、连续 2 s 以上却不在画面上的时间从约 280 s 降到约 105 s，排第一的线条被藏从约 40 s 降到 0，镜头数与原来持平（与「锚定换人不减行」一起），Hauptstimme 主旋律可见率不降。
-- 剩下的乐器相关数据只有辐射表、弦乐人数和无音高惩罚；旧的席位权重表、`d_fermata`、`fresh_entrance_E`、无时长的 `fPeak` 都已删除。
+- 剩下的乐器相关数据只有辐射表和弦乐人数；旧的席位权重表、`d_fermata`、`fresh_entrance_E`、无时长的 `fPeak` 都已删除。
 
 ## ADR-2：动机约束契约
 

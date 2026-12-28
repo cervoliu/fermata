@@ -1,6 +1,6 @@
 # 分析插件化：计划
 
-> 状态：**实施中**（2026-12-28 定稿；P0–P2 在 `analysis-plugins` 分支）。下文用「文件 · 符号」定位代码，目录 `web/src/` 省略。
+> 状态：**实施中**（2026-12-28 定稿；P0–P3 在 `analysis-plugins` 分支）。下文用「文件 · 符号」定位代码，目录 `web/src/` 省略。
 > 设计图在本机 `recordings/exports/mockups-percussion/`（运行态，不进 git）：`E`/`F` 是乐队条，`G`/`H` 是最左侧分析栏。
 
 ## 目标
@@ -62,8 +62,7 @@
 只补今天有具体使用方的口子：
 
 ```ts
-type PluginSlot = 'masthead' | 'stage-main' | 'stage-aux' | 'side-right' | 'bottom-timeline' | 'settings'
-// P3 再加 'side-left'
+type PluginSlot = 'side-left' | 'stage-main' | 'stage-aux' | 'side-right' | 'bottom-timeline' | 'settings'
 
 interface FermataPlugin {
   id: string
@@ -72,6 +71,8 @@ interface FermataPlugin {
   views: Partial<Record<PluginSlot, ComponentType<PluginProps>>>
   /** 插件自有的乐章数据：`work.json` `paths[key]` 指向的文件，编译后放进 `bundle.plugins[id]`；`localize` 读本地化覆盖文件的 `[key]`。 */
   data?: PluginDataSpec
+  /** 从完整总谱派生的数据，乐章加载时算一次，随导出快照冻结。 */
+  scoreData?(fullScoreXml: string, meter: MeterSpec): unknown
   /** 返回 false 时这个乐章不显示该插件的任何视图（例如没有内容）。 */
   active?(bundle: MovementBundle): boolean
   /** 导出时必须等到就绪的视图名。 */
@@ -95,7 +96,7 @@ interface FermataPlugin {
 **负责**：
 
 - `motifs.json` 的读入、校验和中文翻译覆盖。
-- 左栏的"动机"模块，取代顶部的 `MotifLegend`、解说栏里的"本段动机"和"焦点乐器"。
+- 左栏的"动机"模块，取代了顶部的动机列表（单击单独显示、双击跳到下一次出现的交互搬到了动机行上）；解说栏里的"本段动机"和"焦点乐器"暂时保留。
 - 设置分区：着色开关、聚焦某个动机。
 - `scoreLayer`：音符墨色，以及子动机的括号和字母。
 - `directorCues`：只包括主动机。

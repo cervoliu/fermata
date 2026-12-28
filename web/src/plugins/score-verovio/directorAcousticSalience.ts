@@ -26,7 +26,6 @@ export const RADIATION = {
   'pluck.guitar.acoustic': [null,[40,"iwcsgtgUhQjKiDe1hyhqkWh3hSmYgEmGf0jlfJkDhilihAmifijygqk2gllmirh5jugCjMizklkGilpIifqViOpqhylIhtoUg4p2hEqPfXqEgxpzjCpzfJqDgNp3gXppgJo4fCoagBpUf3oNe1n1elohdcorhapQgConhcmJhHoFiAk1","AAgvAFhRAKf1APi2ATi_AYgD"],[40,"mxa2kUghl-d2mYYdlob4o5d8m7fYnjhom9gYmRhemfi3mhjOmxkKoKiaoDhfo1dwppYzpwcVqCjeoymbp0lepConoenJnmmVmDpMmfrVnGsTn0sgodqYkvnVkwq5lHrDlZn7mrmCmVpqpUnBlAn7l5okkelwnemDmPkcnJoynunSo3pv","AAlhAFoLAKluAPozATpuAYl6"]],
   'voice.soprano': [null,[55,"gfnSh5qLjdpEi-pAg9pNeHnYevm0fNnmgOnMfsoAgQnmiKqTezmGganDhRmFfrmbjnpEieobkxpSmiqAocqUohrEoepvp9pBq5p-sIp-",""],[55,"mvkppXjgowkcqLiapSimoKkYllihqNgqrGfnrdfJt5f4vJffuhgPuxf6vNf4wehPx8hkzYk6zolLzNkP02ir1shG1Ej92Zi-0vi-1ti-",""]],
 } as const
-const NOISE_DB = [88.75888984288491,106.26592387870545]
 const DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
 const SECTIONS: Record<string, number> = {
   'strings.violin': 30, 'strings.viola': 12, 'strings.cello': 10, 'strings.contrabass': 8,
@@ -43,7 +42,7 @@ const MGB = [
 ]
 // End of compact source tables.
 
-import { NOTE_FLAG_PIZZ, NOTE_FLAG_SLUR, NOTE_FLAG_TIE_STOP, NOTE_FLAG_TREMOLO, NOTE_FLAG_UNPITCHED,
+import { NOTE_FLAG_PIZZ, NOTE_FLAG_SLUR, NOTE_FLAG_TIE_STOP, NOTE_FLAG_TREMOLO,
   type ExtractedScoreRoster } from './occurrencePassageModel'
 
 // Range reduction by binary exponent. The residuals use the atanh series
@@ -210,16 +209,6 @@ function spectrum(keys: readonly Sound[], note: AcousticNote): Float64Array {
   const out = new Float64Array(N)
   // Free field, 12 m, 400 rayl, 20 µPa reference.
   const distanceGain = 1 / (4 * Math.PI * 12 * 12)
-  if (midi < 0 || (flags & NOTE_FLAG_UNPITCHED)) {
-    const mass = fromDb(blend(NOISE_DB[0], NOISE_DB[1], z)) * distanceGain / 3
-    for (let i = 0; i < N; i++) {
-      const f = center(i), left = center(i - .5), right = center(i + .5)
-      for (const [a, b] of [[50,250], [250,2000], [2000,10500]]) {
-        out[i] += mass * fromDb(logInterp(f, EAR_HZ, EAR_DB)) * Math.max(0, Math.min(b,right)-Math.max(a,left)) / (b-a)
-      }
-    }
-    return out
-  }
   const ordinary = !(flags & (NOTE_FLAG_SLUR | NOTE_FLAG_TREMOLO | NOTE_FLAG_PIZZ))
   const modal = keys.length === 1 && keys[0] === 'drum.timpani'
   const grid = modal ? harmonicGrid(midi,true) : harmonicGrids[midi] ?? harmonicGrid(midi,false)
@@ -283,11 +272,10 @@ export function createAcousticPrior(roster: ExtractedScoreRoster) {
       return pools.get(name)!
     }
     const ids = (section ? keys : ['part:' + partId]).map(poolId)
-    const noise = [poolId('noise:' + partId)]
     const key = keys.join(',')
     let responses = cache.get(key)
     if (!responses) { responses = new Map(); cache.set(key,responses) }
-    return { keys, ids, noise, responses }
+    return { keys, ids, responses }
   })
   const requests = new Float64Array(counts.length)
   const mix = new Float64Array(N), signal = new Float64Array(N), weight = new Float64Array(N)
@@ -303,11 +291,10 @@ export function createAcousticPrior(roster: ExtractedScoreRoster) {
     let ng = 0
     for (let i = 0; i < notes.length; i++) {
       const n = notes[i], v = voices[n.b]
-      const isUnp = n.midi < 0 || (n.flags & NOTE_FLAG_UNPITCHED) !== 0
-      const ids = allocation[i] = isUnp ? v.noise : v.ids
+      const ids = allocation[i] = v.ids
       if (ids.length === 1) requests[ids[0]]++
       else for (const id of ids) requests[id] += 1 / ids.length
-      const pc = isUnp ? 12 : ((n.midi % 12) + 12) % 12
+      const pc = ((n.midi % 12) + 12) % 12
       const groupKey = n.onTick * 16 + pc
       let g = 0
       while (g < ng && key[g] !== groupKey) g++
@@ -322,7 +309,7 @@ export function createAcousticPrior(roster: ExtractedScoreRoster) {
       if (ids.length === 1) heads = counts[ids[0]] / requests[ids[0]]
       else for (const id of ids) heads += counts[id] / (requests[id] * ids.length)
       const articulation = n.flags & (NOTE_FLAG_SLUR | NOTE_FLAG_TREMOLO | NOTE_FLAG_PIZZ)
-      const code = (n.midi + 1) * 128 + (n.dyn + 1) * 8 + (articulation ? 2 : 0) + (n.flags & NOTE_FLAG_UNPITCHED)
+      const code = (n.midi + 1) * 128 + (n.dyn + 1) * 8 + (articulation ? 2 : 0)
       let bank = v.responses.get(heads)
       if (!bank) { bank = new Map(); v.responses.set(heads,bank) }
       let response = bank.get(code)
