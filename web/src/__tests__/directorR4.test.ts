@@ -446,7 +446,8 @@ describe('Director soundness under changes of geometry and time partition', () =
       scene.inkTable.topPad[tallBar] += 12000
       const solver = geometry(scene)
       const {model,world} = scene
-      const params = {...DEFAULT_DIRECTOR_PARAMS,tauEvent:0,tauZoom:0,lambdaMotion:0}
+      // Readability keeps growing up to 32 px here, so a larger size pays.
+      const params = {...DEFAULT_DIRECTOR_PARAMS,tauEvent:0,tauZoom:0,lambdaMotion:0,readabilityByTier:{18:1,32:1.36}}
       const tl = buildGapEvidenceAndKnots(model,solver,0,64,world,params,[cut])
       const mask = blocksToMask([0])
       const cands = Array.from({length:tl.K+1},(_,k) => tl.knotSec[k]===cut || k===tl.K ? [{mask}] : [])

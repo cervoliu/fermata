@@ -123,7 +123,8 @@ export interface DirectorParams {
 
 export const DEFAULT_DIRECTOR_PARAMS: DirectorParams = {
   tiersPx: DIRECTED_TIER_STAFF_PX,
-  readabilityByTier: { 18: 1.0, 24: 1.30, 29: 1.36, 32: 1.36 },
+  // Past 24 px a staff reads fully; growing further is not worth a camera move.
+  readabilityByTier: { 18: 1.0, 24: 1.30 },
   eta: 0.18,
   lambdaBlank: 0.15,
   lambdaMotion: 0.80,
