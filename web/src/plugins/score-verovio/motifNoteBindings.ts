@@ -17,7 +17,16 @@ export interface MotifPaintIndex extends ChordNoteIndex {
   noteToVoice: Map<string, string>
 }
 
+/** A note's persistent ink: full (head, stem, shared chord/beam) or notehead only. */
+export interface NoteInk {
+  readonly color: string
+  readonly headOnly: boolean
+}
+
+const inkKey = (ink: NoteInk) => (ink.headOnly ? `${ink.color}/head` : ink.color)
+
 export interface MotifPaintedState {
+  /** noteId -> ink key (`#rrggbb`, or `#rrggbb/head` for notehead-only ink). */
   noteColors: Map<string, string>
   chords: Set<SVGGElement>
   beams: Set<SVGGElement>
@@ -108,7 +117,7 @@ function resolveSpanStaves(
 }
 
 /**
- * Build a deterministic `noteId -> hexColor` map from plugin ink layers; the first span to claim a note wins.
+ * Build a deterministic `noteId -> ink` map from plugin ink layers; the first span to claim a note wins.
  * Shared single source of truth across ContinuousScoreView and PagedScoreView.
  */
 export function buildNoteInkColorMap(params: {
@@ -118,8 +127,8 @@ export function buildNoteInkColorMap(params: {
   noteOnsetTick: ReadonlyMap<string, number>
   noteToVoice: ReadonlyMap<string, string>
   measures: readonly MeasureMotifSlice[]
-}): Map<string, string> {
-  const colorMap = new Map<string, string>()
+}): Map<string, NoteInk> {
+  const colorMap = new Map<string, NoteInk>()
 
   for (const mSlice of params.measures) {
     for (const layer of params.layers) {
@@ -155,7 +164,7 @@ export function buildNoteInkColorMap(params: {
               continue
             }
 
-            if (!colorMap.has(nid)) colorMap.set(nid, span.color)
+            if (!colorMap.has(nid)) colorMap.set(nid, { color: span.color, headOnly: span.headOnly === true })
           }
         }
       }
@@ -171,7 +180,7 @@ export function buildNoteInkColorMap(params: {
  * playback can flash and release without disturbing persistent motif ink.
  */
 export function applyPersistentMotifPaint(
-  nextColorMap: ReadonlyMap<string, string>,
+  nextColorMap: ReadonlyMap<string, NoteInk>,
   prevState: MotifPaintedState,
   index: MotifPaintIndex
 ): MotifPaintedState {
@@ -184,7 +193,7 @@ export function applyPersistentMotifPaint(
     if (!nextColorMap.has(id)) {
       const el = index.noteMap.get(id)
       if (el) {
-        el.classList.remove('fm-note-motif')
+        el.classList.remove('fm-note-motif', 'fm-note-head-motif')
         el.style.removeProperty('--fm-motif-color')
       }
       const chord = index.noteToChord.get(id)
@@ -195,14 +204,15 @@ export function applyPersistentMotifPaint(
   }
 
   // 2. Apply or update motif classes on owned notes
-  for (const [id, color] of nextColorMap) {
-    nextNoteColors.set(id, color)
-    const prevColor = prevState.noteColors.get(id)
-    if (prevColor !== color) {
+  for (const [id, ink] of nextColorMap) {
+    const key = inkKey(ink)
+    nextNoteColors.set(id, key)
+    if (prevState.noteColors.get(id) !== key) {
       const el = index.noteMap.get(id)
       if (el) {
-        el.style.setProperty('--fm-motif-color', color)
-        el.classList.add('fm-note-motif')
+        el.style.setProperty('--fm-motif-color', ink.color)
+        el.classList.toggle('fm-note-motif', !ink.headOnly)
+        el.classList.toggle('fm-note-head-motif', ink.headOnly)
       }
       const chord = index.noteToChord.get(id)
       if (chord) touchedChords.add(chord)
@@ -211,14 +221,14 @@ export function applyPersistentMotifPaint(
     }
   }
 
-  // 3. Paint shared chord geometry (stem/flag/dots/artic) ONLY when every member shares the exact same motif color
+  // 3. Paint shared chord geometry (stem/flag/dots/artic) ONLY when every member shares the exact same full ink
   const nextChords = new Set<SVGGElement>(prevState.chords)
   for (const chord of touchedChords) {
     const members = index.chordToNoteIds.get(chord) ?? []
     let uniformColor: string | null = null
     if (members.length > 0) {
       const first = nextNoteColors.get(members[0])
-      if (first) {
+      if (first && !first.endsWith('/head')) {
         let allSame = true
         for (let i = 1; i < members.length; i++) {
           if (nextNoteColors.get(members[i]) !== first) {
@@ -247,7 +257,7 @@ export function applyPersistentMotifPaint(
     let uniformColor: string | null = null
     if (members.length > 0) {
       const first = nextNoteColors.get(members[0])
-      if (first) {
+      if (first && !first.endsWith('/head')) {
         let allSame = true
         for (let i = 1; i < members.length; i++) {
           if (nextNoteColors.get(members[i]) !== first) {
@@ -284,7 +294,7 @@ export function clearPersistentMotifPaint(
   for (const [id] of prevState.noteColors) {
     const el = index.noteMap.get(id)
     if (el) {
-      el.classList.remove('fm-note-motif')
+      el.classList.remove('fm-note-motif', 'fm-note-head-motif')
       el.style.removeProperty('--fm-motif-color')
     }
   }

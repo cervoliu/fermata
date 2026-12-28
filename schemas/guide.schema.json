@@ -62,6 +62,10 @@
             "properties": {
               "id": { "type": "string", "minLength": 1 },
               "code": { "type": "string", "minLength": 1 },
+              "tier": {
+                "enum": ["primary", "secondary"],
+                "description": "primary (default): a movement-wide theme, fully inked and a director cue. secondary: a local melodic line (transition, counter-line, imitation), notehead ink only, never a director cue."
+              },
               "name": { "type": "string", "minLength": 1 },
               "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
               "description": { "type": "string", "minLength": 1 },

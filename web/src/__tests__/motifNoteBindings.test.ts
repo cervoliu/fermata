@@ -95,7 +95,7 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
       noteToVoice,
       measures,
     })
-    expect(fullMap.get('h1-v1-a')).toBe('#2b7a9b')
+    expect(fullMap.get('h1-v1-a')?.color).toBe('#2b7a9b')
     expect(fullMap.has('h1-v2-a')).toBe(false)
     expect(fullMap.has('h2-v1-a')).toBe(false)
 
@@ -108,8 +108,8 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
       noteToVoice,
       measures,
     })
-    expect(studyMap.get('h1-v1-a')).toBe('#2b7a9b')
-    expect(studyMap.get('h2-v1-a')).toBe('#2b7a9b')
+    expect(studyMap.get('h1-v1-a')?.color).toBe('#2b7a9b')
+    expect(studyMap.get('h2-v1-a')?.color).toBe('#2b7a9b')
   })
 
   it('paints uniform chords & beams, keeps mixed chords & beams neutral, and survives active playback release', () => {
@@ -154,9 +154,9 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
     }
 
     const colors = new Map([
-      ['n1', '#2b7a9b'],
-      ['n2', '#2b7a9b'],
-      ['n3', '#4f7356'],
+      ['n1', { color: '#2b7a9b', headOnly: false }],
+      ['n2', { color: '#2b7a9b', headOnly: false }],
+      ['n3', { color: '#4f7356', headOnly: false }],
     ])
     let painted = applyPersistentMotifPaint(colors, createEmptyMotifPaintedState(), index)
 

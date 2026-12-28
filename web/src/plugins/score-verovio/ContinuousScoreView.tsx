@@ -409,7 +409,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   onEngraveError,
 }) => {
   const { controller, actions, surface } = useFermata()
-  const { scoreLayers, directorCueSets } = usePluginHost()
+  const { scoreLayers, directorCueSets, framing } = usePluginHost()
   const captureCoordinator = useCaptureCoordinator()
   const isCaptureSurface = surface === 'capture'
   const { scrollFraming, overviewStaffPx } = ui
@@ -708,6 +708,16 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
       scene.directedPlan = directedPlan
       scene.appliedPlanKey = planKey
+      const staffRefs = scene.passageModelCache?.model.roster.staves.map((st) => st.ref)
+      framing.set(
+        directedPlan && staffRefs
+          ? directedPlan.shots.map((shot) => ({
+              perfTickStart: shot.perfTickStart,
+              perfTickEnd: shot.perfTickEnd,
+              staves: new Set(staffRefs.filter((_, i) => shot.placement.visibleMask[i] > 0)),
+            }))
+          : null
+      )
       scene.baseScale = baseScale
       scene.basePlayheadX = gutterWidth + playheadOffsetPx(
         viewW, scene.openingHeaderUnits, directedPlan ? directedMaxScale(safeMedianH) : baseScale
@@ -762,6 +772,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       effectiveAlignment,
       effectiveDurationSec,
       effectiveGlobalDelayMs,
+      framing,
       isCaptureSurface,
       isSceneCurrent,
       overviewStaffPx,

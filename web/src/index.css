@@ -7,6 +7,7 @@
   --fm-ink: #1e2024;
   --fm-ink-secondary: #545861;
   --fm-ink-muted: #848890;
+  --fm-ink-faint: #bdbfc3;
   --fm-hairline: #e2dfd5;
   --fm-hairline-strong: #cfcbb9;
   --fm-accent: #2b7a9b;
@@ -228,6 +229,13 @@ body,
 .fermata-verovio-host svg .note.fm-note-motif polygon,
 .fermata-verovio-host svg .note.fm-note-motif polyline {
   stroke: var(--fm-motif-color) !important;
+}
+
+/* Notehead-only ink for secondary (local) motif lines; playback highlight still wins */
+.fermata-verovio-host svg .note.fm-note-head-motif:not(.fm-note-active) .notehead use,
+.fermata-verovio-host svg .note.fm-note-head-motif:not(.fm-note-active) .notehead ellipse,
+.fermata-verovio-host svg .note.fm-note-head-motif:not(.fm-note-active) .notehead path:not([fill="none"]) {
+  fill: var(--fm-motif-color) !important;
 }
 
 /* Uniform chord shared stem/flag/dots/artic persistent motif ink */

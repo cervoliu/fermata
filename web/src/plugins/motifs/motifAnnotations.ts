@@ -32,6 +32,7 @@ export function motifScoreLayer(
             ...(occ.voices ? { voices: occ.voices } : {}),
             target: occ.target,
             color: m.color,
+            ...(m.tier === 'secondary' ? { headOnly: true } : {}),
           }))
         ),
     }
@@ -40,7 +41,8 @@ export function motifScoreLayer(
   return layer
 }
 
-/** Every motif occurrence is a director cue; statements that carry the piece weigh more (ADR-2). */
+/** Every primary motif occurrence is a director cue; statements that carry the piece weigh more (ADR-2).
+ * Secondary (local) lines are display-only and never steer the camera. */
 export function motifDirectorCues(
   motifs: readonly MotifDef[],
   rosterHash: string | undefined,
@@ -50,7 +52,7 @@ export function motifDirectorCues(
   if (!set || set.rosterHash !== rosterHash) {
     set = {
       ...(rosterHash ? { rosterHash } : {}),
-      cues: motifs.flatMap((m) =>
+      cues: motifs.filter((m) => m.tier !== 'secondary').flatMap((m) =>
         m.occurrences.map((occ) => ({
           id: `${m.id}:${occ.id}`,
           tickStart: Number.isFinite(occ.tickStart)

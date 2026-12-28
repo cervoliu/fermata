@@ -3,7 +3,7 @@ import { BookOpen, Film, Pause, Play, Settings2, SlidersHorizontal } from 'lucid
 import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
 import { resolveDirectorCues, resolveScoreLayers, resolveSlotViews } from '../plugins/registry'
-import { PluginHostContext, useStableArray, type PluginHostValue } from '../core/pluginHost'
+import { FramingStore, PluginHostContext, useStableArray, type PluginHostValue } from '../core/pluginHost'
 import {
   CommentaryInteractiveContext,
   type CommentaryInteractiveOverride,
@@ -153,9 +153,10 @@ export const FermataShell: React.FC = () => {
   )
   const scoreLayers = useStableArray(resolveScoreLayers(bundle, ui))
   const directorCueSets = useStableArray(resolveDirectorCues(bundle))
+  const [framing] = useState(() => new FramingStore())
   const pluginHostValue = useMemo<PluginHostValue>(
-    () => ({ scoreLayers, directorCueSets }),
-    [scoreLayers, directorCueSets]
+    () => ({ scoreLayers, directorCueSets, framing }),
+    [scoreLayers, directorCueSets, framing]
   )
 
   const totalCatalogMovements = useMemo(
@@ -414,7 +415,7 @@ export const FermataShell: React.FC = () => {
             {leftViews.length > 0 && (
               <aside
                 data-analysis-column
-                className="flex w-[312px] shrink-0 flex-col gap-4 overflow-hidden border-r border-[var(--fm-hairline)] px-5 pt-3 pb-4"
+                className="flex w-[282px] shrink-0 flex-col overflow-hidden pt-[22px] pr-1.5 pb-[18px] pl-7"
               >
                 {leftViews.map(({ pluginId, Component }) => (
                   <Component key={pluginId} bundle={bundle} ui={ui} />

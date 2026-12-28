@@ -5,7 +5,7 @@ import { buildPerformanceTimeline, perfTickToScorePosition } from '../core/perfo
 import type { AppUIState, MeasureSegment, MovementBundle } from '../core/types'
 import { useFermata } from '../core/context'
 import { ContinuousScoreView } from '../plugins/score-verovio/ContinuousScoreView'
-import { MotifTracker } from '../plugins/motifs/MotifTracker'
+import { MotifLegend } from '../plugins/motifs/MotifLegend'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import { engraveContinuousScore } from '../plugins/score-verovio/verovioToolkit'
 
@@ -153,8 +153,8 @@ it('seeks the next performed motif and wraps after pass two', async () => {
     },
   } as unknown as ReturnType<typeof useFermata>)
   try {
-    await act(async () => root.render(<MotifTracker bundle={bundle} ui={ui} />))
-    const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>('[data-motif-tracker-item]'))
+    await act(async () => root.render(<MotifLegend bundle={bundle} ui={ui} />))
+    const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>('[data-motif-legend-item]'))
     expect(buttons.length).toBe(1)
     // Single click toggles motif isolation
     buttons[0].click()

@@ -205,6 +205,8 @@ export interface MotifOccurrence {
 export interface MotifDef {
   id: string
   code: string
+  /** `secondary`: a local melodic line — notehead ink only, never a director cue. Absent = primary. */
+  tier?: 'primary' | 'secondary'
   name: string
   color: string
   description: string
@@ -464,6 +466,8 @@ export interface ScoreInkSpan {
   readonly voices?: Readonly<Record<StaffRef, readonly string[]>>
   readonly target: SemanticTarget
   readonly color: string
+  /** Ink only the noteheads (stems, beams and chord structure keep ordinary ink). */
+  readonly headOnly?: boolean
 }
 
 /** One plugin's score ink. When spans overlap on a note, the earlier span (and earlier layer) wins. */

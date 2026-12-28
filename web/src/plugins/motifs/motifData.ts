@@ -23,6 +23,7 @@ interface RawMotifsFile {
   motifs: Array<{
     id: string
     code: string
+    tier?: 'primary' | 'secondary'
     name: string
     color: string
     description: string

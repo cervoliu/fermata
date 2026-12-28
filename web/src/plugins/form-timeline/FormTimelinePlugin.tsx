@@ -6,6 +6,8 @@ import {
   buildPerformanceTimeline,
   projectFormToPerformance,
 } from '../../core/performanceTimeline'
+import { projectScoreIntervalToTimeline } from '../score-verovio/continuousScoreProjection'
+import { getMotifData } from '../motifs/motifData'
 
 /**
  * Two-level razor-thin Form Timeline inspired by tofucurd/score-sync-video:
@@ -34,6 +36,27 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     [bundle.form, timeline, bundle.meter]
   )
   const safeTotalTicks = Math.max(1, timeline.totalPerfTicks)
+
+  // Where each primary motif is stated across the whole performance, as marks above the macro row.
+  const motifMarks = useMemo(
+    () =>
+      getMotifData(bundle)
+        .motifs.filter((m) => m.tier !== 'secondary')
+        .map((m) => ({
+          id: m.id,
+          color: m.color,
+          spans: m.occurrences.flatMap((occ) => projectScoreIntervalToTimeline(occ, timeline)),
+        })),
+    [bundle, timeline]
+  )
+  const soundingMotifs = usePlaybackSelector(
+    (f) =>
+      motifMarks
+        .filter((mm) => mm.spans.some((sp) => f.perfTick >= sp.tickStart && f.perfTick < sp.tickEnd))
+        .map((mm) => mm.id)
+        .join(' '),
+    (a, b) => a === b
+  )
 
   const { sectionId, subId } = usePlaybackSelector(
     (f) => {
@@ -138,7 +161,29 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     }`
 
   return (
-    <div className="font-serif-editorial flex flex-col gap-[3px] bg-[var(--fm-paper)] px-7 pt-2 pb-2.5 select-none">
+    <div className="font-serif-editorial relative flex flex-col gap-[3px] bg-[var(--fm-paper)] px-7 pt-2 pb-2.5 select-none">
+      {motifMarks.length > 0 && (
+        // Sits in the top padding, so the marks never change the stage height the director plans for.
+        <div className="absolute inset-x-7 top-[2px] h-1" aria-hidden="true">
+          {motifMarks.flatMap((mm) => {
+            const on = soundingMotifs.split(' ').includes(mm.id)
+            return mm.spans.map((sp, k) => (
+              <span
+                key={`${mm.id}-${k}`}
+                className="absolute rounded-[2px]"
+                style={{
+                  left: `${(sp.tickStart / safeTotalTicks) * 100}%`,
+                  width: `max(3px, ${((sp.tickEnd - sp.tickStart) / safeTotalTicks) * 100}%)`,
+                  top: on ? 0 : 1,
+                  height: on ? 4 : 2,
+                  backgroundColor: mm.color,
+                  opacity: on ? 0.9 : 0.4,
+                }}
+              />
+            ))
+          })}
+        </div>
+      )}
       {/* Level 1: macro form across the whole performance timeline */}
       <div
         ref={macroTrackRef}

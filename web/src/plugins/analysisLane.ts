@@ -3,14 +3,9 @@ import { tickToTime } from '../core/tickMapper'
 import { buildPerformanceTimeline, type PerformanceTimeline } from '../core/performanceTimeline'
 import { projectScoreIntervalToTimeline } from './score-verovio/continuousScoreProjection'
 
-/**
- * Shared time lane of the left analysis column: every block draws the same window around "now" at the
- * same x, so the now line reads as one vertical across motifs and orchestra.
- */
+/** Time window of the analysis column's strips around "now". */
 export const LANE_PAST_SEC = 4.5
 export const LANE_FUTURE_SEC = 2.5
-export const LANE_LABEL_W = 84
-export const LANE_GAP = 10
 
 export const LANE_INK = {
   ink: '#1e2024',
@@ -18,21 +13,6 @@ export const LANE_INK = {
   faint: '#b9bbc0',
   accent: '#2b7a9b',
 } as const
-
-export interface LaneGeometry {
-  readonly x0: number
-  readonly x1: number
-  readonly nowX: number
-  readonly x: (dtSec: number) => number
-}
-
-export function laneGeometry(width: number): LaneGeometry {
-  const x0 = LANE_LABEL_W + LANE_GAP
-  const x1 = Math.max(x0 + 1, width - 2)
-  const span = LANE_PAST_SEC + LANE_FUTURE_SEC
-  const x = (dt: number) => x0 + ((Math.max(-LANE_PAST_SEC, Math.min(LANE_FUTURE_SEC, dt)) + LANE_PAST_SEC) / span) * (x1 - x0)
-  return { x0, x1, nowX: x(0), x }
-}
 
 /** The active recording's alignment and performance timeline, as the other plugins resolve it. */
 export function activePerformance(bundle: MovementBundle, ui: AppUIState): {
@@ -75,12 +55,4 @@ export function prepareCanvas(canvas: HTMLCanvasElement, width: number, height: 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.clearRect(0, 0, width, height)
   return ctx
-}
-
-export function roundedBar(ctx: CanvasRenderingContext2D, x0: number, x1: number, cy: number, h: number): void {
-  const w = Math.max(1.5, x1 - x0)
-  const r = Math.min(h / 2, w / 2)
-  ctx.beginPath()
-  ctx.roundRect(x0, cy - h / 2, w, h, r)
-  ctx.fill()
 }

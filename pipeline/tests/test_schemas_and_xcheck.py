@@ -235,6 +235,15 @@ def test_synthetic_movement_json_files_match_schemas(tmp_path: Path) -> None:
         assert errs == [], f"{path.name} schema violations: {errs}"
 
 
+def test_motif_tier_is_primary_or_secondary(tmp_path: Path) -> None:
+    mvt_dir = _build_synthetic_movement(tmp_path)
+    doc = json.loads((mvt_dir / "guide/motifs.json").read_text(encoding="utf-8"))
+    doc["motifs"][0]["tier"] = "secondary"
+    assert validate_against_schema(doc, "guide.schema.json", def_name="MotifsFile") == []
+    doc["motifs"][0]["tier"] = "sub"
+    assert validate_against_schema(doc, "guide.schema.json", def_name="MotifsFile") != []
+
+
 def test_xcheck_passes_on_synthetic_movement(tmp_path: Path) -> None:
     mvt_dir = _build_synthetic_movement(tmp_path)
     assert check_movement(mvt_dir) == 0
