@@ -32,7 +32,7 @@ export const PLUGINS: readonly FermataPlugin[] = [
     id: 'movement-position',
     name: 'Movement Position',
     active: (bundle) => bundle.form.length > 0,
-    views: { 'side-left': MovementPosition },
+    views: { masthead: MovementPosition },
   },
   motifPlugin,
   {

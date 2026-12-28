@@ -2,27 +2,29 @@ import React from 'react'
 import { usePlaybackSelector } from '../../core/context'
 import type { PluginProps } from '../../core/types'
 
-/** Where we are in the movement: bar, key, section, sub-section and tempo marking. */
+/**
+ * Where we are in the movement, on the masthead's single line: section, sub-section, key, tempo.
+ * The bar number is already on the playhead badge (scroll) or the header badge (paged).
+ */
 export const MovementPosition: React.FC<PluginProps> = React.memo(({ bundle }) => {
   const pos = usePlaybackSelector(
     (f) => {
       const sec = bundle.form.find((s) => f.m >= s.mStart && f.m <= s.mEnd) ?? null
       const sub = sec?.subs.find((s) => f.m >= s.mStart && f.m <= s.mEnd) ?? null
-      return { m: f.m, sec, sub }
+      return { sec, sub }
     },
-    (a, b) => a.m === b.m && a.sec === b.sec && a.sub === b.sub
+    (a, b) => a.sec === b.sec && a.sub === b.sub
   )
   const key = pos.sec?.key || bundle.keySignature
 
   return (
-    <section className="font-serif-editorial shrink-0">
-      <div className="text-[11.5px] tracking-[0.02em] text-[var(--fm-ink-muted)]">
-        m. {pos.m}
-        {key ? ` · ${key}` : ''}
-      </div>
-      {pos.sec && <div className="mt-1.5 text-[17px] leading-snug text-[var(--fm-ink)]">{pos.sec.label}</div>}
-      {pos.sub && <div className="mt-1 text-[13px] leading-snug text-[var(--fm-ink-secondary)]">{pos.sub.label}</div>}
-      {pos.sec?.tempo && <div className="mt-1 text-[12.5px] text-[var(--fm-ink-muted)] italic">{pos.sec.tempo}</div>}
-    </section>
+    <div className="font-serif-editorial flex min-w-0 items-baseline gap-x-3 overflow-hidden whitespace-nowrap">
+      {pos.sec && <span className="shrink-0 text-[15px] text-[var(--fm-ink)]">{pos.sec.label}</span>}
+      {pos.sub && <span className="min-w-0 truncate text-[13px] text-[var(--fm-ink-secondary)]">{pos.sub.label}</span>}
+      {key && <span className="shrink-0 text-[13px] text-[var(--fm-ink-secondary)]">{key}</span>}
+      {pos.sec?.tempo && (
+        <span className="min-w-0 truncate text-[13px] text-[var(--fm-ink-muted)] italic">{pos.sec.tempo}</span>
+      )}
+    </div>
   )
 })

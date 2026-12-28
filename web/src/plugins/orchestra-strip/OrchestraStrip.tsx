@@ -5,6 +5,7 @@ import type { PluginProps } from '../../core/types'
 import { useLocale } from '../../i18n/context'
 import type { UIKey } from '../../i18n/en'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
+import { localizeStaffLabel } from '../../core/instrumentAssets'
 import {
   activePerformance,
   LANE_FUTURE_SEC,
@@ -120,8 +121,8 @@ export const OrchestraStrip: React.FC<PluginProps> = React.memo(({ bundle, ui })
           if (h > hi) break
           const isNow = Math.abs(h - now) < NOW_HIT_SEC
           ctx.fillStyle = isNow ? LANE_INK.accent : h < now ? LANE_INK.faint : LANE_INK.ink2
-          const w = isNow ? 4 : 2.5
-          const hh = isNow ? 15 : 10
+          const w = isNow ? 2.5 : 1.25
+          const hh = isNow ? 14 : 10
           ctx.fillRect(g.x(h - now) - w / 2, cy - hh / 2, w, hh)
         }
       })
@@ -159,7 +160,7 @@ export const OrchestraStrip: React.FC<PluginProps> = React.memo(({ bundle, ui })
               color: row.spans.length + row.hits.length > 0 ? LANE_INK.ink : LANE_INK.faint,
             }}
           >
-            {row.instrument ? t(`instrument.${row.instrument}` as UIKey) : row.name}
+            {row.instrument ? t(`instrument.${row.instrument}` as UIKey) : localizeStaffLabel(row.name, t)}
           </div>
         ))}
         <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
