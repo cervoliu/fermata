@@ -1,6 +1,6 @@
 # 分析插件化：计划
 
-> 状态：**实施中**（2026-12-28 定稿；P0、P1 在 `analysis-plugins` 分支）。下文用「文件 · 符号」定位代码，目录 `web/src/` 省略。
+> 状态：**实施中**（2026-12-28 定稿；P0–P2 在 `analysis-plugins` 分支）。下文用「文件 · 符号」定位代码，目录 `web/src/` 省略。
 > 设计图在本机 `recordings/exports/mockups-percussion/`（运行态，不进 git）：`E`/`F` 是乐队条，`G`/`H` 是最左侧分析栏。
 
 ## 目标
@@ -62,30 +62,32 @@
 只补今天有具体使用方的口子：
 
 ```ts
-type PluginSlot = 'stage-main' | 'stage-aux' | 'side-left' | 'side-right' | 'bottom-timeline'
+type PluginSlot = 'masthead' | 'stage-main' | 'stage-aux' | 'side-right' | 'bottom-timeline' | 'settings'
+// P3 再加 'side-left'
 
 interface FermataPlugin {
   id: string
   name: string
-  /** 一个插件可以向多个位置贡献视图。 */
+  /** 一个插件可以向多个位置贡献视图（`settings` 是设置面板的分区）。 */
   views: Partial<Record<PluginSlot, ComponentType<PluginProps>>>
-  /** 插件自有的乐章数据：work.json `paths[id]` 指向的文件，加载后放进 `bundle.plugins[id]`。 */
-  data?: { load(raw: unknown, ctx: PluginLoadContext): unknown }
-  /** 插件设置：默认值 + 导出时的校验；状态放在 `ui.plugins[id]`。 */
-  settings?: { defaults: unknown; validate(raw: unknown): unknown; Panel?: ComponentType<PluginProps> }
+  /** 插件自有的乐章数据：`work.json` `paths[key]` 指向的文件，编译后放进 `bundle.plugins[id]`；`localize` 读本地化覆盖文件的 `[key]`。 */
+  data?: PluginDataSpec
+  /** 返回 false 时这个乐章不显示该插件的任何视图（例如没有内容）。 */
+  active?(bundle: MovementBundle): boolean
   /** 导出时必须等到就绪的视图名。 */
   captureViews?(bundle: MovementBundle, ui: AppUIState): string[]
   /** 给谱面的标注层（纯数据），由 score-verovio 统一解析并上色。 */
   scoreLayer?(bundle: MovementBundle, ui: AppUIState): ScoreAnnotationLayer | null
   /** 给导播的提示（纯数据），导播只认这种通用提示。 */
-  directorCues?(bundle: MovementBundle): DirectorCue[]
+  directorCues?(bundle: MovementBundle): DirectorCueSet | null
 }
 ```
 
-- **`ScoreAnnotationLayer`**：一组片段，每段包含 `staves`（`StaffRef[]`）、可选的 `voices`、`start`/`end`（`ScoreAnchor`）、墨色，以及可选的括号标签。把 `motifNoteBindings.ts` 里"出现位置 → 音符 id"的解析推广成解析任意片段，这样两种视图共用一份实现。上色仍在谱面插件自己的确定性渲染里完成，不影响谱面布局变化后通知导出的那套确认机制。
-- **`DirectorCue`**：`{ id, staves, start, end, weight }`。现有的 `occurrencePassageModel.ts` · `cues` 改成从这里取，导播不再认识"动机"。
+- **`ScoreAnnotationLayer`**：一组 `ScoreInkSpan`，每段包含 `tickStart`/`tickEnd`（总谱 tick）、`staves`、可选的 `voices`、语义回退用的 `target` 和墨色；层上带 `rosterHash`。子动机的括号标签在 P4 加。把 `motifNoteBindings.ts` 里"出现位置 → 音符 id"的解析推广成解析任意片段，这样两种视图共用一份实现。上色仍在谱面插件自己的确定性渲染里完成，不影响谱面布局变化后通知导出的那套确认机制。
+- **`DirectorCue`**：`{ id, tickStart, tickEnd, staves, target, weight }`，按 `DirectorCueSet`（带 `rosterHash`）成组提交。现有的 `occurrencePassageModel.ts` · `cues` 改成从这里取，导播不再认识"动机"。
 - **核心保留的数据**：总谱、对齐、拍号、曲式（`form.json`）。曲式同时被导播、解说和时间轴使用，所以算结构性契约，不归任何插件所有。
-- **随契约一起删掉的特判**：`RenderSessionApp.tsx` 里按 id 写死的就绪列表，外壳里的 `beatmapOpen`、`lyricsOpen` 特判。
+- **传递方式**：外壳用 `plugins/registry.ts` 汇总已启用插件的标注层和导播提示，经 `core/pluginHost.tsx` 的 `PluginHostContext` 交给谱面插件；预览和导出都走外壳。
+- **随契约一起删掉的特判**：`RenderSessionApp.tsx` 里按 id 写死的就绪列表，外壳里的 `beatmapOpen`、`lyricsOpen`、"有解说才显示侧栏"特判，设置面板里按插件 id 判断的分区。
 - **插件之间可以直接引用**：例如解说插件读取 `bundle.plugins.motifs` 来显示动机名和颜色，不再经过核心类型。
 
 ## 动机插件
@@ -132,7 +134,7 @@ interface FermataPlugin {
 |---|---|---|
 | P0 | 退役声部呼吸条：插件、数据、生成脚本、UI 状态、预设、导出校验、技能文档 | `npm run typecheck` · `npm test` · `uv run pytest`；导播基线指纹全部一致 |
 | P1 | 契约 v2 的前半：插件按位置贡献视图（`views`）、导出就绪由插件声明（`captureViews`）；歌词显隐收回插件内部 | 同上，再加 `npm run test:render-gate` |
-| P2 | 契约 v2 的后半（插件数据、插件设置、设置分区），以动机插件为第一个使用方，同时迁移解说和歌词的数据与设置；拆出动机插件；`scoreLayer` 和 `directorCues` 上线；谱面两种视图和导播改为消费这两个接口 | 纯重构：导播基线指纹和渲染门禁都必须逐位一致 |
+| P2 | 契约 v2 的后半：插件数据（`data` + `bundle.plugins`）、`active`、`masthead`/`settings` 两个位置；动机、解说、歌词的数据和设置分区归各自插件；拆出动机插件，`scoreLayer` 和 `directorCues` 上线，谱面两种视图和导播改为消费这两个接口 | 纯重构：导播基线指纹和渲染门禁都必须逐位一致 |
 | P3 | 新增 `side-left` 位置；左栏：位置模块、动机模块、乐队条；无音高打击乐移出导播，删掉 −1.08 惩罚和声学先验里的独立噪声池 | 导播基线对比：只允许那 9 个有打击乐的乐章出现差异，并抽样导出对比 |
 | P4 | 子动机：数据格式、校验、匹配、技能文档、括号、左栏展开；先拿一个乐章试写 | 只用于显示：导播基线指纹必须一致 |
 
@@ -145,5 +147,6 @@ interface FermataPlugin {
 - **取景框宽度**：导播按 1788 px 宽的规划取景框计算（ADR-5）。加了左栏以后，实际取景框更窄。按 ADR-5 实际取景框总是规划取景框的子集，所以不出错，但要在 P3 核对墨水避让和往前看的距离。
 - **翻页模式和 `clean-paged` 预设**：要不要显示左栏，P3 再定。
 - **括号密度**：赋格段里子动机很密，靠"只画显示中的谱表、字母只标起点"控制。如果还是太乱，再按乐段做取舍。
+- **插件设置状态**：动机、解说、歌词的设置值（`showMotifOverlay`、`commentaryLevel`、`lyricsOpen` 等）仍是核心 `AppUIState` 和导出设置里的字段，只有设置面板的分区归了插件。按插件分组要改导出契约、预设和服务端校验，而服务端在 Node 里不能引用带界面组件的插件模块，所以等有插件真正需要自定义设置时再做。
 - **契约的稳定性**：契约 v2 现在只在仓库内部使用，不对外承诺稳定。真要开放时再冻结。
 - **另一个独立问题**：换镜头时滑行阶段的空带，与本计划无关，单独处理。

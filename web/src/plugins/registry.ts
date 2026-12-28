@@ -10,11 +10,16 @@ import type {
 } from '../core/types'
 import { ScoreVerovioPlugin } from './score-verovio/ScoreVerovioPlugin'
 import { CommentaryPlugin } from './multi-level-commentary/CommentaryPlugin'
+import { CommentarySettings } from './multi-level-commentary/CommentarySettings'
+import { commentaryDataSpec, COMMENTARY_PLUGIN_ID, getCommentary } from './multi-level-commentary/commentaryData'
 import { FormTimelinePlugin } from './form-timeline/FormTimelinePlugin'
 import { VocalLyricsPlugin } from './vocal-lyrics/VocalLyricsPlugin'
+import { LyricsSettings } from './vocal-lyrics/LyricsSettings'
+import { getLyrics, LYRICS_PLUGIN_ID, lyricsDataSpec } from './vocal-lyrics/lyricsData'
 import { motifPlugin } from './motifs/motifPlugin'
 
-const PLUGINS: readonly FermataPlugin[] = [
+/** Every plugin this build knows; a movement enables some of them in `work.json` `enabledPlugins`. */
+export const PLUGINS: readonly FermataPlugin[] = [
   {
     id: 'score-verovio',
     name: 'Verovio Score Engraving',
@@ -22,14 +27,18 @@ const PLUGINS: readonly FermataPlugin[] = [
   },
   motifPlugin,
   {
-    id: 'vocal-lyrics',
+    id: LYRICS_PLUGIN_ID,
     name: 'Vocal / Choral Lyrics Sync',
-    views: { 'stage-aux': VocalLyricsPlugin },
+    data: lyricsDataSpec,
+    active: (bundle) => getLyrics(bundle).length > 0,
+    views: { 'stage-aux': VocalLyricsPlugin, settings: LyricsSettings },
   },
   {
-    id: 'multi-level-commentary',
+    id: COMMENTARY_PLUGIN_ID,
     name: 'Multi-Level Commentary',
-    views: { 'side-right': CommentaryPlugin },
+    data: commentaryDataSpec,
+    active: (bundle) => getCommentary(bundle).length > 0,
+    views: { 'side-right': CommentaryPlugin, settings: CommentarySettings },
   },
   {
     id: 'form-timeline',
@@ -41,8 +50,11 @@ const PLUGINS: readonly FermataPlugin[] = [
 
 const PLUGIN_BY_ID = new Map(PLUGINS.map((p) => [p.id, p]))
 
-function enabledPlugins(enabledIds: readonly string[]): FermataPlugin[] {
-  return enabledIds.flatMap((id) => PLUGIN_BY_ID.get(id) ?? [])
+function enabledPlugins(bundle: MovementBundle): FermataPlugin[] {
+  return bundle.enabledPlugins.flatMap((id) => {
+    const p = PLUGIN_BY_ID.get(id)
+    return p && (p.active?.(bundle) ?? true) ? [p] : []
+  })
 }
 
 export interface SlotView {
@@ -50,9 +62,9 @@ export interface SlotView {
   readonly Component: ComponentType<PluginProps>
 }
 
-/** Views the enabled plugins contribute to `slot`, in `enabledPlugins` order. */
-export function resolveSlotViews(enabledIds: readonly string[], slot: PluginSlot): SlotView[] {
-  return enabledPlugins(enabledIds).flatMap((p) => {
+/** Views the enabled, active plugins contribute to `slot`, in `enabledPlugins` order. */
+export function resolveSlotViews(bundle: MovementBundle, slot: PluginSlot): SlotView[] {
+  return enabledPlugins(bundle).flatMap((p) => {
     const Component = p.views[slot]
     return Component ? [{ pluginId: p.id, Component }] : []
   })
@@ -60,15 +72,15 @@ export function resolveSlotViews(enabledIds: readonly string[], slot: PluginSlot
 
 /** Capture views every enabled plugin needs ready before a frame is captured. */
 export function resolveCaptureViews(bundle: MovementBundle, ui: AppUIState): string[] {
-  return enabledPlugins(bundle.enabledPlugins).flatMap((p) => p.captureViews?.(bundle, ui) ?? [])
+  return enabledPlugins(bundle).flatMap((p) => p.captureViews?.(bundle, ui) ?? [])
 }
 
 /** Score ink from every enabled plugin, in `enabledPlugins` order (earlier layers win on shared notes). */
 export function resolveScoreLayers(bundle: MovementBundle, ui: AppUIState): ScoreAnnotationLayer[] {
-  return enabledPlugins(bundle.enabledPlugins).flatMap((p) => p.scoreLayer?.(bundle, ui) ?? [])
+  return enabledPlugins(bundle).flatMap((p) => p.scoreLayer?.(bundle, ui) ?? [])
 }
 
 /** Director cues from every enabled plugin. */
 export function resolveDirectorCues(bundle: MovementBundle): DirectorCueSet[] {
-  return enabledPlugins(bundle.enabledPlugins).flatMap((p) => p.directorCues?.(bundle) ?? [])
+  return enabledPlugins(bundle).flatMap((p) => p.directorCues?.(bundle) ?? [])
 }

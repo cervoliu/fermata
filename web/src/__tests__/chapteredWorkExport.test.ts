@@ -149,9 +149,7 @@ function makeWorkMovementSnapshot(
       enabledPlugins: ['score-verovio'],
       partLabels: { P1: 'Violin' },
       form: [],
-      motifs: [],
-      commentary: [],
-      lyrics: [],
+      plugins: {},
     },
     score: {
       edition: 'condensed',

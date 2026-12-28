@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { motifScoreLayer } from '../plugins/motifs/motifPlugin'
+import { motifScoreLayer } from '../plugins/motifs/motifAnnotations'
 import { resolveScoreAnchor } from '../core/tickMapper'
 import type { MeterSpec, MotifDef } from '../core/types'
 import {

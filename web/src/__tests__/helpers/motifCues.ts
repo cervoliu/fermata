@@ -1,5 +1,5 @@
 import type { MeterSpec, MotifDef } from '../../core/types'
-import { motifDirectorCues } from '../../plugins/motifs/motifPlugin'
+import { motifDirectorCues } from '../../plugins/motifs/motifAnnotations'
 
 /** Turn the motif fields older fixtures pass to `buildOccurrencePassageModel` into plugin director cues. */
 export function withMotifCues<T extends { meter: MeterSpec; motifs?: readonly MotifDef[]; motifStaffRosterHash?: string }>(

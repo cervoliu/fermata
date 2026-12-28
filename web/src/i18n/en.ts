@@ -35,6 +35,7 @@ export const EN_MESSAGES = {
   'settings.useCondensed': 'Use condensed',
   'settings.motifOverlays': 'Motif highlights',
   'settings.motifFocus': 'Focus motif',
+  'settings.sectionMotifs': 'Motifs',
   'settings.sectionCommentary': 'Commentary',
   'settings.commentaryLevel': 'Level',
   'settings.levelBeginner': 'Beginner',

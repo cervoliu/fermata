@@ -42,6 +42,7 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'settings.useCondensed': '改用缩编谱',
   'settings.motifOverlays': '动机着色标注',
   'settings.motifFocus': '聚焦动机',
+  'settings.sectionMotifs': '动机',
   'settings.sectionCommentary': '导赏侧栏',
   'settings.commentaryLevel': '深度',
   'settings.levelBeginner': '入门',

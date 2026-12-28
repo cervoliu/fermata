@@ -28,6 +28,8 @@ import {
   loadMovementBundle,
   normalizeAlignmentPoints,
 } from './core/workLoader'
+import { PLUGINS } from './plugins/registry'
+import { getLyrics } from './plugins/vocal-lyrics/lyricsData'
 import { PlaybackController } from './core/playbackController'
 import { FermataActions, FermataContext } from './core/context'
 import { barBeatToTick, tickToTime, upsertAlignmentPin } from './core/tickMapper'
@@ -428,7 +430,7 @@ export const App: React.FC = () => {
 
       void (async () => {
       try {
-        const loaded = await loadMovementBundle(workTarget.baseUrl, workTarget.movementId)
+        const loaded = await loadMovementBundle(workTarget.baseUrl, workTarget.movementId, PLUGINS)
         if (cancelled) return
 
         // Wait for any flushed calibration saves/resets from prior navigation before discovering
@@ -491,7 +493,7 @@ export const App: React.FC = () => {
           sidebarWidth: readStoredNum('fermata.sidebarWidth', 360, 240, 580),
           commentaryFontScale: readStoredNum('fermata.commentaryFontScale', 1.0, 0.85, 1.5),
           calibratorOpen: false,
-          lyricsOpen: loaded.lyrics.length > 0,
+          lyricsOpen: getLyrics(loaded).length > 0,
           activeRecordingId: initialSlot.id,
           recordings: allRecordings,
           globalDelayMs: initialSlot.globalDelayMs,
@@ -544,7 +546,12 @@ export const App: React.FC = () => {
   const bundle = useMemo<MovementBundle | null>(() => {
     if (!baseBundle) return null
     const active = overlays.key === overlayIdentityKey
-    return applyLocaleOverlay(baseBundle, active ? overlays.work : null, active ? overlays.movement : null)
+    return applyLocaleOverlay(
+      baseBundle,
+      active ? overlays.work : null,
+      active ? overlays.movement : null,
+      PLUGINS
+    )
   }, [baseBundle, overlays, overlayIdentityKey])
 
   const actions = useMemo<FermataActions | null>(() => {

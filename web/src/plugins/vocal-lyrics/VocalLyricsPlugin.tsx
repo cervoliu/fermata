@@ -2,6 +2,7 @@ import React, { useLayoutEffect } from 'react'
 import { PluginProps } from '../../core/types'
 import { usePlaybackSelector } from '../../core/context'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
+import { getLyrics } from './lyricsData'
 
 /**
  * Composable Vocal/Choral Lyrics Plugin (Audio + Score + Lyrics three-way sync).
@@ -9,16 +10,14 @@ import { useCaptureCoordinator } from '../../render/CaptureProvider'
  */
 export const VocalLyricsPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const captureCoordinator = useCaptureCoordinator()
-  const activeIdx = usePlaybackSelector((f) => {
-    if (bundle.lyrics.length === 0) return -1
-    return bundle.lyrics.findIndex((l) => f.m >= l.mStart && f.m <= l.mEnd)
-  })
+  const lyrics = getLyrics(bundle)
+  const activeIdx = usePlaybackSelector((f) => lyrics.findIndex((l) => f.m >= l.mStart && f.m <= l.mEnd))
 
   useLayoutEffect(() => {
     captureCoordinator?.notifyLayoutInvalidated()
   }, [captureCoordinator, activeIdx])
 
-  const activeLine = activeIdx >= 0 ? bundle.lyrics[activeIdx] : null
+  const activeLine = activeIdx >= 0 ? lyrics[activeIdx] : null
 
   if (!ui.lyricsOpen || !activeLine) return null
 

@@ -66,12 +66,11 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
   const render = async (edition: 'condensed' | 'full', hash = expectedHash) => {
     const bundle = {
       work: { workId: 'test' }, movementId: 'm1', musicXml, meter,
-      motifStaffRosterHash: hash,
-      motifs: [{ id: 'M1', code: 'M1', name: 'Horn', color: '#4f7356', occurrences: [{
+      plugins: { motifs: { staffRosterHash: hash, motifs: [{ id: 'M1', code: 'M1', name: 'Horn', color: '#4f7356', occurrences: [{
         id: 'M1-1', start: { m: 1 }, end: { m: 2 }, tickStart: 0, tickEnd: 1920,
         staves: ['P8#1'], voices: { 'P8#1': ['2'] },
         target: { instruments: ['horn'], families: ['brass'] },
-      }] }],
+      }] }] } },
     } as unknown as MovementBundle
     const ui = {
       scrollMode, scrollFraming: 'directed', showMotifOverlay: true,

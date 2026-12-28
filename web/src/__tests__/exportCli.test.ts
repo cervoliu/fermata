@@ -105,9 +105,7 @@ function makeSnapshot(xml: string, audioSha?: string): RenderSessionSnapshot {
       enabledPlugins: ['score-verovio'],
       partLabels: { P1: 'Violin' },
       form: [],
-      motifs: [],
-      commentary: [],
-      lyrics: [],
+      plugins: {},
     },
     score: {
       edition: 'condensed',

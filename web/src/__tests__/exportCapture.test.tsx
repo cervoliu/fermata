@@ -38,9 +38,7 @@ function makeBundle(overrides: Partial<MovementBundle> = {}): MovementBundle {
     musicXml: SAMPLE_XML,
     partLabels: { P1: 'Violin' },
     form: [],
-    motifs: [],
-    commentary: [],
-    lyrics: [],
+    plugins: {},
     defaultAlignment: {
       recordingId: 'demo',
       label: 'Demo Clock',

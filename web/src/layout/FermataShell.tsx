@@ -13,7 +13,6 @@ import { formatTime } from '../core/tickMapper'
 import { projectFormToPerformance } from '../core/performanceTimeline'
 import { CalibratorDrawer } from './CalibratorDrawer'
 import { FermataMark } from './FermataMark'
-import { MotifLegend } from './MotifLegend'
 import { SettingsPanel } from './SettingsPanel'
 import { buildWorkbenchSnapshot } from './workbenchSnapshot'
 
@@ -135,20 +134,21 @@ export const FermataShell: React.FC = () => {
   }, [])
 
   const mainPlugins = useMemo(
-    () => resolveSlotViews(bundle.enabledPlugins, 'stage-main'),
-    [bundle.enabledPlugins]
+    () => resolveSlotViews(bundle, 'stage-main'),
+    [bundle]
   )
   const auxPlugins = useMemo(
-    () => resolveSlotViews(bundle.enabledPlugins, 'stage-aux'),
-    [bundle.enabledPlugins]
+    () => resolveSlotViews(bundle, 'stage-aux'),
+    [bundle]
   )
   const rightPlugins = useMemo(
-    () => resolveSlotViews(bundle.enabledPlugins, 'side-right'),
-    [bundle.enabledPlugins]
+    () => resolveSlotViews(bundle, 'side-right'),
+    [bundle]
   )
+  const mastheadViews = useMemo(() => resolveSlotViews(bundle, 'masthead'), [bundle])
   const timelinePlugins = useMemo(
-    () => resolveSlotViews(bundle.enabledPlugins, 'bottom-timeline'),
-    [bundle.enabledPlugins]
+    () => resolveSlotViews(bundle, 'bottom-timeline'),
+    [bundle]
   )
   const scoreLayers = useStableArray(resolveScoreLayers(bundle, ui))
   const directorCueSets = useStableArray(resolveDirectorCues(bundle))
@@ -166,7 +166,7 @@ export const FermataShell: React.FC = () => {
 
   const isBroadcast = ui.mode === 'broadcast'
   const activeRecording = actions.getActiveRecording()
-  const hasCommentary = rightPlugins.length > 0 && bundle.commentary.length > 0
+  const hasCommentary = rightPlugins.length > 0
   const showSidebar = hasCommentary && ui.sidebarOpen
   const useOverlaySidebar = showSidebar && ui.commentaryAutoHide && ui.scrollMode === 'scroll'
   const guideVisibleNow = showSidebar && (!useOverlaySidebar || commentaryStatus.visible)
@@ -401,7 +401,9 @@ export const FermataShell: React.FC = () => {
             </div>
 
             <div className="flex min-w-0 items-baseline justify-end gap-4">
-              <MotifLegend />
+              {mastheadViews.map(({ pluginId, Component }) => (
+                <Component key={pluginId} bundle={bundle} ui={ui} />
+              ))}
               <HeaderMeasureBadge />
             </div>
           </header>
@@ -640,8 +642,6 @@ export const FermataShell: React.FC = () => {
             open={settingsOpen}
             onClose={handleCloseSettings}
             triggerRef={settingsBtnRef}
-            hasCommentaryPlugin={rightPlugins.length > 0}
-            hasLyricsPlugin={bundle.enabledPlugins.includes('vocal-lyrics')}
           />
       )}
       {snapshotCopied && (

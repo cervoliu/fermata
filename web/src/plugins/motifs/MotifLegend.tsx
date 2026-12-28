@@ -1,25 +1,26 @@
 import React from 'react'
-import { useFermata } from '../core/context'
-import { useLocale } from '../i18n/context'
-import { buildPerformanceTimeline } from '../core/performanceTimeline'
-import { projectScoreIntervalToTimeline } from '../plugins/score-verovio/continuousScoreProjection'
+import { useFermata } from '../../core/context'
+import { useLocale } from '../../i18n/context'
+import { buildPerformanceTimeline } from '../../core/performanceTimeline'
+import type { PluginProps } from '../../core/types'
+import { projectScoreIntervalToTimeline } from '../score-verovio/continuousScoreProjection'
+import { getMotifData } from './motifData'
 
 /**
  * Quiet Urtext motif legend anchored in the top-right masthead so the musical score
  * reclaims the full vertical stage height. Single-click isolates a motif; double-click
  * cycles through its performed occurrences.
  */
-export const MotifLegend: React.FC = React.memo(() => {
-  const { bundle, ui, controller, actions } = useFermata()
+export const MotifLegend: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
+  const { controller, actions } = useFermata()
   const { t } = useLocale()
-
-  if (!bundle.motifs || bundle.motifs.length === 0) return null
+  const { motifs } = getMotifData(bundle)
 
   const isBroadcast = ui.mode === 'broadcast'
   const isScrollMode = ui.scrollMode === 'scroll'
 
   const handleMotifSeek = (motifId: string) => {
-    const motif = bundle.motifs.find((item) => item.id === motifId)
+    const motif = motifs.find((item) => item.id === motifId)
     if (!motif || motif.occurrences.length === 0) return
     if (isScrollMode) {
       const recording =
@@ -44,7 +45,7 @@ export const MotifLegend: React.FC = React.memo(() => {
 
   return (
     <div className="font-serif-editorial flex min-w-0 items-center justify-end gap-x-4 overflow-hidden text-[12px] tracking-[0.015em]">
-      {bundle.motifs.map((motif) => {
+      {motifs.map((motif) => {
         const isSelected = ui.activeMotifId === motif.id
         const dimmed = Boolean(ui.activeMotifId && !isSelected)
         const swatch = (

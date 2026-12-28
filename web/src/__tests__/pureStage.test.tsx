@@ -60,40 +60,41 @@ function makeTestBundle(): MovementBundle {
         ],
       },
     ],
-    motifs: [
-      {
-        id: 'M1',
-        code: 'M1',
-        name: 'Primary Theme',
-        color: '#2b7a9b',
-        description: 'Opening motif',
-        occurrences: [
-          {
-            id: 'M1-1',
-            start: { m: 0, beat: 1 },
-            end: { m: 2, beat: 3 },
-            target: { families: ['strings_high'], instruments: ['violin_1'] },
-            tickStart: 0,
-            tickEnd: 1680,
-          },
-        ],
-      },
-    ],
-    commentary: [
-      {
-        id: 'c1',
-        mStart: 0,
-        mEnd: 4,
-        tickStart: 0,
-        tickEnd: 3120,
-        sectionId: 'A1',
-        focus: { families: ['strings_high'], instruments: ['violin_1'] },
-        motifIds: ['M1'],
-        beginner: { title: 'Opening', body: 'Gentle opening theme.' },
-        advanced: { title: 'Exposition', body: 'Anacrusis on scale degree 5.' },
-      },
-    ],
-    lyrics: [],
+    plugins: {
+      motifs: { motifs: [
+        {
+          id: 'M1',
+          code: 'M1',
+          name: 'Primary Theme',
+          color: '#2b7a9b',
+          description: 'Opening motif',
+          occurrences: [
+            {
+              id: 'M1-1',
+              start: { m: 0, beat: 1 },
+              end: { m: 2, beat: 3 },
+              target: { families: ['strings_high'], instruments: ['violin_1'] },
+              tickStart: 0,
+              tickEnd: 1680,
+            },
+          ],
+        },
+      ] },
+      'multi-level-commentary': [
+        {
+          id: 'c1',
+          mStart: 0,
+          mEnd: 4,
+          tickStart: 0,
+          tickEnd: 3120,
+          sectionId: 'A1',
+          focus: { families: ['strings_high'], instruments: ['violin_1'] },
+          motifIds: ['M1'],
+          beginner: { title: 'Opening', body: 'Gentle opening theme.' },
+          advanced: { title: 'Exposition', body: 'Anacrusis on scale degree 5.' },
+        },
+      ],
+    },
     defaultAlignment: {
       recordingId: 'demo',
       label: 'Demo Clock',

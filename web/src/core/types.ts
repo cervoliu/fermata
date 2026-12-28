@@ -87,10 +87,12 @@ export type MotifRole =
   | 'coda'
 
 export type PluginSlot =
+  | 'masthead'
   | 'stage-main'
   | 'stage-aux'
   | 'side-right'
   | 'bottom-timeline'
+  | 'settings'
 
 export interface MeterChange {
   /** Canonical Urtext measure where the new meter takes effect (1 <= m <= totalMeasures; m = 1 only with pickup m = 0). */
@@ -277,10 +279,9 @@ export interface WorkManifest {
       /** Display-only condensed score from condense_score.py (Condensed view). */
       condensedScore: string
       form: string
-      motifs: string
-      commentary: string
       alignment: string
-      lyrics?: string
+      /** Plugin data files, keyed by each plugin's `PluginDataSpec.key` (`motifs`, `commentary`, `lyrics`). */
+      [pluginDataKey: string]: string
     }
   }>
 }
@@ -393,11 +394,8 @@ export interface MovementBundle {
   fullScoreUrl?: string
   partLabels: Record<string, string>
   form: FormSection[]
-  motifs: MotifDef[]
-  /** 16-hex structural fingerprint of the authoritative full-score roster bound to `motifs`. */
-  motifStaffRosterHash?: string
-  commentary: CommentaryEntry[]
-  lyrics: LyricLine[]
+  /** Compiled movement data of each enabled plugin that declares `data`, keyed by plugin id. */
+  plugins: Readonly<Record<string, unknown>>
   /** Optional curated or agent-authored score direction timeline (`guide/direction.json`). */
   direction?: DirectionFile
   defaultAlignment: AlignmentFile
@@ -491,9 +489,21 @@ export interface DirectorCueSet {
   readonly cues: readonly DirectorCue[]
 }
 
+/** A plugin's own movement file: `work.json` `paths[key]`, and the movement locale overlay's `[key]` slice. */
+export interface PluginDataSpec {
+  readonly key: string
+  /** Compile the parsed file; `raw` is `undefined` when the movement declares no path for `key`. */
+  load(raw: unknown, meter: MeterSpec): unknown
+  /** Apply the text-only locale overlay slice to compiled data. */
+  localize?(data: unknown, overlay: unknown): unknown
+}
+
 export interface FermataPlugin {
   id: string
   name: string
+  data?: PluginDataSpec
+  /** False hides every view of the plugin for this movement (e.g. no content); default true. */
+  active?: (bundle: MovementBundle) => boolean
   /** Views this plugin contributes, keyed by the shell slot that renders them. */
   views: Partial<Record<PluginSlot, ComponentType<PluginProps>>>
   /** Capture views that must report ready (`CaptureCoordinator.reportViewReady`) before a frame is taken. */

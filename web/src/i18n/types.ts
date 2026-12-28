@@ -39,26 +39,6 @@ export interface MovementLocaleOverlay {
       }
     >
   }
-  motifs?: Record<
-    string,
-    {
-      name?: string
-      description?: string
-      occurrences?: Record<string, { note?: string }>
-    }
-  >
-  commentary?: Record<
-    string,
-    {
-      beginner?: { title?: string; body?: string }
-      advanced?: { title?: string; body?: string; refs?: string[] }
-    }
-  >
-  lyrics?: Record<
-    string,
-    {
-      voice?: string
-      translation?: string
-    }
-  >
+  /** Plugin text overlays, keyed by `PluginDataSpec.key`; each plugin reads its own slice. */
+  [pluginDataKey: string]: unknown
 }

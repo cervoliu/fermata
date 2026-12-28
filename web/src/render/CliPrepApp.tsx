@@ -6,6 +6,7 @@ import {
   loadMovementBundle,
   normalizeAlignmentPoints,
 } from '../core/workLoader'
+import { PLUGINS } from '../plugins/registry'
 import type {
   ExportEditorialSettings,
   FermataCliPrepBridge,
@@ -26,7 +27,7 @@ export const CliPrepApp: React.FC = () => {
 
     const bridge: FermataCliPrepBridge = {
       inspectMovement: async (input) => {
-        const base = await loadMovementBundle(input.workBaseUrl, input.movementId, {
+        const base = await loadMovementBundle(input.workBaseUrl, input.movementId, PLUGINS, {
           strictMovement: true,
         })
         const overlays = await loadLocaleOverlays(
@@ -35,7 +36,7 @@ export const CliPrepApp: React.FC = () => {
           input.locale,
           base.work.locales
         )
-        const localized = applyLocaleOverlay(base, overlays.work, overlays.movement)
+        const localized = applyLocaleOverlay(base, overlays.work, overlays.movement, PLUGINS)
         loadedBundle = localized
 
         return {

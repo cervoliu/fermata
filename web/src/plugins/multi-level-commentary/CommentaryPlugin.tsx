@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { getMotifData } from '../motifs/motifData'
+import { getCommentary } from './commentaryData'
 import { PluginProps, RenderFrame } from '../../core/types'
 import { useFermata, usePlaybackSelector } from '../../core/context'
 import { buildPerformanceTimeline } from '../../core/performanceTimeline'
@@ -28,23 +30,25 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
     () => buildPerformanceTimeline(bundle.meter, activeRec?.segments),
     [bundle.meter, activeRec?.segments]
   )
+  const entries = getCommentary(bundle)
+  const { motifs } = getMotifData(bundle)
   const schedule = useMemo(
     () =>
       buildCommentarySchedule({
-        entries: bundle.commentary,
+        entries,
         timeline,
         meter: bundle.meter,
         alignment: activeRec?.alignment ?? bundle.defaultAlignment.points,
         globalDelayMs: ui.globalDelayMs,
-        motifs: bundle.motifs,
+        motifs,
         level: ui.commentaryLevel,
         fixedHoldSec: ui.commentaryAutoHideSec,
       }),
     [
-      bundle.commentary,
+      entries,
       bundle.meter,
       bundle.defaultAlignment.points,
-      bundle.motifs,
+      motifs,
       timeline,
       activeRec?.alignment,
       ui.globalDelayMs,
@@ -162,8 +166,8 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
 
   const activeMotifs = useMemo(() => {
     if (!activeEntry) return []
-    return bundle.motifs.filter((m) => activeEntry.motifIds.includes(m.id))
-  }, [bundle.motifs, activeEntry])
+    return motifs.filter((m) => activeEntry.motifIds.includes(m.id))
+  }, [motifs, activeEntry])
 
   if (!activeEntry) return null
 
