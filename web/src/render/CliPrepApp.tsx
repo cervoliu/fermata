@@ -7,6 +7,7 @@ import {
   normalizeAlignmentPoints,
 } from '../core/workLoader'
 import { PLUGINS } from '../plugins/registry'
+import { withScoreDerivedData } from '../core/scoreResources'
 import type {
   ExportEditorialSettings,
   FermataCliPrepBridge,
@@ -27,9 +28,10 @@ export const CliPrepApp: React.FC = () => {
 
     const bridge: FermataCliPrepBridge = {
       inspectMovement: async (input) => {
-        const base = await loadMovementBundle(input.workBaseUrl, input.movementId, PLUGINS, {
-          strictMovement: true,
-        })
+        const base = await withScoreDerivedData(
+          await loadMovementBundle(input.workBaseUrl, input.movementId, PLUGINS, { strictMovement: true }),
+          PLUGINS
+        )
         const overlays = await loadLocaleOverlays(
           input.workBaseUrl,
           base.movementId,

@@ -1,5 +1,5 @@
 import { loadFullScoreMusicXml } from './workLoader'
-import type { MovementBundle, ScoreEdition } from './types'
+import type { FermataPlugin, MovementBundle, ScoreEdition } from './types'
 
 const MAX_FULL_SCORE_CACHE = 4
 const DEFAULT_FULL_SCORE_LOAD_TIMEOUT_MS = 45_000
@@ -144,4 +144,24 @@ export async function resolveDisplayMusicXml(
 
 export function evictFullScoreCacheKey(cacheKey: string): void {
   fullScoreCache.delete(cacheKey)
+}
+
+/**
+ * Fill `bundle.plugins` for enabled plugins that derive their data from the full score, so preview and
+ * export (which freezes `bundle.plugins`) read the same data whatever score edition is on screen.
+ */
+export async function withScoreDerivedData(
+  bundle: MovementBundle,
+  plugins: readonly FermataPlugin[]
+): Promise<MovementBundle> {
+  const derivers = plugins.filter((p) => p.scoreData && bundle.enabledPlugins.includes(p.id))
+  if (derivers.length === 0 || !bundle.fullScoreUrl) return bundle
+  const xml = await acquireFullScoreXml(bundle)
+  return {
+    ...bundle,
+    plugins: {
+      ...bundle.plugins,
+      ...Object.fromEntries(derivers.map((p) => [p.id, p.scoreData!(xml, bundle.meter)])),
+    },
+  }
 }

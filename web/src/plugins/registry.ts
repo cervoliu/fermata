@@ -17,6 +17,9 @@ import { VocalLyricsPlugin } from './vocal-lyrics/VocalLyricsPlugin'
 import { LyricsSettings } from './vocal-lyrics/LyricsSettings'
 import { getLyrics, LYRICS_PLUGIN_ID, lyricsDataSpec } from './vocal-lyrics/lyricsData'
 import { motifPlugin } from './motifs/motifPlugin'
+import { MovementPosition } from './movement-position/MovementPosition'
+import { OrchestraStrip } from './orchestra-strip/OrchestraStrip'
+import { buildOrchestraRows, getOrchestraRows, ORCHESTRA_PLUGIN_ID } from './orchestra-strip/orchestraData'
 
 /** Every plugin this build knows; a movement enables some of them in `work.json` `enabledPlugins`. */
 export const PLUGINS: readonly FermataPlugin[] = [
@@ -25,7 +28,21 @@ export const PLUGINS: readonly FermataPlugin[] = [
     name: 'Verovio Score Engraving',
     views: { 'stage-main': ScoreVerovioPlugin },
   },
+  {
+    id: 'movement-position',
+    name: 'Movement Position',
+    active: (bundle) => bundle.form.length > 0,
+    views: { 'side-left': MovementPosition },
+  },
   motifPlugin,
+  {
+    id: ORCHESTRA_PLUGIN_ID,
+    name: 'Orchestra Strip',
+    scoreData: buildOrchestraRows,
+    active: (bundle) => getOrchestraRows(bundle).length > 0,
+    views: { 'side-left': OrchestraStrip },
+    captureViews: () => [ORCHESTRA_PLUGIN_ID],
+  },
   {
     id: LYRICS_PLUGIN_ID,
     name: 'Vocal / Choral Lyrics Sync',

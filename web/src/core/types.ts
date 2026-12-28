@@ -88,6 +88,7 @@ export type MotifRole =
 
 export type PluginSlot =
   | 'masthead'
+  | 'side-left'
   | 'stage-main'
   | 'stage-aux'
   | 'side-right'
@@ -502,6 +503,8 @@ export interface FermataPlugin {
   id: string
   name: string
   data?: PluginDataSpec
+  /** Data derived from the canonical full score (`paths.score`), computed once when the movement loads. */
+  scoreData?: (fullScoreXml: string, meter: MeterSpec) => unknown
   /** False hides every view of the plugin for this movement (e.g. no content); default true. */
   active?: (bundle: MovementBundle) => boolean
   /** Views this plugin contributes, keyed by the shell slot that renders them. */

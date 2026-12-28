@@ -146,6 +146,7 @@ export const FermataShell: React.FC = () => {
     [bundle]
   )
   const mastheadViews = useMemo(() => resolveSlotViews(bundle, 'masthead'), [bundle])
+  const leftViews = useMemo(() => resolveSlotViews(bundle, 'side-left'), [bundle])
   const timelinePlugins = useMemo(
     () => resolveSlotViews(bundle, 'bottom-timeline'),
     [bundle]
@@ -408,8 +409,18 @@ export const FermataShell: React.FC = () => {
             </div>
           </header>
 
-          {/* Center workspace: Main Score Stage + Optional Commentary Sidebar */}
+          {/* Center workspace: Analysis Column + Main Score Stage + Optional Commentary Sidebar */}
           <div className="flex min-h-0 flex-1 overflow-hidden">
+            {leftViews.length > 0 && (
+              <aside
+                data-analysis-column
+                className="flex w-[312px] shrink-0 flex-col gap-4 overflow-hidden border-r border-[var(--fm-hairline)] px-5 pt-3 pb-4"
+              >
+                {leftViews.map(({ pluginId, Component }) => (
+                  <Component key={pluginId} bundle={bundle} ui={ui} />
+                ))}
+              </aside>
+            )}
             <main className="flex min-w-0 flex-1 flex-col">
               <div className="relative min-h-0 flex-1">
                 {mainPlugins.map(({ pluginId, Component }) => (

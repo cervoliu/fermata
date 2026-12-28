@@ -29,6 +29,7 @@ import {
   normalizeAlignmentPoints,
 } from './core/workLoader'
 import { PLUGINS } from './plugins/registry'
+import { withScoreDerivedData } from './core/scoreResources'
 import { getLyrics } from './plugins/vocal-lyrics/lyricsData'
 import { PlaybackController } from './core/playbackController'
 import { FermataActions, FermataContext } from './core/context'
@@ -430,7 +431,10 @@ export const App: React.FC = () => {
 
       void (async () => {
       try {
-        const loaded = await loadMovementBundle(workTarget.baseUrl, workTarget.movementId, PLUGINS)
+        const loaded = await withScoreDerivedData(
+          await loadMovementBundle(workTarget.baseUrl, workTarget.movementId, PLUGINS),
+          PLUGINS
+        )
         if (cancelled) return
 
         // Wait for any flushed calibration saves/resets from prior navigation before discovering
