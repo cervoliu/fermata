@@ -1125,11 +1125,7 @@ export function runSemiMarkovDagDp(
               tc = transitionPrefix(fromCfg, toCfg, tStart, tl.knotSec[K], aStart, tl.atoms.length, true)
               targets.set(destFullKey, tc)
             }
-            // Glide timing depends on the absolute endpoint. Even the duration
-            // guard must use the local certificate, including rejected glides.
-            if (tEnd < tl.knotSec[K] && (tc.cert.mode === 'zoomGlide' || tc.cert.mode === 'fixedZoomGlide')) {
-              tc = undefined
-            } else if (tc.totalTrans > dur + 1e-9 || tc.finish > tEnd) return
+            if (tc.totalTrans > dur + 1e-9 || tc.finish > tEnd) return
           }
           // A knot may split the final affine run or a fade may overhang it.
           if (!tc || aEnd < tc.transEndAtomIdx || tc.cert.t3 > tEnd) {
