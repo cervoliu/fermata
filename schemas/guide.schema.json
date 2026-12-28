@@ -148,40 +148,6 @@
         }
       }
     },
-    "BeatMapFile": {
-      "type": "object",
-      "required": ["families", "events"],
-      "additionalProperties": false,
-      "properties": {
-        "families": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": ["id", "label", "color"],
-            "properties": {
-              "id": { "$ref": "common.schema.json#/$defs/OrchestralFamilyId" },
-              "label": { "type": "string", "minLength": 1 },
-              "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" }
-            }
-          }
-        },
-        "events": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": ["mStart", "mEnd", "familyId", "intensity", "articulation"],
-            "properties": {
-              "mStart": { "type": "integer", "minimum": 0 },
-              "mEnd": { "type": "integer", "minimum": 0 },
-              "familyId": { "$ref": "common.schema.json#/$defs/OrchestralFamilyId" },
-              "intensity": { "type": "number", "minimum": 0, "maximum": 1 },
-              "articulation": { "$ref": "common.schema.json#/$defs/Articulation" },
-              "motifId": { "type": "string" }
-            }
-          }
-        }
-      }
-    },
     "StaffRef": {
       "type": "string",
       "pattern": "^[^#\\s]+(?:#[1-9][0-9]*)?$"

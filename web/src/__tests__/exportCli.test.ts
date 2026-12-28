@@ -107,8 +107,6 @@ function makeSnapshot(xml: string, audioSha?: string): RenderSessionSnapshot {
       form: [],
       motifs: [],
       commentary: [],
-      beatmapFamilies: [],
-      beatmapEvents: [],
       lyrics: [],
     },
     score: {
@@ -137,9 +135,6 @@ function makeSnapshot(xml: string, audioSha?: string): RenderSessionSnapshot {
       showMotifOverlay: true,
       sidebarOpen: false,
       sidebarWidth: 360,
-      beatmapOpen: false,
-      beatmapHeight: 68,
-      beatmapColorBy: 'family',
       commentaryFontScale: 1,
       lyricsOpen: false,
     },

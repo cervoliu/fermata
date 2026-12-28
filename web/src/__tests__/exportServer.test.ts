@@ -155,8 +155,6 @@ function makeMinimalSnapshot(
       form: [],
       motifs: [],
       commentary: [],
-      beatmapFamilies: [],
-      beatmapEvents: [],
       lyrics: [],
     },
     score: {
@@ -187,9 +185,6 @@ function makeMinimalSnapshot(
       showMotifOverlay: true,
       sidebarOpen: false,
       sidebarWidth: 360,
-      beatmapOpen: false,
-      beatmapHeight: 68,
-      beatmapColorBy: 'family',
       commentaryFontScale: 1,
       lyricsOpen: false,
       scrollFraming: 'directed',

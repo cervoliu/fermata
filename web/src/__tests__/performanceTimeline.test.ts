@@ -2,7 +2,6 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   buildPerformanceTimeline,
   perfTickToScorePosition,
-  projectBeatmapToPerformance,
   projectFormToPerformance,
   scoreTickToPerfTick,
 } from '../core/performanceTimeline'
@@ -11,7 +10,7 @@ import { PlaybackController } from '../core/playbackController'
 import { normalizeAlignmentPoints } from '../core/workLoader'
 import { computeFramePlan } from '../export/framePlan'
 import { validateRenderSessionSnapshot } from '../../server/export/validation'
-import type { BeatMapEvent, FormSection, MeasureSegment, MeterSpec, RecordingSlot } from '../core/types'
+import type { FormSection, MeasureSegment, MeterSpec, RecordingSlot } from '../core/types'
 
 const BRAHMS3_M1_METER: MeterSpec = {
   numerator: 6,
@@ -77,7 +76,7 @@ describe('PerformanceTimeline & repeat/volta support', () => {
     expect(snappedPos.beat).toBe(1)
   })
 
-  it('projects FormSections and BeatMapEvents onto monotonic performance ticks', () => {
+  it('projects FormSections onto monotonic performance ticks', () => {
     const taken = buildPerformanceTimeline(BRAHMS3_M1_METER, TAKEN_SEGMENTS)
     const skipped = buildPerformanceTimeline(BRAHMS3_M1_METER, SKIPPED_SEGMENTS)
 
@@ -135,22 +134,6 @@ describe('PerformanceTimeline & repeat/volta support', () => {
     expect(projSkipped.length).toBe(2)
     expect(projSkipped[0].shortLabel).toBe('Expo')
     expect(projSkipped[1].tickEnd).toBe(skipped.totalPerfTicks)
-
-    const beatEvents: BeatMapEvent[] = [
-      {
-        mStart: 1,
-        mEnd: 35,
-        tickStart: 0,
-        tickEnd: measureEndTick(35, BRAHMS3_M1_METER),
-        familyId: 'strings_high',
-        intensity: 0.8,
-        articulation: 'legato',
-      },
-    ]
-    const projBm = projectBeatmapToPerformance(beatEvents, taken, BRAHMS3_M1_METER)
-    expect(projBm.length).toBe(2)
-    expect(projBm[0].tickStart).toBe(0)
-    expect(projBm[1].tickStart).toBe(226_080)
   })
 
   it('preserves Urtext measure position when switching between repeat-taken and repeat-skipped recordings', () => {
@@ -245,7 +228,6 @@ describe('PerformanceTimeline & repeat/volta support', () => {
         overviewStaffPx: null,
         commentaryLevel: 'beginner',
         sidebarWidth: 360,
-        beatmapHeight: 80,
         commentaryFontScale: 1,
         scrollFraming: 'directed',
       },

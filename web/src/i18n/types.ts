@@ -22,7 +22,6 @@ export interface MovementLocaleOverlay {
     demoRecordingLabel?: string
   }
   parts?: Record<string, string>
-  beatmapFamilies?: Record<string, string>
   form?: {
     sections?: Record<
       string,

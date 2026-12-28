@@ -185,8 +185,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
       })
     }
     return families.map((fam) => {
-      const bm = bundle.beatmapFamilies.find((f) => f.id === fam)
-      if (bm) return { id: fam, label: bm.label }
       const key = `family.${fam}` as UIKey
       const translated = t(key)
       return { id: fam, label: translated !== key ? translated : fam }

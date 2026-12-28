@@ -151,8 +151,6 @@ function makeWorkMovementSnapshot(
       form: [],
       motifs: [],
       commentary: [],
-      beatmapFamilies: [],
-      beatmapEvents: [],
       lyrics: [],
     },
     score: {
@@ -181,9 +179,6 @@ function makeWorkMovementSnapshot(
       showMotifOverlay: true,
       sidebarOpen: false,
       sidebarWidth: 360,
-      beatmapOpen: false,
-      beatmapHeight: 40,
-      beatmapColorBy: 'family',
       commentaryFontScale: 1,
       lyricsOpen: false,
     },

@@ -8,7 +8,6 @@ import {
   totalMovementTicks,
 } from './tickMapper'
 import type {
-  BeatMapEvent,
   FormSection,
   FormSubSection,
   MeasureSegment,
@@ -416,25 +415,4 @@ export function projectFormToPerformance(
       passIndex: pass,
     }
   })
-}
-
-/**
- * Project Urtext BeatMapEvents onto monotonic performance timeline ticks.
- */
-export function projectBeatmapToPerformance(
-  events: readonly BeatMapEvent[],
-  timeline: PerformanceTimeline,
-  meter: MeterSpec
-): BeatMapEvent[] {
-  if (timeline.isIdentity) return [...events]
-
-  const out: BeatMapEvent[] = []
-  for (const seg of timeline.segments) {
-    for (const ev of events) {
-      const clipped = clipMeasureSpanToSegment(ev.mStart, ev.mEnd, seg, meter)
-      if (!clipped) continue
-      out.push({ ...ev, ...clipped })
-    }
-  }
-  return out
 }

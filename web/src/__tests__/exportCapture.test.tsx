@@ -40,8 +40,6 @@ function makeBundle(overrides: Partial<MovementBundle> = {}): MovementBundle {
     form: [],
     motifs: [],
     commentary: [],
-    beatmapFamilies: [],
-    beatmapEvents: [],
     lyrics: [],
     defaultAlignment: {
       recordingId: 'demo',
@@ -69,9 +67,6 @@ function makeUi(slot: RecordingSlot): AppUIState {
     showMotifOverlay: true,
     sidebarOpen: true,
     sidebarWidth: 360,
-    beatmapOpen: false,
-    beatmapHeight: 68,
-    beatmapColorBy: 'family',
     commentaryFontScale: 1.0,
     commentaryAutoHide: false,
     commentaryAutoHideSec: 10,

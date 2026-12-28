@@ -99,8 +99,6 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
         ...(c.advanced.refs ? { refs: [...c.advanced.refs] } : {}),
       },
     })),
-    beatmapFamilies: bundle.beatmapFamilies.map((f) => ({ ...f })),
-    beatmapEvents: bundle.beatmapEvents.map((e) => ({ ...e })),
     lyrics: bundle.lyrics.map((l) => ({ ...l })),
     ...(bundle.direction
       ? {
@@ -137,9 +135,6 @@ function freezeVisualSettings(
     | 'showMotifOverlay'
     | 'sidebarOpen'
     | 'sidebarWidth'
-    | 'beatmapOpen'
-    | 'beatmapHeight'
-    | 'beatmapColorBy'
     | 'commentaryFontScale'
     | 'lyricsOpen'
   > &
@@ -157,9 +152,6 @@ function freezeVisualSettings(
     showMotifOverlay: ui.showMotifOverlay,
     sidebarOpen: ui.sidebarOpen,
     sidebarWidth: ui.sidebarWidth,
-    beatmapOpen: ui.beatmapOpen,
-    beatmapHeight: ui.beatmapHeight,
-    beatmapColorBy: ui.beatmapColorBy,
     commentaryFontScale: ui.commentaryFontScale,
     lyricsOpen: ui.lyricsOpen,
     scrollFraming: opts?.scrollFraming ?? 'directed',

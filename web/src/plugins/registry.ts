@@ -1,7 +1,6 @@
 import { FermataPlugin, PluginSlot } from '../core/types'
 import { ScoreVerovioPlugin } from './score-verovio/ScoreVerovioPlugin'
 import { CommentaryPlugin } from './multi-level-commentary/CommentaryPlugin'
-import { BeatMapPlugin } from './orchestra-beatmap/BeatMapPlugin'
 import { FormTimelinePlugin } from './form-timeline/FormTimelinePlugin'
 import { VocalLyricsPlugin } from './vocal-lyrics/VocalLyricsPlugin'
 
@@ -11,12 +10,6 @@ const PLUGIN_REGISTRY: Record<string, FermataPlugin> = {
     name: 'Verovio Score Engraving',
     slot: 'stage-main',
     Component: ScoreVerovioPlugin,
-  },
-  'orchestra-beatmap': {
-    id: 'orchestra-beatmap',
-    name: 'Orchestral BeatMap',
-    slot: 'stage-aux',
-    Component: BeatMapPlugin,
   },
   'vocal-lyrics': {
     id: 'vocal-lyrics',

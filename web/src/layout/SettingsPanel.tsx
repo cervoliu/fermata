@@ -1,10 +1,7 @@
-import React, { useEffect, useId, useMemo, useRef } from 'react'
+import React, { useEffect, useId, useRef } from 'react'
 import { X } from 'lucide-react'
 import { useFermata } from '../core/context'
 import {
-  BEATMAP_HEIGHT_DEFAULT,
-  BEATMAP_HEIGHT_MAX,
-  BEATMAP_HEIGHT_MIN,
   COMMENTARY_AUTOHIDE_SEC_MAX,
   COMMENTARY_AUTOHIDE_SEC_MIN,
 } from '../core/types'
@@ -17,7 +14,6 @@ interface SettingsPanelProps {
   onClose: () => void
   triggerRef: React.RefObject<HTMLButtonElement | null>
   hasCommentaryPlugin: boolean
-  hasBeatmapPlugin: boolean
   hasLyricsPlugin: boolean
 }
 
@@ -26,7 +22,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onClose,
   triggerRef,
   hasCommentaryPlugin,
-  hasBeatmapPlugin,
   hasLyricsPlugin,
 }) => {
   const { bundle, ui, scoreBridge, actions } = useFermata()
@@ -40,14 +35,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const hasCommentaryContent = hasCommentaryPlugin && bundle.commentary.length > 0
   const hasLyricsContent = hasLyricsPlugin && bundle.lyrics.length > 0
   const hasMotifs = bundle.motifs.length > 0
-  const hasUsableMotifEvents = useMemo(
-    () =>
-      hasMotifs &&
-      bundle.beatmapEvents.some(
-        (ev) => Boolean(ev.motifId && bundle.motifs.some((m) => m.id === ev.motifId))
-      ),
-    [hasMotifs, bundle.beatmapEvents, bundle.motifs]
-  )
 
   // Initial focus strictly on panel open (never steals focus on setting updates)
   useEffect(() => {
@@ -432,74 +419,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     </div>
                   </div>
                 )}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* ORCHESTRA BEATMAP */}
-        {hasBeatmapPlugin && (
-          <section className="border-t border-[var(--fm-hairline)] py-3">
-            <label className="flex min-h-[26px] cursor-pointer items-center justify-between gap-3">
-              <span className="text-[10.5px] font-medium tracking-wider text-[var(--fm-ink-muted)] uppercase">
-                {t('settings.sectionBeatmap')}
-              </span>
-              <input
-                type="checkbox"
-                checked={ui.beatmapOpen}
-                onChange={actions.toggleBeatmap}
-                className="h-3.5 w-3.5 cursor-pointer accent-[var(--fm-accent)]"
-              />
-            </label>
-
-            {ui.beatmapOpen && (
-              <div className="mt-2 space-y-2">
-                {hasUsableMotifEvents && (
-                  <div className="flex min-h-[30px] items-center justify-between gap-3">
-                    <span className="text-[var(--fm-ink-secondary)]">
-                      {t('settings.beatmapColorBy')}
-                    </span>
-                    <SegmentedRadio
-                      name={t('settings.beatmapColorBy')}
-                      value={ui.beatmapColorBy}
-                      options={[
-                        { value: 'family', label: t('settings.colorFamily') },
-                        { value: 'motif', label: t('settings.colorMotif') },
-                      ]}
-                      onChange={(next) => actions.setBeatmapColorBy(next)}
-                    />
-                  </div>
-                )}
-
-                <div className="flex min-h-[30px] items-center justify-between gap-3">
-                  <span className="shrink-0 text-[var(--fm-ink-secondary)]">
-                    {t('settings.beatmapHeight')}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="range"
-                      aria-label={t('settings.beatmapHeight')}
-                      min={BEATMAP_HEIGHT_MIN}
-                      max={BEATMAP_HEIGHT_MAX}
-                      step={5}
-                      value={ui.beatmapHeight}
-                      onChange={(e) => actions.setBeatmapHeight(Number(e.target.value))}
-                      className="w-24 cursor-pointer accent-[var(--fm-accent)]"
-                    />
-                    <span className="font-mono-tabular w-[42px] text-right text-[11px] text-[var(--fm-ink-muted)]">
-                      {ui.beatmapHeight}px
-                    </span>
-                    {ui.beatmapHeight !== BEATMAP_HEIGHT_DEFAULT && (
-                      <button
-                        type="button"
-                        onClick={() => actions.setBeatmapHeight(BEATMAP_HEIGHT_DEFAULT)}
-                        className="cursor-pointer text-[10.5px] text-[var(--fm-ink-muted)] underline hover:text-[var(--fm-accent)]"
-                      >
-                        {t('settings.reset')}
-                      </button>
-                    )}
-                  </div>
-                </div>
               </div>
             )}
           </section>

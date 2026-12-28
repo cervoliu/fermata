@@ -8,7 +8,6 @@ export type CommentaryLevel = 'beginner' | 'advanced'
 export type ScoreScrollMode = 'scroll' | 'paged'
 export type ScrollFramingMode = 'overview' | 'directed'
 export type ScoreEdition = 'condensed' | 'full'
-export type BeatMapColorBy = 'family' | 'motif'
 
 export interface ScoreShellBridge {
   currentPage: number
@@ -192,7 +191,7 @@ export interface MotifOccurrence {
   staves?: StaffRef[]
   /** Optional MusicXML `<voice>` filter per StaffRef (`{ "P14#1": ["1"] }`). */
   voices?: Record<StaffRef, string[]>
-  /** Canonical semantic target derived from `staves` (used for condensed score & BeatMap projection). */
+  /** Canonical semantic target derived from `staves` (used for the condensed score and semantic fallbacks). */
   target: SemanticTarget
   role?: MotifRole
   note?: string
@@ -242,23 +241,6 @@ export interface LyricLine {
   translation: string
 }
 
-export interface BeatMapFamily {
-  id: string
-  label: string
-  color: string
-}
-
-export interface BeatMapEvent {
-  mStart: number
-  mEnd: number
-  tickStart: number
-  tickEnd: number
-  familyId: string
-  intensity: number // 0.1 - 1.0
-  articulation: 'legato' | 'pizz' | 'spiccato' | 'triplet' | 'accent'
-  motifId?: string
-}
-
 export interface WorkCatalogEntry {
   workId: string
   title: string
@@ -298,7 +280,6 @@ export interface WorkManifest {
       motifs: string
       commentary: string
       alignment: string
-      beatmap?: string
       lyrics?: string
     }
   }>
@@ -416,8 +397,6 @@ export interface MovementBundle {
   /** 16-hex structural fingerprint of the authoritative full-score roster bound to `motifs`. */
   motifStaffRosterHash?: string
   commentary: CommentaryEntry[]
-  beatmapFamilies: BeatMapFamily[]
-  beatmapEvents: BeatMapEvent[]
   lyrics: LyricLine[]
   /** Optional curated or agent-authored score direction timeline (`guide/direction.json`). */
   direction?: DirectionFile
@@ -442,10 +421,6 @@ export interface RenderFrame {
   recordingId: string
 }
 
-export const BEATMAP_HEIGHT_MIN = 15
-export const BEATMAP_HEIGHT_MAX = 80
-export const BEATMAP_HEIGHT_DEFAULT = 40
-
 export const COMMENTARY_AUTOHIDE_DEFAULT = true
 export const COMMENTARY_AUTOHIDE_SEC_MIN = 6
 export const COMMENTARY_AUTOHIDE_SEC_MAX = 30
@@ -465,9 +440,6 @@ export interface AppUIState {
   showMotifOverlay: boolean
   sidebarOpen: boolean
   sidebarWidth: number
-  beatmapOpen: boolean
-  beatmapHeight: number
-  beatmapColorBy: BeatMapColorBy
   commentaryFontScale: number
   calibratorOpen: boolean
   lyricsOpen: boolean

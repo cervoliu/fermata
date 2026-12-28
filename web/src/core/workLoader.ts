@@ -1,8 +1,6 @@
 import {
   AlignmentFile,
   AlignmentPoint,
-  BeatMapEvent,
-  BeatMapFamily,
   CommentaryEntry,
   DirectionFile,
   DiscoveredWorkRecording,
@@ -76,18 +74,6 @@ interface RawCommentaryEntry {
   motifIds: string[]
   beginner: { title: string; body: string }
   advanced: { title: string; body: string; refs?: string[] }
-}
-
-interface RawBeatMapFile {
-  families: BeatMapFamily[]
-  events: Array<{
-    mStart: number
-    mEnd: number
-    familyId: string
-    intensity: number
-    articulation: 'legato' | 'pizz' | 'spiccato' | 'triplet' | 'accent'
-    motifId?: string
-  }>
 }
 
 interface RawLyricLine {
@@ -219,14 +205,6 @@ function compileCommentary(raw: RawCommentaryEntry[], meter: MeterSpec): Comment
   }))
 }
 
-function compileBeatmap(raw: RawBeatMapFile, meter: MeterSpec): BeatMapEvent[] {
-  return raw.events.map((ev) => ({
-    ...ev,
-    tickStart: barBeatToTick(ev.mStart, 1, meter),
-    tickEnd: measureEndTick(ev.mEnd, meter),
-  }))
-}
-
 function compileLyrics(raw: RawLyricLine[], meter: MeterSpec): LyricLine[] {
   return raw.map((line) => ({
     ...line,
@@ -306,10 +284,6 @@ export function applyLocaleOverlay(
       ? nonEmpty(mvtOv.movement.historicalNote, base.historicalNote ?? '')
       : base.historicalNote,
     partLabels: nextPartLabels,
-    beatmapFamilies: base.beatmapFamilies.map((f) => ({
-      ...f,
-      label: nonEmpty(mvtOv.beatmapFamilies?.[f.id], f.label),
-    })),
     form: base.form.map((sec) => {
       const secOv = mvtOv.form?.sections?.[sec.id]
       return {
@@ -401,7 +375,7 @@ export async function loadMovementBundle(
   assertMeterSpecValid(mvt.meter, `${mvt.id}.meter`)
 
   const mvtBase = `${workBaseUrl}/movements/${mvt.id}`
-  const [musicXml, formRaw, motifsRaw, commentaryRaw, alignmentRaw, beatmapRaw, lyricsRaw] =
+  const [musicXml, formRaw, motifsRaw, commentaryRaw, alignmentRaw, lyricsRaw] =
     await Promise.all([
       fetch(`${mvtBase}/${mvt.paths.condensedScore}`).then((r) => {
         if (!r.ok) throw new Error(`Failed to load condensed score ${mvt.paths.condensedScore}`)
@@ -411,9 +385,6 @@ export async function loadMovementBundle(
       fetchJson<RawMotifsFile>(`${mvtBase}/${mvt.paths.motifs}`),
       fetchJson<{ entries: RawCommentaryEntry[] }>(`${mvtBase}/${mvt.paths.commentary}`),
       fetchJson<AlignmentFile>(`${mvtBase}/${mvt.paths.alignment}`),
-      mvt.paths.beatmap
-        ? fetchJson<RawBeatMapFile>(`${mvtBase}/${mvt.paths.beatmap}`)
-        : Promise.resolve({ families: [], events: [] }),
       mvt.paths.lyrics
         ? fetchJson<{ lines: RawLyricLine[] }>(`${mvtBase}/${mvt.paths.lyrics}`)
         : Promise.resolve({ lines: [] }),
@@ -478,8 +449,6 @@ export async function loadMovementBundle(
       ? { motifStaffRosterHash: motifsRaw.staffRosterHash }
       : {}),
     commentary: compileCommentary(commentaryRaw.entries, mvt.meter),
-    beatmapFamilies: beatmapRaw.families,
-    beatmapEvents: compileBeatmap(beatmapRaw, mvt.meter),
     lyrics: compileLyrics(lyricsRaw.lines, mvt.meter),
     ...(direction ? { direction } : {}),
     defaultAlignment: {

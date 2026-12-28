@@ -15,8 +15,8 @@ export const FAMILY_DEFAULTS: Record<
 }
 
 /**
- * Unified orchestral family classifier shared across BeatMap, Motif overlay
- * fallback, and external .mxl imports.
+ * Unified orchestral family classifier shared by the motif overlay fallback
+ * and external .mxl imports.
  * Compound instrument names (bass clarinet, bass trombone, bass drum, contrabass)
  * are checked BEFORE generic vocal "bass" to avoid misclassification.
  */

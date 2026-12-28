@@ -4,10 +4,6 @@ import {
   AlignmentPoint,
   AlignmentTarget,
   AppUIState,
-  BEATMAP_HEIGHT_DEFAULT,
-  BEATMAP_HEIGHT_MAX,
-  BEATMAP_HEIGHT_MIN,
-  BeatMapColorBy,
   COMMENTARY_AUTOHIDE_DEFAULT,
   COMMENTARY_AUTOHIDE_SEC_MAX,
   COMMENTARY_AUTOHIDE_SEC_MIN,
@@ -143,24 +139,6 @@ function readStoredOverviewStaffPx(): number | null {
 function writeStoredOverviewStaffPx(px: number | null): void {
   try {
     window.localStorage.setItem('fermata.overviewStaffPx', px === null ? 'fit' : String(Math.round(px)))
-  } catch {
-    // Restricted storage
-  }
-}
-
-function readStoredBeatmapColorBy(): BeatMapColorBy {
-  try {
-    const raw = window.localStorage.getItem('fermata.beatmapColorBy')
-    if (raw === 'family' || raw === 'motif') return raw
-  } catch {
-    // Restricted storage
-  }
-  return 'family'
-}
-
-function writeStoredBeatmapColorBy(mode: BeatMapColorBy): void {
-  try {
-    window.localStorage.setItem('fermata.beatmapColorBy', mode)
   } catch {
     // Restricted storage
   }
@@ -511,14 +489,6 @@ export const App: React.FC = () => {
           showMotifOverlay: true,
           sidebarOpen: true,
           sidebarWidth: readStoredNum('fermata.sidebarWidth', 360, 240, 580),
-          beatmapOpen: false,
-          beatmapHeight: readStoredNum(
-            'fermata.beatmapHeight',
-            BEATMAP_HEIGHT_DEFAULT,
-            BEATMAP_HEIGHT_MIN,
-            BEATMAP_HEIGHT_MAX
-          ),
-          beatmapColorBy: readStoredBeatmapColorBy(),
           commentaryFontScale: readStoredNum('fermata.commentaryFontScale', 1.0, 0.85, 1.5),
           calibratorOpen: false,
           lyricsOpen: loaded.lyrics.length > 0,
@@ -783,19 +753,6 @@ export const App: React.FC = () => {
         const clamped = Math.round(Math.max(240, Math.min(580, widthPx)))
         writeStoredNum('fermata.sidebarWidth', clamped)
         setUi((p) => (p ? { ...p, sidebarWidth: clamped } : p))
-      },
-      toggleBeatmap: () =>
-        setUi((p) => (p ? { ...p, beatmapOpen: !p.beatmapOpen } : p)),
-      setBeatmapHeight: (heightPx) => {
-        const clamped = Math.round(
-          Math.max(BEATMAP_HEIGHT_MIN, Math.min(BEATMAP_HEIGHT_MAX, heightPx))
-        )
-        writeStoredNum('fermata.beatmapHeight', clamped)
-        setUi((p) => (p ? { ...p, beatmapHeight: clamped } : p))
-      },
-      setBeatmapColorBy: (mode) => {
-        writeStoredBeatmapColorBy(mode)
-        setUi((p) => (p ? { ...p, beatmapColorBy: mode } : p))
       },
       setCommentaryFontScale: (scale) => {
         const clamped = Number(Math.max(0.85, Math.min(1.5, scale)).toFixed(2))

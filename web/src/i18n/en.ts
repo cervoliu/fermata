@@ -44,11 +44,6 @@ export const EN_MESSAGES = {
   'settings.commentaryAutoHide': 'Auto-hide',
   'settings.commentaryAutoHideTime': 'Display time',
   'settings.commentaryAutoHideAuto': 'Auto',
-  'settings.sectionBeatmap': 'Orchestra BeatMap',
-  'settings.beatmapColorBy': 'Color by',
-  'settings.colorFamily': 'Family',
-  'settings.colorMotif': 'Motif',
-  'settings.beatmapHeight': 'Height',
   'settings.sectionLyrics': 'Lyrics',
   'settings.reset': 'Reset',
 
@@ -69,7 +64,6 @@ export const EN_MESSAGES = {
   'commentary.activeMotifs': 'Motifs in this passage',
   'commentary.focusParts': 'Focus instruments',
 
-  'beatmap.title': 'Orchestral BeatMap',
 
   'calibrator.title': 'Audio Alignment Calibrator · Tap-to-Sync',
   'calibrator.hintBefore': 'While playing audio, select a target bar and press',

@@ -12,7 +12,7 @@ description: Author or revise score-grounded classical music movement guides for
 - **主观判断归 Agent，客观事实归总谱**：动机的取舍、命名、戏剧角色与导赏叙事由音乐学判断决定；但**每一个小节号、调号变化、排练号、乐器进入点都必须来自真实总谱**，严禁凭记忆猜“第 17 小节木管进入”。
 - **语义寻址 vs 精确声部寻址严格分层**：
   - `commentary.json` 继续使用 [schemas/common.schema.json](../../../schemas/common.schema.json) 定义的标准 `OrchestralFamilyId` 和 `InstrumentId`；
-  - `motifs.json`（Schema v3）与可选 `guide/direction.json`（Schema v2）统一使用来自 `inspect_score_facts.py` 的精确 MusicXML 物理 `StaffRef`（如 `P11` / `P14#1`），并用 `staffRosterHash` 绑定总谱版本；`motifs.json` 同时携带由 `staves` 严格推导的 `target`（供缩编谱与 BeatMap 投影，`xcheck_cards.py` 强制校验二者零漂移）。
+  - `motifs.json`（Schema v3）与可选 `guide/direction.json`（Schema v2）统一使用来自 `inspect_score_facts.py` 的精确 MusicXML 物理 `StaffRef`（如 `P11` / `P14#1`），并用 `staffRosterHash` 绑定总谱版本；`motifs.json` 同时携带由 `staves` 严格推导的 `target`（供缩编谱与语义回退，`xcheck_cards.py` 强制校验二者零漂移）。
 - **英文为规范默认源**：所有 `guide/*.json` 均以英文编写；中文内容严格放在稀疏纯文本 sidecar `i18n/zh-CN.json` 中，绝不写入任何结构字段（`direction.json` 不进 i18n）。
 
 ---
@@ -115,17 +115,7 @@ uv --directory pipeline run --frozen python inspect_score_facts.py evidence \
 
 ---
 
-## 6. 自动生成 `guide/beatmap.json`（切勿手写）
-
-`guide/beatmap.json` 必须从 `full.mxl` 确定性提取（按声部活跃度、`pizz`/`spiccato`/`accent`/`legato` 奏法与力度起伏逐小节切分；按动机着色由前端从 `motifs.json` 自动投影），严禁按大乐段手工编写：
-
-```bash
-uv --directory pipeline run --frozen python generate_beatmap.py --work "$work_dir" --json
-```
-
----
-
-## 7. 可选中文 Sidecar（`i18n/zh-CN.json`）
+## 6. 可选中文 Sidecar（`i18n/zh-CN.json`）
 
 若 `work.json` 声明了 `"zh-CN"`：
 - 严格遵循纯文本白名单（`motifs.<id>.occurrences.<occId>.note`、`commentary.<id>.{beginner,advanced}` 等），绝不复制 `mStart`/`mEnd`/`target`/`color` 等结构字段。
@@ -133,7 +123,7 @@ uv --directory pipeline run --frozen python generate_beatmap.py --work "$work_di
 
 ---
 
-## 8. 硬门禁闭环校验（完成前必跑）
+## 7. 硬门禁闭环校验（完成前必跑）
 
 ```bash
 uv --directory pipeline run --frozen python xcheck_cards.py "$mvt_dir" --json

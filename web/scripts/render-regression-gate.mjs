@@ -233,8 +233,6 @@ function makeGateSnapshot(fixture, durationSec) {
           advanced: { title: 'Middle Entry', body: 'Clarinet and horn enter in the middle register.' },
         },
       ],
-      beatmapFamilies: [],
-      beatmapEvents: [],
       lyrics: [],
     },
     score: {
@@ -263,9 +261,6 @@ function makeGateSnapshot(fixture, durationSec) {
       showMotifOverlay: false,
       sidebarOpen: false,
       sidebarWidth: 360,
-      beatmapOpen: false,
-      beatmapHeight: 68,
-      beatmapColorBy: 'family',
       commentaryFontScale: 1,
       lyricsOpen: false,
       scrollFraming: 'directed',

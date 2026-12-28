@@ -51,11 +51,6 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'settings.commentaryAutoHide': '定时隐藏',
   'settings.commentaryAutoHideTime': '显示时长',
   'settings.commentaryAutoHideAuto': '自动',
-  'settings.sectionBeatmap': '声部呼吸条',
-  'settings.beatmapColorBy': '着色方式',
-  'settings.colorFamily': '声部',
-  'settings.colorMotif': '动机',
-  'settings.beatmapHeight': '高度',
   'settings.sectionLyrics': '唱词字幕',
   'settings.reset': '重置',
 
@@ -76,7 +71,6 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'commentary.activeMotifs': '本段动机',
   'commentary.focusParts': '当前聚焦声部',
 
-  'beatmap.title': '声部呼吸 · BeatMap',
 
   'calibrator.title': '录音对齐校准器 · Tap-to-Sync',
   'calibrator.hintBefore': '播放真实录音时，选中目标小节按',

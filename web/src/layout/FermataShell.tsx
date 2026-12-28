@@ -424,7 +424,6 @@ export const FermataShell: React.FC = () => {
               </div>
 
               {auxPlugins.map((plugin) => {
-                if (plugin.id === 'orchestra-beatmap' && !ui.beatmapOpen) return null
                 if (plugin.id === 'vocal-lyrics' && !ui.lyricsOpen) return null
                 const Comp = plugin.Component
                 return <Comp key={plugin.id} bundle={bundle} ui={ui} />
@@ -640,7 +639,6 @@ export const FermataShell: React.FC = () => {
             onClose={handleCloseSettings}
             triggerRef={settingsBtnRef}
             hasCommentaryPlugin={rightPlugins.length > 0}
-            hasBeatmapPlugin={auxPlugins.some((p) => p.id === 'orchestra-beatmap')}
             hasLyricsPlugin={auxPlugins.some((p) => p.id === 'vocal-lyrics')}
           />
       )}
