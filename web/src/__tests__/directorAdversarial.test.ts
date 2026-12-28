@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
+import { withMotifCues } from './helpers/motifCues'
 import type { AlignmentPoint, DirectionFile, MeterSpec, MotifDef } from '../core/types'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import {
@@ -720,7 +721,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
         ],
       },
     ]
-    const model = buildOccurrencePassageModel({
+    const model = buildOccurrencePassageModel(withMotifCues({
       projection,
       staffGeoms: staves,
       measureGeoms: measures,
@@ -733,7 +734,7 @@ describe('ADR-1..7 Adversarial Invariants', () => {
       motifStaffRosterHash: hash,
       partStaffMap: buildPartStaffMap(xml),
       motifs,
-    })
+    }))
     expect(model.cues).toHaveLength(1)
     expect(model.cues[0].requirementBlockSets).toEqual([[0, 1]])
   })
@@ -758,11 +759,11 @@ describe('ADR-1..7 Adversarial Invariants', () => {
         target: { families: ['woodwinds'], instruments: ['flute'] }, role: 'climax',
       }],
     }]
-    const model = buildOccurrencePassageModel({
+    const model = buildOccurrencePassageModel(withMotifCues({
       projection, staffGeoms: staves, measureGeoms: measures, inkTable: ink,
       alignment: linearAlign(1, 2), durationSec: 2, globalDelayMs: 0, meter,
       rosterHash: hash, motifStaffRosterHash: hash, partStaffMap: buildPartStaffMap(xml), motifs,
-    })
+    }))
     const solver = createPlacementSolver({
       staffGeoms: staves, blocks: model.roster.blocks, measureGeoms: measures, inkTable: ink,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: staves[2].bottomY + 800,
@@ -794,11 +795,11 @@ describe('ADR-1..7 Adversarial Invariants', () => {
         staves: ['P1', 'P2'], target: { families: ['woodwinds'] }, role: 'climax',
       }],
     }]
-    const model = buildOccurrencePassageModel({
+    const model = buildOccurrencePassageModel(withMotifCues({
       projection, staffGeoms: staves, measureGeoms: measures, inkTable: ink,
       alignment: linearAlign(1, 2), durationSec: 2, globalDelayMs: 0, meter,
       rosterHash: hash, motifStaffRosterHash: hash, motifs,
-    })
+    }))
     const solver = createPlacementSolver({
       staffGeoms: staves, blocks: model.roster.blocks, measureGeoms: measures, inkTable: ink,
       medianStaffHeight: 720, origWorldTopY: 400, origWorldBottomY: staves[1].bottomY + 800,

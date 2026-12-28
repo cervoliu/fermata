@@ -1,5 +1,5 @@
 import { extractScoreRosterFromXml } from './occurrencePassageModel'
-import type { MotifDef, MotifOccurrence, StaffRef } from '../../core/types'
+import type { ScoreAnnotationLayer, ScoreInkSpan, StaffRef } from '../../core/types'
 import { resolveTargetStaffIndices, type PartStaffMap } from './timemapIndex'
 import type { ChordNoteIndex } from './verovioToolkit'
 
@@ -68,31 +68,31 @@ export interface MeasureMotifSlice {
 }
 
 /**
- * Resolve the exact flat staff indices (and optional voice filter per staff) for a MotifOccurrence.
- * Uses exact `staves` + `voices` when the rendered score's `rosterHash` matches `motifStaffRosterHash`
- * (Full Score), falling back to verified `target` on condensed score or synthetic test bundles.
+ * Resolve the flat staff indices (and optional voice filter per staff) a span inks.
+ * Uses exact `staves` + `voices` when the rendered score's `rosterHash` matches the layer's
+ * (Full Score), falling back to the semantic `target` on the condensed score or synthetic bundles.
  */
-function resolveMotifOccurrenceStaves(
-  occ: MotifOccurrence,
+function resolveSpanStaves(
+  span: ScoreInkSpan,
   partStaffMap: PartStaffMap,
   staffRoster: StaffRosterLookup | null,
-  motifStaffRosterHash?: string
+  layerRosterHash?: string
 ): Array<{ staffIdx: number; allowedVoices: ReadonlySet<string> | null }> {
   const useExactStaves =
     Boolean(
       staffRoster &&
-        motifStaffRosterHash &&
-        staffRoster.rosterHash === motifStaffRosterHash &&
-        occ.staves &&
-        occ.staves.length > 0
+        layerRosterHash &&
+        staffRoster.rosterHash === layerRosterHash &&
+        span.staves &&
+        span.staves.length > 0
     )
 
-  if (useExactStaves && staffRoster && occ.staves) {
+  if (useExactStaves && staffRoster && span.staves) {
     const resolved: Array<{ staffIdx: number; allowedVoices: ReadonlySet<string> | null }> = []
-    for (const ref of occ.staves) {
+    for (const ref of span.staves) {
       const idx = staffRoster.staffIndexByRef.get(ref)
       if (idx === undefined) continue
-      const voiceList = occ.voices?.[ref]
+      const voiceList = span.voices?.[ref]
       resolved.push({
         staffIdx: idx,
         allowedVoices: voiceList && voiceList.length > 0 ? new Set(voiceList) : null,
@@ -101,21 +101,18 @@ function resolveMotifOccurrenceStaves(
     return resolved
   }
 
-  return resolveTargetStaffIndices(occ.target, partStaffMap).map((staffIdx) => ({
+  return resolveTargetStaffIndices(span.target, partStaffMap).map((staffIdx) => ({
     staffIdx,
     allowedVoices: null,
   }))
 }
 
 /**
- * Build a deterministic `noteId -> hexColor` map for persistent note-level motif coloring.
+ * Build a deterministic `noteId -> hexColor` map from plugin ink layers; the first span to claim a note wins.
  * Shared single source of truth across ContinuousScoreView and PagedScoreView.
  */
-export function buildNoteMotifColorMap(params: {
-  motifs: readonly MotifDef[]
-  motifStaffRosterHash?: string
-  showMotifOverlay: boolean
-  activeMotifId: string | null
+export function buildNoteInkColorMap(params: {
+  layers: readonly ScoreAnnotationLayer[]
   partStaffMap: PartStaffMap
   staffRoster: StaffRosterLookup | null
   noteOnsetTick: ReadonlyMap<string, number>
@@ -123,31 +120,25 @@ export function buildNoteMotifColorMap(params: {
   measures: readonly MeasureMotifSlice[]
 }): Map<string, string> {
   const colorMap = new Map<string, string>()
-  if (!params.showMotifOverlay || params.motifs.length === 0) {
-    return colorMap
-  }
 
   for (const mSlice of params.measures) {
-    for (const motif of params.motifs) {
-      if (params.activeMotifId && params.activeMotifId !== motif.id) continue
-      for (const occ of motif.occurrences) {
-        if (occ.tickEnd <= mSlice.scoreTickStart || occ.tickStart >= mSlice.scoreTickEnd) {
+    for (const layer of params.layers) {
+      for (const span of layer.spans) {
+        if (span.tickEnd <= mSlice.scoreTickStart || span.tickStart >= mSlice.scoreTickEnd) {
           continue
         }
-        const projected = mSlice.project(occ.tickStart, occ.tickEnd)
+        const projected = mSlice.project(span.tickStart, span.tickEnd)
         if (!projected || projected.tickEnd <= projected.tickStart) continue
 
         const isFullBarCovered =
-          occ.tickStart <= mSlice.scoreTickStart && occ.tickEnd >= mSlice.scoreTickEnd
+          span.tickStart <= mSlice.scoreTickStart && span.tickEnd >= mSlice.scoreTickEnd
 
-        const resolvedTargets = resolveMotifOccurrenceStaves(
-          occ,
+        for (const { staffIdx, allowedVoices } of resolveSpanStaves(
+          span,
           params.partStaffMap,
           params.staffRoster,
-          params.motifStaffRosterHash
-        )
-
-        for (const { staffIdx, allowedVoices } of resolvedTargets) {
+          layer.rosterHash
+        )) {
           const staffNotes = mSlice.getStaffNoteIds(staffIdx)
           if (staffNotes.length === 0) continue
 
@@ -164,9 +155,7 @@ export function buildNoteMotifColorMap(params: {
               continue
             }
 
-            if (!colorMap.has(nid) || params.activeMotifId === motif.id) {
-              colorMap.set(nid, motif.color)
-            }
+            if (!colorMap.has(nid)) colorMap.set(nid, span.color)
           }
         }
       }

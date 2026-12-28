@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { useFermata } from '../core/context'
 import { buildPerformanceTimeline, perfTickToScorePosition } from '../core/performanceTimeline'
 import type { AppUIState, MovementBundle } from '../core/types'
+import { PluginHostContext } from '../core/pluginHost'
+import { motifPlugin } from '../plugins/motifs/motifPlugin'
 import { ScoreVerovioPlugin } from '../plugins/score-verovio/ScoreVerovioPlugin'
 import * as director from '../plugins/score-verovio/directorPlanner'
 import { prepareScoreRoster } from '../plugins/score-verovio/motifNoteBindings'
@@ -76,7 +78,17 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
       scoreEditionByMode: { scroll: edition, paged: edition },
     } as AppUIState
     plan.mockClear()
-    await act(async () => root.render(<ScoreVerovioPlugin {...{ bundle, ui }} />))
+    const pluginHost = {
+      scoreLayers: [motifPlugin.scoreLayer!(bundle, ui)!],
+      directorCueSets: [motifPlugin.directorCues!(bundle)!],
+    }
+    await act(async () =>
+      root.render(
+        <PluginHostContext.Provider value={pluginHost}>
+          <ScoreVerovioPlugin {...{ bundle, ui }} />
+        </PluginHostContext.Provider>
+      )
+    )
     await vi.waitFor(async () => {
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
       expect(host.querySelector('.fm-note-motif')).toBeTruthy()

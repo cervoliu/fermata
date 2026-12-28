@@ -453,6 +453,44 @@ export interface PluginProps {
   ui: AppUIState
 }
 
+/**
+ * Notes a plugin wants inked on the score: every note whose onset lies in `[tickStart, tickEnd)` (score ticks)
+ * on the given staves. `staves`/`voices` are exact only when the layer's `rosterHash` matches the rendered
+ * score's roster; otherwise the span falls back to its semantic `target`.
+ */
+export interface ScoreInkSpan {
+  readonly tickStart: number
+  readonly tickEnd: number
+  readonly staves?: readonly StaffRef[]
+  readonly voices?: Readonly<Record<StaffRef, readonly string[]>>
+  readonly target: SemanticTarget
+  readonly color: string
+}
+
+/** One plugin's score ink. When spans overlap on a note, the earlier span (and earlier layer) wins. */
+export interface ScoreAnnotationLayer {
+  readonly rosterHash?: string
+  readonly spans: readonly ScoreInkSpan[]
+}
+
+/**
+ * A score span the director should keep on screen (ADR-2 hard clauses and mandatory knots).
+ * Same staff binding rule as `ScoreInkSpan`; `weight` scales the cue's priority.
+ */
+export interface DirectorCue {
+  readonly id: string
+  readonly tickStart: number
+  readonly tickEnd: number
+  readonly staves?: readonly StaffRef[]
+  readonly target: SemanticTarget
+  readonly weight: number
+}
+
+export interface DirectorCueSet {
+  readonly rosterHash?: string
+  readonly cues: readonly DirectorCue[]
+}
+
 export interface FermataPlugin {
   id: string
   name: string
@@ -460,4 +498,8 @@ export interface FermataPlugin {
   views: Partial<Record<PluginSlot, ComponentType<PluginProps>>>
   /** Capture views that must report ready (`CaptureCoordinator.reportViewReady`) before a frame is taken. */
   captureViews?: (bundle: MovementBundle, ui: AppUIState) => string[]
+  /** Ink this plugin paints on the score; return the same object for unchanged inputs. */
+  scoreLayer?: (bundle: MovementBundle, ui: AppUIState) => ScoreAnnotationLayer | null
+  /** Spans this plugin asks the director to show; return the same object for an unchanged bundle. */
+  directorCues?: (bundle: MovementBundle) => DirectorCueSet | null
 }

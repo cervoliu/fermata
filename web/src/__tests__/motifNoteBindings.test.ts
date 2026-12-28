@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { motifScoreLayer } from '../plugins/motifs/motifPlugin'
 import { resolveScoreAnchor } from '../core/tickMapper'
 import type { MeterSpec, MotifDef } from '../core/types'
 import {
   applyPersistentMotifPaint,
-  buildNoteMotifColorMap,
+  buildNoteInkColorMap,
   clearPersistentMotifPaint,
   createEmptyMotifPaintedState,
   type MotifPaintIndex,
@@ -86,11 +87,8 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
     ]
 
     // Full score (matching rosterHash): ONLY Horn 1 (P9) voice 1 is colored; Horn 1 v2 & Horn 2 stay uncolored!
-    const fullMap = buildNoteMotifColorMap({
-      motifs,
-      motifStaffRosterHash: '4aea268ee67f1d57',
-      showMotifOverlay: true,
-      activeMotifId: null,
+    const fullMap = buildNoteInkColorMap({
+      layers: [motifScoreLayer(motifs, '4aea268ee67f1d57', null)],
       partStaffMap,
       staffRoster,
       noteOnsetTick,
@@ -102,11 +100,8 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
     expect(fullMap.has('h2-v1-a')).toBe(false)
 
     // condensed score (different rosterHash): falls back to verified semantic target
-    const studyMap = buildNoteMotifColorMap({
-      motifs,
-      motifStaffRosterHash: '4aea268ee67f1d57',
-      showMotifOverlay: true,
-      activeMotifId: null,
+    const studyMap = buildNoteInkColorMap({
+      layers: [motifScoreLayer(motifs, '4aea268ee67f1d57', null)],
       partStaffMap,
       staffRoster: { rosterHash: 'deadbeef00000000', staffIndexByRef: new Map() },
       noteOnsetTick,

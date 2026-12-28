@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Film, Pause, Play, Settings2, SlidersHorizontal } from 'lucide-react'
 import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
-import { resolveSlotViews } from '../plugins/registry'
+import { resolveDirectorCues, resolveScoreLayers, resolveSlotViews } from '../plugins/registry'
+import { PluginHostContext, useStableArray, type PluginHostValue } from '../core/pluginHost'
 import {
   CommentaryInteractiveContext,
   type CommentaryInteractiveOverride,
@@ -148,6 +149,12 @@ export const FermataShell: React.FC = () => {
   const timelinePlugins = useMemo(
     () => resolveSlotViews(bundle.enabledPlugins, 'bottom-timeline'),
     [bundle.enabledPlugins]
+  )
+  const scoreLayers = useStableArray(resolveScoreLayers(bundle, ui))
+  const directorCueSets = useStableArray(resolveDirectorCues(bundle))
+  const pluginHostValue = useMemo<PluginHostValue>(
+    () => ({ scoreLayers, directorCueSets }),
+    [scoreLayers, directorCueSets]
   )
 
   const totalCatalogMovements = useMemo(
@@ -334,6 +341,7 @@ export const FermataShell: React.FC = () => {
 
   // Persistent component tree across Workbench <-> Broadcast (never remounts ScoreVerovioPlugin)
   return (
+    <PluginHostContext.Provider value={pluginHostValue}>
     <CommentaryInteractiveContext.Provider value={commentaryInteractiveValue}>
     <div
       className={`flex h-full w-full flex-col ${
@@ -646,5 +654,6 @@ export const FermataShell: React.FC = () => {
       )}
     </div>
     </CommentaryInteractiveContext.Provider>
+    </PluginHostContext.Provider>
   )
 }

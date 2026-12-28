@@ -1,12 +1,12 @@
 import type {
   AlignmentPoint,
   MeterSpec,
-  MotifDef,
+  DirectorCueSet,
   OrchestralFamilyId,
   SemanticTarget,
   StaffRef,
 } from '../../core/types'
-import { barBeatToTick, tickToTime, timeToTick, totalMovementTicks } from '../../core/tickMapper'
+import { tickToTime, timeToTick, totalMovementTicks } from '../../core/tickMapper'
 import {
   type ContinuousScoreProjection,
   type ScoreOccurrence,
@@ -170,8 +170,7 @@ interface BuildOccurrencePassageModelInput {
   readonly meter: MeterSpec
   readonly rosterHash?: string
   readonly partStaffMap?: PartStaffMap
-  readonly motifs?: readonly MotifDef[]
-  readonly motifStaffRosterHash?: string
+  readonly cueSets?: readonly DirectorCueSet[]
   readonly soundingStates?: readonly SoundingStateEntry[]
   readonly noteToStaffIdx?: ReadonlyMap<string, number>
 }
@@ -899,60 +898,46 @@ export function buildOccurrencePassageModel(
   const rosterHash = input.rosterHash ?? ''
   const ev = extractObjectiveEvidenceFromDoc(xmlDoc, occurrences, roster)
 
-  // Project motif cues across performance occurrences
+  // Project plugin director cues across performance occurrences
   const cues: ProjectedCue[] = []
   const maxScoreTick = totalMovementTicks(meter)
   const staffIndexByRef = new Map<string, number>()
   for (const st of roster.staves) staffIndexByRef.set(st.ref, st.flatIndex)
-  const canUseExactStaves = Boolean(
-    rosterHash && input.motifStaffRosterHash && rosterHash === input.motifStaffRosterHash
-  )
 
-  if (input.motifs && input.motifs.length > 0) {
-    for (const motif of input.motifs) {
-      for (const occ of motif.occurrences) {
-        const rawStart = clamp(
-          Number.isFinite(occ.tickStart) ? occ.tickStart : barBeatToTick(occ.start.m, occ.start.beat ?? 1, meter),
-          0,
-          Math.max(0, maxScoreTick - 1)
-        )
-        const rawEnd = clamp(
-          Number.isFinite(occ.tickEnd) ? occ.tickEnd : barBeatToTick(occ.end.m, occ.end.beat ?? 1, meter),
-          rawStart + 1,
-          maxScoreTick
-        )
+  for (const cueSet of input.cueSets ?? []) {
+    const canUseExactStaves = Boolean(rosterHash && cueSet.rosterHash && rosterHash === cueSet.rosterHash)
+    for (const cue of cueSet.cues) {
+      const rawStart = clamp(cue.tickStart, 0, Math.max(0, maxScoreTick - 1))
+      const rawEnd = clamp(cue.tickEnd, rawStart + 1, maxScoreTick)
 
-        const exactBlocks: number[] = []
-        if (canUseExactStaves && occ.staves && occ.staves.length > 0) {
-          const seen = new Set<number>()
-          for (const sref of occ.staves) {
-            const sIdx = staffIndexByRef.get(sref)
-            if (sIdx === undefined || sIdx < 0 || sIdx >= roster.staffToBlockIdx.length) continue
-            const bId = roster.staffToBlockIdx[sIdx]
-            if (!seen.has(bId)) { seen.add(bId); exactBlocks.push(bId) }
-          }
+      const exactBlocks: number[] = []
+      if (canUseExactStaves && cue.staves && cue.staves.length > 0) {
+        const seen = new Set<number>()
+        for (const sref of cue.staves) {
+          const sIdx = staffIndexByRef.get(sref)
+          if (sIdx === undefined || sIdx < 0 || sIdx >= roster.staffToBlockIdx.length) continue
+          const bId = roster.staffToBlockIdx[sIdx]
+          if (!seen.has(bId)) { seen.add(bId); exactBlocks.push(bId) }
         }
-        // Keep exact singletons separate until R4 applies per-atom tutti clustering.
-        const exactStaves = exactBlocks.length > 0
-        const requirementBlockSets = exactStaves
-          ? exactBlocks.map((b) => [b])
-          : resolveSemanticRequirementBlockSets(occ.target, input.partStaffMap, roster)
-        if (requirementBlockSets.length === 0) continue
-        const weight =
-          occ.role === 'exposition' || occ.role === 'climax' || occ.role === 'reminiscence' ? 1.0 : 0.75
+      }
+      // Keep exact singletons separate until R4 applies per-atom tutti clustering.
+      const exactStaves = exactBlocks.length > 0
+      const requirementBlockSets = exactStaves
+        ? exactBlocks.map((b) => [b])
+        : resolveSemanticRequirementBlockSets(cue.target, input.partStaffMap, roster)
+      if (requirementBlockSets.length === 0) continue
 
-        for (const span of projectScoreSpanToOccurrences(rawStart, rawEnd, occurrences)) {
-          cues.push({
-            id: `${motif.id}:${occ.id}:p${span.passIndex}`,
-            exactStaves,
-            seqStart: span.seqStart,
-            seqEnd: span.seqEnd,
-            perfTickStart: span.perfTickStart,
-            perfTickEnd: span.perfTickEnd,
-            weight,
-            requirementBlockSets,
-          })
-        }
+      for (const span of projectScoreSpanToOccurrences(rawStart, rawEnd, occurrences)) {
+        cues.push({
+          id: `${cue.id}:p${span.passIndex}`,
+          exactStaves,
+          seqStart: span.seqStart,
+          seqEnd: span.seqEnd,
+          perfTickStart: span.perfTickStart,
+          perfTickEnd: span.perfTickEnd,
+          weight: cue.weight,
+          requirementBlockSets,
+        })
       }
     }
   }

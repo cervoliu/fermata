@@ -1,9 +1,18 @@
 import type { ComponentType } from 'react'
-import type { AppUIState, FermataPlugin, MovementBundle, PluginProps, PluginSlot } from '../core/types'
+import type {
+  AppUIState,
+  DirectorCueSet,
+  FermataPlugin,
+  MovementBundle,
+  PluginProps,
+  PluginSlot,
+  ScoreAnnotationLayer,
+} from '../core/types'
 import { ScoreVerovioPlugin } from './score-verovio/ScoreVerovioPlugin'
 import { CommentaryPlugin } from './multi-level-commentary/CommentaryPlugin'
 import { FormTimelinePlugin } from './form-timeline/FormTimelinePlugin'
 import { VocalLyricsPlugin } from './vocal-lyrics/VocalLyricsPlugin'
+import { motifPlugin } from './motifs/motifPlugin'
 
 const PLUGINS: readonly FermataPlugin[] = [
   {
@@ -11,6 +20,7 @@ const PLUGINS: readonly FermataPlugin[] = [
     name: 'Verovio Score Engraving',
     views: { 'stage-main': ScoreVerovioPlugin },
   },
+  motifPlugin,
   {
     id: 'vocal-lyrics',
     name: 'Vocal / Choral Lyrics Sync',
@@ -51,4 +61,14 @@ export function resolveSlotViews(enabledIds: readonly string[], slot: PluginSlot
 /** Capture views every enabled plugin needs ready before a frame is captured. */
 export function resolveCaptureViews(bundle: MovementBundle, ui: AppUIState): string[] {
   return enabledPlugins(bundle.enabledPlugins).flatMap((p) => p.captureViews?.(bundle, ui) ?? [])
+}
+
+/** Score ink from every enabled plugin, in `enabledPlugins` order (earlier layers win on shared notes). */
+export function resolveScoreLayers(bundle: MovementBundle, ui: AppUIState): ScoreAnnotationLayer[] {
+  return enabledPlugins(bundle.enabledPlugins).flatMap((p) => p.scoreLayer?.(bundle, ui) ?? [])
+}
+
+/** Director cues from every enabled plugin. */
+export function resolveDirectorCues(bundle: MovementBundle): DirectorCueSet[] {
+  return enabledPlugins(bundle.enabledPlugins).flatMap((p) => p.directorCues?.(bundle) ?? [])
 }

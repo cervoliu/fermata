@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
+import { withMotifCues } from './helpers/motifCues'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import type { SemanticTarget } from '../core/types'
+import type { PartStaffMap } from '../plugins/score-verovio/timemapIndex'
 import * as evidence from '../plugins/score-verovio/directorEvidence'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import {
@@ -76,15 +78,15 @@ describe('Semantic motif hard clauses', () => {
     { name: 'leaves ensemble unconstrained', target: { families: ['ensemble'] }, expected: [] },
   ])('$name', ({ target, staves, violin = 'C', expected }) => {
     const scene = stage([violin, 'D', 'E', 'F', 'G'])
-    const model = buildOccurrencePassageModel({
+    const model = buildOccurrencePassageModel(withMotifCues({
       ...scene.modelInput, rosterHash: 'current', motifStaffRosterHash: 'stale',
       partStaffMap: {
         byInstrument: new Map([['violin_1', [0]]]),
         byFamily: new Map([['brass', [3, 2, 3]], ['woodwinds', [1]], ['strings_high', [0, 4]]]),
-      },
+      } as PartStaffMap,
       motifs: [{ id: 'm', code: 'a', name: 'cue', color: '#aaaaaa', description: '',
         occurrences: [{ id: 'c', staves, target, start: { m: 1 }, end: { m: 2 }, tickStart: 0, tickEnd: 1920 }] }],
-    })
+    }))
     const { atoms } = buildGapEvidenceAndKnots(model, scene.solver, 0, model.durationSec, scene.world, DEFAULT_DIRECTOR_PARAMS)
     expect(atoms.length).toBeGreaterThan(0)
     for (const atom of atoms) {
@@ -1091,10 +1093,10 @@ describe('Motion across a destination knot', () => {
   function trumpetScene() {
     const scene = stage(['CCCCCCCCCCCC', 'C-----------', 'E-----------', 'GGGGGGGGGGGG'], 155)
     const rosterHash = createHash('sha256').update(scene.model.roster.canonicalText).digest('hex').slice(0, 16)
-    const model = buildOccurrencePassageModel({ ...scene.modelInput, rosterHash, motifStaffRosterHash: rosterHash,
+    const model = buildOccurrencePassageModel(withMotifCues({ ...scene.modelInput, rosterHash, motifStaffRosterHash: rosterHash,
       motifs: [{ id: 'm', code: 'a', name: 'cue', color: '#aaaaaa', description: 'Opening trumpet', prototypeId: 'c',
         occurrences: [{ id: 'c', staves: ['P2'], start: { m: 1 }, end: { m: 2 }, tickStart: 0, tickEnd: 1920,
-          role: 'exposition', target: { families: ['brass'] } }] }] })
+          role: 'exposition', target: { families: ['brass'] } }] }] }))
     expect(model.cues[0].requirementBlockSets).toEqual([[2]])
     const geometry = { ...scene.modelInput, blocks: model.roster.blocks, medianStaffHeight: 720,
       familyByBlock: model.roster.familyByBlock }
@@ -1134,12 +1136,12 @@ describe('Motion across a destination knot', () => {
 
   it('reports search exhaustion for the five-bar exact-staff conflict', () => {
     const scene = stage(['CCCCC', 'C----', '-EEEE'], 104, 4, false)
-    const model = buildOccurrencePassageModel({ ...scene.modelInput, rosterHash: 'fixture', motifStaffRosterHash: 'fixture',
+    const model = buildOccurrencePassageModel(withMotifCues({ ...scene.modelInput, rosterHash: 'fixture', motifStaffRosterHash: 'fixture',
       motifs: [[0,9600], [0,1344], [1920,9600]].map(([tickStart,tickEnd], i) => ({
         id: String(i), code: String(i), name: 'cue', color: '', description: '',
         occurrences: [{ id: String(i), staves: ['P'+i], start: {m: i === 2 ? 2 : 1}, end: {m: i === 1 ? 1 : 5},
           tickStart, tickEnd, role: 'exposition', target: { families: [] } }],
-      })) })
+      })) }))
     expect(model.cues.map(c => c.requirementBlockSets)).toEqual([[[1]], [[0]], [[2]]])
     expect(model.secAtPerfTick(1344)).toBe(2.800000000745058)
     expect(model.secAtPerfTick(1920)).toBe(4)
@@ -1228,12 +1230,12 @@ describe('Audit must-fix regressions', () => {
   it('smoothly transitions into a below-min authored shot after an opening motif and syncs transition bounds', () => {
     const scene = stage(['CCCCCCCCCCCC', 'C-----------', 'E-----------', 'GGGGGGGGGGGG', 'AAAAAAAAAAAA'], 155, 4)
     const rosterHash = createHash('sha256').update(scene.model.roster.canonicalText).digest('hex').slice(0, 16)
-    const model = buildOccurrencePassageModel({
+    const model = buildOccurrencePassageModel(withMotifCues({
       ...scene.modelInput, rosterHash, motifStaffRosterHash: rosterHash,
       motifs: [{ id: 'm', code: 'a', name: 'cue', color: '#aaaaaa', description: 'Opening trumpet', prototypeId: 'c',
         occurrences: [{ id: 'c', staves: ['P2'], start: { m: 1 }, end: { m: 2 }, tickStart: 0, tickEnd: 1920,
           role: 'exposition', target: { families: ['brass'] } }] }],
-    })
+    }))
     const geometry = { ...scene.modelInput, blocks: model.roster.blocks, medianStaffHeight: 720, familyByBlock: model.roster.familyByBlock }
     const inkGeometry = buildSyntheticSceneInkGeometry({ ...geometry, coarse: scene.inkTable })
     const solver = createPlacementSolver({ ...scene, ...geometry, inkGeometry, openingHeaderUnits: 200 })

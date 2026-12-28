@@ -94,7 +94,7 @@ description: End-to-end production workflow for turning a complete symphony (or 
     mvt2/ ...
 ```
 
-在 `work.json` 中为每个乐章填齐 `id`、`index`、`title`、`tempoMarking`、`keySignature`、`timeSignature`、`meter`（拍号、`totalMeasures`、按需填写的 `changes` 和 `irregularBars`，弱起用 `m = 0` 的实际 tick 数）、`enabledPlugins` 以及 `paths`（`score` = `score/full.mxl`、`condensedScore` = `score/condensed.musicxml`、`form`、`motifs`、`commentary`、`alignment`，可选 `lyrics`）。
+在 `work.json` 中为每个乐章填齐 `id`、`index`、`title`、`tempoMarking`、`keySignature`、`timeSignature`、`meter`（拍号、`totalMeasures`、按需填写的 `changes` 和 `irregularBars`，弱起用 `m = 0` 的实际 tick 数）、`enabledPlugins`（常用顺序：`score-verovio`、`motifs`、`multi-level-commentary`、`form-timeline`，声乐乐章加 `vocal-lyrics`）以及 `paths`（`score` = `score/full.mxl`、`condensedScore` = `score/condensed.musicxml`、`form`、`motifs`、`commentary`、`alignment`，可选 `lyrics`）。
 
 ---
 

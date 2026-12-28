@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PluginProps, RenderFrame, ScoreEdition } from '../../core/types'
 import { useFermata } from '../../core/context'
+import { usePluginHost } from '../../core/pluginHost'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { barBeatToTick, hasPickupMeasure, measureEndTick } from '../../core/tickMapper'
@@ -21,7 +22,7 @@ import {
 } from './verovioToolkit'
 import {
   applyPersistentMotifPaint,
-  buildNoteMotifColorMap,
+  buildNoteInkColorMap,
   clearPersistentMotifPaint,
   createEmptyMotifPaintedState,
   prepareScoreRoster,
@@ -77,6 +78,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   onEngraveError,
 }) => {
   const { controller, actions, surface } = useFermata()
+  const { scoreLayers, directorCueSets } = usePluginHost()
   const captureCoordinator = useCaptureCoordinator()
   const isCaptureSurface = surface === 'capture'
   const { t } = useLocale()
@@ -149,7 +151,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   const pageMeasureGeomRef = useRef<Map<number, CachedMeasureGeom>>(new Map())
   const pageReadyRef = useRef<boolean>(false)
 
-  const verifyRoster = edition === 'full' && Boolean(bundle.motifStaffRosterHash)
+  const verifyRoster = edition === 'full' && directorCueSets.some((c) => c.rosterHash)
   const partStaffMap = useMemo(() => buildPartStaffMap(musicXml), [musicXml])
   const applyFrameToDom = useCallback(
     (frame: RenderFrame, forceHighlightRefresh = false) => {
@@ -762,11 +764,8 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
       noteToVoice: nextNoteToVoice,
     }
 
-    const nextColorMap = buildNoteMotifColorMap({
-      motifs: bundle.motifs,
-      motifStaffRosterHash: bundle.motifStaffRosterHash,
-      showMotifOverlay: ui.showMotifOverlay,
-      activeMotifId: ui.activeMotifId,
+    const nextColorMap = buildNoteInkColorMap({
+      layers: scoreLayers,
       partStaffMap,
       staffRoster: binding?.lookup ?? null,
       noteOnsetTick,
@@ -801,12 +800,9 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
     musicXml,
     renderedPage,
     error,
-    bundle.motifs,
-    bundle.motifStaffRosterHash,
+    scoreLayers,
     bundle.meter,
     partStaffMap,
-    ui.showMotifOverlay,
-    ui.activeMotifId,
     actions,
     controller,
     rebuildPageGeometryCache,
