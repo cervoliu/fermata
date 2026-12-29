@@ -439,3 +439,44 @@ def test_one_line_percussion(tmp_path, capsys):
     assert [n.findtext("duration") for n in p2.iter("note")] == durations
     # Already one-line: nothing to do.
     assert invoke(capsys, out, None, "--check")["oneLineParts"] == []
+
+
+def test_filler_rests(tmp_path, capsys):
+    def hush(voice, dur=1920, staff=1, at: str | None = "F"):
+        spot = f"<display-step>{at}</display-step><display-octave>5</display-octave>" if at else ""
+        return f"<note><rest>{spot}</rest><duration>{dur}</duration><voice>{voice}</voice><staff>{staff}</staff></note>"
+
+    def play(voice, dur=1920, staff=1):
+        pitch = "<pitch><step>B</step><octave>4</octave></pitch>"
+        return f"<note>{pitch}<duration>{dur}</duration><voice>{voice}</voice><staff>{staff}</staff></note>"
+
+    back = "<backup><duration>1920</duration></backup>"
+    divisi = [
+        hush(1) + back + play(2, 960) + play(2, 960),  # silent voice 1 over a playing voice 2: cleared
+        hush(1),  # one voice: kept
+        hush(1, 960) + play(1, 960) + back + play(2),  # voice 1 also plays: kept
+        hush(1) + back + hush(2, at="D"),  # nobody plays: kept
+    ]
+    grand = [
+        play(1) + back + hush(5, staff=2),  # the playing voice is on the other staff: kept
+        hush(1) + back + hush(5, 960, staff=2) + hush(5, 960, staff=2, at=None) + back + play(6, staff=2),
+        rest(),
+        rest(),
+    ]
+    head, p2 = score(divisi, grand).split('<part id="P2">')
+    xml = head + '<part id="P2">' + p2.replace("<clef>", "<staves>2</staves><clef>")
+    source = tmp_path / "source.musicxml"
+    source.write_text(xml)
+    out = tmp_path / "full.mxl"
+    assert invoke(capsys, source, out)["fillerRestBars"] == {"P1": 1, "P2": 1}
+    root = ET.fromstring(ps.unpack(out))
+
+    def placed(part):
+        return [[len(r) > 0 for r in m.iter("rest")] for m in root.findall("part")[part].findall("measure")]
+
+    assert placed(0) == [[False], [True], [True], [True, True]]
+    assert placed(1) == [[True], [True, False, False], [False], [False]]
+    # Only the positions go; every rest and duration stays.
+    durations = [n.findtext("duration") for n in ET.fromstring(xml).iter("note")]
+    assert [n.findtext("duration") for n in root.iter("note")] == durations
+    assert invoke(capsys, out, None, "--check")["fillerRestBars"] == {}

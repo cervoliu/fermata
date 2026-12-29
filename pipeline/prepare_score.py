@@ -663,6 +663,32 @@ def one_line_percussion(part):
     return [part.get("id")]
 
 
+def filler_rests(part):
+    """Let the renderer place a silent voice's rests clear of the voice that plays on the same staff.
+
+    Shared-staff divisi parts fill the silent voice with rests that sources often pin to a mid-staff
+    position, where they collide with the other voice's notes and slurs. In each bar where one voice on
+    a staff holds only rests while another voice on that staff sounds, drop those rests' positions.
+    Returns how many bars changed.
+    """
+    bars = 0
+    for m in part.findall("measure"):
+        staves = defaultdict(lambda: defaultdict(list))
+        for n in m.findall("note"):
+            staves[n.findtext("staff", "1")][n.findtext("voice", "1")].append(n)
+        changed = False
+        for voices in staves.values():
+            if not any(n.find("rest") is None for v in voices.values() for n in v):
+                continue
+            for v in voices.values():
+                if all(n.find("rest") is not None for n in v):
+                    for r in (n.find("rest") for n in v):
+                        changed |= len(r) > 0
+                        r[:] = []  # <rest> holds only display-step and display-octave
+        bars += changed
+    return bars
+
+
 def ticks(x):
     return int(x) if x.denominator == 1 else str(x)
 
@@ -691,6 +717,7 @@ def normalize(root, args, grid: CompiledMeasureGrid | None, *, replay=False):
     errors = []
     tuplet_fixes = []
     one_line = []
+    filler = {}
     for pi, part in enumerate(parts):
         tuplet_fixes += exact_tuplets(part)
         bars = part.findall("measure")
@@ -711,6 +738,8 @@ def normalize(root, args, grid: CompiledMeasureGrid | None, *, replay=False):
         for m in bars[:drop]:
             part.remove(m)
         one_line += one_line_percussion(part)
+        if count := filler_rests(part):
+            filler[pid] = count
         div = 1
         observed = []
         for number, m in enumerate(bars[drop:], start):
@@ -741,6 +770,7 @@ def normalize(root, args, grid: CompiledMeasureGrid | None, *, replay=False):
         measures=len(expected),
         tupletFixes=tuplet_fixes,
         oneLineParts=one_line,
+        fillerRestBars=filler,
         candidates=systems(root, groups, top, args),
     )
 
