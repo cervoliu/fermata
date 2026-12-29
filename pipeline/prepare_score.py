@@ -628,6 +628,41 @@ def exact_tuplets(part):
     return fixes
 
 
+def one_line_percussion(part):
+    """Engrave a single-staff part that holds one unpitched instrument on one line, like most sources do.
+
+    Only a part under a percussion clef whose notes all sit at one display position qualifies, so
+    nothing is lost. Its notes move onto the line (line 1 reads as E4 under a percussion clef) and its
+    rests drop their five-line positions. A part with any <staff-details> is left as engraved.
+    """
+    attrs = list(part.iter("attributes"))
+    notes = list(part.iter("note"))
+    spots = {
+        "pitch" if (u := n.find("unpitched")) is None else (u.findtext("display-step"), u.findtext("display-octave"))
+        for n in notes
+        if n.find("rest") is None
+    }
+    if (
+        {c.findtext("sign") for a in attrs for c in a.findall("clef")} != {"percussion"}
+        or len(spots) != 1
+        or "pitch" in spots
+        or any(a.findtext("staves", "1") != "1" or a.find("staff-details") is not None for a in attrs)
+    ):
+        return []
+    a = next(a for a in attrs if a.find("clef") is not None)
+    sd = ET.Element("staff-details")
+    ET.SubElement(sd, "staff-lines").text = "1"
+    a.insert(list(a).index(a.findall("clef")[-1]) + 1, sd)
+    for n in notes:
+        rest = n.find("rest")
+        spot = rest if rest is not None else n.find("unpitched")
+        spot[:] = []
+        if rest is None:
+            ET.SubElement(spot, "display-step").text = "E"
+            ET.SubElement(spot, "display-octave").text = "4"
+    return [part.get("id")]
+
+
 def ticks(x):
     return int(x) if x.denominator == 1 else str(x)
 
@@ -655,6 +690,7 @@ def normalize(root, args, grid: CompiledMeasureGrid | None, *, replay=False):
     top = {}
     errors = []
     tuplet_fixes = []
+    one_line = []
     for pi, part in enumerate(parts):
         tuplet_fixes += exact_tuplets(part)
         bars = part.findall("measure")
@@ -674,6 +710,7 @@ def normalize(root, args, grid: CompiledMeasureGrid | None, *, replay=False):
             opening(bars, drop, cut)
         for m in bars[:drop]:
             part.remove(m)
+        one_line += one_line_percussion(part)
         div = 1
         observed = []
         for number, m in enumerate(bars[drop:], start):
@@ -700,7 +737,11 @@ def normalize(root, args, grid: CompiledMeasureGrid | None, *, replay=False):
         raise Failure("Measure duration or count mismatch", diagnostics=errors)
     reject_pua(root)
     return dict(
-        parts=len(parts), measures=len(expected), tupletFixes=tuplet_fixes, candidates=systems(root, groups, top, args)
+        parts=len(parts),
+        measures=len(expected),
+        tupletFixes=tuplet_fixes,
+        oneLineParts=one_line,
+        candidates=systems(root, groups, top, args),
     )
 
 

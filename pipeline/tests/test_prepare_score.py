@@ -403,3 +403,39 @@ def test_rounded_tuplets_become_exact(tmp_path, capsys):
     assert receipt["input"] == dict(path="source.musicxml", sha256=ps.sha256(source.read_bytes()))
     assert receipt["output"]["sha256"] == ps.sha256(out.read_bytes())
     assert receipt["dropLeadingBars"] == 0 and receipt["decisions"] == {}
+
+
+def test_one_line_percussion(tmp_path, capsys):
+    perc = ATTR.replace("<sign>G</sign><line>2</line>", "<sign>percussion</sign><line>2</line>")
+
+    def hit(step="A", octave=4):
+        return (
+            f"<note><unpitched><display-step>{step}</display-step><display-octave>{octave}</display-octave></unpitched>"
+            "<duration>480</duration><voice>1</voice><type>quarter</type><stem>up</stem></note>"
+        )
+
+    placed = rest(1440).replace(
+        '<rest measure="yes"/>', "<rest><display-step>D</display-step><display-octave>5</display-octave></rest>"
+    )
+    pitched = "<note><pitch><step>C</step><octave>4</octave></pitch><duration>1920</duration><voice>1</voice></note>"
+    two = hit() + hit("C", 5) + rest(960)
+    xml = score([hit() + placed, rest()], [hit() + placed, rest()], [two, rest()], [pitched, rest()])
+    xml = xml.replace(ATTR, perc, 3).replace(perc, ATTR, 1)  # P1 keeps a G clef; P2, P3 and P4 get percussion clefs
+    source = tmp_path / "source.musicxml"
+    source.write_text(xml)
+    out = tmp_path / "full.mxl"
+    assert invoke(capsys, source, out)["oneLineParts"] == ["P2"]
+    root = ET.fromstring(ps.unpack(out))
+    before = ET.fromstring(xml)
+    p2 = root.findall("part")[1]
+    assert [e.tag for e in p2.findall("measure/attributes/*")] == ["divisions", "key", "time", "clef", "staff-details"]
+    assert p2.findtext("measure/attributes/staff-details/staff-lines") == "1"
+    assert [(u.findtext("display-step"), u.findtext("display-octave")) for u in p2.iter("unpitched")] == [("E", "4")]
+    assert all(not len(r) for r in p2.iter("rest"))
+    # Everything else, including timing, is untouched.
+    for i in (0, 2, 3):
+        assert ET.tostring(root.findall("part")[i]) == ET.tostring(before.findall("part")[i])
+    durations = [n.findtext("duration") for n in before.findall("part")[1].iter("note")]
+    assert [n.findtext("duration") for n in p2.iter("note")] == durations
+    # Already one-line: nothing to do.
+    assert invoke(capsys, out, None, "--check")["oneLineParts"] == []
