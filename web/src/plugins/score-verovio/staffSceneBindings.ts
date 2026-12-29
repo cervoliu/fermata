@@ -827,7 +827,7 @@ function updateBarLineSegment(seg: BarLineSegmentBinding, layout: FrameLayout): 
   )
 }
 
-function resolveTopAnchor(layout: FrameLayout): { ownerStaff: number; pinOpacity: number } {
+export function resolveTopAnchor(layout: FrameLayout): { ownerStaff: number; pinOpacity: number } {
   if (layout.topAnchorStaffIdx !== undefined) {
     const s = layout.topAnchorStaffIdx
     return {

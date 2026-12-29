@@ -1,7 +1,7 @@
 import type { ScoreLabel } from '../../core/types'
 import type { FrameLayout, MeasureInkTable } from './placementSolver'
 import type { StaffGeom } from './staffGutter'
-import { measureTopPinPlacement, type MeasureCondenseBinding } from './staffSceneBindings'
+import { measureTopPinPlacement, resolveTopAnchor, type MeasureCondenseBinding } from './staffSceneBindings'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 /** Gap between a label's baseline and the ink it sits on, in CSS px. */
@@ -48,9 +48,11 @@ export interface ScoreLabelsController {
 }
 
 /**
- * Labels just above the top visible staff's ink at their bars, rehearsal-letter style: x follows the
- * camera, y follows the director's layout, and a label clamps to the stage top when the score
- * already reaches it (`data-clamped`). Drawn in the frame path, so preview and capture match.
+ * Labels just above the top staff's ink at their bars, rehearsal-letter style: x follows the camera,
+ * y follows the director's layout, and a label clamps to the stage top when the score already reaches
+ * it (`data-clamped`). Like the score's own tempo and rehearsal marks, a label rides the top anchor
+ * staff and fades with it, so a shot change never makes it jump. Drawn in the frame path, so preview
+ * and capture match.
  */
 export function createScoreLabelsController(stageEl: HTMLElement): ScoreLabelsController {
   const svg = document.createElementNS(SVG_NS, 'svg')
@@ -69,26 +71,21 @@ export function createScoreLabelsController(stageEl: HTMLElement): ScoreLabelsCo
   let els: Array<{ g: SVGGElement; text: SVGTextElement; line: SVGLineElement | null; width: number }> = []
 
   /**
-   * Screen y of the highest ink under a label's world x span `[x0, x1]`: every visible staff's ink
-   * over the bars it covers, and the tempo / rehearsal markings pinned above the top staff, which
-   * may spill in from an earlier bar. Null when no staff is visible.
+   * Screen y of the highest ink under a label's world x span `[x0, x1]`: the top anchor staff's ink
+   * over the bars it covers, and the tempo / rehearsal markings pinned above it, which may spill in
+   * from an earlier bar. Null when the top anchor is hidden.
    */
-  const inkTop = (p: PlacedScoreLabel, x0: number, x1: number, f: LabelFrame): number | null => {
+  const inkTop = (p: PlacedScoreLabel, x0: number, x1: number, f: LabelFrame, owner: number): number => {
     const S = geoms.length
     let seqEnd = p.seqEnd
     while (seqEnd + 1 < measures.length && measures[seqEnd + 1].geom.left < x1) seqEnd++
-    let top = Infinity
-    for (let s = 0; s < S; s++) {
-      if (!f.layout.visible[s] || f.layout.opacity[s] < 0.5) continue
-      let pad = 0
-      for (let seq = p.seqStart; seq <= seqEnd; seq++) pad = Math.max(pad, ink!.topPad[seq * S + s] ?? 0)
-      top = Math.min(top, (geoms[s].topY + f.layout.deltaY[s] - pad) * f.scale + f.offsetY)
-    }
-    if (!Number.isFinite(top)) return null
+    let pad = 0
+    for (let seq = p.seqStart; seq <= seqEnd; seq++) pad = Math.max(pad, ink!.topPad[seq * S + owner] ?? 0)
+    let top = (geoms[owner].topY + f.layout.deltaY[owner] - pad) * f.scale + f.offsetY
     for (const pin of pins) {
       if (pin.right < x0 || pin.left > x1) continue
       const at = measureTopPinPlacement(measures[pin.seq].binding, f.layout)
-      if (at && at.opacity >= 0.5) top = Math.min(top, (pin.top + at.deltaY) * f.scale + f.offsetY)
+      if (at) top = Math.min(top, (pin.top + at.deltaY) * f.scale + f.offsetY)
     }
     return top
   }
@@ -127,23 +124,22 @@ export function createScoreLabelsController(stageEl: HTMLElement): ScoreLabelsCo
     update(f) {
       const left = f.gutterWidth
       const right = f.gutterWidth + f.stripW
+      const { ownerStaff, pinOpacity } = resolveTopAnchor(f.layout)
+      const shown = ownerStaff >= 0 && pinOpacity > 0.002
+      if (shown) svg.style.opacity = pinOpacity < 1 ? pinOpacity.toFixed(3) : ''
       let cursor = -Infinity
       for (let i = 0; i < placed.length; i++) {
         const p = placed[i]
         const el = els[i]
         let x = p.worldX * f.scale + f.tx
-        if (x < left || x > right) {
+        if (!shown || x < left || x > right) {
           if (el.g.style.display !== 'none') el.g.style.display = 'none'
           continue
         }
         if (el.g.style.display === 'none') el.g.style.display = ''
         if (el.width < 0) el.width = el.text.getComputedTextLength()
         x = Math.max(x, cursor)
-        const top = inkTop(p, (x - f.tx) / f.scale, (x + el.width - f.tx) / f.scale, f)
-        if (top === null) {
-          el.g.style.display = 'none'
-          continue
-        }
+        const top = inkTop(p, (x - f.tx) / f.scale, (x + el.width - f.tx) / f.scale, f, ownerStaff)
         const y = Math.max(MIN_BASELINE_PX, top - INK_GAP_PX)
         el.g.setAttribute('transform', `translate(${x.toFixed(1)} ${y.toFixed(1)})`)
         el.g.toggleAttribute('data-clamped', y > top - INK_GAP_PX)
