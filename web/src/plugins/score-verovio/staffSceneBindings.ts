@@ -843,6 +843,35 @@ function resolveTopAnchor(layout: FrameLayout): { ownerStaff: number; pinOpacity
 }
 
 /**
+ * Where a measure's top-pinned markings (bar number, tempo, rehearsal mark) sit under `layout`: one
+ * rigid group lifted by the same world `deltaY`, at `opacity`; null when they are hidden. Lift uses
+ * the pure immutable geometry of the top anchor staff (never blending lift weights by staff opacity).
+ */
+export function measureTopPinPlacement(
+  binding: MeasureCondenseBinding,
+  layout: FrameLayout
+): { deltaY: number; opacity: number } | null {
+  if (layout.isIdentity) return { deltaY: 0, opacity: 1 }
+  const { ownerStaff, pinOpacity } = resolveTopAnchor(layout)
+  if (ownerStaff < 0 || pinOpacity <= 0.002) return null
+  let measureTopLift = 0
+  if (binding.staffUpperInkTopY && ownerStaff < binding.staffUpperInkTopY.length) {
+    let maxOrigBottomY = Number.NEGATIVE_INFINITY
+    for (const pinned of binding.topPinnedEls) {
+      if (pinned.origBottomY !== undefined && pinned.origBottomY > maxOrigBottomY) {
+        maxOrigBottomY = pinned.origBottomY
+      }
+    }
+    if (Number.isFinite(maxOrigBottomY)) {
+      const placedBottomY = maxOrigBottomY + layout.topAnchorDeltaY
+      const staffInkTopY = binding.staffUpperInkTopY[ownerStaff] + layout.deltaY[ownerStaff]
+      measureTopLift = Math.max(0, placedBottomY - (staffInkTopY - TOP_PINNED_CLEARANCE_WORLD))
+    }
+  }
+  return { deltaY: layout.topAnchorDeltaY - measureTopLift, opacity: pinOpacity }
+}
+
+/**
  * Apply vertical FrameLayout to one visible measure (zero DOM layout reads).
  */
 export function applyCondensationToMeasure(
@@ -869,42 +898,11 @@ export function applyCondensationToMeasure(
     }
   }
 
-  if (layout.isIdentity) {
+  if (binding.topPinnedEls.length > 0) {
+    const pin = measureTopPinPlacement(binding, layout)
     for (const pinned of binding.topPinnedEls) {
-      applyVisibilityOpacity(pinned.el, 1)
-      applyTranslateY(pinned.el, pinned.baseTransform, 0)
-    }
-  } else if (binding.topPinnedEls.length > 0) {
-    const { ownerStaff, pinOpacity } = resolveTopAnchor(layout)
-    if (ownerStaff < 0 || pinOpacity <= 0.002) {
-      for (const pinned of binding.topPinnedEls) {
-        applyVisibilityOpacity(pinned.el, 0)
-      }
-    } else {
-      // Lift all top-pinned markings in a measure as ONE rigid vertical group using pure
-      // immutable geometry of `ownerStaff` (never blending lift weights by staff opacity).
-      let measureTopLift = 0
-      if (binding.staffUpperInkTopY && ownerStaff < binding.staffUpperInkTopY.length) {
-        let maxOrigBottomY = Number.NEGATIVE_INFINITY
-        for (const pinned of binding.topPinnedEls) {
-          if (pinned.origBottomY !== undefined && pinned.origBottomY > maxOrigBottomY) {
-            maxOrigBottomY = pinned.origBottomY
-          }
-        }
-        if (Number.isFinite(maxOrigBottomY)) {
-          const placedBottomY = maxOrigBottomY + layout.topAnchorDeltaY
-          const staffInkTopY = binding.staffUpperInkTopY[ownerStaff] + layout.deltaY[ownerStaff]
-          measureTopLift = Math.max(
-            0,
-            placedBottomY - (staffInkTopY - TOP_PINNED_CLEARANCE_WORLD)
-          )
-        }
-      }
-      const sharedTopDeltaY = layout.topAnchorDeltaY - measureTopLift
-      for (const pinned of binding.topPinnedEls) {
-        applyVisibilityOpacity(pinned.el, pinOpacity)
-        applyTranslateY(pinned.el, pinned.baseTransform, sharedTopDeltaY * pinned.nativeScaleY)
-      }
+      applyVisibilityOpacity(pinned.el, pin ? pin.opacity : 0)
+      if (pin) applyTranslateY(pinned.el, pinned.baseTransform, pin.deltaY * pinned.nativeScaleY)
     }
   }
 

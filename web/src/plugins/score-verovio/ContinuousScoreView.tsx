@@ -2051,7 +2051,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         }))
       )
       .sort((a, b) => a.worldX - b.worldX)
-    scene.labels.setLabels(placed, scene.staffGeoms, scene.inkTable)
+    scene.labels.setLabels(placed, scene.staffGeoms, scene.inkTable, scene.measures)
     applyFrameToDom(controller.getFrame(), true)
   }, [sceneVersion, scoreLabels, controller, applyFrameToDom])
 
