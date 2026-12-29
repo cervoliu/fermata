@@ -6,6 +6,7 @@ Validates:
   - Unique IDs across form sections, sub-sections, motifs, motif occurrences, commentary entries
   - Valid sectionId, motifIds, and semantic targets (families + instruments)
   - Ground-truth score note-presence invariants against the canonical score (work.json paths.score)
+  - Optional harmony skeleton (work.json paths.harmony): ordered key areas that agree with form keys, one marker per bar
   - Strict per-entity text-field ALLOWLIST validation for all `i18n/<locale>.json` sidecar overlays
     (hard-failing on any structural key, unknown/orphan ID, or invalid value type).
 """
@@ -325,6 +326,68 @@ def validate_mvt_overlay(
 MAX_MOTIF_SPAN_BARS = 16
 MIN_MOTIF_STAFF_COVERAGE = 0.35
 MAX_LEADING_SILENCE_TICKS = 120
+
+
+KEY_NAME_RE = re.compile(r"[A-G][♭♯]? (?:major|minor)")
+
+
+def check_harmony(doc: dict[str, Any], grid: CompiledMeasureGrid, form: list[Any], issues: list[str]) -> None:
+    """Key areas start on the first beat, each a real change in score order, and agree with form.json keys.
+
+    Markers are in score order with at most one per bar (each becomes a tag under its bar).
+    """
+    areas: list[tuple[int, str]] = []
+    for i, area in enumerate(doc["keyAreas"]):
+        ctx = f"harmony keyAreas[{i}] ({area['key']})"
+        tick = resolve_score_anchor(area["at"], is_end=False, grid=grid, context=f"{ctx}.at", issues=issues)
+        if tick is None:
+            continue
+        if areas and tick <= areas[-1][0]:
+            issues.append(f"{ctx}: must start after the previous key area")
+        elif areas and area["key"] == areas[-1][1]:
+            issues.append(f"{ctx}: repeats the previous key area; delete it")
+        areas.append((tick, area["key"]))
+    if areas and areas[0][0] != 0:
+        issues.append("harmony keyAreas: the first key area must start at the movement's first beat")
+
+    # Keys a form section names (free text such as "E minor → E major") must appear, in order, among its key areas.
+    for sec in form:
+        named = KEY_NAME_RE.findall(sec.get("key", ""))
+        m_s, m_e = sec.get("mStart"), sec.get("mEnd")
+        if not named or not isinstance(m_s, int) or not isinstance(m_e, int) or not grid.min_m <= m_s <= m_e <= grid.max_m:
+            continue
+        sec_start = grid.start_ticks[m_s - grid.min_m]
+        sec_end = grid.start_ticks[m_e - grid.min_m + 1]
+        in_force = [
+            key
+            for j, (tick, key) in enumerate(areas)
+            if tick < sec_end and (j + 1 == len(areas) or areas[j + 1][0] > sec_start)
+        ]
+        remaining = iter(in_force)
+        if not all(key in remaining for key in named):
+            issues.append(
+                f"harmony: form section {sec.get('id')} key '{sec['key']}' disagrees with the key areas "
+                f"in m.{m_s}-{m_e} ({' → '.join(in_force)})"
+            )
+
+    prev_tick = -1
+    bars: set[int] = set()
+    for i, marker in enumerate(doc["markers"]):
+        ctx = f"harmony markers[{i}] ({marker['kind']} m.{marker['at']['m']})"
+        tick = resolve_score_anchor(marker["at"], is_end=False, grid=grid, context=f"{ctx}.at", issues=issues)
+        if tick is None:
+            continue
+        if tick < prev_tick:
+            issues.append(f"{ctx}: markers must be in score order")
+        prev_tick = tick
+        bar = marker["at"]["m"]
+        if bar in bars:
+            issues.append(f"{ctx}: another marker already starts in m.{bar}; keep one tag per bar")
+        bars.add(bar)
+        if "end" in marker:
+            end = resolve_score_anchor(marker["end"], is_end=True, grid=grid, context=f"{ctx}.end", issues=issues)
+            if end is not None and end <= tick:
+                issues.append(f"{ctx}: end must be after at")
 
 
 def _intersected_measures(start_tick: int, end_tick: int, grid: CompiledMeasureGrid) -> list[int]:
@@ -817,6 +880,17 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
                 issues.extend(dir_issues)
                 direction_warnings.extend(dir_warns)
 
+    harmony_counts: dict[str, int] = {}
+    harmony_rel = movement_entry["paths"].get("harmony")
+    if harmony_rel:
+        harmony_doc = json.loads((mvt_dir / harmony_rel).read_text(encoding="utf-8"))
+        harmony_errs = validate_against_schema(harmony_doc, "guide.schema.json", def_name="HarmonyFile")
+        for err in harmony_errs:
+            issues.append(f"schema {harmony_rel}: {err}")
+        if not harmony_errs and active_grid is not None:
+            check_harmony(harmony_doc, active_grid, form, issues)
+            harmony_counts = {"keyAreas": len(harmony_doc["keyAreas"]), "markers": len(harmony_doc["markers"])}
+
     if json_output:
         report = {
             "ok": len(issues) == 0,
@@ -827,6 +901,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
             "motifCount": len(motifs),
             "occurrenceCount": len(all_occ_ids),
             "commentaryCount": len(entries),
+            "harmony": harmony_counts,
             "overlaysChecked": overlays_checked,
             "warnings": direction_warnings,
             "issues": issues,
@@ -848,7 +923,9 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
     print(
         f"[xcheck] OK: {len(raw_measures)} measures ({min_m}..{max_m}), "
         f"{len(form)} contiguous form sections, {len(motifs)} motifs ({len(all_occ_ids)} occurrences), "
-        f"{len(entries)} commentary entries, {overlays_checked} locale overlay(s) verified."
+        f"{len(entries)} commentary entries, "
+        + (f"harmony {harmony_counts['keyAreas']} key areas / {harmony_counts['markers']} markers, " if harmony_counts else "")
+        + f"{overlays_checked} locale overlay(s) verified."
     )
     return 0
 

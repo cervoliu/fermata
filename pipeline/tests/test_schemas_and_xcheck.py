@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from invariants import SCHEMAS_DIR, validate_against_schema
 from condense_score import FAMILY_SPECS
+from meter import compile_measure_grid, extract_meter_spec_from_musicxml
 from score_roster import extract_score_roster
 from xcheck_cards import (
     CANONICAL_FAMILIES,
+    check_harmony,
     check_movement,
     classify_part,
     parse_musicxml_root,
@@ -389,3 +392,81 @@ def test_xcheck_catches_non_demo_alignment_missing_mvt_i18n_and_mxl_container(tm
     assert parse_musicxml_root(mxl_path).tag == "score-partwise"
 
 
+
+
+def _harmony_fixture(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
+    """Synthetic movement whose form names A♭ then E♭, plus a valid harmony skeleton declared in work.json."""
+    mvt_dir = _build_synthetic_movement(tmp_path)
+    form_path = mvt_dir / "guide/form.json"
+    form_doc = json.loads(form_path.read_text(encoding="utf-8"))
+    form_doc["sections"][0]["key"] = "A♭ major"
+    form_doc["sections"][1]["key"] = "A♭ major → E♭ major"
+    form_path.write_text(json.dumps(form_doc), encoding="utf-8")
+    work_path = mvt_dir.parent.parent / "work.json"
+    work = json.loads(work_path.read_text(encoding="utf-8"))
+    work["movements"][0]["paths"]["harmony"] = "guide/harmony.json"
+    work_path.write_text(json.dumps(work), encoding="utf-8")
+    harmony = {
+        "keyAreas": [{"at": {"m": 0}, "key": "A♭ major"}, {"at": {"m": 4}, "key": "E♭ major"}],
+        "markers": [
+            {"at": {"m": 2}, "kind": "HC"},
+            {"at": {"m": 3}, "kind": "V-pedal", "end": {"m": 4, "beat": 2}},
+            {"at": {"m": 4, "beat": 2}, "kind": "PAC"},
+        ],
+    }
+    (mvt_dir / "guide/harmony.json").write_text(json.dumps(harmony), encoding="utf-8")
+    return mvt_dir, harmony
+
+
+def test_harmony_skeleton_passes_xcheck(tmp_path: Path) -> None:
+    mvt_dir, harmony = _harmony_fixture(tmp_path)
+    assert validate_against_schema(harmony, "guide.schema.json", def_name="HarmonyFile") == []
+    assert check_movement(mvt_dir) == 0
+
+
+def test_harmony_schema_rejects_bad_keys_and_span_shapes() -> None:
+    def errs(doc: dict[str, Any]) -> list[str]:
+        return validate_against_schema(doc, "guide.schema.json", def_name="HarmonyFile")
+
+    area = [{"at": {"m": 0}, "key": "E♭ major"}]
+    assert errs({"keyAreas": [{"at": {"m": 0}, "key": "Eb major"}], "markers": []}) != []
+    assert errs({"keyAreas": area, "markers": [{"at": {"m": 1}, "kind": "PAC", "end": {"m": 2}}]}) != []
+    assert errs({"keyAreas": area, "markers": [{"at": {"m": 1}, "kind": "V-pedal"}]}) != []
+    assert errs({"keyAreas": area, "markers": [{"at": {"m": 1}, "kind": "ii-V"}]}) != []
+    assert errs({"keyAreas": area, "markers": [{"at": {"m": 1}, "kind": "sequence", "end": {"m": 3}}]}) == []
+
+
+def test_harmony_xcheck_rejects_order_density_and_form_conflicts(tmp_path: Path) -> None:
+    mvt_dir, _ = _harmony_fixture(tmp_path)
+    root = parse_musicxml_root(mvt_dir / "score/full.musicxml")
+    grid = compile_measure_grid(extract_meter_spec_from_musicxml(root))
+    form = json.loads((mvt_dir / "guide/form.json").read_text(encoding="utf-8"))["sections"]
+    bad = {
+        "keyAreas": [
+            {"at": {"m": 1}, "key": "A♭ major"},
+            {"at": {"m": 2}, "key": "A♭ major"},
+            {"at": {"m": 3}, "key": "F minor"},
+        ],
+        "markers": [
+            {"at": {"m": 3}, "kind": "PAC"},
+            {"at": {"m": 2}, "kind": "HC"},
+            {"at": {"m": 2, "beat": 2}, "kind": "DC"},
+            {"at": {"m": 4, "beat": 2}, "kind": "V-pedal", "end": {"m": 4, "beat": 2}},
+            {"at": {"m": 9}, "kind": "IAC"},
+        ],
+    }
+    issues: list[str] = []
+    check_harmony(bad, grid, form, issues)
+    joined = "\n".join(issues)
+    assert "first key area must start at the movement's first beat" in joined
+    assert "repeats the previous key area" in joined
+    assert "form section A2 key 'A♭ major → E♭ major' disagrees" in joined
+    assert "markers must be in score order" in joined
+    assert "another marker already starts in m.2" in joined
+    assert "end must be after at" in joined
+    assert "measure 9 out of canonical range" in joined
+    assert len(issues) == 7
+
+    # A declared harmony file that violates the schema fails the movement.
+    (mvt_dir / "guide/harmony.json").write_text(json.dumps({"keyAreas": [], "markers": []}), encoding="utf-8")
+    assert check_movement(mvt_dir) == 1

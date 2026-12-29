@@ -19,6 +19,7 @@ import { LyricsSettings } from './vocal-lyrics/LyricsSettings'
 import { getLyrics, LYRICS_PLUGIN_ID, lyricsDataSpec } from './vocal-lyrics/lyricsData'
 import { motifPlugin } from './motifs/motifPlugin'
 import { buildPercussionMargin, getPercussionMargin, PERCUSSION_PLUGIN_ID } from './percussion/percussionData'
+import { HARMONY_PLUGIN_ID, harmonyDataSpec } from './harmony/harmonyData'
 
 /** Every plugin this build knows; a movement enables some of them in `work.json` `enabledPlugins`. */
 export const PLUGINS: readonly FermataPlugin[] = [
@@ -49,6 +50,13 @@ export const PLUGINS: readonly FermataPlugin[] = [
     data: commentaryDataSpec,
     active: (bundle) => getCommentary(bundle).length > 0,
     views: { 'side-right': CommentaryPlugin, settings: CommentarySettings },
+  },
+  {
+    // Data only for now: key areas and cadence tags get their views once the score-aligned bottom lane lands.
+    id: HARMONY_PLUGIN_ID,
+    name: 'Harmony Skeleton',
+    data: harmonyDataSpec,
+    views: {},
   },
   {
     id: 'form-timeline',

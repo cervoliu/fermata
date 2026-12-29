@@ -1,6 +1,6 @@
 ---
 name: author-movement-guide
-description: Author or revise score-grounded classical music movement guides for fermata — form.json, motifs.json (Schema v3), commentary.json, optional guide/direction.json (Schema v2), and optional i18n/zh-CN.json — using objective score fact extraction and hard xcheck_cards.py verification. Use when the user asks to write, annotate, or refine motifs, form sections, listening commentary, or score direction (写动机、写导赏、标注曲式、写分镜、生成导赏包) for a movement.
+description: Author or revise score-grounded classical music movement guides for fermata — form.json, motifs.json (Schema v3), commentary.json, optional guide/harmony.json (key areas and cadences), optional guide/direction.json (Schema v2), and optional i18n/zh-CN.json — using objective score fact extraction and hard xcheck_cards.py verification. Use when the user asks to write, annotate, or refine motifs, form sections, listening commentary, or score direction (写动机、写导赏、标注曲式、标调性与终止式、写分镜、生成导赏包) for a movement.
 ---
 
 # Author Movement Guide (`author-movement-guide`)
@@ -105,7 +105,36 @@ uv --directory pipeline run --frozen python inspect_score_facts.py evidence \
 
 ---
 
-## 5. 可选精确导播分镜（`guide/direction.json`，Schema v2）
+## 5. 可选和声骨架（`guide/harmony.json`）
+
+只写骨架：调区在哪里换，加少数终止式和张力点。不写逐拍罗马数字。一个大乐章通常 5–10 个调区、10–20 个标记。格式见 [HarmonyFile](../../../schemas/guide.schema.json)。
+
+- **调区** `keyAreas`：`{ "at": ScoreAnchor, "key": "E♭ major" }`，按时间排列。第一个从乐章第一拍开始，每个持续到下一个开始，相邻两个不能同调。调名拼写同 `form.json` 段落的 `key`（`C♯ minor`，不写 `c# minor`、`Eb major`）。
+  - 算调区：新主音被终止式或长属持续音确立，并至少停留一个乐句。
+  - 不算调区：借用和弦、副属链、几小节的离调色彩。
+  - 调号变化只是线索。作曲家可能在调号不变时转调，也可能提前换调号，以低音和终止为准。
+- **标记** `markers`：`{ "at", "kind" }`，按时间排列，每小节最多一个（画面上每个标记是该小节下方的一枚小标签）。
+  - 终止式 `PAC` / `IAC` / `HC` / `DC` / `PC`：锚在解决和弦（HC 锚在 V）到达的拍位。
+  - `V-pedal`、`sequence` 必填半开 `end`，写到低音离开或模进结束的拍位。`V/V` 锚在副属和弦到达处，不写 `end`。
+  - 标记按所在调区理解，所以调区要从新主音开始被确立处切换；引向新调的 HC 归新调。
+  - 只标收束段落或子段的终止式、至少两小节的属持续音、指向结构性 V 的 V/V、推动转调的模进。乐句内部的普通 V–I 不标。
+- **取证**：用 `transcribe` 同时看低音和旋律（低音常分散在大提琴、低音提琴、低音单簧管、低音大管、大号等多条谱表，以实际最低声部为准）。
+
+  ```bash
+  uv --directory pipeline run --frozen python inspect_score_facts.py transcribe \
+    --movement "$mvt_dir" --staves P2,P8,P14,P41,P43 --start 9:3 --end 10:2 --non-empty
+  ```
+
+  - 低音 5→1 且解决和弦最高声部落在主音为 PAC，落在三音或五音为 IAC；停在 5 为 HC；5→6 为 DC；4→1 为 PC。
+  - `--ties merge` 后，低音一个音持续两小节以上才算持续音。
+  - 调号变化和排练号看 `roster` 输出。
+- **没有自由文本**，不进 `i18n`。启用时在 `work.json` 该乐章加 `"paths": { "harmony": "guide/harmony.json" }`，并把 `"harmony"` 加进 `enabledPlugins`。
+- **校验**：`xcheck_cards.py` 检查 schema、锚点在乐章内、调区顺序、标记顺序与每小节一个，以及 `form.json` 各段 `key` 中能识别的调名按顺序出现在该段的调区里（`E minor → E major` 要求本段内先有 E minor 调区、后有 E major 调区）。不一致时，先判断是曲式标注还是调区划分有误，再改正。
+- 试写：马勒第六交响曲第二乐章。
+
+---
+
+## 6. 可选精确导播分镜（`guide/direction.json`，Schema v2）
 
 **常规段落无需分镜。** 完整总谱的谱表指纹匹配时，导播按 `staves` 定位动机，音符着色还会按 `voices` 筛选。缩编谱或指纹不匹配时按 `target` 回退，不能据此确认具体席位。若总谱不匹配，先核对谱本和名单，勿直接替换指纹。
 
@@ -120,7 +149,7 @@ uv --directory pipeline run --frozen python inspect_score_facts.py evidence \
 
 ---
 
-## 6. 可选中文 Sidecar（`i18n/zh-CN.json`）
+## 7. 可选中文 Sidecar（`i18n/zh-CN.json`）
 
 若 `work.json` 声明了 `"zh-CN"`：
 - 严格遵循纯文本白名单（`motifs.<id>.occurrences.<occId>.note`、`commentary.<id>.{beginner,advanced}` 等），绝不复制 `mStart`/`mEnd`/`target`/`color` 等结构字段。
@@ -128,7 +157,7 @@ uv --directory pipeline run --frozen python inspect_score_facts.py evidence \
 
 ---
 
-## 7. 硬门禁闭环校验（完成前必跑）
+## 8. 硬门禁闭环校验（完成前必跑）
 
 ```bash
 uv --directory pipeline run --frozen python xcheck_cards.py "$mvt_dir" --json
