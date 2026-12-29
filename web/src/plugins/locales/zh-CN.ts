@@ -57,6 +57,8 @@ export const ZH_CN_MESSAGES: UIMessages = {
 
   'score.engraving': '正在排印总谱…',
   'score.renderFailed': '乐谱渲染失败',
+  'harmony.keyMajor': '{tonic} 大调',
+  'harmony.keyMinor': '{tonicLower} 小调',
   'score.allMotifs': '全部动机',
   'score.motifTitleSuffix': '（点击单独高亮此动机音符）',
   'score.scrubHint': '点击小节或横向拖动可快速定位',

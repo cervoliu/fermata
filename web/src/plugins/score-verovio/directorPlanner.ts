@@ -2216,10 +2216,6 @@ function solveAuthoredShotPlacement(
 }
 
 /**
- * Layer 3 entry point: compiles one unified `PresentationPlan` from `OccurrencePassageModel` +
- * `PlacementSolver` + optional v2 `DirectionFile`.
- */
-/**
  * Unpitched percussion never enters the plan, so the director's choice of voices, sizes and shots is
  * the same with or without it. Afterwards each sounding percussion row joins its shot at the shot's
  * own scale, always between its score-order neighbours (placements stack blocks in score order): in
@@ -2296,6 +2292,10 @@ function sameBlocks(a: readonly number[], b: readonly number[]): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i])
 }
 
+/**
+ * Layer 3 entry point: compiles one unified `PresentationPlan` from `OccurrencePassageModel` +
+ * `PlacementSolver` + optional v2 `DirectionFile`.
+ */
 export function planDirectedPresentation(input: PlanDirectedPresentationInput): PresentationPlan {
   const { model, solver, meter, form } = input
   const params: DirectorParams = { ...DEFAULT_DIRECTOR_PARAMS, ...(input.params ?? {}) }

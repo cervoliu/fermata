@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Film, Pause, Play, Settings2, SlidersHorizontal } from 'lucide-react'
 import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
-import { resolveDirectorCues, resolveScoreLayers, resolveScoreMargins, resolveSlotViews } from '../plugins/registry'
+import { resolveDirectorCues, resolveScoreLayers, resolveScoreLabels, resolveSlotViews } from '../plugins/registry'
 import { PluginHostContext, useStableArray, type PluginHostValue } from '../core/pluginHost'
 import {
   CommentaryInteractiveContext,
@@ -152,10 +152,10 @@ export const FermataShell: React.FC = () => {
   )
   const scoreLayers = useStableArray(resolveScoreLayers(bundle, ui))
   const directorCueSets = useStableArray(resolveDirectorCues(bundle))
-  const scoreMargins = useStableArray(resolveScoreMargins(bundle))
+  const scoreLabels = useMemo(() => resolveScoreLabels(bundle, t), [bundle, t])
   const pluginHostValue = useMemo<PluginHostValue>(
-    () => ({ scoreLayers, directorCueSets, scoreMargins }),
-    [scoreLayers, directorCueSets, scoreMargins]
+    () => ({ scoreLayers, directorCueSets, scoreLabels }),
+    [scoreLayers, directorCueSets, scoreLabels]
   )
 
   const totalCatalogMovements = useMemo(

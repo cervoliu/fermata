@@ -8,6 +8,7 @@ import {
 } from '../../core/performanceTimeline'
 import { projectScoreIntervalToTimeline } from '../score-verovio/continuousScoreProjection'
 import { getMotifData } from '../motifs/motifData'
+import { getHarmony } from '../harmony/harmonyData'
 
 /**
  * Two-level razor-thin Form Timeline inspired by tofucurd/score-sync-video:
@@ -79,6 +80,9 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     () => projectedForm.find((s) => s.id === sectionId) ?? projectedForm[0],
     [projectedForm, sectionId]
   )
+
+  // Where harmony labels show keys on the score, the timeline names only the sections.
+  const showKeyAndTempo = getHarmony(bundle).keyAreas.length === 0
 
   const activeSub = useMemo(() => {
     if (!activeSection || activeSection.subs.length === 0) return null
@@ -234,7 +238,7 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
             className={segmentClass(activeSub?.id === sub.id)}
           >
             {sub.label}
-            {activeSub?.id === sub.id && (activeSection.key || activeSection.tempo) && (
+            {showKeyAndTempo && activeSub?.id === sub.id && (activeSection.key || activeSection.tempo) && (
               <span className="font-normal text-[var(--fm-ink-muted)]">
                 <span className="mx-[0.7em] text-[var(--fm-ink-faint)]">/</span>
                 {activeSection.key}

@@ -145,6 +145,9 @@ export const EN_MESSAGES = {
   'instrument.tenor': 'Tenor',
   'instrument.bass_voice': 'Bass',
   'instrument.choir': 'Choir',
+
+  'harmony.keyMajor': '{tonic} major',
+  'harmony.keyMinor': '{tonic} minor',
 } as const
 
 export type UIKey = keyof typeof EN_MESSAGES

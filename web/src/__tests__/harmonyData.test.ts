@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { MeterSpec } from '../core/types'
+import type { MeterSpec, MovementBundle, Translate } from '../core/types'
 import { applyLocaleOverlay, loadMovementBundle } from '../core/workLoader'
-import { getHarmony } from '../plugins/harmony/harmonyData'
+import { getHarmony, harmonyScoreLabels } from '../plugins/harmony/harmonyData'
 import { PLUGINS } from '../plugins/registry'
 
 // 4/4 with a one-beat pickup (m.0) and bars 1–4: m.1 starts at tick 480, the movement ends at 8160.
@@ -100,5 +100,42 @@ describe('harmony plugin data', () => {
     const bundle = await loadMovementBundle('/works/w', 'm1', PLUGINS)
     const out = applyLocaleOverlay(bundle, null, { movement: { title: '第一乐章' } }, PLUGINS)
     expect(out.plugins.harmony).toBe(bundle.plugins.harmony)
+  })
+})
+
+describe('harmony score labels', () => {
+  const t = ((key: string, p?: Record<string, string>) =>
+    key === 'harmony.keyMinor' ? `${p!.tonicLower} 小调` : `${p!.tonic} 大调`) as unknown as Translate
+  const bundle = {
+    form: [
+      { id: 'A1', shortLabel: 'A1 开篇牧歌', tickStart: 0 },
+      { id: 'B1', shortLabel: 'B1 阿尔卑斯', tickStart: 4320 },
+    ],
+    plugins: {
+      harmony: {
+        keyAreas: [
+          { key: 'E♭ major', tickStart: 0, tickEnd: 2400 },
+          { key: 'C minor', tickStart: 2400, tickEnd: 8160 },
+        ],
+        markers: [
+          { kind: 'HC', tick: 3360 },
+          { kind: 'V-pedal', tick: 4320, tickEnd: 7200 },
+        ],
+      },
+    },
+  } as unknown as MovementBundle
+
+  it('labels section starts with the key in force, other key changes alone, and markers by their tags', () => {
+    expect(harmonyScoreLabels(bundle, t)).toEqual([
+      { tick: 0, text: 'A1  E♭ 大调', kind: 'section' },
+      { tick: 4320, text: 'B1  c 小调', kind: 'section' },
+      { tick: 2400, text: 'c 小调', kind: 'key' },
+      { tick: 3360, text: 'HC', kind: 'mark' },
+      { tick: 4320, tickEnd: 7200, text: 'V ped.', kind: 'mark' },
+    ])
+  })
+
+  it('has nothing to label without harmony data', () => {
+    expect(harmonyScoreLabels({ ...bundle, plugins: {} } as MovementBundle, t)).toEqual([])
   })
 })

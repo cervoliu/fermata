@@ -80,7 +80,7 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
     const pluginHost = {
       scoreLayers: [motifPlugin.scoreLayer!(bundle, ui)!],
       directorCueSets: [motifPlugin.directorCues!(bundle)!],
-      scoreMargins: [],
+      scoreLabels: [],
     }
     await act(async () =>
       root.render(

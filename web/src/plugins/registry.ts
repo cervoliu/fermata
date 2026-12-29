@@ -7,7 +7,8 @@ import type {
   PluginProps,
   PluginSlot,
   ScoreAnnotationLayer,
-  ScoreMargin,
+  ScoreLabel,
+  Translate,
 } from '../core/types'
 import { ScoreVerovioPlugin } from './score-verovio/ScoreVerovioPlugin'
 import { CommentaryPlugin } from './multi-level-commentary/CommentaryPlugin'
@@ -18,7 +19,7 @@ import { VocalLyricsPlugin } from './vocal-lyrics/VocalLyricsPlugin'
 import { LyricsSettings } from './vocal-lyrics/LyricsSettings'
 import { getLyrics, LYRICS_PLUGIN_ID, lyricsDataSpec } from './vocal-lyrics/lyricsData'
 import { motifPlugin } from './motifs/motifPlugin'
-import { HARMONY_PLUGIN_ID, harmonyDataSpec } from './harmony/harmonyData'
+import { HARMONY_PLUGIN_ID, harmonyDataSpec, harmonyScoreLabels } from './harmony/harmonyData'
 
 /** Every plugin this build knows; a movement enables some of them in `work.json` `enabledPlugins`. */
 export const PLUGINS: readonly FermataPlugin[] = [
@@ -43,11 +44,11 @@ export const PLUGINS: readonly FermataPlugin[] = [
     views: { 'side-right': CommentaryPlugin, settings: CommentarySettings },
   },
   {
-    // Data only for now: key areas and cadence tags get their views once the score-aligned bottom lane lands.
     id: HARMONY_PLUGIN_ID,
     name: 'Harmony Skeleton',
     data: harmonyDataSpec,
     views: {},
+    scoreLabels: harmonyScoreLabels,
   },
   {
     id: 'form-timeline',
@@ -89,9 +90,11 @@ export function resolveScoreLayers(bundle: MovementBundle, ui: AppUIState): Scor
   return enabledPlugins(bundle).flatMap((p) => p.scoreLayer?.(bundle, ui) ?? [])
 }
 
-/** Score margin marks from every enabled plugin. */
-export function resolveScoreMargins(bundle: MovementBundle): ScoreMargin[] {
-  return enabledPlugins(bundle).flatMap((p) => p.scoreMargin?.(bundle) ?? [])
+/** Score labels from every enabled plugin, sorted by tick. */
+export function resolveScoreLabels(bundle: MovementBundle, t: Translate): ScoreLabel[] {
+  return enabledPlugins(bundle)
+    .flatMap((p) => p.scoreLabels?.(bundle, t) ?? [])
+    .sort((a, b) => a.tick - b.tick)
 }
 
 /** Director cues from every enabled plugin. */

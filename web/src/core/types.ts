@@ -1,4 +1,5 @@
 import type { ComponentType } from 'react'
+import type { UIKey } from '../i18n/en'
 
 export const TICKS_PER_QUARTER = 480
 
@@ -469,24 +470,20 @@ export interface ScoreInkSpan {
   readonly headOnly?: boolean
 }
 
-/**
- * A mark in the score's bottom margin at a score tick, drawn by the score plugin in the blank band
- * under the last staff (no layout height, so the director never sees it).
- */
-export interface ScoreMarginMark {
-  readonly tickStart: number
-  readonly tickEnd: number
-  /** Music text (Unicode musical symbols), e.g. a percussion notehead. */
-  readonly glyph: string
-  /** Music text after the glyph, e.g. a dynamic where it changes. */
-  readonly suffix?: string
-  /** Source name of what sounds (a part name); the score localizes it for the margin label. */
-  readonly label: string
-}
+/** The UI string lookup (`useLocale().t`). */
+export type Translate = (key: UIKey, params?: Record<string, string | number>) => string
 
-/** One plugin's margin marks, sorted by `tickStart`. */
-export interface ScoreMargin {
-  readonly marks: readonly ScoreMarginMark[]
+/**
+ * A small label the score draws just above its top visible staff's ink at `tick` (score ticks), moving
+ * with the camera like a rehearsal letter; it takes no layout height, so the director never sees it.
+ */
+export interface ScoreLabel {
+  readonly tick: number
+  /** Span end: a hairline extender runs from the text to this tick, and the text is italic. */
+  readonly tickEnd?: number
+  readonly text: string
+  /** `section`: a section start (strongest ink); `key`: a key change; `mark`: a small analytic tag. */
+  readonly kind: 'section' | 'key' | 'mark'
 }
 
 /** One plugin's score ink. When spans overlap on a note, the earlier span (and earlier layer) wins. */
@@ -541,6 +538,6 @@ export interface FermataPlugin {
   scoreLayer?: (bundle: MovementBundle, ui: AppUIState) => ScoreAnnotationLayer | null
   /** Spans this plugin asks the director to show; return the same object for an unchanged bundle. */
   directorCues?: (bundle: MovementBundle) => DirectorCueSet | null
-  /** Marks under the score, aligned to the bars; return the same object for an unchanged bundle. */
-  scoreMargin?: (bundle: MovementBundle) => ScoreMargin | null
+  /** Labels riding on the score at their ticks, already localized with `t`. */
+  scoreLabels?: (bundle: MovementBundle, t: Translate) => readonly ScoreLabel[]
 }

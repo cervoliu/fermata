@@ -231,8 +231,8 @@ body,
   stroke: var(--fm-motif-color) !important;
 }
 
-/* Score margin: a one-line staff in the blank band under the last staff (percussion strokes) */
-.fm-score-margin {
+/* Score labels: section starts, key changes and analytic tags riding just above the top staff's ink */
+.fm-score-labels {
   position: absolute;
   left: 0;
   top: 0;
@@ -240,30 +240,27 @@ body,
   pointer-events: none;
   z-index: 2;
 }
-.fm-score-margin-names {
-  z-index: 4;
-}
-.fm-score-margin-line {
-  stroke: var(--fm-ink-muted);
-  stroke-width: 0.8;
-}
-.fm-score-margin-label {
+.fm-score-label {
   font-family: var(--fm-font-serif);
   font-size: 11px;
-  letter-spacing: 0.04em;
-  fill: var(--fm-ink-muted);
-}
-.fm-score-margin-mark {
-  font-family: "Noto Music", serif;
-  fill: var(--fm-ink);
-  text-anchor: middle;
-}
-.fm-score-margin-dynamic {
-  font-family: "Noto Music", serif;
+  letter-spacing: 0.03em;
   fill: var(--fm-ink-secondary);
 }
-.fm-score-margin-active .fm-score-margin-mark {
-  fill: var(--fm-playhead-active);
+.fm-score-label-section,
+.fm-score-label-key {
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  fill: var(--fm-ink);
+}
+.fm-score-label-section {
+  font-weight: 600;
+}
+.fm-score-label-span {
+  font-style: italic;
+}
+.fm-score-label-extender {
+  stroke: var(--fm-ink-muted);
+  stroke-width: 0.8;
 }
 
 /* Notehead-only ink for secondary (local) motif lines; playback highlight still wins */

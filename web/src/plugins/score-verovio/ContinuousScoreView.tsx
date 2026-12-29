@@ -12,7 +12,7 @@ import type { ScrollFramingMode } from '../../export/contracts'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
 import { localizeStaffLabel } from '../../core/instrumentAssets'
-import { createScoreMarginController, type ScoreMarginController } from './scoreMargin'
+import { createScoreLabelsController, type ScoreLabelsController } from './scoreLabels'
 import { hasPickupMeasure, meterSpecKey } from '../../core/tickMapper'
 import {
   assertContinuousEngravingMatchesProjection,
@@ -223,7 +223,7 @@ interface WorldScene {
   worldEl: SVGGElement
   playheadLineEl: HTMLDivElement
   gutter: StaffGutterController
-  margin: ScoreMarginController
+  labels: ScoreLabelsController
   measures: MeasureCullItem[]
   measureGeoms: MeasureGeom[]
   measureByNum: Map<number, MeasureGeom>
@@ -420,7 +420,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   onEngraveError,
 }) => {
   const { controller, actions, surface } = useFermata()
-  const { scoreLayers, directorCueSets, scoreMargins } = usePluginHost()
+  const { scoreLayers, directorCueSets, scoreLabels } = usePluginHost()
   const captureCoordinator = useCaptureCoordinator()
   const isCaptureSurface = surface === 'capture'
   const { scrollFraming, overviewStaffPx } = ui
@@ -596,7 +596,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         gutter.updateOmissions(directedOmissions, scale, offsetY, svgH, condenseLayout)
       }
       syncFixedPlayheadEl(scene.playheadLineEl, playheadBadgeRef.current, playheadX, svgH)
-      scene.margin.update({ tx, scale, svgH, gutterWidth: layout.gutterWidth, stripW: layout.stripW, perfTick: tick })
+      scene.labels.update({ tx, scale, offsetY, layout: scene.condenseLayout, gutterWidth: layout.gutterWidth, stripW: layout.stripW })
 
       // 3. Diffed 60-120fps active-note and shared-chord-stem highlighting
       const stateIdx = isTerminal ? -2 : findLastIndexAtOrBefore(timemap.soundingStates, tick)
@@ -1910,7 +1910,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       timelines,
       initialDisplayLabels
     )
-    const margin = createScoreMarginController(stageEl, PLAYHEAD_BOTTOM_PAD_PX)
+    const labels = createScoreLabelsController(stageEl)
 
     // Place permanent Comment anchors right after each measure once all Stage 2 geometry reads are complete
     for (const m of measures) {
@@ -1930,7 +1930,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       worldEl,
       playheadLineEl,
       gutter,
-      margin,
+      labels,
       measures,
       measureGeoms,
       measureByNum,
@@ -2034,25 +2034,26 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     applyFrameToDom,
   ])
 
-  // Margin marks (e.g. the percussion line) on every performed pass, at their bars' world x.
+  // Plugin labels on every performed pass, at their ticks' world x, with the bars their ink check covers.
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
     const timeline = controller.getTimeline()
-    const placed = scoreMargins
-      .flatMap((m) => m.marks)
-      .flatMap((mark) =>
-        projectScoreIntervalToTimeline(mark, timeline).map((p) => ({
-          mark,
+    const seqAt = (perfTick: number) => findOccurrenceAtPerfTick(scene.projection, perfTick)?.seq ?? 0
+    const placed = scoreLabels
+      .flatMap((label) =>
+        projectScoreIntervalToTimeline({ tickStart: label.tick, tickEnd: label.tickEnd ?? label.tick + 1 }, timeline).map((p) => ({
+          label,
           worldX: scene.exactCamera.xAtTick(p.tickStart),
-          perfTickStart: p.tickStart,
-          perfTickEnd: p.tickEnd,
+          ...(label.tickEnd !== undefined ? { worldXEnd: scene.exactCamera.xAtTick(p.tickEnd) } : {}),
+          seqStart: seqAt(p.tickStart),
+          seqEnd: seqAt(Math.max(p.tickStart, p.tickEnd - 1)),
         }))
       )
       .sort((a, b) => a.worldX - b.worldX)
-    scene.margin.setMarks(placed, (raw) => localizeStaffLabel(raw, tRef.current))
+    scene.labels.setLabels(placed, scene.staffGeoms, scene.inkTable)
     applyFrameToDom(controller.getFrame(), true)
-  }, [sceneVersion, scoreMargins, controller, applyFrameToDom])
+  }, [sceneVersion, scoreLabels, controller, applyFrameToDom])
 
   // Stage 4: Viewport sync + debounced ResizeObserver (consolidated to avoid redundant mount dispatches)
   useEffect(() => {
