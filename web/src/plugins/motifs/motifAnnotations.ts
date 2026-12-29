@@ -5,18 +5,25 @@ import type {
   MotifDef,
   ScoreAnnotationLayer,
 } from '../../core/types'
+import type { MotifDoubling } from './motifDoublings'
 
-const layerCache = new WeakMap<readonly MotifDef[], Map<string, ScoreAnnotationLayer>>()
+const layerCache = new WeakMap<object, Map<string, ScoreAnnotationLayer>>()
 const cueCache = new WeakMap<readonly MotifDef[], DirectorCueSet>()
 
-/** Note-level motif ink. With `activeMotifId`, only that motif is painted. */
+/**
+ * Note-level motif ink, then the staves doubling each statement in the same ink (authored statements
+ * win on shared notes). With `activeMotifId`, only that motif is painted.
+ */
 export function motifScoreLayer(
   motifs: readonly MotifDef[],
   rosterHash: string | undefined,
-  activeMotifId: string | null
+  activeMotifId: string | null,
+  doublings: readonly MotifDoubling[] = []
 ): ScoreAnnotationLayer {
-  let byKey = layerCache.get(motifs)
-  if (!byKey) layerCache.set(motifs, (byKey = new Map()))
+  // Doublings are derived from the motifs they belong to, so they key the cache when present.
+  const cacheKey: object = doublings.length > 0 ? doublings : motifs
+  let byKey = layerCache.get(cacheKey)
+  if (!byKey) layerCache.set(cacheKey, (byKey = new Map()))
   const key = `${rosterHash ?? ''}|${activeMotifId ?? ''}`
   let layer = byKey.get(key)
   if (!layer) {
@@ -34,6 +41,20 @@ export function motifScoreLayer(
             color: m.color,
             ...(m.tier === 'secondary' ? { headOnly: true } : {}),
           }))
+        )
+        .concat(
+          doublings.flatMap((d) => {
+            const m = motifs.find((x) => x.id === d.motifId)
+            if (!m || (activeMotifId && m.id !== activeMotifId)) return []
+            return [{
+              tickStart: d.tickStart,
+              tickEnd: d.tickEnd,
+              staves: [d.staff],
+              target: { families: [] },
+              color: m.color,
+              ...(m.tier === 'secondary' ? { headOnly: true } : {}),
+            }]
+          })
         ),
     }
     byKey.set(key, layer)

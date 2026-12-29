@@ -88,7 +88,6 @@ export type MotifRole =
 
 export type PluginSlot =
   | 'masthead'
-  | 'side-left'
   | 'stage-main'
   | 'stage-aux'
   | 'side-right'
@@ -470,6 +469,26 @@ export interface ScoreInkSpan {
   readonly headOnly?: boolean
 }
 
+/**
+ * A mark in the score's bottom margin at a score tick, drawn by the score plugin in the blank band
+ * under the last staff (no layout height, so the director never sees it).
+ */
+export interface ScoreMarginMark {
+  readonly tickStart: number
+  readonly tickEnd: number
+  /** Music text (Unicode musical symbols), e.g. a percussion notehead. */
+  readonly glyph: string
+  /** Music text after the glyph, e.g. a dynamic where it changes. */
+  readonly suffix?: string
+  /** Source name of what sounds (a part name); the score localizes it for the margin label. */
+  readonly label: string
+}
+
+/** One plugin's margin marks, sorted by `tickStart`. */
+export interface ScoreMargin {
+  readonly marks: readonly ScoreMarginMark[]
+}
+
 /** One plugin's score ink. When spans overlap on a note, the earlier span (and earlier layer) wins. */
 export interface ScoreAnnotationLayer {
   readonly rosterHash?: string
@@ -507,8 +526,11 @@ export interface FermataPlugin {
   id: string
   name: string
   data?: PluginDataSpec
-  /** Data derived from the canonical full score (`paths.score`), computed once when the movement loads. */
-  scoreData?: (fullScoreXml: string, meter: MeterSpec) => unknown
+  /**
+   * Data derived from the canonical full score (`paths.score`), computed once when the movement loads.
+   * Receives the plugin's loaded `data` (if any) and replaces it in `bundle.plugins`.
+   */
+  scoreData?: (fullScoreXml: string, meter: MeterSpec, data: unknown) => unknown
   /** False hides every view of the plugin for this movement (e.g. no content); default true. */
   active?: (bundle: MovementBundle) => boolean
   /** Views this plugin contributes, keyed by the shell slot that renders them. */
@@ -519,4 +541,6 @@ export interface FermataPlugin {
   scoreLayer?: (bundle: MovementBundle, ui: AppUIState) => ScoreAnnotationLayer | null
   /** Spans this plugin asks the director to show; return the same object for an unchanged bundle. */
   directorCues?: (bundle: MovementBundle) => DirectorCueSet | null
+  /** Marks under the score, aligned to the bars; return the same object for an unchanged bundle. */
+  scoreMargin?: (bundle: MovementBundle) => ScoreMargin | null
 }

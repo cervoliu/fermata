@@ -1,25 +1,16 @@
 import { barBeatToTick } from '../../core/tickMapper'
-import { TICKS_PER_QUARTER, type MeterSpec, type MovementBundle, type StaffRef } from '../../core/types'
-import { pluginData } from '../pluginData'
-
-export const TEXTURE_PLUGIN_ID = 'texture'
+import { TICKS_PER_QUARTER, type MeterSpec, type StaffRef } from '../../core/types'
 
 /** `[tickStart, tickEnd, concertMidi | -1 (unpitched), tiedFromPrevious ? 1 : 0]` in score ticks. */
-export type TextureNote = readonly [number, number, number, number]
+export type StaffNote = readonly [number, number, number, number]
 
 /** One physical staff of the full score with its sounding notes, in score order. */
-export interface TextureStaff {
+export interface StaffNotes {
   readonly ref: StaffRef
   /** The part's `part-name` (shared by every staff of the part). */
   readonly partName: string
   readonly unpitched: boolean
-  readonly notes: readonly TextureNote[]
-}
-
-const EMPTY: readonly TextureStaff[] = []
-
-export function getTextureStaves(bundle: MovementBundle): readonly TextureStaff[] {
-  return pluginData(bundle, TEXTURE_PLUGIN_ID, EMPTY)
+  readonly notes: readonly StaffNote[]
 }
 
 function kids(el: Element, name: string): Element[] {
@@ -36,14 +27,14 @@ function num(el: Element | undefined, name: string): number | null {
 const STEP: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }
 
 /** Every staff's notes at concert pitch from the canonical full score (grace notes skipped). */
-export function buildTextureStaves(fullScoreXml: string, meter: MeterSpec): TextureStaff[] {
+export function buildStaffNotes(fullScoreXml: string, meter: MeterSpec): StaffNotes[] {
   const doc = new DOMParser().parseFromString(fullScoreXml, 'application/xml')
   const names = new Map<string, string>()
   for (const sp of Array.from(doc.getElementsByTagName('score-part'))) {
     names.set(sp.getAttribute('id') ?? '', kid(sp, 'part-name')?.textContent?.trim() ?? '')
   }
 
-  const out: TextureStaff[] = []
+  const out: StaffNotes[] = []
   for (const part of Array.from(doc.getElementsByTagName('part'))) {
     const pid = part.getAttribute('id') ?? ''
     const partName = (names.get(pid) ?? pid).replace(/\.$/, '')

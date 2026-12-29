@@ -7,6 +7,7 @@ import type {
   PluginProps,
   PluginSlot,
   ScoreAnnotationLayer,
+  ScoreMargin,
 } from '../core/types'
 import { ScoreVerovioPlugin } from './score-verovio/ScoreVerovioPlugin'
 import { CommentaryPlugin } from './multi-level-commentary/CommentaryPlugin'
@@ -17,9 +18,7 @@ import { VocalLyricsPlugin } from './vocal-lyrics/VocalLyricsPlugin'
 import { LyricsSettings } from './vocal-lyrics/LyricsSettings'
 import { getLyrics, LYRICS_PLUGIN_ID, lyricsDataSpec } from './vocal-lyrics/lyricsData'
 import { motifPlugin } from './motifs/motifPlugin'
-import { MovementPosition } from './movement-position/MovementPosition'
-import { TexturePanel } from './texture/TexturePanel'
-import { buildTextureStaves, getTextureStaves, TEXTURE_PLUGIN_ID } from './texture/textureData'
+import { buildPercussionMargin, getPercussionMargin, PERCUSSION_PLUGIN_ID } from './percussion/percussionData'
 
 /** Every plugin this build knows; a movement enables some of them in `work.json` `enabledPlugins`. */
 export const PLUGINS: readonly FermataPlugin[] = [
@@ -28,20 +27,14 @@ export const PLUGINS: readonly FermataPlugin[] = [
     name: 'Verovio Score Engraving',
     views: { 'stage-main': ScoreVerovioPlugin },
   },
-  {
-    id: 'movement-position',
-    name: 'Movement Position',
-    active: (bundle) => bundle.form.length > 0,
-    views: { 'side-left': MovementPosition },
-  },
   motifPlugin,
   {
-    id: TEXTURE_PLUGIN_ID,
-    name: 'Orchestral Texture',
-    scoreData: buildTextureStaves,
-    active: (bundle) => getTextureStaves(bundle).length > 0,
-    views: { 'side-left': TexturePanel },
-    captureViews: () => [TEXTURE_PLUGIN_ID],
+    id: PERCUSSION_PLUGIN_ID,
+    name: 'Unpitched Percussion Line',
+    scoreData: buildPercussionMargin,
+    active: (bundle) => getPercussionMargin(bundle).marks.length > 0,
+    views: {},
+    scoreMargin: (bundle) => getPercussionMargin(bundle),
   },
   {
     id: LYRICS_PLUGIN_ID,
@@ -95,6 +88,11 @@ export function resolveCaptureViews(bundle: MovementBundle, ui: AppUIState): str
 /** Score ink from every enabled plugin, in `enabledPlugins` order (earlier layers win on shared notes). */
 export function resolveScoreLayers(bundle: MovementBundle, ui: AppUIState): ScoreAnnotationLayer[] {
   return enabledPlugins(bundle).flatMap((p) => p.scoreLayer?.(bundle, ui) ?? [])
+}
+
+/** Score margin marks from every enabled plugin. */
+export function resolveScoreMargins(bundle: MovementBundle): ScoreMargin[] {
+  return enabledPlugins(bundle).flatMap((p) => p.scoreMargin?.(bundle) ?? [])
 }
 
 /** Director cues from every enabled plugin. */

@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Film, Pause, Play, Settings2, SlidersHorizontal } from 'lucide-react'
 import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
-import { resolveDirectorCues, resolveScoreLayers, resolveSlotViews } from '../plugins/registry'
-import { FramingStore, PluginHostContext, useStableArray, type PluginHostValue } from '../core/pluginHost'
+import { resolveDirectorCues, resolveScoreLayers, resolveScoreMargins, resolveSlotViews } from '../plugins/registry'
+import { PluginHostContext, useStableArray, type PluginHostValue } from '../core/pluginHost'
 import {
   CommentaryInteractiveContext,
   type CommentaryInteractiveOverride,
@@ -15,6 +15,31 @@ import { CalibratorDrawer } from './CalibratorDrawer'
 import { FermataMark } from './FermataMark'
 import { SettingsPanel } from './SettingsPanel'
 import { buildWorkbenchSnapshot } from './workbenchSnapshot'
+
+/**
+ * Quiet editorial measure readout in the masthead (Page mode only).
+ * In Scroll mode, the playhead top badge owns the live measure number and the commentary/form
+ * surfaces display the active key signature, keeping the masthead calm and uncluttered.
+ */
+const HeaderMeasureBadge: React.FC = React.memo(() => {
+  const { bundle, ui } = useFermata()
+  const isScrollMode = ui.scrollMode === 'scroll'
+
+  const m = usePlaybackSelector((f) => (isScrollMode ? -1 : f.m))
+
+  if (isScrollMode) return null
+
+  const measureCh = Math.max(6, String(Math.max(0, bundle.meter.totalMeasures)).length + 3)
+
+  return (
+    <span
+      className="font-mono-tabular inline-block h-[1.5em] text-right text-[11.5px] leading-[1.5em] text-[var(--fm-accent)] [contain:strict]"
+      style={{ width: `${measureCh}ch` }}
+    >
+      {`m.${m}`}
+    </span>
+  )
+})
 
 const TransportPlayButton: React.FC = React.memo(() => {
   const { actions } = useFermata()
@@ -121,17 +146,16 @@ export const FermataShell: React.FC = () => {
     [bundle]
   )
   const mastheadViews = useMemo(() => resolveSlotViews(bundle, 'masthead'), [bundle])
-  const leftViews = useMemo(() => resolveSlotViews(bundle, 'side-left'), [bundle])
   const timelinePlugins = useMemo(
     () => resolveSlotViews(bundle, 'bottom-timeline'),
     [bundle]
   )
   const scoreLayers = useStableArray(resolveScoreLayers(bundle, ui))
   const directorCueSets = useStableArray(resolveDirectorCues(bundle))
-  const [framing] = useState(() => new FramingStore())
+  const scoreMargins = useStableArray(resolveScoreMargins(bundle))
   const pluginHostValue = useMemo<PluginHostValue>(
-    () => ({ scoreLayers, directorCueSets, framing }),
-    [scoreLayers, directorCueSets, framing]
+    () => ({ scoreLayers, directorCueSets, scoreMargins }),
+    [scoreLayers, directorCueSets, scoreMargins]
   )
 
   const totalCatalogMovements = useMemo(
@@ -381,21 +405,12 @@ export const FermataShell: React.FC = () => {
               {mastheadViews.map(({ pluginId, Component }) => (
                 <Component key={pluginId} bundle={bundle} ui={ui} />
               ))}
+              <HeaderMeasureBadge />
             </div>
           </header>
 
-          {/* Center workspace: Analysis Column + Main Score Stage + Optional Commentary Sidebar */}
+          {/* Center workspace: Main Score Stage + Optional Commentary Sidebar */}
           <div className="flex min-h-0 flex-1 overflow-hidden">
-            {leftViews.length > 0 && (
-              <aside
-                data-analysis-column
-                className="flex w-[282px] shrink-0 flex-col overflow-hidden pt-[22px] pr-1.5 pb-[18px] pl-7"
-              >
-                {leftViews.map(({ pluginId, Component }) => (
-                  <Component key={pluginId} bundle={bundle} ui={ui} />
-                ))}
-              </aside>
-            )}
             <main className="flex min-w-0 flex-1 flex-col">
               <div className="relative min-h-0 flex-1">
                 {mainPlugins.map(({ pluginId, Component }) => (

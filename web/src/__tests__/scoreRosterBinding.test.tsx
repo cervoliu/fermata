@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { useFermata } from '../core/context'
 import { buildPerformanceTimeline, perfTickToScorePosition } from '../core/performanceTimeline'
 import type { AppUIState, MovementBundle } from '../core/types'
-import { FramingStore, PluginHostContext } from '../core/pluginHost'
+import { PluginHostContext } from '../core/pluginHost'
 import { motifPlugin } from '../plugins/motifs/motifPlugin'
 import { ScoreVerovioPlugin } from '../plugins/score-verovio/ScoreVerovioPlugin'
 import * as director from '../plugins/score-verovio/directorPlanner'
@@ -80,7 +80,7 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
     const pluginHost = {
       scoreLayers: [motifPlugin.scoreLayer!(bundle, ui)!],
       directorCueSets: [motifPlugin.directorCues!(bundle)!],
-      framing: new FramingStore(),
+      scoreMargins: [],
     }
     await act(async () =>
       root.render(

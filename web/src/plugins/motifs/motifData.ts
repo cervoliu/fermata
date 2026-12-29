@@ -9,11 +9,14 @@ import type {
   SemanticTarget,
 } from '../../core/types'
 import { nonEmpty, pluginData } from '../pluginData'
+import type { MotifDoubling } from './motifDoublings'
 
 export const MOTIFS_PLUGIN_ID = 'motifs'
 
 export interface MotifData {
   readonly motifs: readonly MotifDef[]
+  /** Staves doubling a statement, found in the full score when the movement loads. */
+  readonly doublings?: readonly MotifDoubling[]
   /** 16-hex structural fingerprint of the full-score roster the motif `staves` were written against. */
   readonly staffRosterHash?: string
 }

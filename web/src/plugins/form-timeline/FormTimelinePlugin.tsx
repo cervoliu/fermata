@@ -234,6 +234,13 @@ export const FormTimelinePlugin: React.FC<PluginProps> = React.memo(({ bundle, u
             className={segmentClass(activeSub?.id === sub.id)}
           >
             {sub.label}
+            {activeSub?.id === sub.id && (activeSection.key || activeSection.tempo) && (
+              <span className="font-normal text-[var(--fm-ink-muted)]">
+                <span className="mx-[0.7em] text-[var(--fm-ink-faint)]">/</span>
+                {activeSection.key}
+                {activeSection.tempo && <i className="ml-[0.9em]">{activeSection.tempo}</i>}
+              </span>
+            )}
           </span>
         ))}
         <div

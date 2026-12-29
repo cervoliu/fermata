@@ -161,7 +161,7 @@ export async function withScoreDerivedData(
     ...bundle,
     plugins: {
       ...bundle.plugins,
-      ...Object.fromEntries(derivers.map((p) => [p.id, p.scoreData!(xml, bundle.meter)])),
+      ...Object.fromEntries(derivers.map((p) => [p.id, p.scoreData!(xml, bundle.meter, bundle.plugins[p.id])])),
     },
   }
 }

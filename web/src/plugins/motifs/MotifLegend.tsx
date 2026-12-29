@@ -4,7 +4,7 @@ import { tickToTime } from '../../core/tickMapper'
 import { projectScoreIntervalToTimeline } from '../score-verovio/continuousScoreProjection'
 import type { MotifDef, PluginProps } from '../../core/types'
 import { useLocale } from '../../i18n/context'
-import { activePerformance, spansToSeconds } from '../analysisLane'
+import { activePerformance, spansToSeconds } from '../performanceTime'
 import { getMotifData } from './motifData'
 
 /** The movement's primary motifs on the masthead; the ones sounding now stand out. */
