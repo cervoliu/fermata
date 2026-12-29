@@ -16,31 +16,6 @@ import { FermataMark } from './FermataMark'
 import { SettingsPanel } from './SettingsPanel'
 import { buildWorkbenchSnapshot } from './workbenchSnapshot'
 
-/**
- * Quiet editorial measure readout in the masthead (Page mode only).
- * In Scroll mode, the playhead top badge owns the live measure number and the commentary/form
- * surfaces display the active key signature, keeping the masthead calm and uncluttered.
- */
-const HeaderMeasureBadge: React.FC = React.memo(() => {
-  const { bundle, ui } = useFermata()
-  const isScrollMode = ui.scrollMode === 'scroll'
-
-  const m = usePlaybackSelector((f) => (isScrollMode ? -1 : f.m))
-
-  if (isScrollMode) return null
-
-  const measureCh = Math.max(6, String(Math.max(0, bundle.meter.totalMeasures)).length + 3)
-
-  return (
-    <span
-      className="font-mono-tabular inline-block h-[1.5em] text-right text-[11.5px] leading-[1.5em] text-[var(--fm-accent)] [contain:strict]"
-      style={{ width: `${measureCh}ch` }}
-    >
-      {`m.${m}`}
-    </span>
-  )
-})
-
 const TransportPlayButton: React.FC = React.memo(() => {
   const { actions } = useFermata()
   const { t } = useLocale()
@@ -406,7 +381,6 @@ export const FermataShell: React.FC = () => {
               {mastheadViews.map(({ pluginId, Component }) => (
                 <Component key={pluginId} bundle={bundle} ui={ui} />
               ))}
-              <HeaderMeasureBadge />
             </div>
           </header>
 

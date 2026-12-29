@@ -1,5 +1,4 @@
 import { act } from 'react'
-import { getMotifData } from '../plugins/motifs/motifData'
 import { getCommentary } from '../plugins/multi-level-commentary/commentaryData'
 import { createRoot } from 'react-dom/client'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
@@ -204,7 +203,7 @@ function makeNoopActions(ui: AppUIState): FermataActions {
 describe('commentarySchedule deterministic math', () => {
   it('estimates sensible clamped reading durations for Chinese and English commentary', () => {
     const bundle = makeTestBundle()
-    const enShort = estimateCommentaryReadSec(getCommentary(bundle)[0], 'beginner', getMotifData(bundle).motifs)
+    const enShort = estimateCommentaryReadSec(getCommentary(bundle)[0], 'beginner')
     expect(enShort).toBeGreaterThanOrEqual(8)
     expect(enShort).toBeLessThanOrEqual(22)
 
@@ -215,7 +214,7 @@ describe('commentarySchedule deterministic math', () => {
         body: '小提琴以明快的节奏奏出第一主题，随后木管声部轻柔应答，全乐队逐步推向高潮并转入属调。',
       },
     }
-    const zhDuration = estimateCommentaryReadSec(zhEntry, 'beginner', getMotifData(bundle).motifs)
+    const zhDuration = estimateCommentaryReadSec(zhEntry, 'beginner')
     expect(zhDuration).toBeGreaterThan(10)
     expect(zhDuration).toBeLessThan(18)
 
@@ -226,7 +225,7 @@ describe('commentarySchedule deterministic math', () => {
         body: 'word '.repeat(200),
       },
     }
-    expect(estimateCommentaryReadSec(hugeEntry, 'beginner', getMotifData(bundle).motifs)).toBe(22)
+    expect(estimateCommentaryReadSec(hugeEntry, 'beginner')).toBe(22)
   })
 
   it('computes anti-flicker hysteresis, repeat occurrences, and deterministic fade envelopes', () => {
@@ -238,7 +237,6 @@ describe('commentarySchedule deterministic math', () => {
       meter: bundle.meter,
       alignment: bundle.defaultAlignment.points,
       globalDelayMs: 0,
-      motifs: getMotifData(bundle).motifs,
       level: 'beginner',
       fixedHoldSec: 10,
     })
@@ -284,7 +282,6 @@ describe('commentarySchedule deterministic math', () => {
         { tick: 40 * 1920, m: 40, beat: 4, timeSec: 24 },
       ],
       globalDelayMs: 0,
-      motifs: getMotifData(bundle).motifs,
       level: 'beginner',
       fixedHoldSec: 10,
     })

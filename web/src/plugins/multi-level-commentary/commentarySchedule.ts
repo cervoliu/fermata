@@ -8,7 +8,6 @@ import type {
   CommentaryEntry,
   CommentaryLevel,
   MeterSpec,
-  MotifDef,
 } from '../../core/types'
 
 export const COMMENTARY_AUTOHIDE_SEC_MIN = 6
@@ -60,22 +59,18 @@ function countReadingUnits(text: string): { cjkChars: number; latinWords: number
 
 /**
  * Estimate a comfortable reading-while-listening hold duration (seconds) for a commentary card.
- * Accounts for CJK characters, English/Latin words, active motif items, and gaze-shift buffer.
+ * Accounts for CJK characters, English/Latin words, and a gaze-shift buffer.
  */
 export function estimateCommentaryReadSec(
   entry: CommentaryEntry,
-  level: CommentaryLevel,
-  motifs: readonly MotifDef[]
+  level: CommentaryLevel
 ): number {
   const content = level === 'beginner' ? entry.beginner : entry.advanced
   const primaryText = `${content.title ?? ''} ${content.body ?? ''}`
   const { cjkChars, latinWords } = countReadingUnits(primaryText)
 
-  const activeMotifs = motifs.filter((m) => entry.motifIds.includes(m.id))
-  const motifBonusSec = activeMotifs.length * 1.2
-
   // Comfortable reading-while-listening pace: ~6 CJK chars/s or ~3.2 English words/s + 3s gaze buffer
-  const rawSec = 3.0 + cjkChars / 6.0 + latinWords / 3.2 + motifBonusSec
+  const rawSec = 3.0 + cjkChars / 6.0 + latinWords / 3.2
   const clamped = Math.max(
     COMMENTARY_AUTOHIDE_AUTO_MIN_SEC,
     Math.min(COMMENTARY_AUTOHIDE_AUTO_MAX_SEC, rawSec)
@@ -100,7 +95,6 @@ interface BuildCommentaryScheduleParams {
   readonly meter: MeterSpec
   readonly alignment: readonly AlignmentPoint[]
   readonly globalDelayMs: number
-  readonly motifs: readonly MotifDef[]
   readonly level: CommentaryLevel
   /** Fixed hold duration in seconds, or `null` for automatic text-length estimation. */
   readonly fixedHoldSec: number | null
@@ -113,7 +107,7 @@ interface BuildCommentaryScheduleParams {
 export function buildCommentarySchedule(
   params: BuildCommentaryScheduleParams
 ): CommentaryOccurrence[] {
-  const { entries, timeline, meter, alignment, globalDelayMs, motifs, level, fixedHoldSec } = params
+  const { entries, timeline, meter, alignment, globalDelayMs, level, fixedHoldSec } = params
   if (entries.length === 0) return []
 
   interface DraftOccurrence {
@@ -190,7 +184,7 @@ export function buildCommentarySchedule(
     const holdSec =
       fixedHoldSec !== null && Number.isFinite(fixedHoldSec)
         ? Math.max(COMMENTARY_AUTOHIDE_SEC_MIN, Math.min(COMMENTARY_AUTOHIDE_SEC_MAX, fixedHoldSec))
-        : estimateCommentaryReadSec(d.entry, level, motifs)
+        : estimateCommentaryReadSec(d.entry, level)
 
     // Anti-flicker hysteresis: never hide if the next commentary switch arrives within MIN_GAP_SEC
     const shouldHide =

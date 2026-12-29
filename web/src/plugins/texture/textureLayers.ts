@@ -25,9 +25,7 @@ export interface TextureLayer {
   /** Staves that define the layer (the motif's own staves, or the grouped accompaniment). */
   readonly staves: readonly StaffRef[]
   /** Staves following a motif line: doubling it, or moving with it in parallel. */
-  readonly joined: readonly { readonly ref: StaffRef; readonly doubling: boolean }[]
-  /** Bass only: every staff doubles every other at the unison or octave. */
-  readonly unison?: boolean
+  readonly joined: readonly StaffRef[]
 }
 
 /** Layers are grouped on what sounds from just before now to a few seconds ahead. */
@@ -97,7 +95,7 @@ export function buildTextureLayers(
 
   const used = new Set<StaffRef>()
   const layers: TextureLayer[] = []
-  const motifLayers = new Map<string, { motif: MotifDef; staves: StaffRef[]; joined: { ref: StaffRef; doubling: boolean }[] }>()
+  const motifLayers = new Map<string, { motif: MotifDef; staves: StaffRef[]; joined: StaffRef[] }>()
   const active = motifSpans
     .filter((o) => o.s0 <= now && now < o.s1)
     .sort((a, b) => Number(a.motif.tier === 'secondary') - Number(b.motif.tier === 'secondary') || a.s0 - b.s0)
@@ -118,7 +116,7 @@ export function buildTextureLayers(
       const parallel = layer.staves.some((t) => S(t).onsets.size >= 2 && homorhythm(r, t))
       if (doubling || parallel || parts.has(st.part)) {
         used.add(r)
-        layer.joined.push({ ref: r, doubling })
+        layer.joined.push(r)
       }
     }
     layers.push({ kind: 'motif', ...layer })
@@ -129,14 +127,7 @@ export function buildTextureLayers(
   const accomp = rest.filter((r) => S(r).meanMidi >= BASS_MEAN_MIDI)
   const bass = rest.filter((r) => S(r).meanMidi < BASS_MEAN_MIDI)
   if (accomp.length > 0) layers.push({ kind: 'accomp', staves: accomp, joined: [] })
-  if (bass.length > 0) {
-    layers.push({
-      kind: 'bass',
-      staves: bass,
-      joined: [],
-      unison: bass.length > 1 && bass.every((a) => bass.every((b) => a === b || doubles(a, b))),
-    })
-  }
+  if (bass.length > 0) layers.push({ kind: 'bass', staves: bass, joined: [] })
   const perc = live.filter((st) => st.unpitched).map((st) => st.ref)
   if (perc.length > 0) layers.push({ kind: 'perc', staves: perc, joined: [] })
   return layers
@@ -145,6 +136,6 @@ export function buildTextureLayers(
 /** A stable identity for a layer list, so views re-render only when the grouping changes. */
 export function layersKey(layers: readonly TextureLayer[]): string {
   return layers
-    .map((l) => `${l.kind}:${l.motif?.id ?? ''}:${l.staves.join(',')}+${l.joined.map((j) => j.ref).join(',')}${l.unison ? '=' : ''}`)
+    .map((l) => `${l.kind}:${l.motif?.id ?? ''}:${l.staves.join(',')}+${l.joined.join(',')}`)
     .join('|')
 }

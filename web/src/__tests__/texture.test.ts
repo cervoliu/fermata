@@ -57,7 +57,7 @@ describe('texture layers', () => {
   it('groups the motif with its doubling, then accompaniment, bass and percussion', () => {
     const layers = buildTextureLayers(staves, [{ motif, staves: ['P1'], s0: 0, s1: 2 }], 0.1)
     expect(layers.map((l) => l.kind)).toEqual(['motif', 'accomp', 'bass', 'perc'])
-    expect(layers[0]).toMatchObject({ staves: ['P1'], joined: [{ ref: 'P2', doubling: true }] })
+    expect(layers[0]).toMatchObject({ staves: ['P1'], joined: ['P2'] })
     expect(layers[1].staves).toEqual(['P3'])
     expect(layers[2].staves).toEqual(['P4', 'P5'])
     expect(layers[3].staves).toEqual(['P6'])

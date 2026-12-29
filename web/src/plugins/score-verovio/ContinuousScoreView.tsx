@@ -410,6 +410,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 }) => {
   const { controller, actions, surface } = useFermata()
   const { scoreLayers, directorCueSets, framing } = usePluginHost()
+  // A later paged view (or no score) must not inherit this view's directed framing.
+  useEffect(() => () => framing.set(null), [framing])
   const captureCoordinator = useCaptureCoordinator()
   const isCaptureSurface = surface === 'capture'
   const { scrollFraming, overviewStaffPx } = ui

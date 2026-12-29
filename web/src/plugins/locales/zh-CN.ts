@@ -48,7 +48,6 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'texture.accomp': '伴奏',
   'texture.bass': '低音',
   'texture.perc': '打击',
-  'texture.inOctaves': '八度齐奏',
   'settings.sectionMotifs': '动机',
   'settings.sectionCommentary': '导赏侧栏',
   'settings.commentaryLevel': '深度',
@@ -76,7 +75,6 @@ export const ZH_CN_MESSAGES: UIMessages = {
   'commentary.fontSmaller': '缩小导赏字号',
   'commentary.fontLarger': '放大导赏字号',
   'commentary.refs': '参考：',
-  'commentary.activeMotifs': '本段动机',
   'commentary.focusParts': '当前聚焦声部',
 
 

@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
-import { getMotifData } from '../motifs/motifData'
 import { getCommentary } from './commentaryData'
 import { PluginProps, RenderFrame } from '../../core/types'
 import { useFermata, usePlaybackSelector } from '../../core/context'
@@ -33,7 +32,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
     [bundle.meter, activeRec?.segments]
   )
   const entries = getCommentary(bundle)
-  const { motifs } = getMotifData(bundle)
   const schedule = useMemo(
     () =>
       buildCommentarySchedule({
@@ -42,7 +40,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
         meter: bundle.meter,
         alignment: activeRec?.alignment ?? bundle.defaultAlignment.points,
         globalDelayMs: ui.globalDelayMs,
-        motifs,
         level: ui.commentaryLevel,
         fixedHoldSec: ui.commentaryAutoHideSec,
       }),
@@ -50,7 +47,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
       entries,
       bundle.meter,
       bundle.defaultAlignment.points,
-      motifs,
       timeline,
       activeRec?.alignment,
       ui.globalDelayMs,
@@ -165,11 +161,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
     return controller.subscribe(applyFrameVisibility)
   }, [controller, applyFrameVisibility])
 
-  const activeMotifs = useMemo(() => {
-    if (!activeEntry) return []
-    return motifs.filter((m) => activeEntry.motifIds.includes(m.id))
-  }, [motifs, activeEntry])
-
   if (!activeEntry) return null
 
   const content =
@@ -178,7 +169,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
   const scale = ui.commentaryFontScale || 1.0
   const headingPx = Number((21 * scale).toFixed(1))
   const bodyPx = Number((15 * scale).toFixed(1))
-  const subPx = Number((12.5 * scale).toFixed(1))
 
   const focusLabels = (() => {
     const { instruments, families } = activeEntry.focus
@@ -267,44 +257,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
               </div>
             )}
 
-          {/* Active motifs in this passage (pure editorial annotation) */}
-          {activeMotifs.length > 0 && (
-            <div className="mt-7">
-              <div className="mb-2.5 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
-                {t('commentary.activeMotifs')}
-              </div>
-              <div className="flex flex-col gap-3">
-                {activeMotifs.map((motif) => (
-                  <div key={motif.id} className="flex items-start gap-2.5 text-left">
-                    <span
-                      className="mt-[7px] inline-block h-[7px] w-[7px] shrink-0 rounded-full"
-                      style={{ backgroundColor: motif.color }}
-                    />
-                    <div>
-                      <div
-                        className="flex flex-wrap items-baseline gap-x-1.5 font-medium text-[var(--fm-ink)]"
-                        style={{ fontSize: `${Number((subPx + 1).toFixed(1))}px` }}
-                      >
-                        <span className="text-[var(--fm-ink-secondary)]">
-                          {motif.code}
-                        </span>
-                        <span className="text-[var(--fm-ink-muted)]" aria-hidden="true">
-                          ·
-                        </span>
-                        <span>{motif.name}</span>
-                      </div>
-                      <div
-                        className="mt-0.5 font-normal leading-[1.72] tracking-[0.015em] text-[var(--fm-ink-muted)]"
-                        style={{ fontSize: `${subPx}px` }}
-                      >
-                        {motif.description}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
 
         {/* Bottom focus parts & historical note */}

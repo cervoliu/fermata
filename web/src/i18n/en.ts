@@ -41,7 +41,6 @@ export const EN_MESSAGES = {
   'texture.accomp': 'Accomp.',
   'texture.bass': 'Bass',
   'texture.perc': 'Perc.',
-  'texture.inOctaves': 'in octaves',
   'settings.sectionMotifs': 'Motifs',
   'settings.sectionCommentary': 'Commentary',
   'settings.commentaryLevel': 'Level',
@@ -69,7 +68,6 @@ export const EN_MESSAGES = {
   'commentary.fontSmaller': 'Decrease commentary font size',
   'commentary.fontLarger': 'Increase commentary font size',
   'commentary.refs': 'Refs: ',
-  'commentary.activeMotifs': 'Motifs in this passage',
   'commentary.focusParts': 'Focus instruments',
 
 

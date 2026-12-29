@@ -171,7 +171,7 @@ export const TexturePanel: React.FC<PluginProps> = React.memo(({ bundle, ui }) =
       const layers = buildTextureLayers(timedList, motifSpans, tickToTime(f.perfTick, alignment))
       const framed = framing.framedAt(f.perfTick)
       const off = new Set(
-        layers.flatMap((l) => [...l.staves, ...l.joined.map((j) => j.ref)]).filter((r) => framed !== null && !framed.has(r))
+        layers.flatMap((l) => [...l.staves, ...l.joined]).filter((r) => framed !== null && !framed.has(r))
       )
       return { layers, off, key: `${layersKey(layers)}#${[...off].join(',')}` }
     },
@@ -195,15 +195,15 @@ export const TexturePanel: React.FC<PluginProps> = React.memo(({ bundle, ui }) =
     if (width > 0) captureCoordinator?.reportViewReady(TEXTURE_PLUGIN_ID)
   }, [captureCoordinator, width])
 
-  /** Names in layer order, one per part, lighter when the director keeps that staff off screen. */
-  const nameList = (refs: readonly StaffRef[], skip: readonly StaffRef[] = []) => {
-    const seen = new Set<string>(skip.map((r) => names.get(r) ?? r))
+  /** The layer's instruments, one name per part, lighter when the director keeps that staff off screen. */
+  const nameList = (layer: TextureLayer) => {
+    const seen = new Set<string>()
     const items: Array<{ name: string; off: boolean }> = []
-    for (const r of refs) {
-      const name = names.get(r) ?? r
+    for (const ref of [...layer.staves, ...layer.joined]) {
+      const name = names.get(ref) ?? ref
       if (seen.has(name)) continue
       seen.add(name)
-      items.push({ name, off: view.off.has(r) })
+      items.push({ name, off: view.off.has(ref) })
     }
     return items.map((it, i) => (
       <React.Fragment key={it.name}>
@@ -247,17 +247,10 @@ export const TexturePanel: React.FC<PluginProps> = React.memo(({ bundle, ui }) =
                   )}
                   {layer.kind !== 'perc' && (
                     <div className={layer.motif ? 'mt-[3px]' : ''}>
-                      {nameList(layer.staves)}
-                      {layer.joined.some((j) => !layer.staves.some((r) => names.get(r) === names.get(j.ref))) && (
-                        <span className="text-[var(--fm-ink-muted)]">
-                          <span className="text-[var(--fm-ink-faint)]">　＋ </span>
-                          {nameList(layer.joined.map((j) => j.ref), layer.staves)}
-                        </span>
-                      )}
-                      {layer.unison && <span className="text-[var(--fm-ink-muted)]">　{t('texture.inOctaves')}</span>}
+                      {nameList(layer)}
                     </div>
                   )}
-                  {layer.kind === 'perc' && <div>{nameList(layer.staves)}</div>}
+                  {layer.kind === 'perc' && <div>{nameList(layer)}</div>}
                 </div>
               </div>
               <div className="mt-2">
