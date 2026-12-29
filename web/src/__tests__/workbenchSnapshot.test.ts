@@ -46,9 +46,6 @@ function concertUi(overrides: Partial<AppUIState> = {}): AppUIState {
     showMotifOverlay: true,
     sidebarOpen: true,
     sidebarWidth: 360,
-    beatmapOpen: false,
-    beatmapHeight: 40,
-    beatmapColorBy: 'family',
     commentaryFontScale: 1,
     calibratorOpen: false,
     lyricsOpen: false,
@@ -84,13 +81,13 @@ describe('buildWorkbenchSnapshot', () => {
       scoreEditionByMode: { scroll: 'full', paged: 'full' },
       sidebarOpen: false,
       showMotifOverlay: false,
-      beatmapOpen: true,
+      commentaryFontScale: 1.2,
       scrollFraming: 'overview',
     })
     const text = buildWorkbenchSnapshot({ ...base, ui, recording: demo })
     expect(text).toContain('recording none (silent demo clock)')
     expect(text).toContain('view broadcast (export stage 1920x1080, score area 1100x760) · paged · full · overview')
-    expect(text).toContain('preset clean-paged (differs: beatmapOpen true)')
+    expect(text).toContain('preset clean-paged (differs: commentaryFontScale 1.2)')
     expect(text).toContain('--silent --preset clean-paged --edition full --locale zh-CN')
     expect(text).not.toContain('rec=')
   })

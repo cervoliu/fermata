@@ -2,25 +2,24 @@ import React, { useLayoutEffect } from 'react'
 import { PluginProps } from '../../core/types'
 import { usePlaybackSelector } from '../../core/context'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
+import { getLyrics } from './lyricsData'
 
 /**
  * Composable Vocal/Choral Lyrics Plugin (Audio + Score + Lyrics three-way sync).
  * Enabled declaratively in work.json for vocal movements (e.g. Mahler 2 Mvt. 4/5, Beethoven 9 Mvt. 4).
  */
-export const VocalLyricsPlugin: React.FC<PluginProps> = React.memo(({ bundle }) => {
+export const VocalLyricsPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const captureCoordinator = useCaptureCoordinator()
-  const activeIdx = usePlaybackSelector((f) => {
-    if (bundle.lyrics.length === 0) return -1
-    return bundle.lyrics.findIndex((l) => f.m >= l.mStart && f.m <= l.mEnd)
-  })
+  const lyrics = getLyrics(bundle)
+  const activeIdx = usePlaybackSelector((f) => lyrics.findIndex((l) => f.m >= l.mStart && f.m <= l.mEnd))
 
   useLayoutEffect(() => {
     captureCoordinator?.notifyLayoutInvalidated()
   }, [captureCoordinator, activeIdx])
 
-  const activeLine = activeIdx >= 0 ? bundle.lyrics[activeIdx] : null
+  const activeLine = activeIdx >= 0 ? lyrics[activeIdx] : null
 
-  if (!activeLine) return null
+  if (!ui.lyricsOpen || !activeLine) return null
 
   return (
     <div className="bg-[var(--fm-paper-elevated)] px-6 py-2.5 text-center">

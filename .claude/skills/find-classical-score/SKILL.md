@@ -5,7 +5,7 @@ description: Search, evaluate, and verify the most trustworthy machine-readable 
 
 # Find Classical Score (`find-classical-score`)
 
-Search for the **most trustworthy** machine-readable symbolic classical score compatible with `fermata` (Verovio WASM + BeatMap + SyncToolbox DTW alignment), lock authoritative IMSLP PDF references, and **mandatory-audit every acquired candidate before ingestion or study-score reduction**.
+Search for the **most trustworthy** machine-readable symbolic classical score compatible with `fermata` (Verovio WASM + SyncToolbox DTW alignment), lock authoritative IMSLP PDF references, and **mandatory-audit every acquired candidate before ingestion or study-score reduction**.
 
 Full background research: [docs/classical-resources.md](../../../docs/classical-resources.md).
 
@@ -63,7 +63,7 @@ Search `imslp.org` **regardless** of Tier 1–2 hits:
 
 ## 3. Mandatory Candidate Audit & Ingestion Gate (`fermata`)
 
-**Every acquired candidate score MUST pass all six checks below BEFORE running `prepare_score.py`, authoring guides, or aligning audio.** If defects are found, fix them in the canonical `full.mxl` first (or reject the candidate for a better source) so downstream Study Score, BeatMap, alignment, and rendering inherit clean data.
+**Every acquired candidate score MUST pass all six checks below BEFORE running `prepare_score.py`, authoring guides, or aligning audio.** If defects are found, fix them in the canonical `full.mxl` first (or reject the candidate for a better source) so downstream Study Score, alignment, and rendering inherit clean data.
 
 ### Step 3.1: Convert & Inspect Provenance
 - Convert `.mscz` or `.mid` via local MuseScore Studio CLI:

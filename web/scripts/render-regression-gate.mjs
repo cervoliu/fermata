@@ -218,24 +218,22 @@ function makeGateSnapshot(fixture, durationSec) {
         { id: 'sec-a', label: 'Exposition', shortLabel: 'A', key: 'C', mStart: 1, mEnd: half, tickStart: 0, tickEnd: totalTicks / 2, color: '#2c5a7a', subs: [] },
         { id: 'sec-b', label: 'Development', shortLabel: 'B', key: 'G', mStart: half + 1, mEnd: totalMeasures, tickStart: totalTicks / 2, tickEnd: totalTicks, color: '#8f4f32', subs: [] },
       ],
-      motifs: [],
-      commentary: [
-        {
-          id: 'c1', sectionId: 'sec-a', tickStart: 0, tickEnd: totalTicks / 2, mStart: 1, mEnd: half, motifIds: [],
-          focus: { families: ['woodwinds'], instruments: ['flute'] },
-          beginner: { title: 'Opening Winds', body: 'Flute and cello frame the opening bars.' },
-          advanced: { title: 'Opening Winds', body: 'Flute and cello frame the opening bars.' },
-        },
-        {
-          id: 'c2', sectionId: 'sec-b', tickStart: totalTicks / 2, tickEnd: totalTicks, mStart: half + 1, mEnd: totalMeasures, motifIds: [],
-          focus: { families: ['brass'], instruments: ['horn'] },
-          beginner: { title: 'Middle Entry', body: 'Clarinet and horn enter in the middle register.' },
-          advanced: { title: 'Middle Entry', body: 'Clarinet and horn enter in the middle register.' },
-        },
-      ],
-      beatmapFamilies: [],
-      beatmapEvents: [],
-      lyrics: [],
+      plugins: {
+        'multi-level-commentary': [
+          {
+            id: 'c1', sectionId: 'sec-a', tickStart: 0, tickEnd: totalTicks / 2, mStart: 1, mEnd: half, motifIds: [],
+            focus: { families: ['woodwinds'], instruments: ['flute'] },
+            beginner: { title: 'Opening Winds', body: 'Flute and cello frame the opening bars.' },
+            advanced: { title: 'Opening Winds', body: 'Flute and cello frame the opening bars.' },
+          },
+          {
+            id: 'c2', sectionId: 'sec-b', tickStart: totalTicks / 2, tickEnd: totalTicks, mStart: half + 1, mEnd: totalMeasures, motifIds: [],
+            focus: { families: ['brass'], instruments: ['horn'] },
+            beginner: { title: 'Middle Entry', body: 'Clarinet and horn enter in the middle register.' },
+            advanced: { title: 'Middle Entry', body: 'Clarinet and horn enter in the middle register.' },
+          },
+        ],
+      },
     },
     score: {
       edition: 'full',
@@ -263,9 +261,6 @@ function makeGateSnapshot(fixture, durationSec) {
       showMotifOverlay: false,
       sidebarOpen: false,
       sidebarWidth: 360,
-      beatmapOpen: false,
-      beatmapHeight: 68,
-      beatmapColorBy: 'family',
       commentaryFontScale: 1,
       lyricsOpen: false,
       scrollFraming: 'directed',

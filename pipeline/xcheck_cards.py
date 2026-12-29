@@ -3,8 +3,8 @@
 
 Validates:
   - Non-empty numeric measures, contiguous non-overlapping form sections & sub-sections
-  - Unique IDs across form sections, sub-sections, motifs, motif occurrences, commentary entries, beatmap families
-  - Valid sectionId, motifIds, beatmap familyId, and semantic targets (families + instruments)
+  - Unique IDs across form sections, sub-sections, motifs, motif occurrences, commentary entries
+  - Valid sectionId, motifIds, and semantic targets (families + instruments)
   - Ground-truth score note-presence invariants against the canonical score (work.json paths.score)
   - Strict per-entity text-field ALLOWLIST validation for all `i18n/<locale>.json` sidecar overlays
     (hard-failing on any structural key, unknown/orphan ID, or invalid value type).
@@ -152,7 +152,7 @@ def classify_part(part_name: str) -> tuple[str | None, str]:
 
 
 WORK_OVERLAY_KEYS = {"title", "subtitle", "composer", "edition"}
-MVT_OVERLAY_TOP_KEYS = {"movement", "parts", "beatmapFamilies", "form", "motifs", "commentary", "lyrics"}
+MVT_OVERLAY_TOP_KEYS = {"movement", "parts", "form", "motifs", "commentary", "lyrics"}
 MVT_INFO_KEYS = {"title", "keySignature", "historicalNote", "demoRecordingLabel"}
 FORM_SEC_KEYS = {"label", "shortLabel", "key"}
 FORM_SUB_KEYS = {"label", "basis"}
@@ -213,7 +213,6 @@ def check_unique(id_val: str, seen: set[str], ctx: str, issues: list[str]) -> No
 def validate_mvt_overlay(
     ov_path: Path,
     part_ids: set[str],
-    family_ids: set[str],
     form_ids: set[str],
     sub_ids: set[str],
     motif_spans_by_motif: dict[str, set[str]],
@@ -243,16 +242,6 @@ def validate_mvt_overlay(
                     issues.append(f"overlay {ctx}.parts: orphan partId '{pid}'")
                 if not isinstance(val, str):
                     issues.append(f"overlay {ctx}.parts.{pid}: expected string")
-
-    if "beatmapFamilies" in data:
-        if not isinstance(data["beatmapFamilies"], dict):
-            issues.append(f"overlay {ctx}.beatmapFamilies: expected object")
-        else:
-            for fid, val in data["beatmapFamilies"].items():
-                if fid not in family_ids:
-                    issues.append(f"overlay {ctx}.beatmapFamilies: orphan familyId '{fid}'")
-                if not isinstance(val, str):
-                    issues.append(f"overlay {ctx}.beatmapFamilies.{fid}: expected string")
 
     if "form" in data:
         f_ov = data["form"]
@@ -361,7 +350,6 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
     form_path = mvt_dir / "guide/form.json"
     commentary_path = mvt_dir / "guide/commentary.json"
     motifs_path = mvt_dir / "guide/motifs.json"
-    beatmap_path = mvt_dir / "guide/beatmap.json"
 
     root = parse_musicxml_root(score_path)
 
@@ -718,25 +706,6 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
                             )
                             break
 
-    family_ids: set[str] = set()
-    if beatmap_path.exists():
-        bm = json.loads(beatmap_path.read_text(encoding="utf-8"))
-        for err in validate_against_schema(bm, "guide.schema.json", def_name="BeatMapFile"):
-            issues.append(f"schema beatmap.json: {err}")
-        for fam in bm.get("families", []):
-            check_unique(fam.get("id", ""), family_ids, "beatmap family", issues)
-        for ev in bm.get("events", []):
-            if not isinstance(ev, dict):
-                continue
-            if ev.get("familyId") not in family_ids:
-                issues.append(f"beatmap event: unknown familyId '{ev.get('familyId')}'")
-            if ev.get("motifId") and ev["motifId"] not in motif_ids:
-                issues.append(f"beatmap event: unknown motifId '{ev.get('motifId')}'")
-            ev_s = ev.get("mStart")
-            ev_e = ev.get("mEnd")
-            if not isinstance(ev_s, int) or not isinstance(ev_e, int) or ev_s > ev_e or ev_s < min_m or ev_e > max_m:
-                issues.append(f"beatmap event: invalid range m.{ev_s}-{ev_e}")
-
     raw_entries = commentary_doc.get("entries") if isinstance(commentary_doc, dict) else None
     entries: list[Any] = raw_entries if isinstance(raw_entries, list) else []
     commentary_ids: set[str] = set()
@@ -795,7 +764,6 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
             validate_mvt_overlay(
                 ov_file,
                 part_ids,
-                family_ids,
                 form_ids,
                 sub_ids,
                 motif_occs_by_motif,

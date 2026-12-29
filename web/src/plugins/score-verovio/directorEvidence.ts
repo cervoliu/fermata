@@ -14,7 +14,6 @@ import {
   NOTE_FLAG_SOLO,
   NOTE_FLAG_TREMOLO,
   NOTE_FLAG_TIE_STOP,
-  NOTE_FLAG_UNPITCHED,
 } from './occurrencePassageModel'
 import { DIRECTED_TIER_STAFF_PX, type PlacementSolver } from './placementSolver'
 import { createPchipScrollCamera, type CameraKnot } from './scrollCamera'
@@ -669,11 +668,9 @@ export function buildGapEvidenceAndKnots(
         if (ov <= 1e-12) continue
         notes[a].push(ev)
         soundingArr[a][b] = 1
-        if (ev.midi >= 0 && !(ev.flags & NOTE_FLAG_UNPITCHED)) {
-          midiSum[a][b] += ev.midi
-          midiCnt[a][b]++
-          pcMask[a][b] |= 1 << (((ev.midi % 12) + 12) % 12)
-        }
+        midiSum[a][b] += ev.midi
+        midiCnt[a][b]++
+        pcMask[a][b] |= 1 << (((ev.midi % 12) + 12) % 12)
         if (onsetTickSig[a][b] < 0) onsetTickSig[a][b] = ev.onTick
         if (ev.dyn > dynMax[a][b]) dynMax[a][b] = ev.dyn
         flagsOr[a][b] |= ev.flags
@@ -731,7 +728,6 @@ export function buildGapEvidenceAndKnots(
 
       for (const b of active) {
         const fl = flagsOr[a][b]
-        const isUnp = (fl & NOTE_FLAG_UNPITCHED) !== 0
         const cont4 = (integral(wHi4, right, b) - integral(wLo4, left, b)) / winDur4
         const ent = model.barEntropy[seq * B + b] ?? 0
         const pvar = model.barPitchVar[seq * B + b] ?? 0
@@ -752,8 +748,7 @@ export function buildGapEvidenceAndKnots(
           0.59 * ((fl & NOTE_FLAG_EXPRESSIVE) || model.barExpr[seq * B + b] ? 1 : 0) +
           1.68 * ((fl & NOTE_FLAG_SOLO) || model.barSolo[seq * B + b] ? 1 : 0) -
           0.67 * ((fl & NOTE_FLAG_PIZZ) ? 1 : 0) -
-          0.43 * ((fl & NOTE_FLAG_TREMOLO) ? 1 : 0) -
-          (isUnp ? 1.08 : 0)
+          0.43 * ((fl & NOTE_FLAG_TREMOLO) ? 1 : 0)
       }
       // A bounded independent score prior keeps a soft melodic line valuable
       // even when masked. Do not z-clip the physical component.
@@ -767,10 +762,10 @@ export function buildGapEvidenceAndKnots(
     const find = (x: number): number => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x] } return x }
     for (let i = 0; i < active.length; i++) {
       const bi = active[i]
-      if ((flagsOr[a][bi] & NOTE_FLAG_UNPITCHED) !== 0 || pcMask[a][bi] === 0) continue
+      if (pcMask[a][bi] === 0) continue
       for (let j = i + 1; j < active.length; j++) {
         const bj = active[j]
-        if ((flagsOr[a][bj] & NOTE_FLAG_UNPITCHED) !== 0 || pcMask[a][bj] === 0) continue
+        if (pcMask[a][bj] === 0) continue
         if (Math.abs(onsetTickSig[a][bi] - onsetTickSig[a][bj]) > 60) continue
         const inter = pop12(pcMask[a][bi] & pcMask[a][bj])
         const uni = pop12(pcMask[a][bi] | pcMask[a][bj])

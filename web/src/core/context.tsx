@@ -3,7 +3,6 @@ import {
   AlignmentPoint,
   AppMode,
   AppUIState,
-  BeatMapColorBy,
   CommentaryLevel,
   MovementBundle,
   PresentationSurface,
@@ -33,9 +32,6 @@ export interface FermataActions {
   toggleMotifOverlay: () => void
   toggleSidebar: () => void
   setSidebarWidth: (widthPx: number) => void
-  toggleBeatmap: () => void
-  setBeatmapHeight: (heightPx: number) => void
-  setBeatmapColorBy: (mode: BeatMapColorBy) => void
   setCommentaryFontScale: (scale: number) => void
   toggleCalibrator: () => void
   toggleLyrics: () => void

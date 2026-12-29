@@ -8,7 +8,6 @@ export type CommentaryLevel = 'beginner' | 'advanced'
 export type ScoreScrollMode = 'scroll' | 'paged'
 export type ScrollFramingMode = 'overview' | 'directed'
 export type ScoreEdition = 'condensed' | 'full'
-export type BeatMapColorBy = 'family' | 'motif'
 
 export interface ScoreShellBridge {
   currentPage: number
@@ -88,10 +87,13 @@ export type MotifRole =
   | 'coda'
 
 export type PluginSlot =
+  | 'masthead'
+  | 'side-left'
   | 'stage-main'
   | 'stage-aux'
   | 'side-right'
   | 'bottom-timeline'
+  | 'settings'
 
 export interface MeterChange {
   /** Canonical Urtext measure where the new meter takes effect (1 <= m <= totalMeasures; m = 1 only with pickup m = 0). */
@@ -192,7 +194,7 @@ export interface MotifOccurrence {
   staves?: StaffRef[]
   /** Optional MusicXML `<voice>` filter per StaffRef (`{ "P14#1": ["1"] }`). */
   voices?: Record<StaffRef, string[]>
-  /** Canonical semantic target derived from `staves` (used for condensed score & BeatMap projection). */
+  /** Canonical semantic target derived from `staves` (used for the condensed score and semantic fallbacks). */
   target: SemanticTarget
   role?: MotifRole
   note?: string
@@ -203,6 +205,8 @@ export interface MotifOccurrence {
 export interface MotifDef {
   id: string
   code: string
+  /** `secondary`: a local melodic line — notehead ink only, never a director cue. Absent = primary. */
+  tier?: 'primary' | 'secondary'
   name: string
   color: string
   description: string
@@ -242,23 +246,6 @@ export interface LyricLine {
   translation: string
 }
 
-export interface BeatMapFamily {
-  id: string
-  label: string
-  color: string
-}
-
-export interface BeatMapEvent {
-  mStart: number
-  mEnd: number
-  tickStart: number
-  tickEnd: number
-  familyId: string
-  intensity: number // 0.1 - 1.0
-  articulation: 'legato' | 'pizz' | 'spiccato' | 'triplet' | 'accent'
-  motifId?: string
-}
-
 export interface WorkCatalogEntry {
   workId: string
   title: string
@@ -295,11 +282,9 @@ export interface WorkManifest {
       /** Display-only condensed score from condense_score.py (Condensed view). */
       condensedScore: string
       form: string
-      motifs: string
-      commentary: string
       alignment: string
-      beatmap?: string
-      lyrics?: string
+      /** Plugin data files, keyed by each plugin's `PluginDataSpec.key` (`motifs`, `commentary`, `lyrics`). */
+      [pluginDataKey: string]: string
     }
   }>
 }
@@ -412,13 +397,8 @@ export interface MovementBundle {
   fullScoreUrl?: string
   partLabels: Record<string, string>
   form: FormSection[]
-  motifs: MotifDef[]
-  /** 16-hex structural fingerprint of the authoritative full-score roster bound to `motifs`. */
-  motifStaffRosterHash?: string
-  commentary: CommentaryEntry[]
-  beatmapFamilies: BeatMapFamily[]
-  beatmapEvents: BeatMapEvent[]
-  lyrics: LyricLine[]
+  /** Compiled movement data of each enabled plugin that declares `data`, keyed by plugin id. */
+  plugins: Readonly<Record<string, unknown>>
   /** Optional curated or agent-authored score direction timeline (`guide/direction.json`). */
   direction?: DirectionFile
   defaultAlignment: AlignmentFile
@@ -442,10 +422,6 @@ export interface RenderFrame {
   recordingId: string
 }
 
-export const BEATMAP_HEIGHT_MIN = 15
-export const BEATMAP_HEIGHT_MAX = 80
-export const BEATMAP_HEIGHT_DEFAULT = 40
-
 export const COMMENTARY_AUTOHIDE_DEFAULT = true
 export const COMMENTARY_AUTOHIDE_SEC_MIN = 6
 export const COMMENTARY_AUTOHIDE_SEC_MAX = 30
@@ -465,9 +441,6 @@ export interface AppUIState {
   showMotifOverlay: boolean
   sidebarOpen: boolean
   sidebarWidth: number
-  beatmapOpen: boolean
-  beatmapHeight: number
-  beatmapColorBy: BeatMapColorBy
   commentaryFontScale: number
   calibratorOpen: boolean
   lyricsOpen: boolean
@@ -481,9 +454,69 @@ export interface PluginProps {
   ui: AppUIState
 }
 
+/**
+ * Notes a plugin wants inked on the score: every note whose onset lies in `[tickStart, tickEnd)` (score ticks)
+ * on the given staves. `staves`/`voices` are exact only when the layer's `rosterHash` matches the rendered
+ * score's roster; otherwise the span falls back to its semantic `target`.
+ */
+export interface ScoreInkSpan {
+  readonly tickStart: number
+  readonly tickEnd: number
+  readonly staves?: readonly StaffRef[]
+  readonly voices?: Readonly<Record<StaffRef, readonly string[]>>
+  readonly target: SemanticTarget
+  readonly color: string
+  /** Ink only the noteheads (stems, beams and chord structure keep ordinary ink). */
+  readonly headOnly?: boolean
+}
+
+/** One plugin's score ink. When spans overlap on a note, the earlier span (and earlier layer) wins. */
+export interface ScoreAnnotationLayer {
+  readonly rosterHash?: string
+  readonly spans: readonly ScoreInkSpan[]
+}
+
+/**
+ * A score span the director should keep on screen (ADR-2 hard clauses and mandatory knots).
+ * Same staff binding rule as `ScoreInkSpan`; `weight` scales the cue's priority.
+ */
+export interface DirectorCue {
+  readonly id: string
+  readonly tickStart: number
+  readonly tickEnd: number
+  readonly staves?: readonly StaffRef[]
+  readonly target: SemanticTarget
+  readonly weight: number
+}
+
+export interface DirectorCueSet {
+  readonly rosterHash?: string
+  readonly cues: readonly DirectorCue[]
+}
+
+/** A plugin's own movement file: `work.json` `paths[key]`, and the movement locale overlay's `[key]` slice. */
+export interface PluginDataSpec {
+  readonly key: string
+  /** Compile the parsed file; `raw` is `undefined` when the movement declares no path for `key`. */
+  load(raw: unknown, meter: MeterSpec): unknown
+  /** Apply the text-only locale overlay slice to compiled data. */
+  localize?(data: unknown, overlay: unknown): unknown
+}
+
 export interface FermataPlugin {
   id: string
   name: string
-  slot: PluginSlot
-  Component: ComponentType<PluginProps>
+  data?: PluginDataSpec
+  /** Data derived from the canonical full score (`paths.score`), computed once when the movement loads. */
+  scoreData?: (fullScoreXml: string, meter: MeterSpec) => unknown
+  /** False hides every view of the plugin for this movement (e.g. no content); default true. */
+  active?: (bundle: MovementBundle) => boolean
+  /** Views this plugin contributes, keyed by the shell slot that renders them. */
+  views: Partial<Record<PluginSlot, ComponentType<PluginProps>>>
+  /** Capture views that must report ready (`CaptureCoordinator.reportViewReady`) before a frame is taken. */
+  captureViews?: (bundle: MovementBundle, ui: AppUIState) => string[]
+  /** Ink this plugin paints on the score; return the same object for unchanged inputs. */
+  scoreLayer?: (bundle: MovementBundle, ui: AppUIState) => ScoreAnnotationLayer | null
+  /** Spans this plugin asks the director to show; return the same object for an unchanged bundle. */
+  directorCues?: (bundle: MovementBundle) => DirectorCueSet | null
 }

@@ -126,10 +126,6 @@
           "items": { "$ref": "#/$defs/IrregularBar" }
         }
       }
-    },
-    "Articulation": {
-      "type": "string",
-      "enum": ["legato", "pizz", "spiccato", "triplet", "accent"]
     }
   }
 }

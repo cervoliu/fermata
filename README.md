@@ -10,7 +10,7 @@ An open, local-first framework for interactive classical music score synchroniza
 
 ![fermata workbench preview](docs/preview.webp)
 
-*Continuous scrolling full orchestral score with v3 directed framing and adaptive staff condensation, active-note and motif highlighting, orchestral BeatMap ribbon, two-level form timeline, and collapsible commentary sidebar (shown here in 16:9 Broadcast stage with a user-supplied recording).*
+*Continuous scrolling full orchestral score with v3 directed framing and adaptive staff condensation, active-note and motif highlighting, two-level form timeline, and collapsible commentary sidebar (shown here in 16:9 Broadcast stage with a user-supplied recording).*
 
 ---
 
@@ -22,7 +22,6 @@ An open, local-first framework for interactive classical music score synchroniza
 - **Multi-recording audio synchronization** — Auto-discovers per-movement local recordings (`movements/<id>/audio/<stem>.<ext>`) over loopback with HTTP Range streaming, bound to immutable `alignments/<stem>.json` plus optional `alignments/<stem>.override.json` calibration (single source of truth across workbench and CLI). Alignments are produced offline by `pipeline/align_audio.py` (SyncToolbox 50 Hz `MrMsDTW`); the workbench adds manual **Tap-to-Sync** calibration.
 - **Composable guided-listening plugins** — Declared per movement in `work.json` and configured from Settings:
   - **Form Timeline** — Two-level structural navigation bar for jumping across sections and subsections.
-  - **Orchestral BeatMap** — 60 fps Canvas instrumentation ribbon colored by orchestral family or motif.
   - **Multi-level Commentary** — Editorial sidebar supporting Beginner and Advanced depth, adjustable typography, and active motif notes.
   - **Vocal Lyrics** — Synchronized audio, score, and lyrics strip for vocal and choral movements.
 - **Bring your own works** — Mount an external directory of work bundles via `FERMATA_WORKS_DIR` so copyrighted audio and private editions stay outside this repository.
@@ -48,7 +47,7 @@ npm run dev
 Open `http://localhost:5173` in Chrome:
 
 - **Load local audio** — Place recordings in `movements/<id>/audio/` for automatic discovery and align them with `pipeline/align_audio.py` to play and compare performances at the exact same canonical measure. Commercial audio recordings are never committed to this repository.
-- **Configure views, align & export** — Open **Settings** in the bottom Studio Bar for language, work switching, score mode/edition, Directed/Overview framing, commentary, and BeatMap options; open **Align** to fine-tune alignment with Tap-to-Sync; render 16:9 MP4 videos with the `fermata-export` CLI.
+- **Configure views, align & export** — Open **Settings** in the bottom Studio Bar for language, work switching, score mode/edition, Directed/Overview framing, and commentary options; open **Align** to fine-tune alignment with Tap-to-Sync; render 16:9 MP4 videos with the `fermata-export` CLI.
 
 ### 2. Mount External Works (`FERMATA_WORKS_DIR`)
 
@@ -74,8 +73,7 @@ Each work directory under `FERMATA_WORKS_DIR` (or `web/public/works/`) follows a
     │   ├── form.json                 # Two-level form sections
     │   ├── motifs.json               # Semantic motif definitions & spans (v2)
     │   ├── commentary.json           # Beginner / Advanced passage commentary
-    │   ├── direction.json            # Optional curated score direction / framing plan (v2)
-    │   └── beatmap.json              # Orchestral activity timeline
+    │   └── direction.json            # Optional curated score direction / framing plan (v2)
     ├── audio/
     │   └── <stem>.<ext>              # Optional auto-discovered local recordings (FLAC/WAV/MP3/M4A)
     └── alignments/
@@ -144,7 +142,7 @@ brew install ffmpeg yt-dlp
 - `web/src/core/` — Playback and data engine: 60 fps `PlaybackController` (plus `window.__renderAt(t)` for deterministic frame capture), integer-tick 480 TPQ `tickMapper`, unfolded repeat/volta `performanceTimeline`, `musicXmlParser`, `fullScoreNormalizer`, single-flight `scoreResources` cache, `workLoader`, and runtime `invariants`.
 - `web/src/layout/` — Persistent pure-stage shell (`FermataShell.tsx`), unified Urtext settings popover (`SettingsPanel.tsx`), Tap-to-Sync calibration drawer (`CalibratorDrawer.tsx`).
 - `web/src/i18n/` — Extensible locale registry (`registry.ts`), context provider, and canonical English UI messages; optional locale plugins live under `web/src/plugins/locales/`.
-- `web/src/plugins/` — Composable feature plugins (`score-verovio` with ES Web Worker, four-layer directed-score planner/placement solver, and continuous/paged views; `orchestra-beatmap`; `multi-level-commentary`; `form-timeline`; `vocal-lyrics`).
+- `web/src/plugins/` — Composable feature plugins (`score-verovio` with ES Web Worker, four-layer directed-score planner/placement solver, and continuous/paged views; `multi-level-commentary`; `form-timeline`; `vocal-lyrics`).
 - `web/src/export/` & `web/src/render/` — Export contracts, exact 48 kHz `framePlan`, allowlisted snapshot builder, Urtext editorial title/outro overlays, and deterministic capture surface (`/?renderSession=<id>` via `RenderSessionApp` + `CaptureCoordinator`).
 - `web/server/` — Local-only Vite dev middleware and standalone server for mounting `FERMATA_WORKS_DIR` (`worksPlugin.ts`, `workAlignment.ts`, `alignmentFormat.ts`), and the `fermata-export` CLI with its parallel chunked export engine (`export/`) (`cli/fermata-export.ts`).
 - `pipeline/` — Offline Python (`uv`) score reduction, lossless movement splitting, audio alignment, score fact extraction, and guide verification toolchain.

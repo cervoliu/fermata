@@ -12,6 +12,7 @@ import {
 } from '../export/contracts'
 import { LocaleProvider } from '../i18n/context'
 import { FermataShell } from '../layout/FermataShell'
+import { resolveCaptureViews } from '../plugins/registry'
 import { CaptureCoordinator } from './CaptureCoordinator'
 import { CaptureProvider, useCapturePresentation } from './CaptureProvider'
 import { EditorialOverlays } from './EditorialOverlays'
@@ -92,9 +93,6 @@ function buildCaptureUiState(
     showMotifOverlay: snapshot.settings.showMotifOverlay,
     sidebarOpen: snapshot.settings.sidebarOpen,
     sidebarWidth: snapshot.settings.sidebarWidth,
-    beatmapOpen: snapshot.settings.beatmapOpen,
-    beatmapHeight: snapshot.settings.beatmapHeight,
-    beatmapColorBy: snapshot.settings.beatmapColorBy,
     commentaryFontScale: snapshot.settings.commentaryFontScale,
     calibratorOpen: false,
     lyricsOpen: snapshot.settings.lyricsOpen,
@@ -158,24 +156,10 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
         ownedController = controller
         const ui = buildCaptureUiState(snapshot, virtualSlot)
 
-        const requiredViews: string[] = []
-        if (
-          bundle.enabledPlugins.includes('orchestra-beatmap') &&
-          ui.beatmapOpen
-        ) {
-          requiredViews.push('beatmap')
-        }
-        if (
-          bundle.enabledPlugins.includes('form-timeline') &&
-          bundle.form.length > 0
-        ) {
-          requiredViews.push('form-timeline')
-        }
-
         coordinator.configure({
           edition: snapshot.score.edition,
           mode: snapshot.score.mode,
-          requiredViews,
+          requiredViews: resolveCaptureViews(bundle, ui),
         })
 
         const bridge = coordinator.buildBridge(controller)
@@ -220,9 +204,6 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
       toggleMotifOverlay: NOOP,
       toggleSidebar: NOOP,
       setSidebarWidth: NOOP,
-      toggleBeatmap: NOOP,
-      setBeatmapHeight: NOOP,
-      setBeatmapColorBy: NOOP,
       setCommentaryFontScale: NOOP,
       toggleCalibrator: NOOP,
       toggleLyrics: NOOP,

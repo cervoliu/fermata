@@ -1,23 +1,16 @@
 import {
   AlignmentFile,
   AlignmentPoint,
-  BeatMapEvent,
-  BeatMapFamily,
-  CommentaryEntry,
   DirectionFile,
   DiscoveredWorkRecording,
+  FermataPlugin,
   FormSection,
-  LyricLine,
   MeasureSegment,
   MeterSpec,
-  MotifDef,
-  MotifRole,
   MovementBundle,
-  ScoreAnchor,
-  SemanticTarget,
   WorkManifest,
 } from './types'
-import { barBeatToTick, measureEndTick, resolveScoreAnchor, upsertAlignmentPin } from './tickMapper'
+import { barBeatToTick, measureEndTick, upsertAlignmentPin } from './tickMapper'
 import { buildPerformanceTimeline, scoreTickToPerfTick } from './performanceTimeline'
 import { assertAlignmentPointsValid, assertMeterSpecValid } from './invariants'
 import { extractMusicXmlFromMxlBuffer } from './mxl'
@@ -40,63 +33,6 @@ interface RawFormSection {
     mEnd: number
     basis?: string
   }>
-}
-
-interface RawMotifDef {
-  id: string
-  code: string
-  name: string
-  color: string
-  description: string
-  prototypeId?: string
-  occurrences: Array<{
-    id: string
-    start: ScoreAnchor
-    end: ScoreAnchor
-    staves?: string[]
-    voices?: Record<string, string[]>
-    target: SemanticTarget
-    role?: MotifRole
-    note?: string
-  }>
-}
-
-interface RawMotifsFile {
-  schemaVersion?: number
-  staffRosterHash?: string
-  motifs: RawMotifDef[]
-}
-
-interface RawCommentaryEntry {
-  id: string
-  mStart: number
-  mEnd: number
-  sectionId: string
-  focus: SemanticTarget
-  motifIds: string[]
-  beginner: { title: string; body: string }
-  advanced: { title: string; body: string; refs?: string[] }
-}
-
-interface RawBeatMapFile {
-  families: BeatMapFamily[]
-  events: Array<{
-    mStart: number
-    mEnd: number
-    familyId: string
-    intensity: number
-    articulation: 'legato' | 'pizz' | 'spiccato' | 'triplet' | 'accent'
-    motifId?: string
-  }>
-}
-
-interface RawLyricLine {
-  id: string
-  mStart: number
-  mEnd: number
-  voice: string
-  original: string
-  translation: string
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -183,58 +119,6 @@ function compileForm(raw: RawFormSection[], meter: MeterSpec): FormSection[] {
   }))
 }
 
-function compileMotifs(raw: RawMotifDef[], meter: MeterSpec): MotifDef[] {
-  return raw.map((motif) => ({
-    ...motif,
-    occurrences: motif.occurrences.map((occ) => {
-      const tickStart = resolveScoreAnchor(occ.start, meter, 'start')
-      const tickEnd = resolveScoreAnchor(occ.end, meter, 'end')
-      if (tickEnd <= tickStart) {
-        throw new Error(
-          `Invalid motif span for ${motif.id}/${occ.id}: half-open end (${tickEnd}) must be strictly after start (${tickStart})`
-        )
-      }
-      return {
-        ...occ,
-        ...(occ.staves ? { staves: [...occ.staves] } : {}),
-        ...(occ.voices
-          ? {
-              voices: Object.fromEntries(
-                Object.entries(occ.voices).map(([k, v]) => [k, [...v]])
-              ),
-            }
-          : {}),
-        tickStart,
-        tickEnd,
-      }
-    }),
-  }))
-}
-
-function compileCommentary(raw: RawCommentaryEntry[], meter: MeterSpec): CommentaryEntry[] {
-  return raw.map((entry) => ({
-    ...entry,
-    tickStart: barBeatToTick(entry.mStart, 1, meter),
-    tickEnd: measureEndTick(entry.mEnd, meter),
-  }))
-}
-
-function compileBeatmap(raw: RawBeatMapFile, meter: MeterSpec): BeatMapEvent[] {
-  return raw.events.map((ev) => ({
-    ...ev,
-    tickStart: barBeatToTick(ev.mStart, 1, meter),
-    tickEnd: measureEndTick(ev.mEnd, meter),
-  }))
-}
-
-function compileLyrics(raw: RawLyricLine[], meter: MeterSpec): LyricLine[] {
-  return raw.map((line) => ({
-    ...line,
-    tickStart: barBeatToTick(line.mStart, 1, meter),
-    tickEnd: measureEndTick(line.mEnd, meter),
-  }))
-}
-
 function nonEmpty(val: string | undefined, fallback: string): string {
   return typeof val === 'string' && val.trim() !== '' ? val : fallback
 }
@@ -270,7 +154,8 @@ export async function loadLocaleOverlays(
 export function applyLocaleOverlay(
   base: MovementBundle,
   workOv: WorkLocaleOverlay | null,
-  mvtOv: MovementLocaleOverlay | null
+  mvtOv: MovementLocaleOverlay | null,
+  plugins: readonly FermataPlugin[]
 ): MovementBundle {
   if (!workOv && !mvtOv) return base
 
@@ -306,10 +191,6 @@ export function applyLocaleOverlay(
       ? nonEmpty(mvtOv.movement.historicalNote, base.historicalNote ?? '')
       : base.historicalNote,
     partLabels: nextPartLabels,
-    beatmapFamilies: base.beatmapFamilies.map((f) => ({
-      ...f,
-      label: nonEmpty(mvtOv.beatmapFamilies?.[f.id], f.label),
-    })),
     form: base.form.map((sec) => {
       const secOv = mvtOv.form?.sections?.[sec.id]
       return {
@@ -327,47 +208,13 @@ export function applyLocaleOverlay(
         }),
       }
     }),
-    motifs: base.motifs.map((m) => {
-      const mo = mvtOv.motifs?.[m.id]
-      return {
-        ...m,
-        name: nonEmpty(mo?.name, m.name),
-        description: nonEmpty(mo?.description, m.description),
-        occurrences: m.occurrences.map((occ) => ({
-          ...occ,
-          note:
-            occ.id && mo?.occurrences?.[occ.id]?.note
-              ? nonEmpty(mo.occurrences[occ.id].note, occ.note ?? '')
-              : occ.note,
-        })),
-      }
-    }),
-    commentary: base.commentary.map((c) => {
-      const co = mvtOv.commentary?.[c.id]
-      return {
-        ...c,
-        beginner: {
-          title: nonEmpty(co?.beginner?.title, c.beginner.title),
-          body: nonEmpty(co?.beginner?.body, c.beginner.body),
-        },
-        advanced: {
-          title: nonEmpty(co?.advanced?.title, c.advanced.title),
-          body: nonEmpty(co?.advanced?.body, c.advanced.body),
-          refs:
-            Array.isArray(co?.advanced?.refs) && co.advanced.refs.length > 0
-              ? co.advanced.refs
-              : c.advanced.refs,
-        },
-      }
-    }),
-    lyrics: base.lyrics.map((l) => {
-      const lo = mvtOv.lyrics?.[l.id]
-      return {
-        ...l,
-        voice: nonEmpty(lo?.voice, l.voice),
-        translation: nonEmpty(lo?.translation, l.translation),
-      }
-    }),
+    plugins: Object.fromEntries(
+      Object.entries(base.plugins).map(([id, data]) => {
+        const spec = plugins.find((p) => p.id === id)?.data
+        const slice = spec ? mvtOv[spec.key] : undefined
+        return [id, spec?.localize && slice ? spec.localize(data, slice) : data]
+      })
+    ),
     defaultAlignment: mvtOv.movement?.demoRecordingLabel
       ? {
           ...base.defaultAlignment,
@@ -382,7 +229,8 @@ export function applyLocaleOverlay(
  */
 export async function loadMovementBundle(
   workBaseUrl: string,
-  movementId?: string,
+  movementId: string | undefined,
+  plugins: readonly FermataPlugin[],
   opts?: { strictMovement?: boolean }
 ): Promise<MovementBundle> {
   const manifest = await fetchJson<WorkManifest>(`${workBaseUrl}/work.json`)
@@ -401,23 +249,21 @@ export async function loadMovementBundle(
   assertMeterSpecValid(mvt.meter, `${mvt.id}.meter`)
 
   const mvtBase = `${workBaseUrl}/movements/${mvt.id}`
-  const [musicXml, formRaw, motifsRaw, commentaryRaw, alignmentRaw, beatmapRaw, lyricsRaw] =
-    await Promise.all([
-      fetch(`${mvtBase}/${mvt.paths.condensedScore}`).then((r) => {
-        if (!r.ok) throw new Error(`Failed to load condensed score ${mvt.paths.condensedScore}`)
-        return r.text()
-      }),
-      fetchJson<{ sections: RawFormSection[] }>(`${mvtBase}/${mvt.paths.form}`),
-      fetchJson<RawMotifsFile>(`${mvtBase}/${mvt.paths.motifs}`),
-      fetchJson<{ entries: RawCommentaryEntry[] }>(`${mvtBase}/${mvt.paths.commentary}`),
-      fetchJson<AlignmentFile>(`${mvtBase}/${mvt.paths.alignment}`),
-      mvt.paths.beatmap
-        ? fetchJson<RawBeatMapFile>(`${mvtBase}/${mvt.paths.beatmap}`)
-        : Promise.resolve({ families: [], events: [] }),
-      mvt.paths.lyrics
-        ? fetchJson<{ lines: RawLyricLine[] }>(`${mvtBase}/${mvt.paths.lyrics}`)
-        : Promise.resolve({ lines: [] }),
-    ])
+  const dataPlugins = plugins.filter((p) => p.data && mvt.enabledPlugins.includes(p.id))
+  const [musicXml, formRaw, alignmentRaw, pluginRaws] = await Promise.all([
+    fetch(`${mvtBase}/${mvt.paths.condensedScore}`).then((r) => {
+      if (!r.ok) throw new Error(`Failed to load condensed score ${mvt.paths.condensedScore}`)
+      return r.text()
+    }),
+    fetchJson<{ sections: RawFormSection[] }>(`${mvtBase}/${mvt.paths.form}`),
+    fetchJson<AlignmentFile>(`${mvtBase}/${mvt.paths.alignment}`),
+    Promise.all(
+      dataPlugins.map((p) => {
+        const rel = mvt.paths[p.data!.key]
+        return rel ? fetchJson<unknown>(`${mvtBase}/${rel}`) : Promise.resolve(undefined)
+      })
+    ),
+  ])
 
   // Optional curated/agent-authored score direction (`guide/direction.json`, schemaVersion 2).
   // Distinguish absent (404 -> undefined) from present-but-invalid (warn loudly and ignore).
@@ -472,15 +318,7 @@ export async function loadMovementBundle(
     fullScoreUrl: `${mvtBase}/${mvt.paths.score}`,
     partLabels: extractPartLabelsFromXml(musicXml),
     form: compileForm(formRaw.sections, mvt.meter),
-    motifs: compileMotifs(motifsRaw.motifs, mvt.meter),
-    ...(typeof motifsRaw.staffRosterHash === 'string' &&
-    /^[0-9a-f]{16}$/.test(motifsRaw.staffRosterHash)
-      ? { motifStaffRosterHash: motifsRaw.staffRosterHash }
-      : {}),
-    commentary: compileCommentary(commentaryRaw.entries, mvt.meter),
-    beatmapFamilies: beatmapRaw.families,
-    beatmapEvents: compileBeatmap(beatmapRaw, mvt.meter),
-    lyrics: compileLyrics(lyricsRaw.lines, mvt.meter),
+    plugins: Object.fromEntries(dataPlugins.map((p, i) => [p.id, p.data!.load(pluginRaws[i], mvt.meter)])),
     ...(direction ? { direction } : {}),
     defaultAlignment: {
       ...alignmentRaw,

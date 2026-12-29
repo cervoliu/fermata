@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Film, Pause, Play, Settings2, SlidersHorizontal } from 'lucide-react'
 import { useFermata, usePlaybackSelector } from '../core/context'
 import { useLocale } from '../i18n/context'
-import { resolvePluginsForSlot } from '../plugins/registry'
+import { resolveDirectorCues, resolveScoreLayers, resolveSlotViews } from '../plugins/registry'
+import { FramingStore, PluginHostContext, useStableArray, type PluginHostValue } from '../core/pluginHost'
 import {
   CommentaryInteractiveContext,
   type CommentaryInteractiveOverride,
@@ -12,34 +13,8 @@ import { formatTime } from '../core/tickMapper'
 import { projectFormToPerformance } from '../core/performanceTimeline'
 import { CalibratorDrawer } from './CalibratorDrawer'
 import { FermataMark } from './FermataMark'
-import { MotifLegend } from './MotifLegend'
 import { SettingsPanel } from './SettingsPanel'
 import { buildWorkbenchSnapshot } from './workbenchSnapshot'
-
-/**
- * Quiet editorial measure readout in the masthead (Page mode only).
- * In Scroll mode, the playhead top badge owns the live measure number and the commentary/form
- * surfaces display the active key signature, keeping the masthead calm and uncluttered.
- */
-const HeaderMeasureBadge: React.FC = React.memo(() => {
-  const { bundle, ui } = useFermata()
-  const isScrollMode = ui.scrollMode === 'scroll'
-
-  const m = usePlaybackSelector((f) => (isScrollMode ? -1 : f.m))
-
-  if (isScrollMode) return null
-
-  const measureCh = Math.max(6, String(Math.max(0, bundle.meter.totalMeasures)).length + 3)
-
-  return (
-    <span
-      className="font-mono-tabular inline-block h-[1.5em] text-right text-[11.5px] leading-[1.5em] text-[var(--fm-accent)] [contain:strict]"
-      style={{ width: `${measureCh}ch` }}
-    >
-      {`m.${m}`}
-    </span>
-  )
-})
 
 const TransportPlayButton: React.FC = React.memo(() => {
   const { actions } = useFermata()
@@ -134,20 +109,29 @@ export const FermataShell: React.FC = () => {
   }, [])
 
   const mainPlugins = useMemo(
-    () => resolvePluginsForSlot(bundle.enabledPlugins, 'stage-main'),
-    [bundle.enabledPlugins]
+    () => resolveSlotViews(bundle, 'stage-main'),
+    [bundle]
   )
   const auxPlugins = useMemo(
-    () => resolvePluginsForSlot(bundle.enabledPlugins, 'stage-aux'),
-    [bundle.enabledPlugins]
+    () => resolveSlotViews(bundle, 'stage-aux'),
+    [bundle]
   )
   const rightPlugins = useMemo(
-    () => resolvePluginsForSlot(bundle.enabledPlugins, 'side-right'),
-    [bundle.enabledPlugins]
+    () => resolveSlotViews(bundle, 'side-right'),
+    [bundle]
   )
+  const mastheadViews = useMemo(() => resolveSlotViews(bundle, 'masthead'), [bundle])
+  const leftViews = useMemo(() => resolveSlotViews(bundle, 'side-left'), [bundle])
   const timelinePlugins = useMemo(
-    () => resolvePluginsForSlot(bundle.enabledPlugins, 'bottom-timeline'),
-    [bundle.enabledPlugins]
+    () => resolveSlotViews(bundle, 'bottom-timeline'),
+    [bundle]
+  )
+  const scoreLayers = useStableArray(resolveScoreLayers(bundle, ui))
+  const directorCueSets = useStableArray(resolveDirectorCues(bundle))
+  const [framing] = useState(() => new FramingStore())
+  const pluginHostValue = useMemo<PluginHostValue>(
+    () => ({ scoreLayers, directorCueSets, framing }),
+    [scoreLayers, directorCueSets, framing]
   )
 
   const totalCatalogMovements = useMemo(
@@ -159,7 +143,7 @@ export const FermataShell: React.FC = () => {
 
   const isBroadcast = ui.mode === 'broadcast'
   const activeRecording = actions.getActiveRecording()
-  const hasCommentary = rightPlugins.length > 0 && bundle.commentary.length > 0
+  const hasCommentary = rightPlugins.length > 0
   const showSidebar = hasCommentary && ui.sidebarOpen
   const useOverlaySidebar = showSidebar && ui.commentaryAutoHide && ui.scrollMode === 'scroll'
   const guideVisibleNow = showSidebar && (!useOverlaySidebar || commentaryStatus.visible)
@@ -334,6 +318,7 @@ export const FermataShell: React.FC = () => {
 
   // Persistent component tree across Workbench <-> Broadcast (never remounts ScoreVerovioPlugin)
   return (
+    <PluginHostContext.Provider value={pluginHostValue}>
     <CommentaryInteractiveContext.Provider value={commentaryInteractiveValue}>
     <div
       className={`flex h-full w-full flex-col ${
@@ -393,19 +378,29 @@ export const FermataShell: React.FC = () => {
             </div>
 
             <div className="flex min-w-0 items-baseline justify-end gap-4">
-              <MotifLegend />
-              <HeaderMeasureBadge />
+              {mastheadViews.map(({ pluginId, Component }) => (
+                <Component key={pluginId} bundle={bundle} ui={ui} />
+              ))}
             </div>
           </header>
 
-          {/* Center workspace: Main Score Stage + Optional Commentary Sidebar */}
+          {/* Center workspace: Analysis Column + Main Score Stage + Optional Commentary Sidebar */}
           <div className="flex min-h-0 flex-1 overflow-hidden">
+            {leftViews.length > 0 && (
+              <aside
+                data-analysis-column
+                className="flex w-[282px] shrink-0 flex-col overflow-hidden pt-[22px] pr-1.5 pb-[18px] pl-7"
+              >
+                {leftViews.map(({ pluginId, Component }) => (
+                  <Component key={pluginId} bundle={bundle} ui={ui} />
+                ))}
+              </aside>
+            )}
             <main className="flex min-w-0 flex-1 flex-col">
               <div className="relative min-h-0 flex-1">
-                {mainPlugins.map((plugin) => {
-                  const Comp = plugin.Component
-                  return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-                })}
+                {mainPlugins.map(({ pluginId, Component }) => (
+                  <Component key={pluginId} bundle={bundle} ui={ui} />
+                ))}
 
                 {useOverlaySidebar && (
                   <div
@@ -414,21 +409,17 @@ export const FermataShell: React.FC = () => {
                     style={{ width: `${ui.sidebarWidth}px`, maxWidth: '45%' }}
                   >
                     <div className="h-full w-full min-w-0">
-                      {rightPlugins.map((plugin) => {
-                        const Comp = plugin.Component
-                        return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-                      })}
+                      {rightPlugins.map(({ pluginId, Component }) => (
+                        <Component key={pluginId} bundle={bundle} ui={ui} />
+                      ))}
                     </div>
                   </div>
                 )}
               </div>
 
-              {auxPlugins.map((plugin) => {
-                if (plugin.id === 'orchestra-beatmap' && !ui.beatmapOpen) return null
-                if (plugin.id === 'vocal-lyrics' && !ui.lyricsOpen) return null
-                const Comp = plugin.Component
-                return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-              })}
+              {auxPlugins.map(({ pluginId, Component }) => (
+                <Component key={pluginId} bundle={bundle} ui={ui} />
+              ))}
             </main>
 
             {showSidebar && !useOverlaySidebar && (
@@ -437,10 +428,9 @@ export const FermataShell: React.FC = () => {
                 style={{ width: `${ui.sidebarWidth}px`, maxWidth: '45%' }}
               >
                 <div className="h-full w-full min-w-0">
-                  {rightPlugins.map((plugin) => {
-                    const Comp = plugin.Component
-                    return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-                  })}
+                  {rightPlugins.map(({ pluginId, Component }) => (
+                    <Component key={pluginId} bundle={bundle} ui={ui} />
+                  ))}
                 </div>
               </div>
             )}
@@ -448,10 +438,9 @@ export const FermataShell: React.FC = () => {
 
           {/* Bottom Two-Level Form Timeline */}
           <div className="shrink-0">
-            {timelinePlugins.map((plugin) => {
-              const Comp = plugin.Component
-              return <Comp key={plugin.id} bundle={bundle} ui={ui} />
-            })}
+            {timelinePlugins.map(({ pluginId, Component }) => (
+              <Component key={pluginId} bundle={bundle} ui={ui} />
+            ))}
           </div>
         </div>
       </div>
@@ -639,9 +628,6 @@ export const FermataShell: React.FC = () => {
             open={settingsOpen}
             onClose={handleCloseSettings}
             triggerRef={settingsBtnRef}
-            hasCommentaryPlugin={rightPlugins.length > 0}
-            hasBeatmapPlugin={auxPlugins.some((p) => p.id === 'orchestra-beatmap')}
-            hasLyricsPlugin={auxPlugins.some((p) => p.id === 'vocal-lyrics')}
           />
       )}
       {snapshotCopied && (
@@ -654,5 +640,6 @@ export const FermataShell: React.FC = () => {
       )}
     </div>
     </CommentaryInteractiveContext.Provider>
+    </PluginHostContext.Provider>
   )
 }

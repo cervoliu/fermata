@@ -17,7 +17,7 @@ declare global {
 
 /**
  * Imperative 60fps PlaybackController.
- * Drives Verovio cursor, BeatMap Canvas, and timeline progress without React per-frame re-renders.
+ * Drives Verovio cursor and timeline progress without React per-frame re-renders.
  * Supports both real local audio (FLAC/WAV/MP3/M4A via HTMLAudioElement) and a built-in Demo Clock.
  */
 export class PlaybackController {

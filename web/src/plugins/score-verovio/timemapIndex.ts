@@ -15,6 +15,22 @@ export interface PartStaffMap {
   byFamily: Map<OrchestralFamilyId, number[]>
 }
 
+/** Specific percussion instruments, for naming staves (all classify as `percussion`). */
+export const PERCUSSION_NAME_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/glockenspiel|glock\b/i, 'glockenspiel'],
+  [/xylophon/i, 'xylophone'],
+  [/tubular\s*bells|röhrenglocken|campane|\bglocken\b|\bbells\b/i, 'tubular_bells'],
+  [/triang/i, 'triangle'],
+  [/cymbal|becken|piatti/i, 'cymbals'],
+  [/bass\s*drum|gro(ss|ß)e\s*trommel|gran\s*cassa/i, 'bass_drum'],
+  [/snare|side\s*drum|kleine\s*trommel|tamburo\s*militare|caisse\s*claire/i, 'snare_drum'],
+  [/tam-?\s*tam|\bgong\b/i, 'tam_tam'],
+  [/tambourin|tamburin/i, 'tambourine'],
+  [/wood\s*blocks?|holzbl|holzklapper/i, 'wood_block'],
+  [/cowbell|herdenglocken|kuhglocke/i, 'cowbell'],
+  [/\brute\b/i, 'rute'],
+]
+
 const INSTRUMENT_PATTERNS: Array<[RegExp, InstrumentId, OrchestralFamilyId]> = [
   [/\bpicc(olo)?\b/i, 'piccolo', 'woodwinds'],
   [/\bfl(ute|auto|öte|ote)?\b/i, 'flute', 'woodwinds'],
@@ -29,7 +45,7 @@ const INSTRUMENT_PATTERNS: Array<[RegExp, InstrumentId, OrchestralFamilyId]> = [
   [/\b(trombone|posaune|tbn)\b/i, 'trombone', 'brass'],
   [/\btuba\b/i, 'tuba', 'brass'],
   [/\b(timp(ani)?|pauken?)\b/i, 'timpani', 'percussion'],
-  [/\b(perc(ussion)?|drum|cymbal|triangle|becken|schlagwerk|glockenspiel)\b/i, 'percussion', 'percussion'],
+  [new RegExp(`\\b(perc(ussion)?|drum|schlagwerk)\\b|${PERCUSSION_NAME_PATTERNS.map(([re]) => re.source).join('|')}`, 'i'), 'percussion', 'percussion'],
   [/\b(harp|harfe|arpa|hp\.?)\b/i, 'harp', 'harp_keys'],
   [/\b(piano|klavier|pianoforte)\b/i, 'piano', 'harp_keys'],
   [/\bcelest[ae]\b/i, 'celesta', 'harp_keys'],

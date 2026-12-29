@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
+import { withMotifCues } from './helpers/motifCues'
 import type { AlignmentPoint, DirectionFile, MeterSpec, MotifDef } from '../core/types'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import { buildPartStaffMap } from '../plugins/score-verovio/timemapIndex'
@@ -152,11 +153,11 @@ describe('Performed motif handoffs', () => {
     const staffGeoms = makeStaffGeoms(['Flute 1', 'Flute 2', 'Cello', 'Oboe'])
     const measureGeoms = makeMeasureGeoms(n)
     const inkTable = buildDefaultMeasureInkTable(staffGeoms, n)
-    const model = buildOccurrencePassageModel({
+    const model = buildOccurrencePassageModel(withMotifCues({
       projection, meter, staffGeoms, measureGeoms, inkTable, motifs, rosterHash,
       motifStaffRosterHash: hash, partStaffMap: buildPartStaffMap(musicXml),
       durationSec: n * 4, alignment: makeLinearAlignment(n, 4), globalDelayMs: 0,
-    })
+    }))
     const viewport = {
       hostH, topPadPx: 8, bottomPadPx: 12,
       origWorldTopY: 400, origWorldBottomY: staffGeoms[3].bottomY + 800,
@@ -441,7 +442,7 @@ describe('Directed Score v3 four-layer architecture', () => {
       },
     ]
 
-    const model = buildOccurrencePassageModel({
+    const model = buildOccurrencePassageModel(withMotifCues({
       projection,
       staffGeoms,
       measureGeoms,
@@ -453,7 +454,7 @@ describe('Directed Score v3 four-layer architecture', () => {
       rosterHash: 'abcdef0123456789',
       partStaffMap,
       motifs,
-    })
+    }))
 
     const solver = createPlacementSolver({
       staffGeoms,
@@ -775,7 +776,7 @@ describe('ADR-1..5: Objective salience, label invariance, tutti clustering & 3-p
         ],
       },
     ]
-    const model = buildOccurrencePassageModel({
+    const model = buildOccurrencePassageModel(withMotifCues({
       projection,
       staffGeoms,
       measureGeoms,
@@ -787,7 +788,7 @@ describe('ADR-1..5: Objective salience, label invariance, tutti clustering & 3-p
       rosterHash: hash,
       motifStaffRosterHash: hash,
       motifs,
-    })
+    }))
     // ADR-2: cue preserves exact-staves singletons; atom-level clustering collapses doubled choir into 1 OR-set + Violoncello
     expect(model.cues[0].requirementBlockSets).toEqual([[0], [1], [2], [3]])
 

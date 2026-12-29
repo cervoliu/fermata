@@ -7,8 +7,8 @@ Turns classical works (mostly symphonies) into score-following commentary videos
 ```text
 work bundle (FERMATA_WORKS_DIR/<work>/)   →   render(t)                         →   fermata-export (CLI)
   score: full.mxl (+ condensed.musicxml)        full score + camera + highlights      headless Chrome frame capture
-  audio/<stem> + alignments/<stem>.json         form timeline · BeatMap · commentary  → ffmpeg → MP4 + chapters
-  guide/{form,motifs,commentary,beatmap}.json
+  audio/<stem> + alignments/<stem>.json         form timeline · commentary            → ffmpeg → MP4 + chapters
+  guide/{form,motifs,commentary}.json
 ```
 
 - `pipeline/` (Python, run by agents through the CLI) builds the bundle: find/split audio, prepare the score, align, author and verify the guide.

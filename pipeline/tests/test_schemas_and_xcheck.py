@@ -177,16 +177,6 @@ def _build_synthetic_movement(tmp_path: Path) -> Path:
             },
         ]
     }
-    beatmap_doc = {
-        "families": [
-            {"id": "woodwinds", "label": "Woodwinds", "color": "#5f8c73"},
-            {"id": "strings_high", "label": "Strings (High)", "color": "#2b7a9b"},
-        ],
-        "events": [
-            {"mStart": 0, "mEnd": 4, "familyId": "strings_high", "intensity": 0.7, "articulation": "legato", "motifId": "M1"},
-            {"mStart": 0, "mEnd": 4, "familyId": "woodwinds", "intensity": 0.5, "articulation": "legato"},
-        ],
-    }
     alignment_doc = {
         "schemaVersion": 2,
         "recordingId": "synthetic-demo",
@@ -219,7 +209,6 @@ def _build_synthetic_movement(tmp_path: Path) -> Path:
     (mvt_dir / "guide" / "form.json").write_text(json.dumps(form_doc), encoding="utf-8")
     (mvt_dir / "guide" / "motifs.json").write_text(json.dumps(motifs_doc), encoding="utf-8")
     (mvt_dir / "guide" / "commentary.json").write_text(json.dumps(commentary_doc), encoding="utf-8")
-    (mvt_dir / "guide" / "beatmap.json").write_text(json.dumps(beatmap_doc), encoding="utf-8")
     (mvt_dir / "alignments" / "demo.alignment.json").write_text(json.dumps(alignment_doc), encoding="utf-8")
     (mvt_dir / "i18n" / "zh-CN.json").write_text(json.dumps(zh_overlay), encoding="utf-8")
     return mvt_dir
@@ -238,13 +227,21 @@ def test_synthetic_movement_json_files_match_schemas(tmp_path: Path) -> None:
         (mvt_dir / "guide/form.json", "guide.schema.json", "FormFile"),
         (mvt_dir / "guide/motifs.json", "guide.schema.json", "MotifsFile"),
         (mvt_dir / "guide/commentary.json", "guide.schema.json", "CommentaryFile"),
-        (mvt_dir / "guide/beatmap.json", "guide.schema.json", "BeatMapFile"),
         (mvt_dir / "alignments/demo.alignment.json", "alignment.schema.json", None),
     ]
     for path, sfile, sdef in checks:
         doc = json.loads(path.read_text(encoding="utf-8"))
         errs = validate_against_schema(doc, sfile, def_name=sdef)
         assert errs == [], f"{path.name} schema violations: {errs}"
+
+
+def test_motif_tier_is_primary_or_secondary(tmp_path: Path) -> None:
+    mvt_dir = _build_synthetic_movement(tmp_path)
+    doc = json.loads((mvt_dir / "guide/motifs.json").read_text(encoding="utf-8"))
+    doc["motifs"][0]["tier"] = "secondary"
+    assert validate_against_schema(doc, "guide.schema.json", def_name="MotifsFile") == []
+    doc["motifs"][0]["tier"] = "sub"
+    assert validate_against_schema(doc, "guide.schema.json", def_name="MotifsFile") != []
 
 
 def test_xcheck_passes_on_synthetic_movement(tmp_path: Path) -> None:
@@ -275,7 +272,6 @@ def test_overlay_allowlist_rejects_structural_keys_orphans_and_bad_types(tmp_pat
     validate_mvt_overlay(
         ov_path=bad_overlay,
         part_ids={"P1", "P2", "P3", "P4"},
-        family_ids={"woodwinds", "brass", "strings_high", "strings_low"},
         form_ids={"A1"},
         sub_ids={"A1-a"},
         motif_spans_by_motif={"M1": {"M1-s1"}},

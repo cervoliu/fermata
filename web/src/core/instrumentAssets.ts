@@ -20,7 +20,11 @@ import ensembleSvg from '@assets/instruments/ensemble.svg?raw'
 
 import type { InstrumentId, OrchestralFamilyId } from './types'
 import { classifyPartFamily, FAMILY_DEFAULTS } from './partFamilies'
-import { classifyInstrumentId, INSTRUMENT_TO_FAMILY } from '../plugins/score-verovio/timemapIndex'
+import {
+  classifyInstrumentId,
+  INSTRUMENT_TO_FAMILY,
+  PERCUSSION_NAME_PATTERNS,
+} from '../plugins/score-verovio/timemapIndex'
 import type { UIKey } from '../i18n/en'
 
 export type InstrumentIconId =
@@ -184,6 +188,13 @@ export function localizeStaffLabel(
 
   // 2. Named orchestral instruments
   const instId = classifyInstrumentId(trimmed)
+  if (instId === 'percussion') {
+    // Name the actual instrument (Glockenspiel, Triangle, ...) rather than the family.
+    const specific = PERCUSSION_NAME_PATTERNS.find(([re]) => re.test(trimmed))
+    if (!specific) return trimmed.replace(/\.$/, '')
+    const suffixMatch = TRAILING_QUALIFIER_RE.exec(trimmed)
+    return `${t(`percussion.${specific[1]}` as UIKey)}${suffixMatch ? suffixMatch[1] : ''}`
+  }
   if (instId) {
     const baseName = t(`instrument.${instId}` as UIKey)
     if (instId === 'violin_1' || instId === 'violin_2') {

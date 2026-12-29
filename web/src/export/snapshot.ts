@@ -65,43 +65,7 @@ function freezeMovement(bundle: MovementBundle): FrozenMovement {
       ...sec,
       subs: sec.subs.map((sub) => ({ ...sub })),
     })),
-    motifs: bundle.motifs.map((m) => ({
-      ...m,
-      occurrences: m.occurrences.map((o) => ({
-        ...o,
-        start: { ...o.start },
-        end: { ...o.end },
-        ...(o.staves ? { staves: [...o.staves] } : {}),
-        ...(o.voices
-          ? {
-              voices: Object.fromEntries(
-                Object.entries(o.voices).map(([k, v]) => [k, [...v]])
-              ),
-            }
-          : {}),
-        target: {
-          families: [...o.target.families],
-          ...(o.target.instruments ? { instruments: [...o.target.instruments] } : {}),
-        },
-      })),
-    })),
-    ...(bundle.motifStaffRosterHash ? { motifStaffRosterHash: bundle.motifStaffRosterHash } : {}),
-    commentary: bundle.commentary.map((c) => ({
-      ...c,
-      focus: {
-        families: [...c.focus.families],
-        ...(c.focus.instruments ? { instruments: [...c.focus.instruments] } : {}),
-      },
-      motifIds: [...c.motifIds],
-      beginner: { ...c.beginner },
-      advanced: {
-        ...c.advanced,
-        ...(c.advanced.refs ? { refs: [...c.advanced.refs] } : {}),
-      },
-    })),
-    beatmapFamilies: bundle.beatmapFamilies.map((f) => ({ ...f })),
-    beatmapEvents: bundle.beatmapEvents.map((e) => ({ ...e })),
-    lyrics: bundle.lyrics.map((l) => ({ ...l })),
+    plugins: structuredClone(bundle.plugins),
     ...(bundle.direction
       ? {
           direction: {
@@ -137,9 +101,6 @@ function freezeVisualSettings(
     | 'showMotifOverlay'
     | 'sidebarOpen'
     | 'sidebarWidth'
-    | 'beatmapOpen'
-    | 'beatmapHeight'
-    | 'beatmapColorBy'
     | 'commentaryFontScale'
     | 'lyricsOpen'
   > &
@@ -157,9 +118,6 @@ function freezeVisualSettings(
     showMotifOverlay: ui.showMotifOverlay,
     sidebarOpen: ui.sidebarOpen,
     sidebarWidth: ui.sidebarWidth,
-    beatmapOpen: ui.beatmapOpen,
-    beatmapHeight: ui.beatmapHeight,
-    beatmapColorBy: ui.beatmapColorBy,
     commentaryFontScale: ui.commentaryFontScale,
     lyricsOpen: ui.lyricsOpen,
     scrollFraming: opts?.scrollFraming ?? 'directed',

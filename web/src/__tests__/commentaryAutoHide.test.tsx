@@ -1,4 +1,5 @@
 import { act } from 'react'
+import { getCommentary } from '../plugins/multi-level-commentary/commentaryData'
 import { createRoot } from 'react-dom/client'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { FermataActions, FermataContext } from '../core/context'
@@ -62,57 +63,56 @@ function makeTestBundle(): MovementBundle {
         ],
       },
     ],
-    motifs: [
-      {
-        id: 'm1',
-        code: 'M1',
-        name: 'Opening Motif',
-        color: '#2b7a9b',
-        description: 'Rising figure in strings.',
-        occurrences: [],
-      },
-    ],
-    commentary: [
-      {
-        id: 'c1',
-        mStart: 1,
-        mEnd: 20,
-        tickStart: 0,
-        tickEnd: 20 * 1920,
-        sectionId: 'Exposition',
-        focus: { families: ['strings_high'] },
-        motifIds: ['m1'],
-        beginner: {
-          title: 'Opening Theme',
-          body: 'The violins introduce the energetic opening theme over crisp accompaniment.',
+    plugins: {
+      motifs: { motifs: [
+        {
+          id: 'm1',
+          code: 'M1',
+          name: 'Opening Motif',
+          color: '#2b7a9b',
+          description: 'Rising figure in strings.',
+          occurrences: [],
         },
-        advanced: {
-          title: 'Exposition — Primary Theme',
-          body: 'Tonic statement in D major with syncopated string articulation.',
+      ] },
+      'multi-level-commentary': [
+        {
+          id: 'c1',
+          mStart: 1,
+          mEnd: 20,
+          tickStart: 0,
+          tickEnd: 20 * 1920,
+          sectionId: 'Exposition',
+          focus: { families: ['strings_high'] },
+          motifIds: ['m1'],
+          beginner: {
+            title: 'Opening Theme',
+            body: 'The violins introduce the energetic opening theme over crisp accompaniment.',
+          },
+          advanced: {
+            title: 'Exposition — Primary Theme',
+            body: 'Tonic statement in D major with syncopated string articulation.',
+          },
         },
-      },
-      {
-        id: 'c2',
-        mStart: 21,
-        mEnd: 40,
-        tickStart: 20 * 1920,
-        tickEnd: 40 * 1920,
-        sectionId: 'Exposition',
-        focus: { families: ['woodwinds'] },
-        motifIds: [],
-        beginner: {
-          title: 'Woodwind Answer',
-          body: 'Flutes and oboes reply gently above sustained string chords.',
+        {
+          id: 'c2',
+          mStart: 21,
+          mEnd: 40,
+          tickStart: 20 * 1920,
+          tickEnd: 40 * 1920,
+          sectionId: 'Exposition',
+          focus: { families: ['woodwinds'] },
+          motifIds: [],
+          beginner: {
+            title: 'Woodwind Answer',
+            body: 'Flutes and oboes reply gently above sustained string chords.',
+          },
+          advanced: {
+            title: 'Transition to Dominant',
+            body: 'Woodwind choir modulates smoothly toward A major.',
+          },
         },
-        advanced: {
-          title: 'Transition to Dominant',
-          body: 'Woodwind choir modulates smoothly toward A major.',
-        },
-      },
-    ],
-    beatmapFamilies: [{ id: 'strings_high', label: 'High Strings', color: '#2b7a9b' }],
-    beatmapEvents: [],
-    lyrics: [],
+      ],
+    },
     defaultAlignment: {
       recordingId: 'demo',
       label: 'Demo Clock',
@@ -151,9 +151,6 @@ function makeTestUi(overrides: Partial<AppUIState> = {}): AppUIState {
     showMotifOverlay: true,
     sidebarOpen: true,
     sidebarWidth: 360,
-    beatmapOpen: false,
-    beatmapHeight: 40,
-    beatmapColorBy: 'family',
     commentaryFontScale: 1.0,
     calibratorOpen: false,
     lyricsOpen: false,
@@ -181,9 +178,6 @@ function makeNoopActions(ui: AppUIState): FermataActions {
     toggleMotifOverlay: vi.fn(),
     toggleSidebar: vi.fn(),
     setSidebarWidth: vi.fn(),
-    toggleBeatmap: vi.fn(),
-    setBeatmapHeight: vi.fn(),
-    setBeatmapColorBy: vi.fn(),
     setCommentaryFontScale: vi.fn(),
     toggleCalibrator: vi.fn(),
     toggleLyrics: vi.fn(),
@@ -209,41 +203,40 @@ function makeNoopActions(ui: AppUIState): FermataActions {
 describe('commentarySchedule deterministic math', () => {
   it('estimates sensible clamped reading durations for Chinese and English commentary', () => {
     const bundle = makeTestBundle()
-    const enShort = estimateCommentaryReadSec(bundle.commentary[0], 'beginner', bundle.motifs)
+    const enShort = estimateCommentaryReadSec(getCommentary(bundle)[0], 'beginner')
     expect(enShort).toBeGreaterThanOrEqual(8)
     expect(enShort).toBeLessThanOrEqual(22)
 
     const zhEntry = {
-      ...bundle.commentary[0],
+      ...getCommentary(bundle)[0],
       beginner: {
         title: '呈示部第一主题',
         body: '小提琴以明快的节奏奏出第一主题，随后木管声部轻柔应答，全乐队逐步推向高潮并转入属调。',
       },
     }
-    const zhDuration = estimateCommentaryReadSec(zhEntry, 'beginner', bundle.motifs)
+    const zhDuration = estimateCommentaryReadSec(zhEntry, 'beginner')
     expect(zhDuration).toBeGreaterThan(10)
     expect(zhDuration).toBeLessThan(18)
 
     const hugeEntry = {
-      ...bundle.commentary[0],
+      ...getCommentary(bundle)[0],
       beginner: {
         title: 'Long',
         body: 'word '.repeat(200),
       },
     }
-    expect(estimateCommentaryReadSec(hugeEntry, 'beginner', bundle.motifs)).toBe(22)
+    expect(estimateCommentaryReadSec(hugeEntry, 'beginner')).toBe(22)
   })
 
   it('computes anti-flicker hysteresis, repeat occurrences, and deterministic fade envelopes', () => {
     const bundle = makeTestBundle()
     const timeline = buildPerformanceTimeline(bundle.meter)
     const schedule = buildCommentarySchedule({
-      entries: bundle.commentary,
+      entries: getCommentary(bundle),
       timeline,
       meter: bundle.meter,
       alignment: bundle.defaultAlignment.points,
       globalDelayMs: 0,
-      motifs: bundle.motifs,
       level: 'beginner',
       fixedHoldSec: 10,
     })
@@ -281,7 +274,7 @@ describe('commentarySchedule deterministic math', () => {
 
     // Short entry (< hold + fadeOut + minGap) suppresses hiding to avoid flicker
     const shortSchedule = buildCommentarySchedule({
-      entries: bundle.commentary,
+      entries: getCommentary(bundle),
       timeline,
       meter: bundle.meter,
       alignment: [
@@ -289,7 +282,6 @@ describe('commentarySchedule deterministic math', () => {
         { tick: 40 * 1920, m: 40, beat: 4, timeSec: 24 },
       ],
       globalDelayMs: 0,
-      motifs: bundle.motifs,
       level: 'beginner',
       fixedHoldSec: 10,
     })

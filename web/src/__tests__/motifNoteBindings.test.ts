@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { motifScoreLayer } from '../plugins/motifs/motifAnnotations'
 import { resolveScoreAnchor } from '../core/tickMapper'
 import type { MeterSpec, MotifDef } from '../core/types'
 import {
   applyPersistentMotifPaint,
-  buildNoteMotifColorMap,
+  buildNoteInkColorMap,
   clearPersistentMotifPaint,
   createEmptyMotifPaintedState,
   type MotifPaintIndex,
@@ -86,35 +87,29 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
     ]
 
     // Full score (matching rosterHash): ONLY Horn 1 (P9) voice 1 is colored; Horn 1 v2 & Horn 2 stay uncolored!
-    const fullMap = buildNoteMotifColorMap({
-      motifs,
-      motifStaffRosterHash: '4aea268ee67f1d57',
-      showMotifOverlay: true,
-      activeMotifId: null,
+    const fullMap = buildNoteInkColorMap({
+      layers: [motifScoreLayer(motifs, '4aea268ee67f1d57', null)],
       partStaffMap,
       staffRoster,
       noteOnsetTick,
       noteToVoice,
       measures,
     })
-    expect(fullMap.get('h1-v1-a')).toBe('#2b7a9b')
+    expect(fullMap.get('h1-v1-a')?.color).toBe('#2b7a9b')
     expect(fullMap.has('h1-v2-a')).toBe(false)
     expect(fullMap.has('h2-v1-a')).toBe(false)
 
     // condensed score (different rosterHash): falls back to verified semantic target
-    const studyMap = buildNoteMotifColorMap({
-      motifs,
-      motifStaffRosterHash: '4aea268ee67f1d57',
-      showMotifOverlay: true,
-      activeMotifId: null,
+    const studyMap = buildNoteInkColorMap({
+      layers: [motifScoreLayer(motifs, '4aea268ee67f1d57', null)],
       partStaffMap,
       staffRoster: { rosterHash: 'deadbeef00000000', staffIndexByRef: new Map() },
       noteOnsetTick,
       noteToVoice,
       measures,
     })
-    expect(studyMap.get('h1-v1-a')).toBe('#2b7a9b')
-    expect(studyMap.get('h2-v1-a')).toBe('#2b7a9b')
+    expect(studyMap.get('h1-v1-a')?.color).toBe('#2b7a9b')
+    expect(studyMap.get('h2-v1-a')?.color).toBe('#2b7a9b')
   })
 
   it('paints uniform chords & beams, keeps mixed chords & beams neutral, and survives active playback release', () => {
@@ -159,9 +154,9 @@ describe('Motif v3 note-level bindings, half-open anchors, and persistent SVG pa
     }
 
     const colors = new Map([
-      ['n1', '#2b7a9b'],
-      ['n2', '#2b7a9b'],
-      ['n3', '#4f7356'],
+      ['n1', { color: '#2b7a9b', headOnly: false }],
+      ['n2', { color: '#2b7a9b', headOnly: false }],
+      ['n3', { color: '#4f7356', headOnly: false }],
     ])
     let painted = applyPersistentMotifPaint(colors, createEmptyMotifPaintedState(), index)
 

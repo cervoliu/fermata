@@ -202,7 +202,6 @@ describe('segmented MeterSpec & tickMapper', () => {
         overviewStaffPx: null,
         commentaryLevel: 'beginner',
         sidebarWidth: 360,
-        beatmapHeight: 80,
         commentaryFontScale: 1,
         scrollFraming: 'directed',
       },

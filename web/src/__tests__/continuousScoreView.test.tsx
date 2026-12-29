@@ -5,11 +5,17 @@ import { buildPerformanceTimeline, perfTickToScorePosition } from '../core/perfo
 import type { AppUIState, MeasureSegment, MovementBundle } from '../core/types'
 import { useFermata } from '../core/context'
 import { ContinuousScoreView } from '../plugins/score-verovio/ContinuousScoreView'
-import { MotifLegend } from '../layout/MotifLegend'
+import { MotifLegend } from '../plugins/motifs/MotifLegend'
 import { buildContinuousScoreProjection } from '../plugins/score-verovio/continuousScoreProjection'
 import { engraveContinuousScore } from '../plugins/score-verovio/verovioToolkit'
 
-vi.mock('../core/context', () => ({ useFermata: vi.fn() }))
+vi.mock('../core/context', () => {
+  const useFermata = vi.fn()
+  return {
+    useFermata,
+    usePlaybackSelector: <T,>(select: (f: unknown) => T) => select(useFermata().controller.getFrame()),
+  }
+})
 vi.mock('../i18n/context', () => ({ useLocale: () => ({ t: (key: string) => key }) }))
 
 const meter = { numerator: 4, denominator: 4, totalMeasures: 2 }
@@ -125,9 +131,12 @@ it('seeks the next performed motif and wraps after pass two', async () => {
   let perfTick = 480
   const bundle = {
     work: { workId: 'test' }, movementId: '1', musicXml, meter,
-    motifs: [{ id: 'theme', code: 'M1', name: 'Theme', color: '#2b7a9b', description: 'Theme', occurrences: [{ tickStart: 480, tickEnd: 960 }] }],
+    plugins: { motifs: { motifs: [{ id: 'theme', code: 'M1', name: 'Theme', color: '#2b7a9b', description: 'Theme', occurrences: [{ id: 'theme-1', start: { m: 1, beat: 2 }, tickStart: 480, tickEnd: 960, target: { families: ['strings_high'] } }] }] } },
   } as unknown as MovementBundle
-  const ui = { scrollFraming: 'overview', overviewStaffPx: null, scrollMode: 'scroll' } as AppUIState
+  const ui = {
+    scrollFraming: 'overview', overviewStaffPx: null, scrollMode: 'scroll', mode: 'workbench', activeMotifId: null,
+    activeRecordingId: 'taken', recordings: [{ ...recording, alignment: [{ tick: 0, timeSec: 0 }, { tick: 7680, timeSec: 16 }] }],
+  } as unknown as AppUIState
   vi.mocked(useFermata).mockReturnValue({
     bundle,
     ui,
@@ -144,8 +153,8 @@ it('seeks the next performed motif and wraps after pass two', async () => {
     },
   } as unknown as ReturnType<typeof useFermata>)
   try {
-    await act(async () => root.render(<MotifLegend />))
-    const buttons = Array.from(host.querySelectorAll('button'))
+    await act(async () => root.render(<MotifLegend bundle={bundle} ui={ui} />))
+    const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>('[data-motif-legend-item]'))
     expect(buttons.length).toBe(1)
     // Single click toggles motif isolation
     buttons[0].click()

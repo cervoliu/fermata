@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { getCommentary } from './commentaryData'
 import { PluginProps, RenderFrame } from '../../core/types'
 import { useFermata, usePlaybackSelector } from '../../core/context'
 import { buildPerformanceTimeline } from '../../core/performanceTimeline'
@@ -9,6 +10,8 @@ import {
   buildCommentarySchedule,
   sampleCommentaryAtFrame,
 } from './commentarySchedule'
+
+const INK_STYLE = { opacity: 'var(--fm-commentary-ink, 1)' } as const
 
 export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const { controller } = useFermata()
@@ -28,23 +31,22 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
     () => buildPerformanceTimeline(bundle.meter, activeRec?.segments),
     [bundle.meter, activeRec?.segments]
   )
+  const entries = getCommentary(bundle)
   const schedule = useMemo(
     () =>
       buildCommentarySchedule({
-        entries: bundle.commentary,
+        entries,
         timeline,
         meter: bundle.meter,
         alignment: activeRec?.alignment ?? bundle.defaultAlignment.points,
         globalDelayMs: ui.globalDelayMs,
-        motifs: bundle.motifs,
         level: ui.commentaryLevel,
         fixedHoldSec: ui.commentaryAutoHideSec,
       }),
     [
-      bundle.commentary,
+      entries,
       bundle.meter,
       bundle.defaultAlignment.points,
-      bundle.motifs,
       timeline,
       activeRec?.alignment,
       ui.globalDelayMs,
@@ -121,7 +123,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
       if (!el) return
       if (!autoHideOverlayActive) {
         el.style.opacity = '1'
-        el.style.transform = ''
+        el.style.setProperty('--fm-commentary-ink', '1')
         el.style.pointerEvents = 'auto'
         el.dataset.commentaryVisibility = '1.000'
         reportVisibilityIfChanged(activeOccKey, true)
@@ -140,11 +142,10 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
         vis = keepVisibleOnHover ? 1 : (sample?.visibility ?? 0)
       }
       const clamped = Math.max(0, Math.min(1, vis))
-      el.style.opacity = clamped.toFixed(4)
-      el.style.transform =
-        clamped >= 0.999
-          ? 'translate3d(0, 0, 0)'
-          : `translate3d(${((1 - clamped) * 18).toFixed(2)}px, 0, 0)`
+      // Staged dissolve: the text leaves first, then the paper veil lifts off the score,
+      // so card text never ghosts over notation mid-fade. Fade-in runs the same path backwards.
+      el.style.opacity = Math.min(1, clamped / 0.6).toFixed(4)
+      el.style.setProperty('--fm-commentary-ink', Math.max(0, (clamped - 0.4) / 0.6).toFixed(4))
       el.style.pointerEvents = clamped > 0.04 ? 'auto' : 'none'
       el.dataset.commentaryVisibility = clamped.toFixed(3)
       reportVisibilityIfChanged(sample?.occurrence.key ?? activeOccKey, clamped > 0.04)
@@ -160,11 +161,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
     return controller.subscribe(applyFrameVisibility)
   }, [controller, applyFrameVisibility])
 
-  const activeMotifs = useMemo(() => {
-    if (!activeEntry) return []
-    return bundle.motifs.filter((m) => activeEntry.motifIds.includes(m.id))
-  }, [bundle.motifs, activeEntry])
-
   if (!activeEntry) return null
 
   const content =
@@ -173,7 +169,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
   const scale = ui.commentaryFontScale || 1.0
   const headingPx = Number((21 * scale).toFixed(1))
   const bodyPx = Number((15 * scale).toFixed(1))
-  const subPx = Number((12.5 * scale).toFixed(1))
 
   const focusLabels = (() => {
     const { instruments, families } = activeEntry.focus
@@ -185,8 +180,6 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
       })
     }
     return families.map((fam) => {
-      const bm = bundle.beatmapFamilies.find((f) => f.id === fam)
-      if (bm) return { id: fam, label: bm.label }
       const key = `family.${fam}` as UIKey
       const translated = t(key)
       return { id: fam, label: translated !== key ? translated : fam }
@@ -232,7 +225,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
       )}
 
       <aside className="font-serif-editorial flex h-full min-h-0 flex-col justify-between bg-[var(--fm-paper)] py-5 pr-7 pl-8">
-        <div ref={scrollContainerRef} className="min-h-0 overflow-y-auto pr-1">
+        <div ref={scrollContainerRef} className="min-h-0 overflow-y-auto pr-1" style={INK_STYLE}>
           {/* Quiet passage eyebrow */}
           <div className="mb-3">
             <span className="text-[12.5px] tracking-[0.04em] text-[var(--fm-ink-muted)]">
@@ -264,48 +257,10 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
               </div>
             )}
 
-          {/* Active motifs in this passage (pure editorial annotation) */}
-          {activeMotifs.length > 0 && (
-            <div className="mt-7">
-              <div className="mb-2.5 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
-                {t('commentary.activeMotifs')}
-              </div>
-              <div className="flex flex-col gap-3">
-                {activeMotifs.map((motif) => (
-                  <div key={motif.id} className="flex items-start gap-2.5 text-left">
-                    <span
-                      className="mt-[7px] inline-block h-[7px] w-[7px] shrink-0 rounded-full"
-                      style={{ backgroundColor: motif.color }}
-                    />
-                    <div>
-                      <div
-                        className="flex flex-wrap items-baseline gap-x-1.5 font-medium text-[var(--fm-ink)]"
-                        style={{ fontSize: `${Number((subPx + 1).toFixed(1))}px` }}
-                      >
-                        <span className="text-[var(--fm-ink-secondary)]">
-                          {motif.code}
-                        </span>
-                        <span className="text-[var(--fm-ink-muted)]" aria-hidden="true">
-                          ·
-                        </span>
-                        <span>{motif.name}</span>
-                      </div>
-                      <div
-                        className="mt-0.5 font-normal leading-[1.72] tracking-[0.015em] text-[var(--fm-ink-muted)]"
-                        style={{ fontSize: `${subPx}px` }}
-                      >
-                        {motif.description}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
 
         {/* Bottom focus parts & historical note */}
-        <div className="mt-6">
+        <div className="mt-6" style={INK_STYLE}>
           <div className="mb-2 text-[11.5px] tracking-[0.08em] text-[var(--fm-ink-muted)]">
             {t('commentary.focusParts')}
           </div>

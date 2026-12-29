@@ -62,6 +62,10 @@
             "properties": {
               "id": { "type": "string", "minLength": 1 },
               "code": { "type": "string", "minLength": 1 },
+              "tier": {
+                "enum": ["primary", "secondary"],
+                "description": "primary (default): a movement-wide theme, fully inked and a director cue. secondary: a local melodic line (transition, counter-line, imitation), notehead ink only, never a director cue."
+              },
               "name": { "type": "string", "minLength": 1 },
               "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
               "description": { "type": "string", "minLength": 1 },
@@ -143,40 +147,6 @@
                   "refs": { "type": "array", "items": { "type": "string" } }
                 }
               }
-            }
-          }
-        }
-      }
-    },
-    "BeatMapFile": {
-      "type": "object",
-      "required": ["families", "events"],
-      "additionalProperties": false,
-      "properties": {
-        "families": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": ["id", "label", "color"],
-            "properties": {
-              "id": { "$ref": "common.schema.json#/$defs/OrchestralFamilyId" },
-              "label": { "type": "string", "minLength": 1 },
-              "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" }
-            }
-          }
-        },
-        "events": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": ["mStart", "mEnd", "familyId", "intensity", "articulation"],
-            "properties": {
-              "mStart": { "type": "integer", "minimum": 0 },
-              "mEnd": { "type": "integer", "minimum": 0 },
-              "familyId": { "$ref": "common.schema.json#/$defs/OrchestralFamilyId" },
-              "intensity": { "type": "number", "minimum": 0, "maximum": 1 },
-              "articulation": { "$ref": "common.schema.json#/$defs/Articulation" },
-              "motifId": { "type": "string" }
             }
           }
         }

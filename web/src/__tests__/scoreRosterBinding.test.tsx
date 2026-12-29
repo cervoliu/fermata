@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { useFermata } from '../core/context'
 import { buildPerformanceTimeline, perfTickToScorePosition } from '../core/performanceTimeline'
 import type { AppUIState, MovementBundle } from '../core/types'
+import { FramingStore, PluginHostContext } from '../core/pluginHost'
+import { motifPlugin } from '../plugins/motifs/motifPlugin'
 import { ScoreVerovioPlugin } from '../plugins/score-verovio/ScoreVerovioPlugin'
 import * as director from '../plugins/score-verovio/directorPlanner'
 import { prepareScoreRoster } from '../plugins/score-verovio/motifNoteBindings'
@@ -64,19 +66,29 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
   const render = async (edition: 'condensed' | 'full', hash = expectedHash) => {
     const bundle = {
       work: { workId: 'test' }, movementId: 'm1', musicXml, meter,
-      motifStaffRosterHash: hash,
-      motifs: [{ id: 'M1', code: 'M1', name: 'Horn', color: '#4f7356', occurrences: [{
+      plugins: { motifs: { staffRosterHash: hash, motifs: [{ id: 'M1', code: 'M1', name: 'Horn', color: '#4f7356', occurrences: [{
         id: 'M1-1', start: { m: 1 }, end: { m: 2 }, tickStart: 0, tickEnd: 1920,
         staves: ['P8#1'], voices: { 'P8#1': ['2'] },
         target: { instruments: ['horn'], families: ['brass'] },
-      }] }],
+      }] }] } },
     } as unknown as MovementBundle
     const ui = {
       scrollMode, scrollFraming: 'directed', showMotifOverlay: true,
       scoreEditionByMode: { scroll: edition, paged: edition },
     } as AppUIState
     plan.mockClear()
-    await act(async () => root.render(<ScoreVerovioPlugin {...{ bundle, ui }} />))
+    const pluginHost = {
+      scoreLayers: [motifPlugin.scoreLayer!(bundle, ui)!],
+      directorCueSets: [motifPlugin.directorCues!(bundle)!],
+      framing: new FramingStore(),
+    }
+    await act(async () =>
+      root.render(
+        <PluginHostContext.Provider value={pluginHost}>
+          <ScoreVerovioPlugin {...{ bundle, ui }} />
+        </PluginHostContext.Provider>
+      )
+    )
     await vi.waitFor(async () => {
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
       expect(host.querySelector('.fm-note-motif')).toBeTruthy()

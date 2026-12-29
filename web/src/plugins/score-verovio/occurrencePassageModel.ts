@@ -1,12 +1,12 @@
 import type {
   AlignmentPoint,
   MeterSpec,
-  MotifDef,
+  DirectorCueSet,
   OrchestralFamilyId,
   SemanticTarget,
   StaffRef,
 } from '../../core/types'
-import { barBeatToTick, tickToTime, timeToTick, totalMovementTicks } from '../../core/tickMapper'
+import { tickToTime, timeToTick, totalMovementTicks } from '../../core/tickMapper'
 import {
   type ContinuousScoreProjection,
   type ScoreOccurrence,
@@ -52,7 +52,6 @@ const SOLO_RE = /\b(solo|soli)\b/i
 const PIZZ_RE = /\b(pizz\.?|pizzicato)\b/i
 const ARCO_RE = /\b(arco)\b/i
 
-export const NOTE_FLAG_UNPITCHED = 1
 export const NOTE_FLAG_TIE_STOP = 2
 export const NOTE_FLAG_SLUR = 4
 export const NOTE_FLAG_TREMOLO = 8
@@ -115,7 +114,7 @@ interface SerializableNoteTable {
   readonly seq: Uint32Array
   readonly onsetTick: Int32Array
   readonly offTick: Int32Array
-  readonly concertMidi: Int16Array // -1 for unpitched
+  readonly concertMidi: Int16Array
   readonly dynamicLevel: Float32Array // -1 when absent
   readonly flags: Uint8Array
 }
@@ -170,8 +169,7 @@ interface BuildOccurrencePassageModelInput {
   readonly meter: MeterSpec
   readonly rosterHash?: string
   readonly partStaffMap?: PartStaffMap
-  readonly motifs?: readonly MotifDef[]
-  readonly motifStaffRosterHash?: string
+  readonly cueSets?: readonly DirectorCueSet[]
   readonly soundingStates?: readonly SoundingStateEntry[]
   readonly noteToStaffIdx?: ReadonlyMap<string, number>
 }
@@ -489,7 +487,10 @@ function extractObjectiveEvidenceFromDoc(
   doc: Document | null,
   occurrences: readonly ScoreOccurrence[],
   roster: ExtractedScoreRoster
-): ExtractedEvidence {
+): ExtractedEvidence & {
+  /** Staves carrying only unpitched notes (percussion): kept out of the sounding masks behind `+N`. */
+  readonly unpitchedOnlyStaff: Uint8Array
+} {
   const M = occurrences.length
   const S = roster.staves.length
   const B = roster.blocks.length
@@ -511,6 +512,8 @@ function extractObjectiveEvidenceFromDoc(
   const barSolo = new Uint8Array(M * B)
 
   const cellRawIntervals: Array<Array<[number, number]>> = Array.from({ length: M * S }, () => [])
+  const staffHasPitched = new Uint8Array(S)
+  const staffHasUnpitched = new Uint8Array(S)
   if (doc && doc.documentElement && M > 0 && S > 0) {
     const partEls = new Map<string, Element>()
     const root = doc.documentElement
@@ -633,7 +636,12 @@ function extractObjectiveEvidenceFromDoc(
                 midi = Math.round((oct + 1) * 12 + STEP_TO_SEMITONE[step] + (Number.isFinite(alt) ? alt : 0) + transposeSemi)
               }
             }
-            const isUnpitched = midi < 0 || findChild(ch, 'unpitched') !== null
+            // Unpitched percussion is drawn by the orchestra strip, never placed by the director.
+            if (midi < 0 || findChild(ch, 'unpitched') !== null) {
+              staffHasUnpitched[flatS] = 1
+              continue
+            }
+            staffHasPitched[flatS] = 1
 
             let hasSlur = inSlur[stIdx] > 0
             let isTrem = false
@@ -661,7 +669,6 @@ function extractObjectiveEvidenceFromDoc(
             if (isSolo) barSolo[seq * B + bId] = 1
 
             const flags =
-              (isUnpitched ? NOTE_FLAG_UNPITCHED : 0) |
               (isTieStop ? NOTE_FLAG_TIE_STOP : 0) |
               (hasSlur ? NOTE_FLAG_SLUR : 0) |
               (isTrem ? NOTE_FLAG_TREMOLO : 0) |
@@ -674,12 +681,12 @@ function extractObjectiveEvidenceFromDoc(
             evSeq.push(seq)
             evOn.push(onTick)
             evOff.push(offTick)
-            evMidi.push(isUnpitched ? -1 : midi)
+            evMidi.push(midi)
             evDyn.push(curDyn[stIdx])
             evFlags.push(flags)
 
             cellRawIntervals[seq * S + flatS].push([onTick, offTick])
-            if (!isUnpitched && midi >= 0 && !isTieStop && !isChord) barMidiSeq[seq * B + bId].push(midi)
+            if (!isTieStop && !isChord) barMidiSeq[seq * B + bId].push(midi)
           }
         }
         seq++
@@ -725,9 +732,11 @@ function extractObjectiveEvidenceFromDoc(
     flags: Uint8Array.from(evFlags),
   }
 
+  const unpitchedOnlyStaff = staffHasUnpitched.map((u, i) => (u && !staffHasPitched[i] ? 1 : 0))
+
   return {
     noteTable, barEntropy, barPitchVar, barProm, barExpr, barSolo,
-    soundingFlag, soundingIntervals,
+    soundingFlag, soundingIntervals, unpitchedOnlyStaff,
   }
 }
 
@@ -897,62 +906,48 @@ export function buildOccurrencePassageModel(
   const xmlDoc = parseScorePartwiseDoc(projection.musicXml)
   const roster = extractScoreRosterFromDoc(xmlDoc, staffGeoms)
   const rosterHash = input.rosterHash ?? ''
-  const ev = extractObjectiveEvidenceFromDoc(xmlDoc, occurrences, roster)
+  const { unpitchedOnlyStaff, ...ev } = extractObjectiveEvidenceFromDoc(xmlDoc, occurrences, roster)
 
-  // Project motif cues across performance occurrences
+  // Project plugin director cues across performance occurrences
   const cues: ProjectedCue[] = []
   const maxScoreTick = totalMovementTicks(meter)
   const staffIndexByRef = new Map<string, number>()
   for (const st of roster.staves) staffIndexByRef.set(st.ref, st.flatIndex)
-  const canUseExactStaves = Boolean(
-    rosterHash && input.motifStaffRosterHash && rosterHash === input.motifStaffRosterHash
-  )
 
-  if (input.motifs && input.motifs.length > 0) {
-    for (const motif of input.motifs) {
-      for (const occ of motif.occurrences) {
-        const rawStart = clamp(
-          Number.isFinite(occ.tickStart) ? occ.tickStart : barBeatToTick(occ.start.m, occ.start.beat ?? 1, meter),
-          0,
-          Math.max(0, maxScoreTick - 1)
-        )
-        const rawEnd = clamp(
-          Number.isFinite(occ.tickEnd) ? occ.tickEnd : barBeatToTick(occ.end.m, occ.end.beat ?? 1, meter),
-          rawStart + 1,
-          maxScoreTick
-        )
+  for (const cueSet of input.cueSets ?? []) {
+    const canUseExactStaves = Boolean(rosterHash && cueSet.rosterHash && rosterHash === cueSet.rosterHash)
+    for (const cue of cueSet.cues) {
+      const rawStart = clamp(cue.tickStart, 0, Math.max(0, maxScoreTick - 1))
+      const rawEnd = clamp(cue.tickEnd, rawStart + 1, maxScoreTick)
 
-        const exactBlocks: number[] = []
-        if (canUseExactStaves && occ.staves && occ.staves.length > 0) {
-          const seen = new Set<number>()
-          for (const sref of occ.staves) {
-            const sIdx = staffIndexByRef.get(sref)
-            if (sIdx === undefined || sIdx < 0 || sIdx >= roster.staffToBlockIdx.length) continue
-            const bId = roster.staffToBlockIdx[sIdx]
-            if (!seen.has(bId)) { seen.add(bId); exactBlocks.push(bId) }
-          }
+      const exactBlocks: number[] = []
+      if (canUseExactStaves && cue.staves && cue.staves.length > 0) {
+        const seen = new Set<number>()
+        for (const sref of cue.staves) {
+          const sIdx = staffIndexByRef.get(sref)
+          if (sIdx === undefined || sIdx < 0 || sIdx >= roster.staffToBlockIdx.length) continue
+          const bId = roster.staffToBlockIdx[sIdx]
+          if (!seen.has(bId)) { seen.add(bId); exactBlocks.push(bId) }
         }
-        // Keep exact singletons separate until R4 applies per-atom tutti clustering.
-        const exactStaves = exactBlocks.length > 0
-        const requirementBlockSets = exactStaves
-          ? exactBlocks.map((b) => [b])
-          : resolveSemanticRequirementBlockSets(occ.target, input.partStaffMap, roster)
-        if (requirementBlockSets.length === 0) continue
-        const weight =
-          occ.role === 'exposition' || occ.role === 'climax' || occ.role === 'reminiscence' ? 1.0 : 0.75
+      }
+      // Keep exact singletons separate until R4 applies per-atom tutti clustering.
+      const exactStaves = exactBlocks.length > 0
+      const requirementBlockSets = exactStaves
+        ? exactBlocks.map((b) => [b])
+        : resolveSemanticRequirementBlockSets(cue.target, input.partStaffMap, roster)
+      if (requirementBlockSets.length === 0) continue
 
-        for (const span of projectScoreSpanToOccurrences(rawStart, rawEnd, occurrences)) {
-          cues.push({
-            id: `${motif.id}:${occ.id}:p${span.passIndex}`,
-            exactStaves,
-            seqStart: span.seqStart,
-            seqEnd: span.seqEnd,
-            perfTickStart: span.perfTickStart,
-            perfTickEnd: span.perfTickEnd,
-            weight,
-            requirementBlockSets,
-          })
-        }
+      for (const span of projectScoreSpanToOccurrences(rawStart, rawEnd, occurrences)) {
+        cues.push({
+          id: `${cue.id}:p${span.passIndex}`,
+          exactStaves,
+          seqStart: span.seqStart,
+          seqEnd: span.seqEnd,
+          perfTickStart: span.perfTickStart,
+          perfTickEnd: span.perfTickEnd,
+          weight: cue.weight,
+          requirementBlockSets,
+        })
       }
     }
   }
@@ -978,7 +973,7 @@ export function buildOccurrencePassageModel(
       const base = i * S
       for (let k = 0; k < st.notesOn.length; k++) {
         const s = input.noteToStaffIdx.get(st.notesOn[k])
-        if (s !== undefined && s >= 0 && s < S) soundingStateMasks[base + s] = 1
+        if (s !== undefined && s >= 0 && s < S && !unpitchedOnlyStaff[s]) soundingStateMasks[base + s] = 1
       }
     }
   }

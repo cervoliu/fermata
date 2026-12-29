@@ -12,7 +12,7 @@ description: Author or revise score-grounded classical music movement guides for
 - **主观判断归 Agent，客观事实归总谱**：动机的取舍、命名、戏剧角色与导赏叙事由音乐学判断决定；但**每一个小节号、调号变化、排练号、乐器进入点都必须来自真实总谱**，严禁凭记忆猜“第 17 小节木管进入”。
 - **语义寻址 vs 精确声部寻址严格分层**：
   - `commentary.json` 继续使用 [schemas/common.schema.json](../../../schemas/common.schema.json) 定义的标准 `OrchestralFamilyId` 和 `InstrumentId`；
-  - `motifs.json`（Schema v3）与可选 `guide/direction.json`（Schema v2）统一使用来自 `inspect_score_facts.py` 的精确 MusicXML 物理 `StaffRef`（如 `P11` / `P14#1`），并用 `staffRosterHash` 绑定总谱版本；`motifs.json` 同时携带由 `staves` 严格推导的 `target`（供缩编谱与 BeatMap 投影，`xcheck_cards.py` 强制校验二者零漂移）。
+  - `motifs.json`（Schema v3）与可选 `guide/direction.json`（Schema v2）统一使用来自 `inspect_score_facts.py` 的精确 MusicXML 物理 `StaffRef`（如 `P11` / `P14#1`），并用 `staffRosterHash` 绑定总谱版本；`motifs.json` 同时携带由 `staves` 严格推导的 `target`（供缩编谱与语义回退，`xcheck_cards.py` 强制校验二者零漂移）。
 - **英文为规范默认源**：所有 `guide/*.json` 均以英文编写；中文内容严格放在稀疏纯文本 sidecar `i18n/zh-CN.json` 中，绝不写入任何结构字段（`direction.json` 不进 i18n）。
 
 ---
@@ -72,7 +72,12 @@ uv --directory pipeline run --frozen python inspect_score_facts.py evidence \
 
 严格遵守 [schemas/guide.schema.json](../../../schemas/guide.schema.json) 的 `MotifsFile`（`schemaVersion: 3`）：
 - **动机 vs 曲式严格分离**：只标**可凭音高/音程/节奏轮廓直接辨认的乐思、主题或节奏细胞**；严禁把 20–50 小节的整段曲式、织体或情绪高潮当成一条动机（单条 `occurrence` 硬上限 ≤ 16 小节）。
-- **数量克制**：单个乐章提炼 **3–5 个**核心动机，每条动机指定一个规范原型 `prototypeId`（必须是本动机 `occurrences` 内的某条 ID）。
+- **两层动机**：`tier` 缺省即主动机（`primary`），单个乐章提炼 **3–6 个**贯穿全曲的核心动机；在此之外可标 `"tier": "secondary"` 的**局部旋律**（过渡句、对旋律、模仿、接力），让观众在主动机不在时也能看出「此刻哪几个声部在奏同一条线」。每条动机都指定规范原型 `prototypeId`（必须是本动机 `occurrences` 内的某条 ID）。
+- **局部旋律的取舍**：
+  - 判准：把这一声部单独拿出来，听众能否辨认并追踪它的轮廓，或认出它在另一声部中的回应。能才标。
+  - 不标：和声填充与持续和弦、普通低音、机械分解和弦、规则震音背景、纯重复伴奏型。保留黑色伴奏，旋律才会从总谱中浮现。
+  - 局部旋律只给符头着色、不进导播、不出现在页眉图例里；`code` 用 `L1`、`L2`…，颜色从 `#996078` / `#626b99` / `#36766f` / `#77783f` 中选，并避开同时出现的主动机色相。
+  - 同时出现的局部旋律不超过两三条；同度/八度加倍的声部可合写进 `staves`，界面也会自动把加倍声部归入同一层。
 - **按实际拍位记录接力**。同一主题由不同乐器先后进入时，将每次陈述分别写为同一动机下的 `occurrence`，保留各自起止和实际重叠。弱起可以早于曲式起点。起止相同、共同陈述动机的谱表可以合写在 `staves` 中。反复段按原谱写一次，导播按所选录音把起止拍映射到各遍的演奏 tick。
 - **字段规范**：
   - 顶层必填 `"schemaVersion": 3` 与来自 Step 1 的 16 位 hex `"staffRosterHash"`；
@@ -115,17 +120,7 @@ uv --directory pipeline run --frozen python inspect_score_facts.py evidence \
 
 ---
 
-## 6. 自动生成 `guide/beatmap.json`（切勿手写）
-
-`guide/beatmap.json` 必须从 `full.mxl` 确定性提取（按声部活跃度、`pizz`/`spiccato`/`accent`/`legato` 奏法与力度起伏逐小节切分；按动机着色由前端从 `motifs.json` 自动投影），严禁按大乐段手工编写：
-
-```bash
-uv --directory pipeline run --frozen python generate_beatmap.py --work "$work_dir" --json
-```
-
----
-
-## 7. 可选中文 Sidecar（`i18n/zh-CN.json`）
+## 6. 可选中文 Sidecar（`i18n/zh-CN.json`）
 
 若 `work.json` 声明了 `"zh-CN"`：
 - 严格遵循纯文本白名单（`motifs.<id>.occurrences.<occId>.note`、`commentary.<id>.{beginner,advanced}` 等），绝不复制 `mStart`/`mEnd`/`target`/`color` 等结构字段。
@@ -133,7 +128,7 @@ uv --directory pipeline run --frozen python generate_beatmap.py --work "$work_di
 
 ---
 
-## 8. 硬门禁闭环校验（完成前必跑）
+## 7. 硬门禁闭环校验（完成前必跑）
 
 ```bash
 uv --directory pipeline run --frozen python xcheck_cards.py "$mvt_dir" --json

@@ -82,9 +82,6 @@ export type ExportVisualSettings = Pick<
   | 'showMotifOverlay'
   | 'sidebarOpen'
   | 'sidebarWidth'
-  | 'beatmapOpen'
-  | 'beatmapHeight'
-  | 'beatmapColorBy'
   | 'commentaryFontScale'
   | 'lyricsOpen'
 > & {

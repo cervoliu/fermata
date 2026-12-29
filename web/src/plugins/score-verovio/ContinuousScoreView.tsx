@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlignmentPoint,
-  MotifDef,
+  DirectorCueSet,
   PluginProps,
   ScoreEdition,
   RenderFrame,
 } from '../../core/types'
 import { useFermata } from '../../core/context'
+import { usePluginHost } from '../../core/pluginHost'
 import type { ScrollFramingMode } from '../../export/contracts'
 import { useCaptureCoordinator } from '../../render/CaptureProvider'
 import { useLocale } from '../../i18n/context'
@@ -109,7 +110,7 @@ import {
 } from './staffSceneBindings'
 import {
   applyPersistentMotifPaint,
-  buildNoteMotifColorMap,
+  buildNoteInkColorMap,
   createEmptyMotifPaintedState,
   prepareScoreRoster,
   type MeasureMotifSlice,
@@ -235,8 +236,7 @@ interface WorldScene {
   directorSessionKey: string
   appliedPlanKey: string | null
   passageModelCache: {
-    motifs: readonly MotifDef[] | undefined
-    motifStaffRosterHash: string | undefined
+    cueSets: readonly DirectorCueSet[]
     partStaffMap: PartStaffMap
     alignment: readonly AlignmentPoint[]
     durationSec: number
@@ -400,53 +400,6 @@ export interface ContinuousScoreViewProps extends PluginProps {
   onEngraveError?: (failedMusicXml: string, message: string) => void
 }
 
-const RulerSectionMarking: React.FC<{ bundle: PluginProps['bundle'] }> = React.memo(({ bundle }) => {
-  const { controller } = useFermata()
-  const resolveMarking = useCallback(
-    (m: number) => {
-      const form = bundle.form ?? []
-      const sec = form.find((s) => m >= s.mStart && m <= s.mEnd)
-      const key = (sec?.key ?? bundle.keySignature ?? '').trim()
-      const rawTempo = (sec?.tempo ?? '').trim()
-      const norm = (s: string) => s.toLowerCase().replace(/\s+/g, '')
-      const mastheadTitleNorm = norm(bundle.title ?? '')
-
-      const parts: string[] = []
-      if (key) parts.push(key)
-      if (rawTempo) {
-        const segs = rawTempo
-          .split(/\s*·\s*/)
-          .map((s) => s.trim())
-          .filter((s) => {
-            if (!s) return false
-            const n = norm(s)
-            return !mastheadTitleNorm.endsWith(n)
-          })
-        if (segs.length > 0) parts.push(segs.join(' · '))
-      }
-      return parts.join(' · ')
-    },
-    [bundle.form, bundle.keySignature, bundle.title, bundle.tempoMarking]
-  )
-
-  const [marking, setMarking] = useState(() => resolveMarking(controller.getFrame().m))
-
-  useEffect(() => {
-    setMarking(resolveMarking(controller.getFrame().m))
-    return controller.subscribe((frame) => {
-      const next = resolveMarking(frame.m)
-      setMarking((prev) => (prev === next ? prev : next))
-    })
-  }, [controller, resolveMarking])
-
-  if (!marking) return null
-  return (
-    <span className="font-serif-editorial pointer-events-none absolute top-0 left-7 block h-[20px] max-w-[520px] truncate text-[13px] leading-[20px] tracking-[0.02em] text-[var(--fm-ink-secondary)]">
-      {marking}
-    </span>
-  )
-})
-
 export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.memo(({
   bundle,
   ui,
@@ -456,6 +409,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   onEngraveError,
 }) => {
   const { controller, actions, surface } = useFermata()
+  const { scoreLayers, directorCueSets, framing } = usePluginHost()
+  // A later paged view (or no score) must not inherit this view's directed framing.
+  useEffect(() => () => framing.set(null), [framing])
   const captureCoordinator = useCaptureCoordinator()
   const isCaptureSurface = surface === 'capture'
   const { scrollFraming, overviewStaffPx } = ui
@@ -464,7 +420,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const effectiveSegments = activeRecording ? activeRecording.segments : bundle.defaultAlignment.segments
   const sourceMeterKey = meterSpecKey(bundle.meter)
   const cacheSlot = `${bundle.work.workId}/${bundle.movementId}/${edition}`
-  const verifyRoster = edition === 'full' && Boolean(bundle.motifStaffRosterHash || bundle.direction)
+  const verifyRoster =
+    edition === 'full' && Boolean(directorCueSets.some((c) => c.rosterHash) || bundle.direction)
   const projectionState = useMemo(() => {
     try {
       const projection = buildContinuousScoreProjection({
@@ -526,16 +483,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
 
   const partStaffMap = useMemo(() => buildPartStaffMap(musicXml), [musicXml])
   const fallbackLabels = useMemo(() => extractFallbackStaffLabels(musicXml), [musicXml])
-  const focusMetaRef = useRef({
-    motifs: bundle.motifs,
-    motifStaffRosterHash: bundle.motifStaffRosterHash,
-    partStaffMap,
-  })
-  focusMetaRef.current = {
-    motifs: bundle.motifs,
-    motifStaffRosterHash: bundle.motifStaffRosterHash,
-    partStaffMap,
-  }
+  const focusMetaRef = useRef({ cueSets: directorCueSets, partStaffMap })
+  focusMetaRef.current = { cueSets: directorCueSets, partStaffMap }
 
   const renderVisualState = useCallback(
     (
@@ -761,6 +710,16 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
       scene.directedPlan = directedPlan
       scene.appliedPlanKey = planKey
+      const staffRefs = scene.passageModelCache?.model.roster.staves.map((st) => st.ref)
+      framing.set(
+        directedPlan && staffRefs
+          ? directedPlan.shots.map((shot) => ({
+              perfTickStart: shot.perfTickStart,
+              perfTickEnd: shot.perfTickEnd,
+              staves: new Set(staffRefs.filter((_, i) => shot.placement.visibleMask[i] > 0)),
+            }))
+          : null
+      )
       scene.baseScale = baseScale
       scene.basePlayheadX = gutterWidth + playheadOffsetPx(
         viewW, scene.openingHeaderUnits, directedPlan ? directedMaxScale(safeMedianH) : baseScale
@@ -815,6 +774,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       effectiveAlignment,
       effectiveDurationSec,
       effectiveGlobalDelayMs,
+      framing,
       isCaptureSurface,
       isSceneCurrent,
       overviewStaffPx,
@@ -872,8 +832,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       const cached = scene.passageModelCache
       if (
         cached &&
-        cached.motifs === focusMeta.motifs &&
-        cached.motifStaffRosterHash === focusMeta.motifStaffRosterHash &&
+        cached.cueSets === focusMeta.cueSets &&
         cached.partStaffMap === focusMeta.partStaffMap
       ) {
         if (
@@ -910,14 +869,12 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
           meter: bundle.meter,
           rosterHash: scene.staffRosterLookup?.rosterHash,
           partStaffMap: focusMeta.partStaffMap,
-          motifs: focusMeta.motifs,
-          motifStaffRosterHash: focusMeta.motifStaffRosterHash,
+          cueSets: focusMeta.cueSets,
           soundingStates: scene.timemap.soundingStates,
           noteToStaffIdx: scene.noteToStaffIdx,
         })
         scene.passageModelCache = {
-          motifs: focusMeta.motifs,
-          motifStaffRosterHash: focusMeta.motifStaffRosterHash,
+          cueSets: focusMeta.cueSets,
           partStaffMap: focusMeta.partStaffMap,
           alignment: effectiveAlignment,
           durationSec: effectiveDurationSec,
@@ -935,7 +892,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         getPlanInputId(passageModel),
         getPlanInputId(bundle.direction),
         getPlanInputId(bundle.form),
-        getPlanInputId(focusMeta.motifs),
+        getPlanInputId(focusMeta.cueSets),
       ].join('|')
 
       // Synchronous reuse if identical plan is already committed: invalidate any in-flight
@@ -2026,13 +1983,13 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     scene.gutter.updateLabels(scene.staffGeoms.map((g) => localizeStaffLabel(g.label, t)))
   }, [sceneVersion, t])
 
-  // Stage 3: Paint persistent note-level motif ink directly on Verovio SVG notes/chords/beams (zero getBBox, zero background bands!)
+  // Stage 3: Paint persistent note-level plugin ink (motifs) directly on Verovio SVG notes/chords/beams (zero getBBox, zero background bands!)
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
 
     const noteOnsetTick = new Map<string, number>()
-    if (ui.showMotifOverlay && bundle.motifs.length > 0) {
+    if (scoreLayers.length > 0) {
       for (const anchor of scene.timemap.onsetAnchors) {
         for (const nid of anchor.attackIds) {
           if (!noteOnsetTick.has(nid)) noteOnsetTick.set(nid, anchor.tick)
@@ -2041,7 +1998,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     }
 
     const slices: MeasureMotifSlice[] = []
-    if (ui.showMotifOverlay && bundle.motifs.length > 0) {
+    if (scoreLayers.length > 0) {
       for (const mItem of scene.measures) {
         const occ = findOccurrenceByLinearM(scene.projection, mItem.geom.mNum)
         if (!occ) continue
@@ -2055,11 +2012,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
     }
 
-    const nextColorMap = buildNoteMotifColorMap({
-      motifs: bundle.motifs,
-      motifStaffRosterHash: bundle.motifStaffRosterHash,
-      showMotifOverlay: ui.showMotifOverlay,
-      activeMotifId: ui.activeMotifId,
+    const nextColorMap = buildNoteInkColorMap({
+      layers: scoreLayers,
       partStaffMap,
       staffRoster: scene.staffRosterLookup,
       noteOnsetTick,
@@ -2071,11 +2025,8 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
     applyFrameToDom(controller.getFrame(), true)
   }, [
     sceneVersion,
-    bundle.motifs,
-    bundle.motifStaffRosterHash,
+    scoreLayers,
     partStaffMap,
-    ui.showMotifOverlay,
-    ui.activeMotifId,
     controller,
     applyFrameToDom,
   ])
@@ -2603,7 +2554,6 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       <div
         className={`fm-playhead-ruler ${loading || displayError ? 'hidden' : ''}`}
       >
-        <RulerSectionMarking bundle={bundle} />
         <div
           ref={playheadBadgeRef}
           aria-hidden="true"
