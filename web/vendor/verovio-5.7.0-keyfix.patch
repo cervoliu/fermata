@@ -1,0 +1,147 @@
+From d7dcfdb2e8fca45c06e8d59cfa0903c712520d13 Mon Sep 17 00:00:00 2001
+From: Cervol Liu <72922098+cervoliu@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:10:32 +0800
+Subject: [PATCH] MusicXML import: apply mid-piece key changes to the staves of
+ their part (backport of rism-digital/verovio#4707 to 5.7.0)
+
+---
+ include/vrv/iomusxml.h |  7 ++++
+ src/iomusxml.cpp       | 80 ++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 85 insertions(+), 2 deletions(-)
+
+diff --git a/include/vrv/iomusxml.h b/include/vrv/iomusxml.h
+index 70f43ed..ff8c017 100644
+--- a/include/vrv/iomusxml.h
++++ b/include/vrv/iomusxml.h
+@@ -261,6 +261,11 @@ private:
+      */
+     void ProcessClefChangeQueue(Section *section);
+ 
++    /**
++     * Add the key changes of each staff to the scoreDef before the corresponding measure
++     */
++    void ProcessKeyChanges(Section *section);
++
+     /**
+      * Add clef changes to all layers of a given measure, staff, and time stamp
+      */
+@@ -562,6 +567,8 @@ private:
+     std::vector<std::pair<Arpeg *, musicxml::OpenArpeggio>> m_ArpeggioStack;
+     /* a map for the measure counts storing the index of each measure created */
+     std::map<Measure *, int> m_measureCounts;
++    /* key changes after the first measure, by measure index and staff @n */
++    std::map<int, std::map<int, KeySig *>> m_keyChanges;
+     /* measure rests */
+     std::map<int, int> m_multiRests;
+ 
+diff --git a/src/iomusxml.cpp b/src/iomusxml.cpp
+index ced7385..efdc8a1 100644
+--- a/src/iomusxml.cpp
++++ b/src/iomusxml.cpp
+@@ -237,6 +237,62 @@ void MusicXmlInput::ProcessClefChangeQueue(Section *section)
+     }
+ }
+ 
++void MusicXmlInput::ProcessKeyChanges(Section *section)
++{
++    assert(section);
++
++    for (auto &[measureIndex, keySigs] : m_keyChanges) {
++        // the measures merged from other parts are no longer counted, so this is the measure in the tree
++        Measure *measure = NULL;
++        for (const auto &[candidate, count] : m_measureCounts) {
++            if (count == measureIndex) {
++                measure = candidate;
++                break;
++            }
++        }
++        Object *parent = (measure) ? measure->GetParent() : NULL;
++        if (!parent) {
++            for (auto &[staffN, keySig] : keySigs) delete keySig;
++            continue;
++        }
++        // add the key signatures to the scoreDef just before the measure (e.g., with a time change), or to a new one
++        ScoreDef *scoreDef = vrv_cast<ScoreDef *>(parent->GetPrevious(measure));
++        if (!scoreDef || !scoreDef->Is(SCOREDEF)) {
++            scoreDef = new ScoreDef();
++            parent->InsertBefore(measure, scoreDef);
++        }
++        // the same key on all the staves remains a key signature of the scoreDef
++        KeySig *firstKeySig = keySigs.begin()->second;
++        bool isSameKey = (static_cast<int>(keySigs.size()) == measure->GetChildCount(STAFF));
++        if (isSameKey && (keySigs.size() > 1)) {
++            for (auto &[staffN, keySig] : keySigs) {
++                if ((keySig->GetSig() != firstKeySig->GetSig()) || (keySig->GetMode() != firstKeySig->GetMode())
++                    || (keySig->GetVisible() != firstKeySig->GetVisible())
++                    || (keySig->GetCancelaccid() != firstKeySig->GetCancelaccid()) || keySig->GetChildCount()) {
++                    isSameKey = false;
++                    break;
++                }
++            }
++        }
++        if (isSameKey) {
++            scoreDef->AddChild(firstKeySig);
++            for (auto &[staffN, keySig] : keySigs) {
++                if (keySig != firstKeySig) delete keySig;
++            }
++            continue;
++        }
++        StaffGrp *staffGrp = new StaffGrp();
++        for (auto &[staffN, keySig] : keySigs) {
++            StaffDef *staffDef = new StaffDef();
++            staffDef->SetN(staffN);
++            staffDef->AddChild(keySig);
++            staffGrp->AddChild(staffDef);
++        }
++        scoreDef->AddChild(staffGrp);
++    }
++    m_keyChanges.clear();
++}
++
+ void MusicXmlInput::AddClefs(Measure *measure, const musicxml::ClefChange &clefChange)
+ {
+     // For both measure and staff make sure that corresponding staff/layer is actually a child of it
+@@ -1098,6 +1154,7 @@ bool MusicXmlInput::ReadMusicXml(pugi::xml_node root)
+     // here we could check that there is only one staffGrp left in m_staffGrpStack
+ 
+     this->ProcessClefChangeQueue(section);
++    this->ProcessKeyChanges(section);
+ 
+     Measure *measure = NULL;
+     for (auto iter : m_controlElements) {
+@@ -1830,11 +1887,30 @@ void MusicXmlInput::ReadMusicXmlAttributes(
+         }
+     }
+ 
++    // a key change after the first measure applies only to the staves of its part (e.g., transposing instruments or
++    // percussion keep their own key): keep the first one of each staff and add it to the scoreDef before the measure
++    // once all the parts are read (see ProcessKeyChanges)
++    const int measureIndex = m_measureCounts.at(measure);
++    if (measureIndex > 0) {
++        for (pugi::xml_node keyNode : node.children("key")) {
++            const int keyStaffNum = keyNode.attribute("number").as_int();
++            for (int i = 0; i < measure->GetChildCount(STAFF); ++i) {
++                if ((keyStaffNum > 0) && (keyStaffNum != i + 1)) continue;
++                Staff *staff = vrv_cast<Staff *>(measure->GetChild(i, STAFF));
++                assert(staff);
++                std::map<int, KeySig *> &keySigs = m_keyChanges[measureIndex];
++                if (keySigs.find(staff->GetN()) == keySigs.end()) {
++                    keySigs[staff->GetN()] = ConvertKey(keyNode);
++                }
++            }
++        }
++    }
++
+     // key and time change
+-    pugi::xml_node key = node.child("key");
++    pugi::xml_node key = (measureIndex > 0) ? pugi::xml_node() : node.child("key");
+     pugi::xml_node time = node.child("time");
+ 
+-    // for now only read first key change in first part and update scoreDef
++    // for now only read the first time change (and the initial key) in first part and update scoreDef
+     if ((key || time || divisionChange) && node.select_node("ancestor::part[not(preceding-sibling::part)]")
+         && !node.select_node("preceding-sibling::attributes/key")) {
+         ScoreDef *scoreDef = new ScoreDef();
+-- 
+2.54.0 (Apple Git-157)
+

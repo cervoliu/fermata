@@ -24,7 +24,7 @@
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "verovio": "^5.2.0"
+    "verovio": "file:vendor/verovio-5.7.0-keyfix.1.tgz"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.4",
