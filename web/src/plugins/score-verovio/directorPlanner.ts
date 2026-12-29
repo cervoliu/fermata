@@ -2021,32 +2021,40 @@ function solveAutoGapConfigGraph(
       preCertified: e.fromConfig ? e.cert : undefined,
     })
   }
-  // Delay an early arrival by at most one grace period while all
-  // incoming voices are silent. Recheck the extended hold and
-  // all three motion windows at the translated times.
+  // Align the fade finish to the first incoming attack. A delay extends
+  // the old hold, while an advance borrows time from it.
   let atom = 0
-  for (let i = 1; i < shots.length; i++) {
+  align: for (let i = 1; i < shots.length; i++) {
     const prev = shots[i-1], shot = shots[i], cert = shot.preCertified
     if (!cert || cert.t3 <= cert.t2) continue
     const from = prev.placement, to = shot.placement
     const incoming = to.blocks.filter(b => !from.blocks.includes(b))
-    const retained = maskAnd(blocksToMask(from.blocks), blocksToMask(to.blocks))
+    if (!incoming.length) continue
     while (atom < tl.atoms.length && tl.atoms[atom].eSec <= cert.t0) atom++
-    let attack = Infinity
+    let attackIdx = -1
     for (let a = atom; a < tl.atoms.length; a++) {
       const at = tl.atoms[a]
       if (at.sSec > cert.t3 + 2.6 || at.sSec >= shot.endSec) break
-      if (incoming.some(b => at.sounding[b])) { attack = at.sSec; break }
-      if (!satisfiesClauses(retained, at.clauses)) break
+      if (at.sSec >= cert.t0 && incoming.some(b => at.sounding[b])) { attackIdx = a; break }
     }
-    if (!Number.isFinite(attack) || attack <= cert.t3 + 1e-6 || attack >= shot.endSec) continue
-    const delay = attack - cert.t3
-    const t0 = cert.t0 + delay, t1 = cert.t1 + delay, t2 = cert.t2 + delay
+    if (attackIdx < 0) continue
+    const attack = tl.atoms[attackIdx].sSec
+    const delta = attack - cert.t3
+    if (Math.abs(delta) <= 1e-6) continue
+    const t0 = cert.t0 + delta, t1 = cert.t1 + delta, t2 = cert.t2 + delta
+    const prevTransEnd = prev.preCertified?.t3 ?? prev.startSec
+    if (delta < 0 && (t0 < prevTransEnd + 1e-4 || t0 <= prev.startSec + 1e-4)) continue
+
+    const start = Math.min(cert.t0, t0)
+    const retained = maskAnd(blocksToMask(from.blocks), blocksToMask(to.blocks))
+    for (let a = attackIdx - 1; a >= 0 && tl.atoms[a].eSec > start; a--) {
+      if (!satisfiesClauses(retained, tl.atoms[a].clauses)) continue align
+    }
     const win = (l: number, r: number, scale: number) =>
       solver.worldWindowForXSpan(worldXAtSec(l), worldXAtSec(r), scale)
-    const check = verifyThreePhaseWindows(from,to,win(cert.t0,t1,from.scale),
+    const check = verifyThreePhaseWindows(from,to,win(start,t1,from.scale),
       t2 > t1 ? win(t1,t2,Math.min(from.scale,to.scale)) : null,
-      win(t2,attack,to.scale),solver,model.staffGeoms,model.roster.blocks)
+      win(t2,Math.max(attack,cert.t3),to.scale),solver,model.staffGeoms,model.roster.blocks)
     if (!check.ok) continue
     const tick = perfTickAtTimeSec(model,t0)
     if (tick <= prev.perfTickStart || tick >= shot.perfTickEnd) continue

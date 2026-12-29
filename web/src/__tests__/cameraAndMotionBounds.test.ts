@@ -16,6 +16,8 @@ import {
 import {
   certifyThreePhaseTransition,
   compileMotionRuns,
+  MOTION_FADE_SEC,
+  MOTION_MAX_VEL_PX_SEC,
   peakQuinticLogZoomFactor,
   sampleMotionRun,
 } from '../plugins/score-verovio/staffMotion'
@@ -1492,7 +1494,7 @@ function checkGlide(a: number, b: number, start: number, y0: number, y1: number)
   expect(certify(cert.t3 - 1e-6).valid).toBe(false)
   const { t1, t2 } = cert
   const duration = t2 - t1
-  expect(1.875 * cert.maxRetainedDispPx / duration).toBeLessThanOrEqual(180)
+  expect(1.875 * cert.maxRetainedDispPx / duration).toBeLessThanOrEqual(MOTION_MAX_VEL_PX_SEC)
   expect(peakQuinticLogZoomFactor(a, b) / duration).toBeLessThanOrEqual(0.45)
   const { runs } = compileMotionRuns(shots, staffGeoms, blocks, solver, world, new Map([[1, cert]]))
   const plan: PresentationPlan = {
@@ -1523,7 +1525,7 @@ function checkGlide(a: number, b: number, start: number, y0: number, y1: number)
     lastScale = scale
   }
   expect(parity).toBe(true)
-  expect(speed).toBeLessThanOrEqual(180)
+  expect(speed).toBeLessThanOrEqual(MOTION_MAX_VEL_PX_SEC)
   expect(zoom).toBeLessThanOrEqual(0.45)
 }
 
@@ -1596,7 +1598,8 @@ describe('affine quintic motion certificates', () => {
   // A later, unrelated transition makes binary search inspect the second
   // overlapping glide first. A cached next transition used to pick the first.
   it.each([2, 3])('samples a 0.5 ns overlap independently of seeks in a run of %i transitions', count => {
-    const starts = [0, 1 + 0.25e-9, 1.6 - 0.25e-9, 3].slice(0, count + 1)
+    const overlap = 1 + MOTION_FADE_SEC
+    const starts = [0, 1 + 0.25e-9, overlap - 0.25e-9, 3].slice(0, count + 1)
     const shots = starts.map((start, i) => ({
       ...shot(0.025, 100 + i * 10, start), endSec: starts[i + 1] ?? 4,
     }))
@@ -1609,10 +1612,10 @@ describe('affine quintic motion certificates', () => {
     expect(run.transitions).toHaveLength(count)
     const [first, second] = run.transitions
     expect(first.t3 - second.t0).toBeCloseTo(0.5e-9, 14)
-    const direct = sampleMotionRun(plan, run, 1.6)
+    const direct = sampleMotionRun(plan, run, overlap)
     expect(direct.inTransition).toBe(true)
     sampleMotionRun(plan, run, 0)
-    const afterSeek = sampleMotionRun(plan, run, 1.6)
+    const afterSeek = sampleMotionRun(plan, run, overlap)
     expect(afterSeek).toEqual(direct)
     for (const key of ['deltaY', 'opacity', 'visible'] as const) {
       expect(afterSeek.layout[key].buffer).not.toBe(direct.layout[key].buffer)
@@ -1790,8 +1793,8 @@ describe('affine quintic motion certificates', () => {
 
   it('nudges a velocity-limited glide ending near zero from a negative start', () => {
     const scale = 0.033333
-    const distance = 384.05
-    const limit = 180 - 60 * 2 ** -23 * centerY * scale
+    const distance = 384.09
+    const limit = MOTION_MAX_VEL_PX_SEC - 60 * 2 ** -23 * centerY * scale
     const start = -(1.875 * distance / limit)
     expect(1.875 * distance / -start).toBeGreaterThan(limit)
     const cert = certifyThreePhaseTransition(

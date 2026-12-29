@@ -22,9 +22,9 @@ import type { DirectedFrame, PlannedShot, PresentationPlan } from './trajectoryS
 import { computeOmittedGapsForMask, smootherstep } from './trajectorySampler'
 
 /** Ink fade-in / fade-out duration in seconds (ADR-4). */
-export const MOTION_FADE_SEC = 0.6
+export const MOTION_FADE_SEC = 0.4
 /** Retained-staff vertical velocity ceiling in CSS px/s (ADR-4). */
-export const MOTION_MAX_VEL_PX_SEC = 180
+export const MOTION_MAX_VEL_PX_SEC = 240
 /** Log-scale zoom rate ceiling in ln-units/s (ADR-4). */
 export const MOTION_MAX_ZOOM_RATE = 0.45
 /** Threshold below which retained vertical adjustments use a crisp 0.25 s micro-glide. */

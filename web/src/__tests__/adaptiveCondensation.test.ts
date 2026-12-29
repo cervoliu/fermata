@@ -729,9 +729,9 @@ describe('Adaptive condensation v4 (tofucurd + Fermata synthesis)', () => {
       const frame = samplePresentationPlan(plan, 12 + k / 60)
       const ops = Array.from(frame.layout.opacity)
       if (prevOpacities) {
-        // C2 quintic opacity: no single-frame snap > 0.06 at 60fps
+        // C2 quintic opacity: peak slope is 1.875 over a normalized fade
         for (let j = 0; j < ops.length; j++) {
-          expect(Math.abs(ops[j] - prevOpacities[j])).toBeLessThan(0.06)
+          expect(Math.abs(ops[j] - prevOpacities[j])).toBeLessThan(1.875 / (60 * MOTION_FADE_SEC))
         }
       }
       prevOpacities = ops

@@ -357,6 +357,24 @@ describe('Director regression cases', () => {
     expect(swap.t3).toBeLessThanOrEqual(16*3.2)
   })
 
+  it.each([6, 7.875])('aligns a late swap only if the outgoing cue allows it (ends after %s bars)', bars => {
+    const scene = stage(['CCCCCCCC--------','--------EEEEEEEE','G'.repeat(16)],104,2)
+    const cues = [16,bars].map((end,i) => ({
+      id: String(i), perfTickStart: 0, perfTickEnd: end*1920, seqStart: 0, seqEnd: Math.ceil(end)-1,
+      weight: 1, requirementBlockSets: [[i === 0 ? 2 : 0]],
+    }))
+    const plan = planDirectedPresentation({...scene,model:{...scene.model,cues}})
+    expect(plan.shots.map(s => s.placement.blocks)).toEqual([[0,2],[1,2]])
+    const [swap] = plan.motion!.flatMap(run => run.transitions)
+    if (bars === 6) {
+      expect(swap.t3).toBe(16)
+      expect(samplePresentationPlan(plan,16).layout.opacity[1]).toBe(1)
+    } else {
+      expect(swap.t0).toBeCloseTo(15.75)
+      expect(swap.t3).toBeCloseTo(16.55)
+    }
+  })
+
   it('finishes a required zoom glide before the new voice attacks', () => {
     const scene = stage(['C'.repeat(40),'E'.repeat(40),'-'.repeat(20)+'G'.repeat(20)],180)
     const nt = scene.model.noteTable
@@ -508,19 +526,19 @@ describe('Director soundness under changes of geometry and time partition', () =
     const to = solver.placeFixedAnchored!([0,2],scale,win,from)!
     const config = (p: typeof from,id:number) => ({id,placement:p,mask:blocksToMask(p.blocks),px:18,
       scale,screenY:computePlacementScreenY(p,model.staffGeoms),posKey:String(id)})
-    const start = reverse ? 4 : 3.4
+    const start = reverse ? 4 : 3.6
     const left = config(from,1), right = config(to,2)
     return [1,2,8,32,64,'single' as const].map(n=>{
-      const extra = n === 'single' ? [4.05] : Array.from({length:n-1},(_,i)=>4+.6*(i+1)/n)
-      const times = [3.4,4,4.6,5.2,...extra]
+      const extra = n === 'single' ? [4.05] : Array.from({length:n-1},(_,i)=>4+.4*(i+1)/n)
+      const times = [3.6,4,4.4,4.8,...extra]
       const tl = buildGapEvidenceAndKnots(model,solver,0,8,world,DEFAULT_DIRECTOR_PARAMS,times)
       const score = () => evaluateDagTransitionEdge(reverse ? right : left,reverse ? left : right,start,8,tl,
         tl.knotAtomIdx[tl.knotSec.indexOf(start)],tl.atoms.length,solver,model,world,DEFAULT_DIRECTOR_PARAMS)
       const edge = score()
       expect(edge.valid).toBe(true)
       expect(edge.cert.mode).toBe('inPlaceSwap')
-      expect(reverse ? edge.cert.t1 : edge.cert.t3).toBeCloseTo(4.6,12)
-      for (const at of tl.atoms) if (at.sSec>=4 && at.sSec<4.6) {
+      expect(reverse ? edge.cert.t1 : edge.cert.t3).toBeCloseTo(4.4,12)
+      for (const at of tl.atoms) if (at.sSec>=4 && at.sSec<4.4) {
         at.entry[2]=0
         at.entrySlope[2]=0
       }
@@ -539,7 +557,7 @@ describe('Director soundness under changes of geometry and time partition', () =
   it('integrates moving fade entrance credit independently of attack subdivisions', () => {
     const scene = stage(['CC','C-','-E'])
     const scores = fadeScores(scene,false)
-    expect(scores[0].credit).toBeCloseTo(98.987142857143,10)
+    expect(scores[0].credit).toBeCloseTo(133.468860909598,10)
     expectInvariant(scores)
     expectInvariant(fadeScores(scene,true))
   })
@@ -547,7 +565,7 @@ describe('Director soundness under changes of geometry and time partition', () =
   it.each(['in','out'])('splits a changing unison leader during fade-%s', direction => {
     const scores = fadeScores(stage(['CC','C-','-C']),direction === 'out')
     expectInvariant(scores)
-    if (direction === 'in') expect(scores[0].credit).toBeCloseTo(5.283409160240,10)
+    if (direction === 'in') expect(scores[0].credit).toBeCloseTo(8.619048241659,10)
   })
 
   it.each(['in','out'])('preserves tied-unison credit across rebuilt fade-%s partitions', direction => {
@@ -555,7 +573,7 @@ describe('Director soundness under changes of geometry and time partition', () =
     expect([...scene.model.noteTable.flags]).toEqual([0,NOTE_FLAG_TIE_STOP,0,0])
     const scores = fadeScores(scene, direction === 'out')
     expectInvariant(scores)
-    expect(scores[0].credit).toBeCloseTo(direction === 'in' ? 5.283409160240 : 5.402497748005, 10)
+    expect(scores[0].credit).toBeCloseTo(direction === 'in' ? 8.619186456208 : 3.613419386260, 10)
   })
 
   it('ends the attack once when the pulse endpoint and a cut coincide within 1e-12', () => {
@@ -607,7 +625,7 @@ describe('Director soundness under changes of geometry and time partition', () =
       screenY:computePlacementScreenY(placement,model.staffGeoms),
     })
     const left = config(from,1), right = config(to,2)
-    for (const start of [3.4,3.3]) {
+    for (const start of [3.8,3.7]) {
       const build = (knots: number[] = []) =>
         buildGapEvidenceAndKnots(model,solver,0,8,world,params,[start,4,5.2,...knots])
       const base = build()
@@ -621,7 +639,7 @@ describe('Director soundness under changes of geometry and time partition', () =
         const objective = () => {
           const edge = evaluateDagTransitionEdge(left,right,start,8,tl,a0,end,solver,model,world,params)
           expect(edge.valid).toBe(true)
-          expect(edge.cert.t3).toBeCloseTo(start + 1.2, 12)
+          expect(edge.cert.t3).toBeCloseTo(start + .8, 12)
           return edge.transReward + (settled(end) - settled(edge.transEndAtomIdx)) - edge.cost
         }
         const reward = objective()
@@ -635,10 +653,10 @@ describe('Director soundness under changes of geometry and time partition', () =
       const rows = [score(base)]
       expect(rows[0].integral).toBeGreaterThan(line === '-E' ? 80 : 9)
       for (const offset of [-5e-13,0,5e-13]) {
-        const t = (start === 3.4 ? 4.6 : 4.5) + offset
+        const t = (start === 3.8 ? 4.6 : 4.5) + offset
         const raw = withRawCut(t,build)
         expect(raw.knotSec).toEqual(base.knotSec)
-        if (start === 3.4) expect(raw.atoms.map(a=>a.sSec)).toEqual(base.atoms.map(a=>a.sSec))
+        if (start === 3.8) expect(raw.atoms.map(a=>a.sSec)).toEqual(base.atoms.map(a=>a.sSec))
         rows.push(score(raw))
         const forced = build([t])
         expect(forced.knotSec.includes(t)).toBe(true)
@@ -848,21 +866,21 @@ describe('Director soundness under changes of geometry and time partition', () =
     const config = (p: typeof from,id:number) => ({id,placement:p,mask:blocksToMask(p.blocks),px:18,
       scale,screenY:computePlacementScreenY(p,model.staffGeoms),posKey:String(id)})
     const rewards = [1,32,128].map(n=>{
-      const times = Array.from({length:n+1},(_,i)=>4+.6*i/n)
+      const times = Array.from({length:n+1},(_,i)=>4+.4*i/n)
       const tl = buildGapEvidenceAndKnots(model,solver,0,8,world,DEFAULT_DIRECTOR_PARAMS,times)
-      for (const at of tl.atoms) if (at.sSec>=4 && at.sSec<4.6) {
+      for (const at of tl.atoms) if (at.sSec>=4 && at.sSec<4.4) {
         expect([...at.clusterId]).toEqual([0,0,0])
         // In the mixed case H(u)F overtakes 1 and drops back below it
         // inside the last 1/16 of the fade. Both bracket endpoints lose.
         const close = kind === 'close pair'
         at.v.set(kind === 'fading' ? [.1,.9,1] : [1,close ? .9995 : .9,.1])
-        at.entrySlope[1] = close ? -.05 : -.5
-        at.entry[1] = at.entrySlope[1]*(at.sSec+at.dur/2-4.6)
+        at.entrySlope[1] = close ? -.075 : -.75
+        at.entry[1] = at.entrySlope[1]*(at.sSec+at.dur/2-4.4)
       }
       const edge = evaluateDagTransitionEdge(config(from,1),config(to,2),4,8,tl,
         tl.knotAtomIdx[tl.knotSec.indexOf(4)],tl.atoms.length,solver,model,world,DEFAULT_DIRECTOR_PARAMS)
       expect(edge.valid).toBe(true)
-      expect(edge.cert.t3).toBeCloseTo(4.6,12)
+      expect(edge.cert.t3).toBeCloseTo(4.4,12)
       return edge.transReward
     })
     expect(Math.max(...rewards)-Math.min(...rewards)).toBeLessThan(1e-12)
@@ -880,7 +898,7 @@ describe('Hard-clause grazing at a swap', () => {
       id, placement, mask: blocksToMask(placement.blocks), px: 18, scale,
       screenY: computePlacementScreenY(placement, model.staffGeoms),
     })
-    const start = 2.8000000000014
+    const start = 3.2000000000014
     const points = [4, 4 + 6e-13, 4 + 8e-13, 4 + 1.4e-12]
     const cue = (i: number, blocks: number[]) => ({
       id: String(i), perfTickStart: 1920+i, perfTickEnd: 1921+i,
@@ -916,8 +934,8 @@ describe('Hard-clause grazing at a swap', () => {
         screenY: computePlacementScreenY(placement, model.staffGeoms),
       })
       const left = config(from, 1), right = config(to, 2)
-      for (const start of [2.8000000000014, 2.8000000000008, 2.79]) {
-        const t3 = start + .6 + .6
+      for (const start of [3.2000000000014, 3.2000000000008, 3.19]) {
+        const t3 = start + .4 + .4
         const valid = t3 - 4 <= 1e-12
         for (const cut of [undefined, 4 + 5e-13, t3 - 5e-13, 4 - 5e-13, t3 + 5e-13]) {
           const knots = cut === undefined ? [start] : [start, cut]
@@ -945,8 +963,8 @@ describe('Hard-clause grazing at a swap', () => {
 })
 
 describe('Motion across a destination knot', () => {
-  const start = 2.8000000000014
-  const finish = start + .6 + .6
+  const start = 3.2000000000014
+  const finish = start + .4 + .4
   const params = DEFAULT_DIRECTOR_PARAMS
   const outgoing = { id: 'opening', perfTickStart: 0, perfTickEnd: 960,
     seqStart: 0, seqEnd: 0, weight: 1, requirementBlockSets: [[1]] }
@@ -1014,7 +1032,7 @@ describe('Motion across a destination knot', () => {
     const window = vi.fn(solver.worldWindowForXSpan)
     const blocked = { ...solver, worldWindowForXSpan: window, topHeadroomForWindow: () => 1e6 }
     expect(edge(tl, 4, blocked).valid).toBe(false)
-    expect(window).toHaveBeenCalledWith(world(start+.6), world(finish), solver.scaleForTier(18))
+    expect(window).toHaveBeenCalledWith(world(start+.4), world(finish), solver.scaleForTier(18))
   })
 
   it('allows only the same placement to hold until the previous motion ends', () => {
@@ -1103,11 +1121,11 @@ describe('Motion across a destination knot', () => {
     const scene = trumpetScene()
     const plan = planDirectedPresentation({ ...scene, direction: {
       schemaVersion: 2, staffRosterHash: scene.model.rosterHash,
-      shots: [{ id: 'intro', start: { m: 1 }, end: { m: 1, beat: 2 }, primary: ['P0', 'P3'], fill: 'none' }],
+      shots: [{ id: 'intro', start: { m: 1 }, end: { m: 1, beat: 1.5 }, primary: ['P0', 'P3'], fill: 'none' }],
     } })
     expect(plan.diagnostics.map(d => d.code)).toEqual(['NO_FEASIBLE_TRANSITION'])
     expect(plan.shots[1].transition.kind).toBe('cut')
-    for (let frame = 60; frame < 240; frame++) {
+    for (let frame = 30; frame < 240; frame++) {
       expect(samplePresentationPlan(plan, frame / 60).layout.opacity[2]).toBe(1)
     }
   })
@@ -1115,13 +1133,13 @@ describe('Motion across a destination knot', () => {
   it('reports search exhaustion for the five-bar exact-staff conflict', () => {
     const scene = stage(['CCCCC', 'C----', '-EEEE'], 104, 4, false)
     const model = buildOccurrencePassageModel(withMotifCues({ ...scene.modelInput, rosterHash: 'fixture', motifStaffRosterHash: 'fixture',
-      motifs: [[0,9600], [0,1344], [1920,9600]].map(([tickStart,tickEnd], i) => ({
+      motifs: [[0,9600], [0,1537], [1920,9600]].map(([tickStart,tickEnd], i) => ({
         id: String(i), code: String(i), name: 'cue', color: '', description: '',
         occurrences: [{ id: String(i), staves: ['P'+i], start: {m: i === 2 ? 2 : 1}, end: {m: i === 1 ? 1 : 5},
           tickStart, tickEnd, role: 'exposition', target: { families: [] } }],
       })) }))
     expect(model.cues.map(c => c.requirementBlockSets)).toEqual([[[1]], [[0]], [[2]]])
-    expect(model.secAtPerfTick(1344)).toBe(2.800000000745058)
+    expect(model.secAtPerfTick(1537)).toBeGreaterThan(3.2)
     expect(model.secAtPerfTick(1920)).toBe(4)
     const plan = planDirectedPresentation({ ...scene, model })
     expect(plan.diagnostics.map(d => d.code)).toEqual(['SEARCH_LIMIT_REACHED'])
