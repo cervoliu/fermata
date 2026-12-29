@@ -664,12 +664,12 @@ def one_line_percussion(part):
 
 
 def filler_rests(part):
-    """Let the renderer place a silent voice's rests clear of the voice that plays on the same staff.
+    """Let the renderer place a voice's rests clear of another voice that plays on the same staff.
 
-    Shared-staff divisi parts fill the silent voice with rests that sources often pin to a mid-staff
-    position, where they collide with the other voice's notes and slurs. In each bar where one voice on
-    a staff holds only rests while another voice on that staff sounds, drop those rests' positions.
-    Returns how many bars changed.
+    Shared-staff divisi parts give each voice its own rests, which sources often pin to a mid-staff
+    position where they collide with the other voice's notes and slurs (Mahler 6/II Cl. 2: whole rests
+    in m.61-62, a quarter rest before voice 1's entry in m.63). In each bar, a voice's rests lose their
+    positions when another voice on that staff sounds. Returns how many bars changed.
     """
     bars = 0
     for m in part.findall("measure"):
@@ -678,13 +678,13 @@ def filler_rests(part):
             staves[n.findtext("staff", "1")][n.findtext("voice", "1")].append(n)
         changed = False
         for voices in staves.values():
-            if not any(n.find("rest") is None for v in voices.values() for n in v):
-                continue
-            for v in voices.values():
-                if all(n.find("rest") is not None for n in v):
-                    for r in (n.find("rest") for n in v):
-                        changed |= len(r) > 0
-                        r[:] = []  # <rest> holds only display-step and display-octave
+            sounding = {v for v, notes in voices.items() if any(n.find("rest") is None for n in notes)}
+            for v, notes in voices.items():
+                if sounding - {v}:
+                    for r in (n.find("rest") for n in notes):
+                        if r is not None:
+                            changed |= len(r) > 0
+                            r[:] = []  # <rest> holds only display-step and display-octave
         bars += changed
     return bars
 

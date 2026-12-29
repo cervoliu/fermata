@@ -454,12 +454,14 @@ def test_filler_rests(tmp_path, capsys):
     divisi = [
         hush(1) + back + play(2, 960) + play(2, 960),  # silent voice 1 over a playing voice 2: cleared
         hush(1),  # one voice: kept
-        hush(1, 960) + play(1, 960) + back + play(2),  # voice 1 also plays: kept
+        hush(1, 960) + play(1, 960) + back + play(2),  # Mahler 6/II m.63: rest before voice 1's entry: cleared
         hush(1) + back + hush(2, at="D"),  # nobody plays: kept
+        hush(1, 960) + play(1, 960) + back + hush(2),  # only the rest's own voice plays: kept; silent voice 2: cleared
     ]
     grand = [
         play(1) + back + hush(5, staff=2),  # the playing voice is on the other staff: kept
         hush(1) + back + hush(5, 960, staff=2) + hush(5, 960, staff=2, at=None) + back + play(6, staff=2),
+        rest(),
         rest(),
         rest(),
     ]
@@ -468,14 +470,14 @@ def test_filler_rests(tmp_path, capsys):
     source = tmp_path / "source.musicxml"
     source.write_text(xml)
     out = tmp_path / "full.mxl"
-    assert invoke(capsys, source, out)["fillerRestBars"] == {"P1": 1, "P2": 1}
+    assert invoke(capsys, source, out)["fillerRestBars"] == {"P1": 3, "P2": 1}
     root = ET.fromstring(ps.unpack(out))
 
     def placed(part):
         return [[len(r) > 0 for r in m.iter("rest")] for m in root.findall("part")[part].findall("measure")]
 
-    assert placed(0) == [[False], [True], [True], [True, True]]
-    assert placed(1) == [[True], [True, False, False], [False], [False]]
+    assert placed(0) == [[False], [True], [False], [True, True], [True, False]]
+    assert placed(1) == [[True], [True, False, False], [False], [False], [False]]
     # Only the positions go; every rest and duration stays.
     durations = [n.findtext("duration") for n in ET.fromstring(xml).iter("note")]
     assert [n.findtext("duration") for n in root.iter("note")] == durations
