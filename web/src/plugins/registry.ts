@@ -18,7 +18,6 @@ import { VocalLyricsPlugin } from './vocal-lyrics/VocalLyricsPlugin'
 import { LyricsSettings } from './vocal-lyrics/LyricsSettings'
 import { getLyrics, LYRICS_PLUGIN_ID, lyricsDataSpec } from './vocal-lyrics/lyricsData'
 import { motifPlugin } from './motifs/motifPlugin'
-import { buildPercussionMargin, getPercussionMargin, PERCUSSION_PLUGIN_ID } from './percussion/percussionData'
 import { HARMONY_PLUGIN_ID, harmonyDataSpec } from './harmony/harmonyData'
 
 /** Every plugin this build knows; a movement enables some of them in `work.json` `enabledPlugins`. */
@@ -29,14 +28,6 @@ export const PLUGINS: readonly FermataPlugin[] = [
     views: { 'stage-main': ScoreVerovioPlugin },
   },
   motifPlugin,
-  {
-    id: PERCUSSION_PLUGIN_ID,
-    name: 'Unpitched Percussion Line',
-    scoreData: buildPercussionMargin,
-    active: (bundle) => getPercussionMargin(bundle).marks.length > 0,
-    views: {},
-    scoreMargin: (bundle) => getPercussionMargin(bundle),
-  },
   {
     id: LYRICS_PLUGIN_ID,
     name: 'Vocal / Choral Lyrics Sync',

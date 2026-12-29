@@ -131,11 +131,11 @@ body,
 }
 
 .fm-playhead-ruler {
-  position: relative;
-  flex: none;
+  /* Overlays the score (PLAYHEAD_BADGE_ROW_PX): the score keeps clear of it except for percussion rows. */
+  position: absolute;
+  inset: 0 0 auto 0;
   height: 24px;
   overflow: hidden;
-  background: var(--fm-paper);
   pointer-events: none;
   z-index: 4;
 }

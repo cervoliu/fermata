@@ -175,6 +175,9 @@ function parseUseTransform(transform: string | null): {
   }
 }
 
+/** Half the height of a 1-line staff row, in Verovio units: half a staff space (a standard staff is 720). */
+const ONE_LINE_HALF_HEIGHT = 90
+
 /**
  * Extract native horizontal staff lines from direct <path> children of a <g class="staff">.
  * Coordinates are mapped into world space via `mapPoint(x, y)`.
@@ -216,17 +219,18 @@ export function extractStaffLineSpan(
   const topY = ys[0]
   const bottomY = ys[ys.length - 1]
   const rawHeight = bottomY - topY
-  // 1-line percussion staff has rawHeight = 0; normalize visual height to standard 720 Verovio units
-  const height = rawHeight > 10 ? rawHeight : 720
+  // A 1-line percussion staff (rawHeight 0) is a thin row one staff space tall: its noteheads
+  // straddle the line, and the ink table measures anything beyond, so a stroke never costs a full staff.
+  const oneLine = rawHeight <= 10
   const centerY = (topY + bottomY) * 0.5
 
   return {
     left: minX,
     right: maxX,
-    topY: rawHeight > 10 ? topY : centerY - 360,
-    bottomY: rawHeight > 10 ? bottomY : centerY + 360,
+    topY: oneLine ? centerY - ONE_LINE_HALF_HEIGHT : topY,
+    bottomY: oneLine ? centerY + ONE_LINE_HALF_HEIGHT : bottomY,
     centerY,
-    height,
+    height: oneLine ? 2 * ONE_LINE_HALF_HEIGHT : rawHeight,
     lineCount: ys.length,
   }
 }
@@ -1088,7 +1092,7 @@ export function createStaffGutterController(
       if (clefHref) {
         const relRatio = row.geom.height > 0 ? ev.clefYRel / row.geom.height : 0.75
         const glyphY = -miniH * 0.5 + relRatio * miniH
-        const miniScale = (miniH / Math.max(1, row.geom.height)) * ev.clefScale
+        const miniScale = (miniH / (row.geom.lineCount >= 5 ? Math.max(1, row.geom.height) : fiveLineH)) * ev.clefScale
         const use = document.createElementNS(SVG_NS, 'use')
         use.setAttribute('href', clefHref)
         use.setAttributeNS(XLINK_NS, 'xlink:href', clefHref)

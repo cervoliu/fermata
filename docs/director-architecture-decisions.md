@@ -12,7 +12,7 @@
 
 | 阶段 | 在哪跑 | 代码 | 产出 |
 |---|---|---|---|
-| 1. 乐段模型 | 主线程（需要 DOMParser） | `occurrencePassageModel.ts` · `buildOccurrencePassageModel` | 不依赖显示名的谱表名单（大谱表拓扑按 GM 音色 / 乐器音色 / 高低音谱号判定）、480-TPQ 音符表（力度、突出/表情/Solo/pizz/tremolo/连线/延音标记；无音高音符不进音符表，纯打击乐谱表也不计入 `+N` 省略提示的发声掩码，它们由左栏的乐队条插件呈现）、每小节熵与音高多样性、动机 cue（同起点按 `cue.weight` 降序、终点和 ID 确定顺序） |
+| 1. 乐段模型 | 主线程（需要 DOMParser） | `occurrencePassageModel.ts` · `buildOccurrencePassageModel` | 不依赖显示名的谱表名单（大谱表拓扑按 GM 音色 / 乐器音色 / 高低音谱号判定）、480-TPQ 音符表（力度、突出/表情/Solo/pizz/tremolo/连线/延音标记；无音高音符不进音符表，纯打击乐谱表也不计入 `+N` 省略提示的发声掩码；它们的发声区间单独记下，规划完成后才插进镜头，见 ADR-5）、每小节熵与音高多样性、动机 cue（同起点按 `cue.weight` 降序、终点和 ID 确定顺序） |
 | 2. 规划 | Web Worker，失败时回退主线程 | `directorPlanner.ts` · `runDirectedPlanning` → `createPlacementSolver` → `planDirectedPresentation` | `PresentationPlan`：镜头、运动段、诊断 |
 | 3. 运动编译 | 规划线程 | `staffMotion.ts` · `compileMotionRuns` | 经过认证的三阶段运动段 |
 | 4. 逐帧采样 | 主线程，每帧 | `trajectorySampler.ts` · `samplePresentationPlan` | 每条谱表的 Y、透明度、缩放 |
@@ -87,6 +87,7 @@
 ## ADR-5：排版、三阶段运动、Worker、相机
 
 - **单调锁焦排版**（`placementSolver.ts`）：`placeFixed(R, s, W)` 按目标档位自己的视口判断，放不下返回 `null`，不静默降档；规则性系数只在锁焦后的 `expandSpareHeadroom` 美学余量阶段生效；刚性跨谱表依赖间距保证零碰撞和加块/扩窗双重单调。墨水几何用 16/128/1024 三级分块缓存（`staffInkProfiles.ts`）。
+- **打击乐插行**（`directorPlanner.ts` · `insertPercussionRows`）：无音高打击乐不参与规划，所以有音高声部的取舍、字号和镜头与没有它时完全一样。规划完成后，镜头里正在发声的打击乐按同一字号插进去：打击乐行总在它的总谱位置（铜管之后、竖琴和弦乐之前），三种办法都只改它周围的间距：先试原地插（其余行不动），再试重排间距，最后让整个谱面用上只留给打击乐的空间（`percussionTopPadPx` / `percussionBottomPadPx`：小节号那一行、页眉压矮省下的 18 px、底部 12 px 边距）。插不下就不显示。插行后规划器已认证的过渡按原时刻复验，不通过就撤掉后一个镜头的插行。单线谱表按一个间距高的细行排（`staffGutter.ts` · `extractStaffLineSpan`），与相邻谱表的间距只由墨水决定，不加空谱表下限和乐器族间隔；它的符头是标准大小，所以不抬高字号下限。
 - **锚定换人**：`placeFixedAnchored` 在同档换人时保持留下来的谱表 Y 不变。只用于行数不减少的换人；行数减少时其余行重新排布，否则走掉的行会在画面上留下空位。
 - **三阶段运动**（`staffMotion.ts`）：① 淡出（源布局冻结）→ ② 滑移（只有保留行可见，五次插值；位移 ≤ 1e-9 px 才算原位换）→ ③ 淡入（目标布局冻结）。认证器与 60 fps 采样器逐帧等价。只有同档时才允许不相交换人；DP 要求保留集非空（回退路径除外）。人工/未预认证边界由编译器补一个在 T 结束的 J-cut。
 - **Worker**：优先在 Worker 规划，不可用或失败时在主线程同步规划。导出等规划就绪再 ack。

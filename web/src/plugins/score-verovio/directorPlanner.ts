@@ -87,10 +87,15 @@ import {
 interface PlanDirectedPresentationInput {
   readonly model: OccurrencePassageModel
   readonly solver: PlacementSolver
+  /** Same layout rules with the percussion pads; defaults to `solver`. */
+  readonly percussionSolver?: PlacementSolver
   readonly meter: MeterSpec
   readonly hostH: number
   readonly topPadPx: number
   readonly bottomPadPx: number
+  /** Pads percussion rows may use: smaller than `topPadPx`/`bottomPadPx` where only they may reach. */
+  readonly percussionTopPadPx?: number
+  readonly percussionBottomPadPx?: number
   readonly origWorldTopY: number
   readonly origWorldBottomY: number
   readonly form?: readonly FormSection[]
@@ -99,13 +104,13 @@ interface PlanDirectedPresentationInput {
   readonly params?: Partial<DirectorParams>
 }
 
-export function runDirectedPlanning(input: Omit<PlanDirectedPresentationInput, 'solver'> & {
+export function runDirectedPlanning(input: Omit<PlanDirectedPresentationInput, 'solver' | 'percussionSolver'> & {
   readonly inkGeometry: SceneInkGeometry
   readonly medianStaffHeight: number
   readonly openingHeaderUnits: number
 }): PresentationPlan {
   const { model } = input
-  const solver = createPlacementSolver({
+  const solverFor = (topPadPx: number, bottomPadPx: number) => createPlacementSolver({
     staffGeoms: model.staffGeoms,
     measureGeoms: model.measureGeoms,
     inkTable: model.inkTable,
@@ -117,10 +122,14 @@ export function runDirectedPlanning(input: Omit<PlanDirectedPresentationInput, '
     origWorldTopY: input.origWorldTopY,
     origWorldBottomY: input.origWorldBottomY,
     hostH: input.hostH,
-    topPadPx: input.topPadPx,
-    bottomPadPx: input.bottomPadPx,
+    topPadPx,
+    bottomPadPx,
   })
-  return planDirectedPresentation({ ...input, solver })
+  const solver = solverFor(input.topPadPx, input.bottomPadPx)
+  const top = input.percussionTopPadPx ?? input.topPadPx
+  const bottom = input.percussionBottomPadPx ?? input.bottomPadPx
+  const percussionSolver = top === input.topPadPx && bottom === input.bottomPadPx ? solver : solverFor(top, bottom)
+  return planDirectedPresentation({ ...input, solver, percussionSolver })
 }
 
 interface TransitionConfig {
@@ -2210,6 +2219,83 @@ function solveAuthoredShotPlacement(
  * Layer 3 entry point: compiles one unified `PresentationPlan` from `OccurrencePassageModel` +
  * `PlacementSolver` + optional v2 `DirectionFile`.
  */
+/**
+ * Unpitched percussion never enters the plan, so the director's choice of voices, sizes and shots is
+ * the same with or without it. Afterwards each sounding percussion row joins its shot at the shot's
+ * own scale, always between its score-order neighbours (placements stack blocks in score order): in
+ * place if the planned rows have room around it, else by re-spacing them, else by letting the stack use
+ * `percussionSolver`'s smaller pads (under the bar badge, and the room only percussion may use).
+ * Rows that would break a certified transition are taken out again, later shot first.
+ */
+function insertPercussionRows(
+  shots: RawScheduledShot[],
+  model: OccurrencePassageModel,
+  solver: PlacementSolver,
+  percussionSolver: PlacementSolver,
+  worldXAtSec: (sec: number) => number
+): void {
+  const S = model.staffCount
+  const blocks = model.roster.blocks
+  const percussion = blocks
+    .filter((blk) => blk.startStaff === blk.endStaff && model.unpitchedOnlyStaff[blk.startStaff])
+    .map((blk) => blk.id)
+  if (percussion.length === 0 || !solver.placeFixedAnchored) return
+
+  const soundingTicks = (b: number, shot: RawScheduledShot): number => {
+    const s = blocks[b].startStaff
+    let ticks = 0
+    for (let seq = shot.seqStart; seq <= shot.seqEnd; seq++) {
+      for (const [a, z] of model.unpitchedIntervals[seq * S + s]) {
+        ticks += Math.max(0, Math.min(z, shot.perfTickEnd) - Math.max(a, shot.perfTickStart))
+      }
+    }
+    return ticks
+  }
+
+  const planned = shots.map((shot) => shot.placement)
+  shots.forEach((shot, i) => {
+    let p = shot.placement
+    if (shot.intent === 'overview' || p.isOverviewIdentity) return
+    const candidates = percussion
+      .map((b) => [b, soundingTicks(b, shot)] as const)
+      .filter(([b, ticks]) => ticks > 0 && !p.blocks.includes(b))
+      .sort((x, y) => y[1] - x[1] || x[0] - y[0])
+    for (const [b] of candidates) {
+      const ids = [...p.blocks, b]
+      p = solver.placeFixedAnchored!(ids, p.scale, p.worldWindow, p, p.seqRange) ??
+        solver.placeFixed(ids, p.scale, p.worldWindow, p.seqRange) ??
+        percussionSolver.placeFixed(ids, p.scale, p.worldWindow, p.seqRange) ?? p
+    }
+    if (p !== planned[i]) shots[i] = { ...shot, placement: p }
+  })
+
+  const win = (l: number, r: number, scale: number) => solver.worldWindowForXSpan(worldXAtSec(l), worldXAtSec(r), scale)
+  const holds = (i: number): boolean => {
+    const c = shots[i].preCertified
+    if (!c) return true
+    const from = shots[i - 1].placement, to = shots[i].placement
+    if (from === planned[i - 1] && to === planned[i]) return true
+    // A certified hold has no motion to fade a row in or out with.
+    if (c.mode === 'hold') return sameBlocks(from.blocks, to.blocks)
+    return verifyThreePhaseWindows(from, to, win(c.t0, c.t1, from.scale),
+      c.t2 > c.t1 ? win(c.t1, c.t2, Math.min(from.scale, to.scale)) : null,
+      win(c.t2, c.t3, to.scale), percussionSolver, model.staffGeoms, blocks).ok
+  }
+  for (let changed = true; changed;) {
+    changed = false
+    for (let i = 1; i < shots.length; i++) {
+      if (holds(i)) continue
+      const k = shots[i].placement !== planned[i] ? i : i - 1
+      shots[k] = { ...shots[k], placement: planned[k] }
+      changed = true
+    }
+  }
+}
+
+function sameBlocks(a: readonly number[], b: readonly number[]): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i])
+}
+
 export function planDirectedPresentation(input: PlanDirectedPresentationInput): PresentationPlan {
   const { model, solver, meter, form } = input
   const params: DirectorParams = { ...DEFAULT_DIRECTOR_PARAMS, ...(input.params ?? {}) }
@@ -2357,6 +2443,8 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     seqEnd: M - 1,
   }
 
+  insertPercussionRows(rawTimeline, model, solver, input.percussionSolver ?? solver, worldXAtSec)
+
   // 3. Build `PlannedShot[]` + `preCertified` transition map and compile `MotionRun[]`
   const preCertified = new Map<number, ThreePhaseCertification>()
   const shots: PlannedShot[] = rawTimeline.map((seg, idx) => {
@@ -2408,7 +2496,8 @@ export function planDirectedPresentation(input: PlanDirectedPresentationInput): 
     }
   })
 
-  const compile = () => compileMotionRuns(shots, model.staffGeoms, model.roster.blocks, solver, worldXAtSec, preCertified)
+  // Certify against the percussion pad: rows a percussion stroke raised into it are legitimate.
+  const compile = () => compileMotionRuns(shots, model.staffGeoms, model.roster.blocks, input.percussionSolver ?? solver, worldXAtSec, preCertified)
   let compiled = compile()
   // Check the compiler's actual lead or shifted fallback. Pin each unsafe
   // boundary once, then let the compiler serialize any subsequent J-cuts.

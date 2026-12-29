@@ -361,12 +361,14 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   const minFocusScale = scaleForTier(DIRECTED_MIN_STAFF_PX)
   const maxFocusScale = directedMaxScale(safeMedianH)
   // Tiers refer to a standard staff. Only shorter rows actually in the
-  // dependency-closed stack can raise its physical readability floor.
-  const shortFloors = staffGeoms.some(s => s.height > 0 && s.height < safeMedianH)
+  // dependency-closed stack can raise its physical readability floor. A 1-line
+  // staff is thin, but its noteheads are standard size, so it never raises it.
+  const shortRow = (s: StaffGeom) => s.lineCount > 1 && s.height > 0 && s.height < safeMedianH
+  const shortFloors = staffGeoms.some(shortRow)
     ? blocks.map(block => {
         let h = safeMedianH
         for (let s = block.startStaff; s <= block.endStaff; s++) {
-          if (staffGeoms[s].height > 0) h = Math.min(h, staffGeoms[s].height)
+          if (shortRow(staffGeoms[s])) h = Math.min(h, staffGeoms[s].height)
         }
         return DIRECTED_MIN_STAFF_PX / h * (1 + 32 * Number.EPSILON)
       })
@@ -379,6 +381,9 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
 
   const clearance = Math.round(safeMedianH * INK_CLEARANCE_RATIO)
   const minBlockGap = Math.round(safeMedianH * MIN_BLOCK_GAP_RATIO)
+  // A 1-line staff (unpitched percussion) is a thin row: only ink sets its gaps, with no bare-staff
+  // floor and no family break, so it costs little more than its own strokes.
+  const oneLineBlock = blocks.map((blk) => blk.startStaff === blk.endStaff && staffGeoms[blk.startStaff]?.lineCount === 1)
   const edgeBreath = Math.round(safeMedianH * EDGE_BREATHING_RATIO)
   const edgeInkPad = Math.round(safeMedianH * EDGE_INK_PAD_RATIO)
   const familyBreakGap = Math.round(safeMedianH * FAMILY_BREAK_GAP_RATIO)
@@ -412,6 +417,13 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
       : input.familyByBlock && input.familyByBlock.length === blockCount
         ? input.familyByBlock
         : []
+
+  const familyGap = (bA: number, bB: number): number => {
+    if (familyByBlock.length !== blockCount || oneLineBlock[bA] || oneLineBlock[bB]) return 0
+    const fA = familyByBlock[bA]
+    const fB = familyByBlock[bB]
+    return fA && fB && fA !== fB ? familyBreakGap : 0
+  }
 
   const dependencies = inkGeometry?.dependencies ?? []
   const rangeIndex: InkProfileRangeIndex | null =
@@ -581,7 +593,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
           win[0],
           win[1]
         )
-        return rangeIndex.queryPairGap(bA, bB, binLo, binHi, minBlockGap, clearance)
+        return rangeIndex.queryPairGap(bA, bB, binLo, binHi, oneLineBlock[bA] || oneLineBlock[bB] ? 0 : minBlockGap, clearance)
       }
     }
 
@@ -600,7 +612,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
       const sum = botA + topB
       if (sum > maxSum) maxSum = sum
     }
-    return Math.max(minBlockGap, maxSum + clearance)
+    return Math.max(oneLineBlock[bA] || oneLineBlock[bB] ? 0 : minBlockGap, maxSum + clearance)
   }
 
   const measurePairGapForWorldWindow = (
@@ -621,13 +633,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     bA: number,
     bB: number,
     worldWindow: readonly [number, number]
-  ): number => {
-    let g = measurePairGapForWorldWindow(bA, bB, worldWindow)
-    const fA = familyByBlock.length === blockCount ? familyByBlock[bA] : null
-    const fB = familyByBlock.length === blockCount ? familyByBlock[bB] : null
-    if (fA && fB && fA !== fB) g += familyBreakGap
-    return g
-  }
+  ): number => measurePairGapForWorldWindow(bA, bB, worldWindow) + familyGap(bA, bB)
 
   // Local top/bottom headroom matching tofucurd `max(530, maxInk + 85)` plus top-pinned safety.
   const computeTopHeadroom = (
@@ -835,9 +841,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
       const isRigid = bB === bA + 1 && rigidNext.has(bA)
       rigidGapFlags[i] = isRigid
       const edgeGap = computePairGap(bA, bB, w0, w1, worldWindow)
-      const fA = familyByBlock.length === blockCount ? familyByBlock[bA] : null
-      const fB = familyByBlock.length === blockCount ? familyByBlock[bB] : null
-      const extra = fA && fB && fA !== fB ? familyBreakGap : 0
+      const extra = familyGap(bA, bB)
       const inkGap = edgeGap + extra
       gaps[i] = isRigid ? Math.max(nativeGapBetweenBlocks(bA, bB), inkGap) : inkGap
     }
@@ -928,9 +932,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
         if (rigidFlags[i]) continue
         const bA = rBlocks[i]
         const bB = rBlocks[i + 1]
-        const fA = familyByBlock.length === blockCount ? familyByBlock[bA] : null
-        const fB = familyByBlock.length === blockCount ? familyByBlock[bB] : null
-        const extra = fA && fB && fA !== fB ? familyBreakGap : 0
+        const extra = familyGap(bA, bB)
         const preferredGap = naturalBotMargin[bA] + preferredGapPad + naturalTopMargin[bB] + extra
         const p = Math.max(0, preferredGap - curGaps[i])
         padGaps[i] = p
@@ -975,11 +977,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
         total += blockSpanH[bA]
         if (i + 1 < n) {
           const bB = sortedBlocks[i + 1]
-          let g = computePairGap(bA, bB, w0, w1, worldWindow)
-          const fA = familyByBlock.length === blockCount ? familyByBlock[bA] : null
-          const fB = familyByBlock.length === blockCount ? familyByBlock[bB] : null
-          if (fA && fB && fA !== fB) g += familyBreakGap
-          total += g
+          total += computePairGap(bA, bB, w0, w1, worldWindow) + familyGap(bA, bB)
         }
       }
       return Math.max(1, total)
@@ -1187,10 +1185,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
         const idx = bA * blockCount + bB
         const cached = localPair[idx]
         if (cached >= 0) return cached
-        let g = computePairGap(bA, bB, w0, w1, worldWindow)
-        const fA = familyByBlock.length === blockCount ? familyByBlock[bA] : null
-        const fB = familyByBlock.length === blockCount ? familyByBlock[bB] : null
-        if (fA && fB && fA !== fB) g += familyBreakGap
+        const g = computePairGap(bA, bB, w0, w1, worldWindow) + familyGap(bA, bB)
         localPair[idx] = g
         return g
       },

@@ -265,8 +265,16 @@ interface WorldScene {
 }
 
 const PLAYHEAD_BADGE_TOP_PX = 2
-const PLAYHEAD_TOP_PAD_PX = 8
+/** The bar-number badge's row overlays the top of the score; only percussion rows may push the score into it. */
+const PLAYHEAD_BADGE_ROW_PX = 24
+const PLAYHEAD_TOP_PAD_PX = PLAYHEAD_BADGE_ROW_PX + 8
 const PLAYHEAD_BOTTOM_PAD_PX = 12
+/**
+ * Height the slimmer masthead gave the stage (50 → 33.5 px; 18 px after pixel rounding at 1920×1080).
+ * The director plans without it, so pitched staves are laid out as before; only percussion rows may use
+ * it, together with the badge row and the bottom pad.
+ */
+const PERCUSSION_RESERVE_PX = 18
 const PLAYHEAD_LINE_TOP_PX = 0
 const PLAYHEAD_BOTTOM_INSET_PX = 0
 const DIRECTOR_RESIZE_DEBOUNCE_MS = 180
@@ -911,7 +919,9 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
         meter: bundle.meter,
         hostH,
         topPadPx: PLAYHEAD_TOP_PAD_PX,
-        bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX,
+        bottomPadPx: PLAYHEAD_BOTTOM_PAD_PX + PERCUSSION_RESERVE_PX,
+        percussionTopPadPx: PLAYHEAD_TOP_PAD_PX - PLAYHEAD_BADGE_ROW_PX,
+        percussionBottomPadPx: 0,
         form: bundle.form,
         direction: bundle.direction,
       }
@@ -1305,7 +1315,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
       }
     })
 
-    const medianStaffHeight = medianFinite(staffGeoms.map((s) => s.height)) ?? 720
+    const medianStaffHeight = medianFinite(staffGeoms.filter((s) => s.lineCount >= 5).map((s) => s.height)) ?? 720
 
     // 2. Measure musical boundaries, ink bounds, and index all notes + chords + beams + voices + condensation bindings
     const noteMap = new Map<string, SVGGElement>()

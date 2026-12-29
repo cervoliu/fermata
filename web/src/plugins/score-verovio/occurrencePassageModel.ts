@@ -128,6 +128,10 @@ interface ExtractedEvidence {
   readonly barSolo: Uint8Array // [seq * blockCount + b]
   readonly soundingFlag: Uint8Array // [seq * staffCount + s]
   readonly soundingIntervals: readonly (readonly (readonly [number, number])[])[]
+  /** Unpitched percussion strokes, `[seq * staffCount + s]`; kept out of the evidence above and the `+N` masks. */
+  readonly unpitchedIntervals: readonly (readonly (readonly [number, number])[])[]
+  /** Staves carrying only unpitched notes: the director never plans them, it only fits them into shot whitespace. */
+  readonly unpitchedOnlyStaff: Uint8Array
 }
 
 /** Pure data payload transferable across Web Workers with zero DOM nodes and zero closures. */
@@ -487,10 +491,7 @@ function extractObjectiveEvidenceFromDoc(
   doc: Document | null,
   occurrences: readonly ScoreOccurrence[],
   roster: ExtractedScoreRoster
-): ExtractedEvidence & {
-  /** Staves carrying only unpitched notes (percussion): kept out of the sounding masks behind `+N`. */
-  readonly unpitchedOnlyStaff: Uint8Array
-} {
+): ExtractedEvidence {
   const M = occurrences.length
   const S = roster.staves.length
   const B = roster.blocks.length
@@ -512,6 +513,7 @@ function extractObjectiveEvidenceFromDoc(
   const barSolo = new Uint8Array(M * B)
 
   const cellRawIntervals: Array<Array<[number, number]>> = Array.from({ length: M * S }, () => [])
+  const cellUnpitchedIntervals: Array<Array<[number, number]>> = Array.from({ length: M * S }, () => [])
   const staffHasPitched = new Uint8Array(S)
   const staffHasUnpitched = new Uint8Array(S)
   if (doc && doc.documentElement && M > 0 && S > 0) {
@@ -636,9 +638,11 @@ function extractObjectiveEvidenceFromDoc(
                 midi = Math.round((oct + 1) * 12 + STEP_TO_SEMITONE[step] + (Number.isFinite(alt) ? alt : 0) + transposeSemi)
               }
             }
-            // Unpitched percussion is drawn by the orchestra strip, never placed by the director.
+            const onTick = clamp(mStart + Math.round((onsetDiv / divisions) * 480), mStart, mEnd)
+            const offTick = clamp(mStart + Math.round(((onsetDiv + durDiv) / divisions) * 480), onTick + 1, mEnd)
             if (midi < 0 || findChild(ch, 'unpitched') !== null) {
               staffHasUnpitched[flatS] = 1
+              cellUnpitchedIntervals[seq * S + flatS].push([onTick, offTick])
               continue
             }
             staffHasPitched[flatS] = 1
@@ -659,8 +663,6 @@ function extractObjectiveEvidenceFromDoc(
               }
             }
 
-            const onTick = clamp(mStart + Math.round((onsetDiv / divisions) * 480), mStart, mEnd)
-            const offTick = clamp(mStart + Math.round(((onsetDiv + durDiv) / divisions) * 480), onTick + 1, mEnd)
             const isProm = promCarry[stIdx] >= seq
             const isExpr = exprCarry[stIdx] >= seq
             const isSolo = soloCarry[stIdx] >= seq
@@ -737,6 +739,7 @@ function extractObjectiveEvidenceFromDoc(
   return {
     noteTable, barEntropy, barPitchVar, barProm, barExpr, barSolo,
     soundingFlag, soundingIntervals, unpitchedOnlyStaff,
+    unpitchedIntervals: cellUnpitchedIntervals.map(mergeTickIntervals),
   }
 }
 
@@ -906,7 +909,7 @@ export function buildOccurrencePassageModel(
   const xmlDoc = parseScorePartwiseDoc(projection.musicXml)
   const roster = extractScoreRosterFromDoc(xmlDoc, staffGeoms)
   const rosterHash = input.rosterHash ?? ''
-  const { unpitchedOnlyStaff, ...ev } = extractObjectiveEvidenceFromDoc(xmlDoc, occurrences, roster)
+  const ev = extractObjectiveEvidenceFromDoc(xmlDoc, occurrences, roster)
 
   // Project plugin director cues across performance occurrences
   const cues: ProjectedCue[] = []
@@ -973,7 +976,7 @@ export function buildOccurrencePassageModel(
       const base = i * S
       for (let k = 0; k < st.notesOn.length; k++) {
         const s = input.noteToStaffIdx.get(st.notesOn[k])
-        if (s !== undefined && s >= 0 && s < S && !unpitchedOnlyStaff[s]) soundingStateMasks[base + s] = 1
+        if (s !== undefined && s >= 0 && s < S && !ev.unpitchedOnlyStaff[s]) soundingStateMasks[base + s] = 1
       }
     }
   }

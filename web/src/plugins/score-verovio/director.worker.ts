@@ -39,6 +39,8 @@ export interface DirectorWorkerPlanParams {
   readonly hostH: number
   readonly topPadPx: number
   readonly bottomPadPx: number
+  readonly percussionTopPadPx?: number
+  readonly percussionBottomPadPx?: number
   readonly form?: readonly FormSection[]
   readonly direction?: DirectionFile
 }

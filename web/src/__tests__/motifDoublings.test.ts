@@ -3,7 +3,6 @@ import type { MotifDef } from '../core/types'
 import { motifScoreLayer } from '../plugins/motifs/motifAnnotations'
 import { findMotifDoublings } from '../plugins/motifs/motifDoublings'
 import { buildStaffNotes } from '../plugins/motifs/staffNotes'
-import { buildPercussionMargin } from '../plugins/percussion/percussionData'
 
 const meter = { numerator: 4, denominator: 4, totalMeasures: 2 }
 const n = (step: string, octave: number, extra = '') =>
@@ -39,28 +38,6 @@ describe('motif doublings', () => {
     expect(layer.spans.map((s) => [s.staves, s.color, s.headOnly])).toEqual([
       [['P1'], '#626b99', true],
       [['P2'], '#626b99', true],
-    ])
-  })
-})
-
-describe('percussion margin', () => {
-  it('marks strokes with the score notehead and the dynamic where it changes', () => {
-    const stroke = (head = '') => `<note><unpitched><display-step>E</display-step><display-octave>4</display-octave></unpitched><duration>1</duration>${head}</note>`
-    const dyn = (d: string) => `<direction><direction-type><dynamics><${d}/></dynamics></direction-type></direction>`
-    const xml = `<score-partwise><part-list>
-      <score-part id="P1"><part-name>Triangle</part-name></score-part>
-      <score-part id="P2"><part-name>Cymbals</part-name></score-part>
-      <score-part id="P3"><part-name>Flute</part-name></score-part>
-    </part-list>
-    ${part('P1', [dyn('f') + stroke() + stroke() + '<note><rest/><duration>2</duration></note>'])}
-    ${part('P2', [dyn('p') + stroke('<notehead>x</notehead>') + '<note><rest/><duration>3</duration></note>'])}
-    ${part('P3', [line(5)])}
-    </score-partwise>`
-    const { marks } = buildPercussionMargin(xml, meter)
-    expect(marks.map((m) => [m.tickStart, m.label, m.glyph, m.suffix ?? ''])).toEqual([
-      [0, 'Cymbals', '\u{1D143}', '\u{1D18F}'],
-      [0, 'Triangle', '\u{1D149}', '\u{1D191}'],
-      [480, 'Triangle', '\u{1D149}', ''],
     ])
   })
 })
