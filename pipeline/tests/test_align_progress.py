@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ from align_audio import (
     _DotProgressStream,
     align_recording,
     compute_audio_sync_features,
+    main,
 )
 
 
@@ -83,7 +85,7 @@ def test_compute_audio_sync_features_emits_monotonic_subprogress_and_clean_stdou
     assert any(d.startswith("onsets ") for _, d in steps)
 
 
-def test_align_recording_emits_full_stage_sequence_monotonically(tmp_path: Path) -> None:
+def _write_mini_score_and_audio(tmp_path: Path) -> tuple[Path, Path]:
     score_xml = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN"
   "http://www.musicxml.org/dtds/partwise.dtd">
@@ -117,7 +119,11 @@ def test_align_recording_emits_full_stage_sequence_monotonically(tmp_path: Path)
         segs.append((0.3 * env * np.sin(2.0 * np.pi * hz * t)).astype(np.float32))
     audio_path = tmp_path / "mini.wav"
     sf.write(str(audio_path), np.concatenate(segs), sr)
+    return score_path, audio_path
 
+
+def test_align_recording_emits_full_stage_sequence_monotonically(tmp_path: Path) -> None:
+    score_path, audio_path = _write_mini_score_and_audio(tmp_path)
     out_path = tmp_path / "mini.align.json"
     buf = io.StringIO()
     reporter = ProgressReporter(stream=buf, min_delta=0.02, min_interval_sec=0.0)
@@ -141,13 +147,58 @@ def test_align_recording_emits_full_stage_sequence_monotonically(tmp_path: Path)
     assert all(b >= a for a, b in zip(progress_vals, progress_vals[1:], strict=False))
     assert any(abs(e.get("audioDurationSec", 0.0) - 4.0) < 0.05 for e in events)
 
-    with pytest.raises(FileNotFoundError, match="Anchors file not found"):
-        align_recording(
-            score_path=score_path,
-            audio_path=audio_path,
-            output_path=tmp_path / "nope.json",
-            anchors_path=tmp_path / "missing_anchors.json",
-        )
+
+def test_replay_reruns_the_recorded_request_and_refuses_what_it_cannot_reproduce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    score_path, audio_path = _write_mini_score_and_audio(tmp_path)
+    anchors_path = tmp_path / "anchors.json"
+    anchors_path.write_text("[[960, 1.0]]", encoding="utf-8")
+
+    def run(out: Path, *extra: str) -> None:
+        argv = ["align_audio.py", "-s", str(score_path), "-a", str(audio_path), "-o", str(out), *extra]
+        monkeypatch.setattr(sys, "argv", argv)
+        main()
+
+    first = tmp_path / "first.json"
+    run(first, "--end-sec", "3.9", "--anchors", str(anchors_path), "--subbar-epsilon-ms", "50", "--label", "Mini")
+    first_doc = json.loads(first.read_text(encoding="utf-8"))
+    assert first_doc["inputBinding"]["request"] == {
+        "startSec": None,
+        "endSec": 3.9,
+        "anchors": [[960, 1.0]],
+        "repeats": "auto",
+        "segments": None,
+        "thresholdRec": 10000,
+        "subbarEpsilonMs": 50.0,
+    }
+
+    replayed = tmp_path / "replayed.json"
+    run(replayed, "--replay", str(first))
+    replayed_doc = json.loads(replayed.read_text(encoding="utf-8"))
+    assert replayed_doc["points"] == first_doc["points"]
+    assert replayed_doc["inputBinding"]["request"] == first_doc["inputBinding"]["request"]
+    assert replayed_doc["label"] == "Mini"
+
+    with pytest.raises(SystemExit) as exc:
+        run(tmp_path / "x.json", "--replay", str(first), "--end-sec", "3.5")
+    assert exc.value.code == 2
+    assert "drop --end-sec" in capsys.readouterr().err
+
+    legacy = tmp_path / "legacy.json"
+    del first_doc["inputBinding"]["request"]
+    legacy.write_text(json.dumps(first_doc), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        run(tmp_path / "x.json", "--replay", str(legacy))
+    assert exc.value.code == 1
+    assert "has no inputBinding.request" in capsys.readouterr().err
+
+    y, sr = sf.read(str(audio_path))
+    sf.write(str(audio_path), 0.5 * y, sr)
+    with pytest.raises(SystemExit) as exc:
+        run(tmp_path / "x.json", "--replay", str(first))
+    assert exc.value.code == 1
+    assert "is not the audio first.json was aligned to" in capsys.readouterr().err
 
 
 def test_cross_check_pair_skips_leading_out_of_range_and_honors_global_delay(tmp_path: Path) -> None:

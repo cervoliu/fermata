@@ -113,6 +113,17 @@ uv --directory pipeline run --frozen python align_audio.py \
 
 循环精修直至：`longWaitBarCount == 0`、`silenceBarCount == 0`（对全部发声小节）、零 `confidence == 0` 卡死点、中段 RMS 地标全部 `< 0.7 s`。最终锚点文件留在 `<work_dir>/sources/`，保证用同样参数重跑能逐点复现对齐；任何手工改点只写进 `<recording-id>.override.json`，绝不直接改 `alignments/<recording-id>.json`。
 
+**复现已有对齐**（修谱后重对齐等）：对齐文件的 `inputBinding.request` 记录了全部影响结果的参数（窗口、锚点内容、反复、DTW 阈值），用 `--replay` 原样重跑，不要从文件反推参数：
+
+```bash
+uv --directory pipeline run --frozen python align_audio.py \
+  -s <mvt_dir>/score/full.mxl -a <mvt_dir>/audio/<recording-id>.<ext> \
+  -o <new.json> --replay <mvt_dir>/alignments/<recording-id>.json
+```
+
+- 旧文件没有 `request` 时 `--replay` 直接报错：去转录或 `sources/` 找回原始 `--start-sec/--end-sec/--anchors` 显式传入。
+- 音频与对齐时的 `audioSha256` 不同时 `--replay` 也会拒绝：窗口和锚点是那份音频的秒数。**重新编码或改动音频（含增益调整）后必须重新对齐，绝不手改 `audioSha256`。**
+
 ---
 
 ## Step 4：终审门禁与人耳复核交接（Verification Gate）

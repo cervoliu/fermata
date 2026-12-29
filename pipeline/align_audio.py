@@ -1297,7 +1297,7 @@ def align_recording(
     start_sec_override: Optional[float] = None,
     end_sec_override: Optional[float] = None,
     threshold_rec: int = 10000,
-    anchors_path: Optional[Path] = None,
+    anchors: Optional[List[List[float]]] = None,
     repeat_mode: str = "auto",
     segments_override: Optional[List[MeasureSegment]] = None,
     subbar_epsilon_sec: float = DEFAULT_SUBBAR_EPSILON_SEC,
@@ -1432,10 +1432,6 @@ def align_recording(
             ("skip", list(repeat_graph.simulate_playback(take_repeats=False))),
         ]
 
-    if anchors_path is not None and not anchors_path.exists():
-        raise FileNotFoundError(f"Anchors file not found: {anchors_path}")
-    raw_anchors = json.loads(anchors_path.read_text(encoding="utf-8")) if anchors_path is not None else None
-
     candidate_results: List[dict] = []
     num_candidates = max(1, len(candidates))
     cand_span = (0.94 - 0.72) / float(num_candidates)
@@ -1479,9 +1475,9 @@ def align_recording(
                 feature_rate=FEATURE_RATE,
             )
             anchors_sec: Optional[List[Tuple[float, float]]] = None
-            if raw_anchors:
+            if anchors:
                 converted: List[Tuple[float, float]] = []
-                for pair in raw_anchors:
+                for pair in anchors:
                     a_tick, a_abs_sec = float(pair[0]), float(pair[1])
                     s_sec = ((a_tick / float(TICKS_PER_QUARTER)) - lead_rest_ql) * sec_per_ql
                     r_sec = a_abs_sec - start_sec
@@ -1506,8 +1502,8 @@ def align_recording(
             cand_attack_ticks = sorted(
                 {_round_half_up(float(r["start_ql"]) * TICKS_PER_QUARTER) for r in c_att}
             )
-            if raw_anchors:
-                for pair in raw_anchors:
+            if anchors:
+                for pair in anchors:
                     a_tk = int(round(float(pair[0])))
                     if 0 < a_tk < c_total_ticks:
                         cand_attack_ticks.append(a_tk)
@@ -1602,7 +1598,16 @@ def align_recording(
             "sourceScore": score_path.name,
             "sourceAudio": audio_path.name,
             "tuningOffsetCents": tuning_cents,
-            "thresholdRec": threshold_rec,
+            # Every flag that shapes the points, so `--replay` reproduces this file exactly.
+            "request": {
+                "startSec": start_sec_override,
+                "endSec": end_sec_override,
+                "anchors": anchors,
+                "repeats": repeat_mode,
+                "segments": [list(seg) for seg in segments_override] if segments_override is not None else None,
+                "thresholdRec": threshold_rec,
+                "subbarEpsilonMs": round(subbar_epsilon_sec * 1000.0, 3),
+            },
             "alignWindowSec": [round(start_sec, 3), round(end_sec, 3)],
             "leadTrimMethod": trim_evidence["method"],
             "leadTrimEvidence": trim_evidence,
@@ -1760,6 +1765,26 @@ def cross_check_pair(
     }
 
 
+def load_replay_source(alignment_path: Path, audio_path: Path) -> dict:
+    """Return the alignment `--replay` re-runs, or say which flags to pass when it cannot be replayed."""
+    doc = json.loads(alignment_path.read_text(encoding="utf-8"))
+    binding = doc.get("inputBinding") or {}
+    if "request" not in binding:
+        raise ValueError(
+            f"{alignment_path} has no inputBinding.request (written before align_audio.py recorded its flags), "
+            f"so its --end-sec and --anchors are unknown. Pass the original flags instead of --replay; "
+            f"its window was alignWindowSec={binding.get('alignWindowSec')}."
+        )
+    audio_sha = sha256_file(audio_path)
+    if audio_sha != binding.get("audioSha256"):
+        raise ValueError(
+            f"{audio_path.name} (sha256 {audio_sha[:12]}) is not the audio {alignment_path.name} was aligned to "
+            f"(sha256 {str(binding.get('audioSha256'))[:12]}); its window and anchors are seconds in that audio. "
+            "Re-derive --start-sec/--end-sec/--anchors for this audio instead of --replay."
+        )
+    return doc
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Align orchestral audio to MusicXML/MXL via SyncToolbox MrMsDTW.")
     parser.add_argument(
@@ -1771,12 +1796,12 @@ def main() -> None:
     parser.add_argument("--label", default=None, help="Human-readable recording label")
     parser.add_argument("--start-sec", type=float, default=None, help="Explicit musical start timestamp in seconds")
     parser.add_argument("--end-sec", type=float, default=None, help="Explicit musical end timestamp in seconds")
-    parser.add_argument("--threshold-rec", type=int, default=10000, help="SyncToolbox MrMsDTW threshold_rec (default: 10000)")
+    parser.add_argument("--threshold-rec", type=int, default=None, help="SyncToolbox MrMsDTW threshold_rec (default: 10000)")
     parser.add_argument("--anchors", type=Path, default=None, help="Optional JSON file of [[tick, absSec], ...] interior anchors")
     parser.add_argument(
         "--repeats",
         choices=("auto", "take", "skip"),
-        default="auto",
+        default=None,
         help="Repeat handling mode: auto (2-candidate cosine detection), take, or skip (default: auto)",
     )
     parser.add_argument(
@@ -1787,8 +1812,15 @@ def main() -> None:
     parser.add_argument(
         "--subbar-epsilon-ms",
         type=float,
-        default=DEFAULT_SUBBAR_EPSILON_SEC * 1000.0,
+        default=None,
         help="Adaptive sub-bar curvature tolerance in ms (default: 100; 0 disables sub-bar sampling)",
+    )
+    parser.add_argument(
+        "--replay",
+        type=Path,
+        default=None,
+        help="Re-align with every flag recorded in this alignment's inputBinding.request "
+        "(e.g. after a score fix); takes no window, anchor, repeat or DTW flags",
     )
     parser.add_argument("--log-level", default="INFO", help="Logging verbosity: DEBUG, INFO, WARNING, ERROR")
     parser.add_argument("--log-file", type=Path, default=None, help="Optional path for rotating debug log file")
@@ -1807,7 +1839,7 @@ def main() -> None:
         a_audio, a_json, b_audio, b_json = [Path(p) for p in args.cross_check]
         try:
             report = cross_check_pair(
-                a_audio, a_json, b_audio, b_json, threshold_rec=args.threshold_rec, logger=logger
+                a_audio, a_json, b_audio, b_json, threshold_rec=args.threshold_rec or 10000, logger=logger
             )
         except ValueError as exc:
             print(f"[align] ERROR: {exc}", file=sys.stderr)
@@ -1820,19 +1852,52 @@ def main() -> None:
     if not (args.score and args.audio and args.output):
         parser.error("--score, --audio, and --output are required unless --cross-check is used.")
 
+    flags = {
+        "--start-sec": args.start_sec,
+        "--end-sec": args.end_sec,
+        "--anchors": args.anchors,
+        "--threshold-rec": args.threshold_rec,
+        "--repeats": args.repeats,
+        "--segments": args.segments,
+        "--subbar-epsilon-ms": args.subbar_epsilon_ms,
+    }
+    recording_id, label = args.recording_id, args.label
+    if args.replay:
+        given = [flag for flag, value in flags.items() if value is not None]
+        if given:
+            parser.error(f"--replay takes every alignment flag from {args.replay}; drop {', '.join(given)}")
+        try:
+            source = load_replay_source(args.replay, args.audio)
+        except ValueError as exc:
+            print(f"[align] ERROR: {exc}", file=sys.stderr)
+            raise SystemExit(1) from None
+        request = source["inputBinding"]["request"]
+        recording_id = recording_id or source["recordingId"]
+        label = label or source["label"]
+    else:
+        request = {
+            "startSec": args.start_sec,
+            "endSec": args.end_sec,
+            "anchors": json.loads(args.anchors.read_text(encoding="utf-8")) if args.anchors else None,
+            "repeats": args.repeats or "auto",
+            "segments": parse_segments_arg(args.segments) if args.segments else None,
+            "thresholdRec": args.threshold_rec or 10000,
+            "subbarEpsilonMs": DEFAULT_SUBBAR_EPSILON_SEC * 1000.0 if args.subbar_epsilon_ms is None else args.subbar_epsilon_ms,
+        }
+
     payload = align_recording(
         score_path=args.score,
         audio_path=args.audio,
         output_path=args.output,
-        recording_id=args.recording_id,
-        label=args.label,
-        start_sec_override=args.start_sec,
-        end_sec_override=args.end_sec,
-        threshold_rec=args.threshold_rec,
-        anchors_path=args.anchors,
-        repeat_mode=args.repeats,
-        segments_override=parse_segments_arg(args.segments) if args.segments else None,
-        subbar_epsilon_sec=max(0.0, float(args.subbar_epsilon_ms) / 1000.0),
+        recording_id=recording_id,
+        label=label,
+        start_sec_override=request["startSec"],
+        end_sec_override=request["endSec"],
+        threshold_rec=request["thresholdRec"],
+        anchors=request["anchors"],
+        repeat_mode=request["repeats"],
+        segments_override=[(a, b) for a, b in request["segments"]] if request["segments"] is not None else None,
+        subbar_epsilon_sec=max(0.0, float(request["subbarEpsilonMs"]) / 1000.0),
         logger=logger,
     )
     print(json.dumps(payload["qa"], ensure_ascii=False, indent=2))

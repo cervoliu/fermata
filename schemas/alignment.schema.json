@@ -35,7 +35,27 @@
         "sourceScore": { "type": "string" },
         "sourceAudio": { "type": "string" },
         "tuningOffsetCents": { "type": "number" },
-        "thresholdRec": { "type": "integer", "minimum": 1 },
+        "request": {
+          "type": "object",
+          "description": "Every align_audio.py flag that shapes the points; `align_audio.py --replay` re-runs with exactly these.",
+          "required": ["startSec", "endSec", "anchors", "repeats", "segments", "thresholdRec", "subbarEpsilonMs"],
+          "additionalProperties": false,
+          "properties": {
+            "startSec": { "type": ["number", "null"] },
+            "endSec": { "type": ["number", "null"] },
+            "anchors": {
+              "type": ["array", "null"],
+              "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+            },
+            "repeats": { "type": "string", "enum": ["auto", "take", "skip"] },
+            "segments": {
+              "type": ["array", "null"],
+              "items": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }
+            },
+            "thresholdRec": { "type": "integer", "minimum": 1 },
+            "subbarEpsilonMs": { "type": "number", "minimum": 0 }
+          }
+        },
         "alignWindowSec": {
           "type": "array",
           "items": { "type": "number", "minimum": 0 },

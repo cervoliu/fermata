@@ -118,7 +118,7 @@ Always invoke pipeline scripts through `uv run` (for example `uv run python alig
 - `prepare_score.py` — Offline canonicalizer: source edition → `full.mxl` whose bars match `work.json` exactly (lead-in/pickup trimming, multi-rests, rounded tuplets, glyph and duplicate-tempo hygiene), plus a `full.prepare.json` recipe.
 - `condense_score.py` — `music21`-based condensation of the canonical full score into the 4–6 staff `condensed.musicxml` (display only).
 - `split_movements.py` — Adaptive RMS silence-gap detection, CUE parsing, and zero-reencode lossless splitting of continuous multi-movement recordings into verified movement tracks.
-- `align_audio.py` — SyncToolbox symbolic 50 Hz `MrMsDTW` alignment with `estimate_tuning`, HPF+AGC `ppp` resilience, sub-bar curvature refinement, `--anchors`, dual-recording `--cross-check`, and `inputBinding` provenance.
+- `align_audio.py` — SyncToolbox symbolic 50 Hz `MrMsDTW` alignment with `estimate_tuning`, HPF+AGC `ppp` resilience, sub-bar curvature refinement, `--anchors`, dual-recording `--cross-check`, and `inputBinding` provenance whose recorded `request` lets `--replay` reproduce an alignment exactly.
 - `inspect_score_facts.py` — Inspect score facts for guides and direction. Batch short passages with [`evidence --window ...`](docs/score-evidence-pilot.md) or group motif matches with `match --by-onset`.
 - `xcheck_cards.py` — Validates guide bundles (`form`, `motifs`, `commentary`, `direction`) and strict text-allowlist i18n overlays against `schemas/`.
 

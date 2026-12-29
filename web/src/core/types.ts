@@ -140,7 +140,6 @@ export interface AlignmentInputBinding {
   sourceScore?: string
   sourceAudio?: string
   tuningOffsetCents?: number
-  thresholdRec?: number
   alignWindowSec?: [number, number]
   leadTrimMethod?: string
   repeatMode?: RepeatMode
