@@ -271,8 +271,8 @@ const PLAYHEAD_TOP_PAD_PX = PLAYHEAD_BADGE_ROW_PX + 8
 const PLAYHEAD_BOTTOM_PAD_PX = 12
 /**
  * Height the slimmer masthead gave the stage (50 → 33.5 px; 18 px after pixel rounding at 1920×1080).
- * The director plans without it, so pitched staves are laid out as before; only percussion rows may use
- * it, together with the badge row and the bottom pad.
+ * With the bottom pad it forms the percussion reserve: kept clear in shots where unpitched percussion
+ * sounds, used by pitched staves everywhere else.
  */
 const PERCUSSION_RESERVE_PX = 18
 const PLAYHEAD_LINE_TOP_PX = 0

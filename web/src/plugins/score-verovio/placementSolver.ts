@@ -105,7 +105,25 @@ interface PlacementSolverInput {
   readonly hostH: number
   readonly topPadPx: number
   readonly bottomPadPx: number
+  readonly percussionReserve?: PercussionReserve
   readonly openingHeaderUnits: number
+}
+
+/**
+ * Room kept for unpitched percussion rows, added to the bottom pad of any placement whose playhead
+ * span crosses one of `worldXSpans` (sorted, disjoint world-x spans where percussion sounds).
+ * Elsewhere pitched staves may use it.
+ */
+export interface PercussionReserve {
+  readonly bottomPx: number
+  readonly worldXSpans: readonly (readonly [number, number])[]
+}
+
+/** Vertical room of one placement. */
+interface Room {
+  readonly topPadPx: number
+  readonly bottomPadPx: number
+  readonly availH: number
 }
 
 interface FitPlacementOptions {
@@ -131,10 +149,13 @@ interface WindowGapContext {
 }
 
 export interface PlacementSolver {
+  /** The smallest pads (no percussion reserve): every placement stays inside them. */
   readonly topPadPx: number
   readonly bottomPadPx: number
   readonly hostH: number
   readonly availH: number
+  /** Room for a placement over `worldWindow` built at `scale` (see `percussionReserve`). */
+  readonly roomFor: (worldWindow: readonly [number, number], scale: number) => Room
   readonly leftPx: number
   readonly rightPx: number
   readonly medianStaffHeight: number
@@ -353,7 +374,10 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
   const blockCount = blocks.length
   const measureCount = Math.max(1, inkTable.measureCount)
   const safeMedianH = Math.max(1, input.medianStaffHeight)
-  const availH = Math.max(1, hostH - topPadPx - bottomPadPx)
+  const roomOf = (top: number, bottom: number): Room => ({ topPadPx: top, bottomPadPx: bottom, availH: Math.max(1, hostH - top - bottom) })
+  const freeRoom = roomOf(topPadPx, bottomPadPx)
+  const reserve = input.percussionReserve
+  const reservedRoom = reserve ? roomOf(topPadPx, bottomPadPx + reserve.bottomPx) : freeRoom
 
   // A downward scale grid cannot enforce a literal lower bound. Leave
   // several ulps for smootherstep overshoot and the final pixel product.
@@ -877,11 +901,12 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
    */
   const expandSpareHeadroom = (
     stack: VerticalStackSolution,
-    scale: number
+    scale: number,
+    room: Room
   ): VerticalStackSolution => {
     const rBlocks = stack.resolvedBlocks
     if (rBlocks.length === 0) return stack
-    const maxWorldH = availH / Math.max(1e-6, scale)
+    const maxWorldH = room.availH / Math.max(1e-6, scale)
     let rem = maxWorldH - stack.requiredHeight
     if (rem <= 1) return stack
 
@@ -960,6 +985,22 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     return [x0 - leftPx / s, x1 + rightPx / s]
   }
 
+  const roomFor = (worldWindow: readonly [number, number], scale: number): Room => {
+    const spans = reserve?.worldXSpans
+    if (!spans?.length) return freeRoom
+    // Invert `worldWindowForXSpan` to the playhead span, then find the first percussion span ending in it.
+    const s = Math.max(0.001, scale)
+    const x0 = worldWindow[0] + leftPx / s
+    const x1 = worldWindow[1] - rightPx / s
+    let lo = 0, hi = spans.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (spans[mid][1] < x0) lo = mid + 1
+      else hi = mid
+    }
+    return lo < spans.length && spans[lo][0] <= x1 ? reservedRoom : freeRoom
+  }
+
   const hardHeightForWindow = (
     sortedBlocks: readonly number[],
     worldWindow: readonly [number, number]
@@ -1001,16 +1042,18 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     worldWindow: readonly [number, number]
   ): boolean => {
     if (sortedBlocks.length === 0) return false
+    const room = roomFor(worldWindow, scale)
     if (shortFloors) {
       const ids = dependencies.length ? expandDependenciesForWindow(sortedBlocks, worldWindow).blocks : sortedBlocks
       scale = Math.max(scale, visibleFloor(ids))
     }
-    return hardHeightForWindow(sortedBlocks, worldWindow) * scale <= availH + 1e-6
+    return hardHeightForWindow(sortedBlocks, worldWindow) * scale <= room.availH + 1e-6
   }
 
   const buildPlacementFromStack = (
     finalStack: VerticalStackSolution,
     scale: number,
+    room: Room,
     worldWindow: readonly [number, number],
     seqRange: readonly [number, number]
   ): Placement => {
@@ -1040,7 +1083,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
       inkWorldBottomY: finalStack.worldBottomY,
       isIdentity: false,
     }
-    const offsetY = computeCenteredOffsetY(layout, scale, hostH, topPadPx, bottomPadPx)
+    const offsetY = computeCenteredOffsetY(layout, scale, hostH, room.topPadPx, room.bottomPadPx)
     return {
       blocks: finalBlocks,
       visibleMask,
@@ -1083,13 +1126,14 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
       .filter((b) => b >= 0 && b < blockCount)
       .sort((a, b) => a - b)
     if (sorted.length === 0) return null
+    const room = roomFor(worldWindow, scale)
     const { w0, w1, window } = fixedWindow(worldWindow, seqRange)
     worldWindow = window
     const hardStack = solveHardVerticalStack(sorted, w0, w1, worldWindow)
     if (shortFloors) scale = Math.max(scale, visibleFloor(hardStack.resolvedBlocks))
-    if (hardStack.requiredHeight * scale > availH + 1e-6) return null
-    const finalStack = expandSpareHeadroom(hardStack, scale)
-    return buildPlacementFromStack(finalStack, scale, worldWindow, [w0, w1])
+    if (hardStack.requiredHeight * scale > room.availH + 1e-6) return null
+    const finalStack = expandSpareHeadroom(hardStack, scale, room)
+    return buildPlacementFromStack(finalStack, scale, room, worldWindow, [w0, w1])
   }
 
   // Subtract the hard stack prefix from each block top. Feasibility
@@ -1101,6 +1145,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     if (scale <= 0 || !blockIds.length) return null
     const sorted = [...new Set(blockIds)].sort((a,b) => a-b)
     if (sorted[0] < 0 || sorted[sorted.length-1] >= blockCount) return null
+    const room = roomFor(worldWindow, scale)
     const { w0, w1, window } = fixedWindow(worldWindow, seqRange)
     worldWindow = window
     const { blocks: ids, rigidNext } = expandDependenciesForWindow(sorted, worldWindow)
@@ -1112,7 +1157,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     const prefix = new Float64Array(ids.length)
     const chain = new Int32Array(ids.length)
     const slack: number[] = []
-    let cursor = (topPadPx - anchor.offsetY) / scale + topHead
+    let cursor = (room.topPadPx - anchor.offsetY) / scale + topHead
     let group = 0, found = false
     const tolerance = .001 / scale
     for (let i = 0; i < ids.length; i++) {
@@ -1129,7 +1174,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
       cursor += blockSpanH[b] + (gaps[i] ?? 0)
     }
     if (!found) return null
-    const spare = (hostH - bottomPadPx - anchor.offsetY) / scale - botFoot - cursor
+    const spare = (hostH - room.bottomPadPx - anchor.offsetY) / scale - botFoot - cursor
     if (spare < -1e-6 / scale) return null
     slack[group+1] = spare
     let last = -1, prev = 0
@@ -1154,7 +1199,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     const p = buildPlacementFromStack({
       ...stack, worldTopY: stack.worldTopY + shift, worldBottomY: stack.worldBottomY + shift,
       topAnchorDeltaY: shift,
-    }, scale, worldWindow, [w0,w1])
+    }, scale, room, worldWindow, [w0,w1])
     return { ...p, offsetY: anchor.offsetY }
   }
 
@@ -1251,15 +1296,17 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     if (!allowBelowMin && options?.maxScale === undefined) capScale = Math.max(capScale, requestedFloor)
     let evalScale = Math.min(capScale, requestedFloor)
     let win = visibleWorldWindowForScale(seqStart, seqEnd, evalScale, extraWin)
+    let room = roomFor(win.worldWindow, evalScale)
     let hardStack = solveHardVerticalStack(sortedBlocks, win.visStart, win.visEnd, win.worldWindow)
-    let fitScale = quantizeScaleFloor(availH / hardStack.requiredHeight)
+    let fitScale = quantizeScaleFloor(room.availH / hardStack.requiredHeight)
 
     let guard = 0
     while (fitScale < evalScale - 1e-6 && guard < 8) {
       evalScale = Math.max(0.001, fitScale)
       win = visibleWorldWindowForScale(seqStart, seqEnd, evalScale, extraWin)
+      room = roomFor(win.worldWindow, evalScale)
       hardStack = solveHardVerticalStack(sortedBlocks, win.visStart, win.visEnd, win.worldWindow)
-      fitScale = quantizeScaleFloor(availH / hardStack.requiredHeight)
+      fitScale = quantizeScaleFloor(room.availH / hardStack.requiredHeight)
       guard++
     }
 
@@ -1267,7 +1314,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     if (!allowBelowMin && options?.maxScale === undefined) capScale = Math.max(capScale, floor)
     // A physical fit on the boundary can fall just below the upward-biased
     // floor when rounded down to the optional scale grid.
-    if (hardStack.requiredHeight * floor <= availH + 1e-6) fitScale = Math.max(fitScale, floor)
+    if (hardStack.requiredHeight * floor <= room.availH + 1e-6) fitScale = Math.max(fitScale, floor)
     if (!allowBelowMin && Math.min(capScale, fitScale) < floor) {
       return null
     }
@@ -1276,7 +1323,7 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     if (
       options?.preferredScale !== undefined &&
       Number.isFinite(options.preferredScale) &&
-      options.preferredScale * hardStack.requiredHeight <= availH + 1e-6 &&
+      options.preferredScale * hardStack.requiredHeight <= room.availH + 1e-6 &&
       options.preferredScale <= capScale &&
       options.preferredScale >= floor
     ) {
@@ -1284,8 +1331,8 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     }
     scale = Math.max(0.001, scale)
 
-    const finalStack = expandSpareHeadroom(hardStack, scale)
-    return buildPlacementFromStack(finalStack, scale, win.worldWindow, [win.visStart, win.visEnd])
+    const finalStack = expandSpareHeadroom(hardStack, scale, room)
+    return buildPlacementFromStack(finalStack, scale, room, win.worldWindow, [win.visStart, win.visEnd])
   }
 
   const fitOverview = (seqStart: number, seqEnd: number): Placement => {
@@ -1295,10 +1342,10 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     const requiredHeight = Math.max(1, origWorldBottomY - origWorldTopY)
     const scale = Math.max(
       0.001,
-      Math.min(maxFocusScale, quantizeScaleFloor(availH / requiredHeight))
+      Math.min(maxFocusScale, quantizeScaleFloor(reservedRoom.availH / requiredHeight))
     )
     const win = visibleWorldWindowForScale(seqStart, seqEnd, scale)
-    const offsetY = computeCenteredOffsetY(layout, scale, hostH, topPadPx, bottomPadPx)
+    const offsetY = computeCenteredOffsetY(layout, scale, hostH, reservedRoom.topPadPx, reservedRoom.bottomPadPx)
     return {
       blocks: allBlocks,
       visibleMask: new Uint8Array(staffCount).fill(1),
@@ -1318,7 +1365,8 @@ export function createPlacementSolver(input: PlacementSolverInput): PlacementSol
     topPadPx,
     bottomPadPx,
     hostH,
-    availH,
+    availH: freeRoom.availH,
+    roomFor,
     leftPx,
     rightPx,
     medianStaffHeight: safeMedianH,

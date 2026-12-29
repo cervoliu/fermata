@@ -1450,7 +1450,8 @@ export function generateTopMSubsetsExactOrGuided(
 ): Mask[] {
   const B = tl.B
   const scale = solver.scaleForTier(tierPx)
-  const maxWorldH = solver.availH / scale + 1e-6
+  const availH = solver.roomFor(worldWindow, scale).availH
+  const maxWorldH = availH / scale + 1e-6
   const tieCmp = buildCanonicalBlockOrder(model, tl, a0, a1)
   const allowSet = allowedBlocks ? new Set(allowedBlocks) : null
 
@@ -1553,7 +1554,7 @@ export function generateTopMSubsetsExactOrGuided(
       } else {
         const nextBlocks = solver.depClose(maskToBlocks(maskAdd(curMask, b), B), worldWindow).blocks
         const nextH = solver.hardHeightForWindow(nextBlocks, worldWindow)
-        if (nextH <= maxWorldH && (!solver.visibleFloor || nextH * solver.visibleFloor(nextBlocks) <= solver.availH + 1e-6)) {
+        if (nextH <= maxWorldH && (!solver.visibleFloor || nextH * solver.visibleFloor(nextBlocks) <= availH + 1e-6)) {
           dfs(idx + 1, blocksToMask(nextBlocks), nextBlocks, nextH)
         }
       }
@@ -1625,7 +1626,7 @@ export function generateTopMSubsetsExactOrGuided(
         } else {
           nextBlocks = solver.depClose(maskToBlocks(maskAdd(curMask, b), B), worldWindow).blocks
           nextH = solver.hardHeightForWindow(nextBlocks, worldWindow)
-          if (nextH > maxWorldH || (solver.visibleFloor && nextH * solver.visibleFloor(nextBlocks) > solver.availH + 1e-6)) continue
+          if (nextH > maxWorldH || (solver.visibleFloor && nextH * solver.visibleFloor(nextBlocks) > availH + 1e-6)) continue
         }
         let gain = -lamB * (restPref[a1 * B + b] - restPref[a0 * B + b]) + (bonusByBlock ? bonusByBlock[b] : 0)
         if (fastNoDeps) {

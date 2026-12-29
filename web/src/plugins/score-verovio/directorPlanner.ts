@@ -23,6 +23,7 @@ import {
 import {
   createPlacementSolver,
   DIRECTED_MIN_STAFF_PX,
+  type PercussionReserve,
   type Placement,
   type PlacementSolver,
 } from './placementSolver'
@@ -93,7 +94,11 @@ interface PlanDirectedPresentationInput {
   readonly hostH: number
   readonly topPadPx: number
   readonly bottomPadPx: number
-  /** Pads percussion rows may use: smaller than `topPadPx`/`bottomPadPx` where only they may reach. */
+  /**
+   * Smaller pads percussion rows may use. Pitched staves never take the room above `topPadPx` (the
+   * bar badge and score labels live there); the room below `bottomPadPx` is kept for percussion only
+   * in shots where percussion sounds.
+   */
   readonly percussionTopPadPx?: number
   readonly percussionBottomPadPx?: number
   readonly origWorldTopY: number
@@ -110,7 +115,7 @@ export function runDirectedPlanning(input: Omit<PlanDirectedPresentationInput, '
   readonly openingHeaderUnits: number
 }): PresentationPlan {
   const { model } = input
-  const solverFor = (topPadPx: number, bottomPadPx: number) => createPlacementSolver({
+  const solverFor = (topPadPx: number, bottomPadPx: number, percussionReserve?: PercussionReserve) => createPlacementSolver({
     staffGeoms: model.staffGeoms,
     measureGeoms: model.measureGeoms,
     inkTable: model.inkTable,
@@ -124,10 +129,14 @@ export function runDirectedPlanning(input: Omit<PlanDirectedPresentationInput, '
     hostH: input.hostH,
     topPadPx,
     bottomPadPx,
+    percussionReserve,
   })
-  const solver = solverFor(input.topPadPx, input.bottomPadPx)
   const top = input.percussionTopPadPx ?? input.topPadPx
   const bottom = input.percussionBottomPadPx ?? input.bottomPadPx
+  const solver = solverFor(input.topPadPx, bottom, bottom === input.bottomPadPx ? undefined : {
+    bottomPx: input.bottomPadPx - bottom,
+    worldXSpans: percussionXSpans(model, buildWorldXAtSec(model, input.cameraKnots)),
+  })
   const percussionSolver = top === input.topPadPx && bottom === input.bottomPadPx ? solver : solverFor(top, bottom)
   return planDirectedPresentation({ ...input, solver, percussionSolver })
 }
@@ -314,9 +323,10 @@ function maxFitPx(solver: PlacementSolver, blocks: readonly number[], x0: number
     const h = solver.hardHeightForWindow(closed, win)
     // A short visible staff fixes the scale from below; a smaller size cannot help.
     const lifted = solver.visibleFloor ? Math.max(scale, solver.visibleFloor(closed)) : scale
-    if (h * lifted <= solver.availH + 1e-6) return { px, blocks: closed, win }
+    const { availH } = solver.roomFor(win, scale)
+    if (h * lifted <= availH + 1e-6) return { px, blocks: closed, win }
     if (lifted > scale) return null
-    px = Math.min(px - 1, Math.floor((solver.availH + 1e-6) / (h * unit) + 1e-9))
+    px = Math.min(px - 1, Math.floor((availH + 1e-6) / (h * unit) + 1e-9))
   }
   return null
 }
@@ -2215,13 +2225,43 @@ function solveAuthoredShotPlacement(
   return { placement: primaryFit18, primaryBlocks, intent: 'focus' }
 }
 
+/** Blocks that are one unpitched-only staff: they never enter the plan, only `insertPercussionRows`. */
+function percussionBlocks(model: OccurrencePassageModel): number[] {
+  return model.roster.blocks
+    .filter((blk) => blk.startStaff === blk.endStaff && model.unpitchedOnlyStaff[blk.startStaff])
+    .map((blk) => blk.id)
+}
+
+/** Sorted, merged world-x spans of the playhead while any percussion row sounds. */
+function percussionXSpans(model: OccurrencePassageModel, worldXAtSec: (sec: number) => number): [number, number][] {
+  const S = model.staffCount
+  const raw: [number, number][] = []
+  for (const b of percussionBlocks(model)) {
+    const s = model.roster.blocks[b].startStaff
+    for (let seq = 0; seq < model.occurrences.length; seq++) {
+      for (const [a, z] of model.unpitchedIntervals[seq * S + s]) {
+        raw.push([worldXAtSec(model.secAtPerfTick(a)), worldXAtSec(model.secAtPerfTick(z))])
+      }
+    }
+  }
+  raw.sort((p, q) => p[0] - q[0])
+  const spans: [number, number][] = []
+  for (const [x0, x1] of raw) {
+    const last = spans[spans.length - 1]
+    if (last && x0 <= last[1]) last[1] = Math.max(last[1], x1)
+    else spans.push([x0, x1])
+  }
+  return spans
+}
+
 /**
- * Unpitched percussion never enters the plan, so the director's choice of voices, sizes and shots is
- * the same with or without it. Afterwards each sounding percussion row joins its shot at the shot's
- * own scale, always between its score-order neighbours (placements stack blocks in score order): in
- * place if the planned rows have room around it, else by re-spacing them, else by letting the stack use
- * `percussionSolver`'s smaller pads (under the bar badge, and the room only percussion may use).
- * Rows that would break a certified transition are taken out again, later shot first.
+ * Unpitched percussion never enters the plan. The plan keeps `solver`'s percussion reserve clear in
+ * shots where percussion sounds, and pitched staves use that room everywhere else. Afterwards each
+ * sounding percussion row joins its shot at the shot's own scale, always between its score-order
+ * neighbours (placements stack blocks in score order): in place if the planned rows have room around
+ * it, else by re-spacing them, else by letting the stack use `percussionSolver`'s smaller pads (the
+ * reserve and the row under the bar badge). No pitched voice is ever displaced. Rows that would break
+ * a certified transition are taken out again, later shot first.
  */
 function insertPercussionRows(
   shots: RawScheduledShot[],
@@ -2232,9 +2272,7 @@ function insertPercussionRows(
 ): void {
   const S = model.staffCount
   const blocks = model.roster.blocks
-  const percussion = blocks
-    .filter((blk) => blk.startStaff === blk.endStaff && model.unpitchedOnlyStaff[blk.startStaff])
-    .map((blk) => blk.id)
+  const percussion = percussionBlocks(model)
   if (percussion.length === 0 || !solver.placeFixedAnchored) return
 
   const soundingTicks = (b: number, shot: RawScheduledShot): number => {
