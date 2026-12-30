@@ -38,7 +38,7 @@ function concertUi(overrides: Partial<AppUIState> = {}): AppUIState {
     scrollMode: 'scroll',
     scrollFraming: 'directed',
     overviewStaffPx: null,
-    scoreEditionByMode: { scroll: 'expanded', paged: 'expanded' },
+    scoreEditionByMode: { scroll: 'full', paged: 'full' },
     commentaryLevel: 'beginner',
     commentaryAutoHide: true,
     commentaryAutoHideSec: null,
@@ -66,7 +66,7 @@ describe('buildWorkbenchSnapshot', () => {
         'fermata snapshot',
         'work brahms-sym4 · movement m2 · recording kleiber-1981 (alignment: override)',
         't 123.457 s · m.45 beat 2.50 · pass 2 · perfTick 98760',
-        'view workbench 1512x860, score area 1100x760 (not the export stage) · scroll · expanded · directed · locale zh-CN',
+        'view workbench 1512x860, score area 1100x760 (not the export stage) · scroll · full · directed · locale zh-CN',
         'preset concert-score',
         'repro  node web/dist-cli/fermata-export.mjs render --work brahms-sym4 --movement m2 --recording kleiber-1981 --preset concert-score --locale zh-CN --scope preview:118.5',
         'open   http://localhost:5173/?work=brahms-sym4&mvt=m2&rec=kleiber-1981&t=123.457',
@@ -78,7 +78,7 @@ describe('buildWorkbenchSnapshot', () => {
     const ui = concertUi({
       mode: 'broadcast',
       scrollMode: 'paged',
-      scoreEditionByMode: { scroll: 'expanded', paged: 'expanded' },
+      scoreEditionByMode: { scroll: 'full', paged: 'full' },
       sidebarOpen: false,
       showMotifOverlay: false,
       commentaryFontScale: 1.2,
@@ -86,9 +86,9 @@ describe('buildWorkbenchSnapshot', () => {
     })
     const text = buildWorkbenchSnapshot({ ...base, ui, recording: demo })
     expect(text).toContain('recording none (silent demo clock)')
-    expect(text).toContain('view broadcast (export stage 1920x1080, score area 1100x760) · paged · expanded · overview')
+    expect(text).toContain('view broadcast (export stage 1920x1080, score area 1100x760) · paged · full · overview')
     expect(text).toContain('preset clean-paged (differs: commentaryFontScale 1.2)')
-    expect(text).toContain('--silent --preset clean-paged --edition expanded --locale zh-CN')
+    expect(text).toContain('--silent --preset clean-paged --edition full --locale zh-CN')
     expect(text).not.toContain('rec=')
   })
 })

@@ -487,7 +487,7 @@ export const App: React.FC = () => {
           scrollMode: readStoredScrollMode(),
           scrollFraming: readStoredScrollFraming(),
           overviewStaffPx: readStoredOverviewStaffPx(),
-          scoreEditionByMode: { scroll: 'expanded', paged: 'expanded' },
+          scoreEditionByMode: { scroll: 'full', paged: 'full' },
           commentaryLevel: 'beginner',
           commentaryAutoHide: readStoredCommentaryAutoHide(),
           commentaryAutoHideSec: readStoredCommentaryAutoHideSec(),

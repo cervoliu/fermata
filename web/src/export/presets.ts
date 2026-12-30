@@ -49,7 +49,7 @@ export function resolveNamedPreset(
       return {
         presetId,
         mode: 'scroll',
-        preferredEdition: 'expanded',
+        preferredEdition: 'full',
         visualSettings: {
           overviewStaffPx: null,
           scrollFraming: 'directed',

@@ -722,7 +722,7 @@ function encoderSpeedMultiplier(encoder: ExportEncoder): number {
 export function estimateExportRenderTime(
   input: EstimateExportRenderInput
 ): ExportRenderEtaEstimate {
-  const { plan, encoder, edition = 'expanded', mode = 'scroll' } = input
+  const { plan, encoder, edition = 'full', mode = 'scroll' } = input
   const chunkCount = Math.max(
     1,
     partitionFramePlan({

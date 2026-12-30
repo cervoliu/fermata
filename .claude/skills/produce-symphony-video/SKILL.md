@@ -179,7 +179,7 @@ cd web && npm run dev
 ```
 
 1. **锁定录音和成片版式**。导出只走 CLI，版式由 `--preset` 决定，工作台只用来按同样的设置预览：
-   - `concert-score`（默认）：展开总谱 + 连续卷轴 + 导播取景，导赏侧栏关闭；
+   - `concert-score`（默认）：总谱（需先生成 `full.musicxml`）+ 连续卷轴 + 导播取景，导赏侧栏关闭；
    - `condensed-commentary`：缩编谱 + 连续卷轴 + 导播取景 + 导赏侧栏；
    - `clean-paged`：缩编谱 + 翻页 + 全景，无动机着色；
    - 需要时用 `--edition condensed|full|expanded`（缩编谱 / 总谱 / 展开总谱）、`--mode scroll|paged`、`--framing overview|directed` 覆盖预设，用 `--locale` 选界面语言。
