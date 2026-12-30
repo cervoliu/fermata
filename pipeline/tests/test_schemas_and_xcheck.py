@@ -517,3 +517,29 @@ def test_harmony_xcheck_rejects_order_density_and_form_conflicts(tmp_path: Path)
     # A declared harmony file that violates the schema fails the movement.
     (mvt_dir / "guide/harmony.json").write_text(json.dumps({"keyAreas": [], "markers": []}), encoding="utf-8")
     assert check_movement(mvt_dir) == 1
+
+
+@pytest.mark.parametrize(
+    ("label", "instrument"),
+    [
+        ("Zwei Piccoli", "piccolo"),
+        ("Vier Flöten.", "flute"),
+        ("Drei Hoboen.", "oboe"),
+        ("Englisches Horn", "english_horn"),
+        ("Bassklarinette in A", "bass_clarinet"),
+        ("Drei Klarinetten in C.", "clarinet"),
+        ("Contra-Fagott", "contrabassoon"),
+        ("Zwei Fagotte.", "bassoon"),
+        ("Vier Trompeten in B.", "trumpet"),
+        ("Drei Posaunen.", "trombone"),
+        ("Basstuba.", "tuba"),
+        ("Grosse Trommel.", "percussion"),
+        ("Erste Violinen.", "violin_1"),
+        ("Zweite Violinen.", "violin_2"),
+        ("Violen.", "viola"),
+        ("Violoncelle.", "cello"),
+        ("Bässe.", "contrabass"),
+    ],
+)
+def test_classifies_german_plural_part_names(label: str, instrument: str) -> None:
+    assert classify_part(label)[0] == instrument
