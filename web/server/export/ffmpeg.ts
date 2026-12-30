@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type { Readable } from 'node:stream'
 import { promisify } from 'node:util'
@@ -28,6 +29,7 @@ interface FfmpegChunkPipeOptions {
   chunk: FrameChunk
   encoder: ExportEncoder
   outputChunkTmpPath: string
+  workerCount?: number
   onEncodedFrames?: (frames: number) => void
 }
 
@@ -99,7 +101,7 @@ export function buildRawWorkMovementAudioFilter(
 }
 
 export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): string[] {
-  const { plan, chunk, encoder, outputChunkTmpPath } = opts
+  const { plan, chunk, encoder, outputChunkTmpPath, workerCount = 1 } = opts
   const spec = getEncoderSpec(encoder)
   const gopSize = plan.fps * 2
   const timescale = plan.fps * 1000
@@ -126,6 +128,9 @@ export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): str
     '-vf',
     spec.buildVideoFilter(plan),
     ...spec.buildCodecArgs(plan),
+    ...(!spec.hardware && workerCount > 1
+      ? ['-threads', String(Math.max(2, Math.floor(os.cpus().length / (workerCount * 1.5))))]
+      : []),
     '-g',
     String(gopSize),
     '-fps_mode',

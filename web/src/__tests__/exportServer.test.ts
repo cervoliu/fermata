@@ -14,6 +14,7 @@ import {
 } from '../../server/export/browserDriver'
 import {
   buildEncoderProbeArgs,
+  computeWorkerBudget,
   probeEncoderRuntime,
   probeExportHealth,
   probeFfmpegCapabilities,
@@ -473,6 +474,28 @@ describe('server/export/outputStore', () => {
 })
 
 describe('server/export validation & ffmpeg args', () => {
+
+  it('defaults to six workers on large hosts and limits only parallel software encoders', () => {
+    vi.stubEnv('FERMATA_EXPORT_WORKERS', undefined)
+    const cpus = vi.spyOn(os, 'cpus').mockReturnValue(Array(16))
+    const memory = vi.spyOn(os, 'totalmem').mockReturnValue(32 * 1024 ** 3)
+    try {
+      expect(computeWorkerBudget()).toEqual({ defaultWorkers: 6, maxWorkers: 8 })
+      const plan = makePlan({ durationSec: 10, fps: 60 })
+      const opts = { plan, chunk: partitionFramePlan(plan)[0]!, outputChunkTmpPath: 'chunk.mp4' }
+      const args = (encoder: 'libx264' | 'libx265' | 'h264_videotoolbox', workerCount?: number) =>
+        buildFfmpegVideoOnlyChunkArgs({ ...opts, encoder, workerCount })
+      expect(args('libx264')).not.toContain('-threads')
+      expect(args('libx265', 1)).not.toContain('-threads')
+      expect(args('h264_videotoolbox', 6)).not.toContain('-threads')
+      expect(args('libx264', 6).join(' ')).toContain('-threads 2 ')
+      expect(args('libx265', 2).join(' ')).toContain('-threads 5 ')
+    } finally {
+      cpus.mockRestore()
+      memory.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
 
   it('builds authoritative video-chunk and concat-mux ffmpeg argv without -shortest', () => {
     const plan = makePlan({ startSec: 5, durationSec: 10, fps: 60 })

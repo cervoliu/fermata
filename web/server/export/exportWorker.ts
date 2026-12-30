@@ -283,6 +283,7 @@ export async function runExportWorker(
       startSec: 0,
       durationSec: 0,
     }
+    // Worker-dependent thread limits apply only at launch, outside the resume fingerprint.
     const chunkArgsTemplate = buildFfmpegVideoOnlyChunkArgs({
       plan,
       chunk: placeholderChunk,
@@ -636,6 +637,7 @@ export async function runExportWorker(
               plan,
               chunk,
               encoder,
+              workerCount,
               outputChunkTmpPath: tmpPath,
               onEncodedFrames: (n) => {
                 workerInflight[workerIndex].encoded = Math.min(chunk.frameCount, n)

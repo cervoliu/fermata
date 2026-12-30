@@ -393,7 +393,7 @@ export function computeWorkerBudget(
 } {
   const cpus = Math.max(1, os.cpus().length)
   const maxWorkers = Math.min(8, Math.max(1, cpus - 1))
-  const cpuDefault = Math.min(4, Math.max(1, Math.floor((cpus - 1) / 2)))
+  const cpuDefault = Math.min(6, Math.max(1, Math.floor((cpus - 1) / 2)))
   const isHighResCapture = resolution === '4k' || deviceScaleFactor === 2
   const perWorkerBytes = isHighResCapture
     ? 4.0 * 1024 * 1024 * 1024

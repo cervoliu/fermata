@@ -95,6 +95,7 @@ async function launchChromium(executablePath: string, timeout = 20_000) {
       '--disable-background-timer-throttling',
       '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding',
+      '--disable-frame-rate-limit',
       '--font-render-hinting=none',
     ],
   })
@@ -307,74 +308,43 @@ export async function launchCaptureBrowser(params: {
       )
     }
 
-    // Calibrate CDP clip.scale on first frame so 4K works identically across Chromium/Playwright versions
-    let cdpClipScale: number | null = params.plan.deviceScaleFactor
-    let usePlaywrightScreenshot = !cdpSession
+    const { viewportWidth, viewportHeight, deviceScaleFactor } = params.plan
+    const expectedCaptureWidth = viewportWidth * deviceScaleFactor
+    const expectedCaptureHeight = viewportHeight * deviceScaleFactor
+    const captureViaPlaywright = () =>
+      page.screenshot({ type: 'png', fullPage: false, scale: 'device', caret: 'hide' })
 
-    const captureViaCdp = async (scale: number): Promise<Buffer> => {
-      const res = (await cdpSession!.send('Page.captureScreenshot', {
-        format: 'png',
-        fromSurface: true,
-        captureBeyondViewport: false,
-        optimizeForSpeed: true,
-        clip: {
-          x: 0,
-          y: 0,
-          width: params.plan.viewportWidth,
-          height: params.plan.viewportHeight,
-          scale,
-        },
-      })) as { data: string }
-      return Buffer.from(res.data, 'base64')
-    }
-
-    const expectedCaptureWidth = params.plan.viewportWidth * params.plan.deviceScaleFactor
-    const expectedCaptureHeight = params.plan.viewportHeight * params.plan.deviceScaleFactor
-    let firstCaptureCalibrated = false
-
-    const capturePng = async (timeoutMs = 30_000, signal?: AbortSignal): Promise<Buffer> => {
-      const runCapture = async (): Promise<Buffer> => {
-        if (!usePlaywrightScreenshot && cdpSession && cdpClipScale !== null) {
-          const buf = await captureViaCdp(cdpClipScale)
-          if (!firstCaptureCalibrated) {
-            firstCaptureCalibrated = true
-            const dims = parsePngDimensions(buf)
-            if (
-              dims &&
-              dims.width === expectedCaptureWidth &&
-              dims.height === expectedCaptureHeight
-            ) {
-              return buf
-            }
-            // Retry with scale=1 in case this Chromium build multiplies clip.scale by DPR
-            if (cdpClipScale !== 1) {
-              const alt = await captureViaCdp(1)
-              const altDims = parsePngDimensions(alt)
-              if (
-                altDims &&
-                altDims.width === expectedCaptureWidth &&
-                altDims.height === expectedCaptureHeight
-              ) {
-                cdpClipScale = 1
-                return alt
-              }
-            }
-            // Fall back to Playwright's device-scaled screenshot
-            usePlaywrightScreenshot = true
-          } else {
+    // Keep the first capture method that produces device-sized pixels.
+    let runCapture = async (): Promise<Buffer> => {
+      if (cdpSession) {
+        for (const scale of new Set([undefined, deviceScaleFactor, 1])) {
+          const options = {
+            format: 'png' as const,
+            fromSurface: true,
+            captureBeyondViewport: false,
+            optimizeForSpeed: true,
+            ...(scale === undefined
+              ? {}
+              : { clip: { x: 0, y: 0, width: viewportWidth, height: viewportHeight, scale } }),
+          }
+          const capture = async () => {
+            const { data } = await cdpSession.send('Page.captureScreenshot', options)
+            return Buffer.from(data, 'base64')
+          }
+          const buf = await capture()
+          const dims = parsePngDimensions(buf)
+          if (dims?.width === expectedCaptureWidth && dims.height === expectedCaptureHeight) {
+            runCapture = capture
             return buf
           }
         }
-        return page.screenshot({
-          type: 'png',
-          fullPage: false,
-          scale: 'device',
-          caret: 'hide',
-        })
       }
-
-      return withTimeoutAndAbort(runCapture(), timeoutMs, 'capturePng()', signal)
+      runCapture = captureViaPlaywright
+      return runCapture()
     }
+
+    const capturePng = (timeoutMs = 30_000, signal?: AbortSignal): Promise<Buffer> =>
+      withTimeoutAndAbort(runCapture(), timeoutMs, 'capturePng()', signal)
 
     let closePromise: Promise<void> | null = null
     const close = (): Promise<void> => {
