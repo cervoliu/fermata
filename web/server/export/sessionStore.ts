@@ -88,22 +88,10 @@ export interface SessionRecord {
   scorePath: string
   audioPath: string
   snapshot: RenderSessionSnapshot
-  hasScore: boolean
-  hasAudio: boolean
-  sealed: boolean
-  createdAt: number
 }
 
 export function isValidSessionId(id: string): boolean {
   return SAFE_SESSION_ID_RE.test(id)
-}
-
-function safeUnlink(filePath: string): void {
-  try {
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
-  } catch {
-    // ignore
-  }
 }
 
 function sha256FileSync(filePath: string): string {
@@ -130,60 +118,15 @@ export class SessionStore {
     fs.mkdirSync(this.sessionsDir, { recursive: true })
   }
 
-  public create(snapshot: RenderSessionSnapshot): SessionRecord {
-    const sessionId = `ses_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`
+  private sessionPaths(sessionId: string) {
     const dir = path.join(this.sessionsDir, sessionId)
-    fs.mkdirSync(dir, { recursive: true })
-    const snapshotPath = path.join(dir, 'snapshot.json')
-    const scorePath = path.join(dir, 'display.musicxml')
-    const audioPath = path.join(dir, 'audio.bin')
-
-    const record: SessionRecord = {
+    return {
       sessionId,
       dir,
-      snapshotPath,
-      scorePath,
-      audioPath,
-      snapshot,
-      hasScore: false,
-      hasAudio: false,
-      sealed: false,
-      createdAt: Date.now(),
+      snapshotPath: path.join(dir, 'snapshot.json'),
+      scorePath: path.join(dir, 'display.musicxml'),
+      audioPath: path.join(dir, 'audio.bin'),
     }
-    this.sessions.set(sessionId, record)
-    return record
-  }
-
-  public seal(sessionId: string): { ok: true; record: SessionRecord } | { ok: false; status: number; message: string } {
-    const rec = this.get(sessionId)
-    if (!rec) return { ok: false, status: 404, message: 'Session not found' }
-    if (rec.sealed) return { ok: false, status: 409, message: 'Session already sealed' }
-    if (!rec.hasScore || !fs.existsSync(rec.scorePath)) {
-      return { ok: false, status: 422, message: 'Score XML has not been uploaded for this session' }
-    }
-    if (rec.snapshot.recording.audio.kind === 'uploaded' && (!rec.hasAudio || !fs.existsSync(rec.audioPath))) {
-      return { ok: false, status: 422, message: 'Audio file has not been uploaded for this session' }
-    }
-    // Persist snapshot.json atomically so sealed sessions survive server restarts for crash-resume
-    const tmpSnap = `${rec.snapshotPath}.${process.pid}.${Date.now()}.tmp`
-    try {
-      fs.writeFileSync(tmpSnap, JSON.stringify(rec.snapshot, null, 2), 'utf-8')
-      fs.renameSync(tmpSnap, rec.snapshotPath)
-    } catch (err) {
-      safeUnlink(tmpSnap)
-      return {
-        ok: false,
-        status: 507,
-        message: `Failed to persist sealed render session snapshot: ${err instanceof Error ? err.message : String(err)}`,
-      }
-    }
-    rec.sealed = true
-    return { ok: true, record: rec }
-  }
-
-  public get(sessionId: string): SessionRecord | undefined {
-    if (!isValidSessionId(sessionId)) return undefined
-    return this.sessions.get(sessionId)
   }
 
   /**
@@ -200,22 +143,15 @@ export class SessionStore {
     | { status: 'io_error'; message: string } {
     if (!isValidSessionId(sessionId)) return { status: 'missing_or_corrupt' }
     const existing = this.sessions.get(sessionId)
-    if (!opts?.verifyDisk && existing?.sealed) return { status: 'ok', record: existing }
+    if (!opts?.verifyDisk && existing) return { status: 'ok', record: existing }
 
     const failCorrupt = (): { status: 'missing_or_corrupt' } => {
-      if (this.sessions.get(sessionId)?.sealed) {
-        this.sessions.delete(sessionId)
-      }
+      this.sessions.delete(sessionId)
       return { status: 'missing_or_corrupt' }
     }
 
-    const dir = path.resolve(this.sessionsDir, sessionId)
-    if (!dir.startsWith(this.sessionsDir + path.sep)) return failCorrupt()
-
-    const snapshotPath = path.join(dir, 'snapshot.json')
-    const scorePath = path.join(dir, 'display.musicxml')
-    const audioPath = path.join(dir, 'audio.bin')
-
+    const paths = this.sessionPaths(sessionId)
+    const { snapshotPath, scorePath, audioPath } = paths
     let snapshot: RenderSessionSnapshot
     try {
       const valid = validateRenderSessionSnapshot(
@@ -245,19 +181,7 @@ export class SessionStore {
       }
     }
 
-    const createdMs = Date.parse(snapshot.createdAt)
-    const record: SessionRecord = {
-      sessionId,
-      dir,
-      snapshotPath,
-      scorePath,
-      audioPath,
-      snapshot,
-      hasScore: true,
-      hasAudio: snapshot.recording.audio.kind === 'uploaded',
-      sealed: true,
-      createdAt: Number.isFinite(createdMs) ? createdMs : Date.now(),
-    }
+    const record = { ...paths, snapshot }
     this.sessions.set(sessionId, record)
     return { status: 'ok', record }
   }
@@ -267,8 +191,7 @@ export class SessionStore {
     return res.status === 'ok' ? res.record : null
   }
 
-  /** Internal job-manager cleanup after job completes, fails non-retryably, cancels, or is discarded. */
-  public deleteInternal(sessionId: string): boolean {
+  public deleteSession(sessionId: string): boolean {
     const rec = this.sessions.get(sessionId)
     this.sessions.delete(sessionId)
     const dir = rec?.dir ?? (isValidSessionId(sessionId) ? path.join(this.sessionsDir, sessionId) : null)
@@ -298,7 +221,9 @@ export class SessionStore {
     if (!valid.ok) {
       throw new Error(`Invalid snapshot: ${valid.message}`)
     }
-    const rec = this.create(valid.snapshot)
+    const sessionId = `ses_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`
+    const rec = { ...this.sessionPaths(sessionId), snapshot: valid.snapshot }
+    fs.mkdirSync(rec.dir)
     try {
       const xmlBuf = Buffer.from(params.displayXml, 'utf-8')
       const xmlSha = crypto.createHash('sha256').update(xmlBuf).digest('hex')
@@ -306,7 +231,6 @@ export class SessionStore {
         throw new Error('Display score XML SHA-256 mismatch against snapshot.')
       }
       fs.writeFileSync(rec.scorePath, xmlBuf)
-      rec.hasScore = true
 
       if (valid.snapshot.recording.audio.kind === 'uploaded') {
         if (!params.audioSourcePath || !fs.existsSync(params.audioSourcePath)) {
@@ -317,16 +241,15 @@ export class SessionStore {
         if (copiedSha !== valid.snapshot.recording.audio.sha256.toLowerCase()) {
           throw new Error('Copied audio SHA-256 mismatch against snapshot.')
         }
-        rec.hasAudio = true
       }
 
-      const sealed = this.seal(rec.sessionId)
-      if (!sealed.ok) {
-        throw new Error(sealed.message)
-      }
-      return sealed.record
+      const tmpSnap = `${rec.snapshotPath}.${process.pid}.${Date.now()}.tmp`
+      fs.writeFileSync(tmpSnap, JSON.stringify(rec.snapshot, null, 2), 'utf-8')
+      fs.renameSync(tmpSnap, rec.snapshotPath)
+      this.sessions.set(sessionId, rec)
+      return rec
     } catch (err) {
-      this.deleteInternal(rec.sessionId)
+      this.deleteSession(sessionId)
       throw err
     }
   }
@@ -335,7 +258,7 @@ export class SessionStore {
    * Export a sealed session as a portable directory using the exact same layout
    * (`snapshot.json`, `display.musicxml`, optional `audio.bin`, and optional `render.json`).
    */
-  public exportBundle(
+  public exportSessionBundle(
     sessionId: string,
     destDir: string,
     renderRecipe?: PortableRenderRecipe
@@ -398,10 +321,7 @@ export class SessionStore {
   /**
    * Import and verify a portable session directory into this store as a sealed session.
    */
-  public importBundle(bundleDir: string): {
-    record: SessionRecord
-    renderRecipe?: PortableRenderRecipe
-  } {
+  public importSessionBundle(bundleDir: string): SessionRecord {
     const resolved = path.resolve(bundleDir)
     const snapshotPath = path.join(resolved, 'snapshot.json')
     const scorePath = path.join(resolved, 'display.musicxml')
@@ -411,20 +331,10 @@ export class SessionStore {
       throw new Error(`Portable session bundle "${resolved}" is missing snapshot.json or display.musicxml.`)
     }
 
-    const parsedSnap = JSON.parse(fs.readFileSync(snapshotPath, 'utf-8')) as unknown
-    const valid = validateRenderSessionSnapshot(parsedSnap)
-    if (!valid.ok) {
-      throw new Error(`Invalid bundle snapshot.json: ${valid.message}`)
-    }
-    const displayXml = fs.readFileSync(scorePath, 'utf-8')
-    const record = this.sealFromLocalFiles({
-      snapshot: valid.snapshot,
-      displayXml,
-      audioSourcePath:
-        valid.snapshot.recording.audio.kind === 'uploaded' ? audioPath : undefined,
+    return this.sealFromLocalFiles({
+      snapshot: JSON.parse(fs.readFileSync(snapshotPath, 'utf-8')),
+      displayXml: fs.readFileSync(scorePath, 'utf-8'),
+      audioSourcePath: audioPath,
     })
-
-    const renderRecipe = readBundleRenderRecipe(resolved)
-    return { record, renderRecipe }
   }
 }

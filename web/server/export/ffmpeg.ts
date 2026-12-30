@@ -30,7 +30,6 @@ interface FfmpegChunkPipeOptions {
   encoder: ExportEncoder
   outputChunkTmpPath: string
   workerCount?: number
-  onEncodedFrames?: (frames: number) => void
 }
 
 interface MuxChunksOptions {
@@ -153,10 +152,7 @@ export function buildFfmpegVideoOnlyChunkArgs(opts: FfmpegChunkPipeOptions): str
   ]
 }
 
-function spawnFfmpegPipe(
-  args: string[],
-  onEncodedFrames?: (frames: number) => void
-): FfmpegPipeHandle {
+function spawnFfmpegPipe(args: string[]): FfmpegPipeHandle {
   const child: ChildProcess = spawn('ffmpeg', args, {
     shell: false,
     stdio: ['pipe', 'ignore', 'pipe', 'pipe'],
@@ -179,27 +175,9 @@ function spawnFfmpegPipe(
     stderrTail = (stderrTail + chunk.toString('utf-8')).slice(-8000)
   })
 
-  const progressStream = child.stdio[3] as Readable | null | undefined
-  if (progressStream) {
-    if (onEncodedFrames) {
-      let progressBuf = ''
-      progressStream.on('data', (chunk: Buffer) => {
-        progressBuf += chunk.toString('utf-8')
-        const lines = progressBuf.split(/\r?\n/)
-        progressBuf = lines.pop() ?? ''
-        for (const line of lines) {
-          if (line.startsWith('frame=')) {
-            const n = Number.parseInt(line.slice(6).trim(), 10)
-            if (Number.isFinite(n) && n >= 0) {
-              onEncodedFrames(n)
-            }
-          }
-        }
-      })
-    } else {
-      progressStream.resume()
-    }
-  }
+  // Keep -progress pipe:3 in the fingerprinted arguments and drain it without parsing.
+  const progressStream = child.stdio[3] as Readable | null
+  progressStream?.resume()
 
   child.stdin?.on('error', (err) => {
     if (!spawnError) {
@@ -443,7 +421,7 @@ function spawnFfmpegPipe(
 }
 
 export function startFfmpegChunkPipe(opts: FfmpegChunkPipeOptions): FfmpegPipeHandle {
-  return spawnFfmpegPipe(buildFfmpegVideoOnlyChunkArgs(opts), opts.onEncodedFrames)
+  return spawnFfmpegPipe(buildFfmpegVideoOnlyChunkArgs(opts))
 }
 
 export function buildMuxChunksArgs(

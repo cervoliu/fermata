@@ -85,7 +85,6 @@ interface RunExportWorkerParams {
   onProgress: (progress: ExportProgress) => void
   onBeforePublish?: (artifact: ExportArtifact, stagedSha256: string) => void
   onFingerprint?: (fingerprint: string) => void
-  onCheckpointUpdated?: (checkpointBytes: number) => void
   onFrameCaptured?: (
     frameIndex: number,
     png: Buffer,
@@ -192,13 +191,6 @@ function safeUnlink(filePath: string): void {
   }
 }
 
-function cloneProgress(progress: ExportProgress): ExportProgress {
-  return {
-    ...progress,
-    ...(progress.chunks ? { chunks: { ...progress.chunks } } : {}),
-  }
-}
-
 function cancellableSleep(ms: number, signal: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve()
   if (signal.aborted) {
@@ -253,14 +245,14 @@ export async function runExportWorker(
   const audioPath =
     session.snapshot.recording.audio.kind === 'uploaded' ? session.audioPath : null
 
-  const progress: ExportProgress = {
+  let submittedFrames = 0
+  let stageLabel = 'Validating media & preparing render chunks…'
+  const progress = (percentage = Math.round((submittedFrames / plan.frameCount) * 98)): ExportProgress => ({
     totalFrames: plan.frameCount,
-    capturedFrames: 0,
-    submittedFrames: 0,
-    encodedFrames: 0,
-    percentage: 0,
-    stageLabel: 'Validating media & preparing render chunks…',
-  }
+    submittedFrames,
+    percentage,
+    stageLabel,
+  })
 
   const checkCancelled = () => {
     if (signal.aborted) {
@@ -269,7 +261,7 @@ export async function runExportWorker(
   }
 
   try {
-    onStage('preparing', cloneProgress(progress))
+    onStage('preparing', progress())
     checkCancelled()
 
     // 1. Partition frame plan & compute deterministic render fingerprint
@@ -377,25 +369,10 @@ export async function runExportWorker(
       referenceCodecSignature = undefined
     }
 
-    let completedFramesBase = 0
     for (const rec of completedChunks.values()) {
-      completedFramesBase += rec.frameCount
+      submittedFrames += rec.frameCount
     }
     const remainingChunks = chunks.filter((chunk) => !completedChunks.has(chunk.index))
-    params.onCheckpointUpdated?.(checkpointStore.computeCheckpointBytes(jobId))
-
-    progress.capturedFrames = Math.min(plan.frameCount, completedFramesBase)
-    progress.submittedFrames = Math.min(plan.frameCount, completedFramesBase)
-    progress.encodedFrames = Math.min(plan.frameCount, completedFramesBase)
-    progress.chunks = {
-      total: chunks.length,
-      completed: completedChunks.size,
-      activeWorkers: 0,
-    }
-    progress.percentage =
-      plan.frameCount > 0
-        ? Math.min(98, Math.round((completedFramesBase / plan.frameCount) * 98))
-        : 0
 
     const encoderSpec = getEncoderSpec(encoder)
     const resolutionTag = plan.outputWidth >= 3840 ? '4k' : '1080p'
@@ -461,64 +438,14 @@ export async function runExportWorker(
         }
       }
 
-      const initialCompletedFrames = completedFramesBase
-      let renderStartMs = Date.now()
       let renderingStageEmitted = false
-      let activeWorkers = 0
       let nextQueueIdx = 0
 
-      interface WorkerInflightCounters {
-        captured: number
-        submitted: number
-        encoded: number
-      }
-      const workerInflight: WorkerInflightCounters[] = Array.from({ length: workerCount }, () => ({
-        captured: 0,
-        submitted: 0,
-        encoded: 0,
-      }))
-
-      const syncAggregateProgress = () => {
-        let inflightCaptured = 0
-        let inflightSubmitted = 0
-        let inflightEncoded = 0
-        for (const w of workerInflight) {
-          inflightCaptured += w.captured
-          inflightSubmitted += w.submitted
-          inflightEncoded += w.encoded
-        }
-        const totalCaptured = Math.min(plan.frameCount, completedFramesBase + inflightCaptured)
-        const totalSubmitted = Math.min(plan.frameCount, completedFramesBase + inflightSubmitted)
-        const totalEncoded = Math.min(plan.frameCount, completedFramesBase + inflightEncoded)
-
-        progress.capturedFrames = totalCaptured
-        progress.submittedFrames = totalSubmitted
-        progress.encodedFrames = totalEncoded
-        progress.chunks = {
-          total: chunks.length,
-          completed: completedChunks.size,
-          activeWorkers,
-        }
-
-        const sessionSubmitted = Math.max(0, totalSubmitted - initialCompletedFrames)
-        if (renderingStageEmitted && sessionSubmitted > 0) {
-          const elapsedSec = Math.max(0.001, (Date.now() - renderStartMs) / 1000)
-          const aggFps = sessionSubmitted / elapsedSec
-          const remainingFrames = Math.max(0, plan.frameCount - totalSubmitted)
-          progress.renderedFps = Number(aggFps.toFixed(1))
-          progress.etaSec = aggFps > 0 ? Math.max(0, Math.round(remainingFrames / aggFps)) : undefined
-        }
-        progress.percentage =
-          plan.frameCount > 0
-            ? Math.min(98, Math.round((totalSubmitted / plan.frameCount) * 98))
-            : 0
-      }
-
-      progress.stageLabel =
+      stageLabel =
         workerCount > 1
           ? `Launching ${workerCount} headless browsers & engraving score…`
           : 'Engraving score & waiting for capture readiness…'
-      onStage('preparing', cloneProgress(progress))
+      onStage('preparing', progress())
 
       const frameTimeoutMs = session.snapshot.score.mode === 'paged' ? 60_000 : 15_000
 
@@ -539,7 +466,6 @@ export async function runExportWorker(
         let activePipe: FfmpegPipeHandle | null = null
         let activePipeFinished = false
         let activeTmpPath: string | null = null
-        let countedActive = false
 
         const onCombinedAbort = () => {
           activePipe?.abort()
@@ -603,8 +529,6 @@ export async function runExportWorker(
             return
           }
 
-          activeWorkers += 1
-          countedActive = true
           let localSeq = 0
           let checkedPngDimensions = false
 
@@ -618,20 +542,17 @@ export async function runExportWorker(
 
             if (!renderingStageEmitted) {
               renderingStageEmitted = true
-              renderStartMs = Date.now()
-              progress.stageLabel =
+              stageLabel =
                 workerCount > 1
                   ? `Rendering ${chunks.length} chunks (${workerCount} workers)…`
                   : 'Rendering frames…'
-              syncAggregateProgress()
-              onStage('rendering', cloneProgress(progress))
+              onStage('rendering', progress())
             }
 
             const tmpPath = checkpointStore.chunkTempPath(jobId, chunk.index)
             safeUnlink(tmpPath)
             activeTmpPath = tmpPath
             activePipeFinished = false
-            workerInflight[workerIndex] = { captured: 0, submitted: 0, encoded: 0 }
 
             const chunkPipe = startFfmpegChunkPipe({
               plan,
@@ -639,9 +560,6 @@ export async function runExportWorker(
               encoder,
               workerCount,
               outputChunkTmpPath: tmpPath,
-              onEncodedFrames: (n) => {
-                workerInflight[workerIndex].encoded = Math.min(chunk.frameCount, n)
-              },
             })
             activePipe = chunkPipe
 
@@ -692,9 +610,8 @@ export async function runExportWorker(
               if (combinedSignal.aborted) {
                 return false
               }
-              workerInflight[workerIndex].submitted += 1
-              syncAggregateProgress()
-              onProgress(cloneProgress(progress))
+              submittedFrames += 1
+              onProgress(progress())
               return true
             }
 
@@ -827,10 +744,6 @@ export async function runExportWorker(
 
                 if (combinedSignal.aborted) return
 
-                workerInflight[workerIndex].captured += 1
-                progress.currentMeasure = receiptMeasure
-                progress.currentMediaTimeSec = Number(timeSec.toFixed(3))
-
                 // Bounded 1-in-flight pipe write: strictly settle frame i-1 before writing frame i.
                 if (!(await awaitPendingWrite())) return
 
@@ -948,11 +861,6 @@ export async function runExportWorker(
             activePipe = null
 
             completedChunks.set(chunk.index, committed)
-            completedFramesBase += chunk.frameCount
-            workerInflight[workerIndex] = { captured: 0, submitted: 0, encoded: 0 }
-            syncAggregateProgress()
-            onProgress(cloneProgress(progress))
-            params.onCheckpointUpdated?.(checkpointStore.computeCheckpointBytes(jobId))
           }
         } catch (err) {
           if (combinedSignal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
@@ -968,10 +876,6 @@ export async function runExportWorker(
           )
         } finally {
           combinedSignal.removeEventListener('abort', onCombinedAbort)
-          if (countedActive) {
-            activeWorkers = Math.max(0, activeWorkers - 1)
-          }
-          workerInflight[workerIndex] = { captured: 0, submitted: 0, encoded: 0 }
           if (activePipe && !activePipeFinished) {
             await activePipe.abortAndWait(5000)
           }
@@ -1014,29 +918,18 @@ export async function runExportWorker(
 
     // 6. Finalizing & single-pass concat + canonical audio mux (skipped when rebuilding chunks only)
     checkCancelled()
-    progress.capturedFrames = plan.frameCount
-    progress.submittedFrames = plan.frameCount
-    progress.encodedFrames = plan.frameCount
-    progress.chunks = {
-      total: chunks.length,
-      completed: chunks.length,
-      activeWorkers: 0,
-    }
     if (params.skipFinalPublish) {
-      progress.percentage = 100
-      progress.etaSec = 0
-      progress.stageLabel = 'Movement chunks ready'
+      stageLabel = 'Movement chunks ready'
       const committedList = checkpointStore.listCommittedChunks(jobId)
       return {
         ok: true,
         kind: 'checkpoints',
-        progress: cloneProgress(progress),
+        progress: progress(100),
         chunks: committedList,
       }
     }
-    progress.stageLabel = 'Finalizing MP4 & muxing audio…'
-    progress.percentage = 99
-    onStage('finalizing', cloneProgress(progress))
+    stageLabel = 'Finalizing MP4 & muxing audio…'
+    onStage('finalizing', progress(99))
 
     const concatListPath = checkpointStore.writeConcatList(jobId, chunks, plan.fps)
     safeUnlink(partPath)
@@ -1105,14 +998,12 @@ export async function runExportWorker(
     params.onBeforePublish?.(artifact, stagedSha256)
     publishMp4Atomically(partPath, finalPath)
 
-    progress.percentage = 100
-    progress.etaSec = 0
-    progress.stageLabel = 'Completed'
+    stageLabel = 'Completed'
 
     return {
       ok: true,
       kind: 'published',
-      progress: cloneProgress(progress),
+      progress: progress(100),
       artifact,
       sha256: stagedSha256,
     }

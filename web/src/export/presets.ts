@@ -246,13 +246,9 @@ export function resolveSharedWorkRecordingCredit(
   labels: readonly string[],
   explicitOverride?: string
 ): string {
-  if (explicitOverride !== undefined) {
-    return explicitOverride.trim()
-  }
-  const normalized = Array.from(
-    new Set(labels.map((l) => l.trim()).filter((l) => l.length > 0))
-  )
-  return normalized.length === 1 ? normalized[0] : ''
+  if (typeof explicitOverride === 'string') return explicitOverride.trim()
+  const credit = labels[0]?.trim() ?? ''
+  return labels.every((label) => label.trim() === credit) ? credit : ''
 }
 
 export function buildCoverCardSpec(

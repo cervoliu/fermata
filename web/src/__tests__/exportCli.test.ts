@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { resolveEditorialSettings } from '../export/presets'
 import * as capabilities from '../../server/export/capabilities'
 import * as worker from '../../server/export/exportWorker'
 import * as driver from '../../server/export/browserDriver'
@@ -161,7 +162,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
     // Removing the original source file does not affect the sealed session or exported bundle
     fs.unlinkSync(srcAudio)
     const bundleDir = path.join(tmp, 'portable-bundle')
-    store1.exportBundle(sealed.sessionId, bundleDir, {
+    store1.exportSessionBundle(sealed.sessionId, bundleDir, {
       recipeVersion: 1,
       resolution: '4k',
       fps: 60,
@@ -174,13 +175,12 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
     expect(fs.existsSync(path.join(bundleDir, 'render.json'))).toBe(true)
 
     const store2 = new SessionStore(path.join(tmp, 'sessions-2'))
-    const imported = store2.importBundle(bundleDir)
-    expect(imported.record.snapshot.recording.audio).toEqual({
+    const imported = store2.importSessionBundle(bundleDir)
+    expect(imported.snapshot.recording.audio).toEqual({
       kind: 'uploaded',
       sha256: audioSha,
     })
-    expect(imported.renderRecipe?.resolution).toBe('4k')
-    expect(fs.readFileSync(imported.record.audioPath)).toEqual(audioBytes)
+    expect(fs.readFileSync(imported.audioPath)).toEqual(audioBytes)
 
     // Bundle render.json recipe is automatically applied when CLI flags are omitted,
     // while explicit CLI flags override it cleanly
@@ -216,12 +216,12 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
     })
 
     // Exporting to a non-empty bundle directory must fail without touching the existing bundle
-    expect(() => store1.exportBundle(sealed.sessionId, bundleDir)).toThrow(/not empty/i)
+    expect(() => store1.exportSessionBundle(sealed.sessionId, bundleDir)).toThrow(/not empty/i)
     expect(fs.existsSync(path.join(bundleDir, 'audio.bin'))).toBe(true)
 
     // Tampering with display.musicxml inside the bundle must fail import
     fs.writeFileSync(path.join(bundleDir, 'display.musicxml'), '<tampered/>')
-    expect(() => store2.importBundle(bundleDir)).toThrow(/SHA-256 mismatch/i)
+    expect(() => store2.importSessionBundle(bundleDir)).toThrow(/SHA-256 mismatch/i)
   })
 
   it('serves built dist assets, works catalog, and worker-token-gated render endpoints on 127.0.0.1:0', async () => {
@@ -361,7 +361,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
       lock.release()
     }
 
-    // SessionStore.create() never sweeps unloaded retained sessions older than 30 min
+    // Sealing a session never sweeps unloaded retained sessions older than 30 min
     const sesDir = path.join(tmp, 'sessions-gc-guard')
     const storeA = new SessionStore(sesDir)
     const xml = '<score-partwise version="3.1"/>'
@@ -369,7 +369,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
     const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000)
     fs.utimesSync(retained.dir, oldTime, oldTime)
     const storeB = new SessionStore(sesDir)
-    storeB.create(makeSnapshot(xml))
+    storeB.sealFromLocalFiles({ snapshot: makeSnapshot(xml), displayXml: xml })
     expect(fs.existsSync(retained.dir)).toBe(true)
     expect(storeB.loadSealed(retained.sessionId, { verifyDisk: true })).not.toBeNull()
   })
@@ -677,7 +677,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
 
       const encodeMovement = async (jobId: string, plan: FramePlan, png: Buffer) => {
         const chunks = partitionFramePlan(plan, { singleChunkMaxSec: 10 })
-        cpStore.prepareOrLoad({ jobId, renderFingerprint: `fp-${jobId}`, plan, encoder: 'libx264', chunks })
+        await cpStore.prepareOrLoadAsync({ jobId, renderFingerprint: `fp-${jobId}`, plan, encoder: 'libx264', chunks })
         for (const chunk of chunks) {
           const tmpPath = cpStore.chunkTempPath(jobId, chunk.index)
           const pipe = startFfmpegChunkPipe({ plan, chunk, encoder: 'libx264', outputChunkTmpPath: tmpPath })
@@ -915,7 +915,7 @@ describe('M3.2 standalone server, portable session bundles, and CLI run state', 
         ])
 
         const jobId = `exp_hevc_${enc.slice(0, 6)}_01`
-        cpStore.prepareOrLoad({ jobId, renderFingerprint: `fp-${enc}`, plan, encoder: enc, chunks })
+        await cpStore.prepareOrLoadAsync({ jobId, renderFingerprint: `fp-${enc}`, plan, encoder: enc, chunks })
         const ac = new AbortController()
         const sigs: string[] = []
         for (const c of chunks) {
@@ -1085,7 +1085,7 @@ describe('cover export', () => {
     const browser = vi.spyOn(capabilities, 'discoverBrowser').mockResolvedValue({
       available: true, executablePath: 'chrome',
     })
-    const health = vi.spyOn(capabilities, 'probeExportHealth')
+    const preflight = vi.spyOn(capabilities, 'preflightExport')
     const capture = vi.spyOn(driver, 'captureCoverPagePng').mockImplementation(async ({ origin, deviceScaleFactor }) => {
       expect(deviceScaleFactor).toBe(2)
       expect((await fetch(`${origin}/?cover=1`)).status).toBe(200)
@@ -1096,14 +1096,14 @@ describe('cover export', () => {
       const result = await generateStandaloneCover({
         webRoot, workId: 'demo', movementId: 'm1', locale: 'en', resolution: '4k', outDir: webRoot,
       })
-      expect(health).not.toHaveBeenCalled()
+      expect(preflight).not.toHaveBeenCalled()
       expect(result).toMatchObject({
         filename: 'demo_m1_4k.cover.png', width: 3840, height: 2160, bytes: 3, scope: 'movement',
       })
       expect(fs.readFileSync(result.path, 'utf8')).toBe('png')
     } finally {
       capture.mockRestore()
-      health.mockRestore()
+      preflight.mockRestore()
       browser.mockRestore()
     }
   })
@@ -1152,10 +1152,10 @@ it('resumes a verified MP4 with frozen cover text, tolerates capture failure and
       },
     },
   })
-  const health = vi.spyOn(capabilities, 'probeExportHealth').mockResolvedValue({
-    health: { available: true, ffmpeg: { encoders: ['libx264'] } },
+  const preflight = vi.spyOn(capabilities, 'preflightExport').mockResolvedValue({
+    available: true, ffmpeg: { encoders: ['libx264'] },
     browser: { available: true, executablePath: 'chrome' },
-  } as Awaited<ReturnType<typeof capabilities.probeExportHealth>>)
+  } as Awaited<ReturnType<typeof capabilities.preflightExport>>)
   const capture = vi.spyOn(driver, 'captureCoverPagePng')
     .mockRejectedValueOnce(new Error('capture failed'))
     .mockResolvedValue(Buffer.from('png'))
@@ -1174,30 +1174,39 @@ it('resumes a verified MP4 with frozen cover text, tolerates capture failure and
     expect(capture).toHaveBeenCalledTimes(3)
     expect(fs.readFileSync(mp4, 'utf8')).toBe('video')
   } finally {
-    health.mockRestore()
+    preflight.mockRestore()
     capture.mockRestore()
   }
 })
 
-it('uses each split scope and explicit cover overrides independently of video cards', async () => {
+it.each(['Custom', undefined])('respects split cover scope and frozen credit with override %s', async (credit) => {
   const webRoot = makeTempDir('fermata-split-cover-')
   fs.mkdirSync(path.join(webRoot, 'dist'))
   fs.writeFileSync(path.join(webRoot, 'dist/index.html'), '<html></html>')
   const sessions = new SessionStore(path.join(webRoot, 'sessions'))
   const displayXml = '<score-partwise version="3.1"/>'
-  const sealed = sessions.sealFromLocalFiles({ snapshot: makeSnapshot(displayXml), displayXml })
+  const snapshot = makeSnapshot(displayXml)
+  if (credit === undefined) {
+    snapshot.editorial = resolveEditorialSettings({
+      bundle: { ...snapshot.movement, work: { ...snapshot.movement.work, movements: [] } },
+      recordingLabel: snapshot.recording.label,
+      editorial: { titleCard: { durationSec: 2, recordingCredit: '' } },
+    })
+    expect(snapshot.editorial?.titleCard).not.toHaveProperty('recordingCredit')
+  }
+  const sealed = sessions.sealFromLocalFiles({ snapshot, displayXml })
   const bundleDir = path.join(webRoot, 'bundle')
-  sessions.exportBundle(sealed.sessionId, bundleDir)
-  const health = vi.spyOn(capabilities, 'probeExportHealth').mockResolvedValue({
-    health: { available: true, ffmpeg: { encoders: ['libx264'] } },
+  sessions.exportSessionBundle(sealed.sessionId, bundleDir)
+  const preflight = vi.spyOn(capabilities, 'preflightExport').mockResolvedValue({
+    available: true, ffmpeg: { encoders: ['libx264'] },
     browser: { available: true, executablePath: 'chrome' },
-  } as Awaited<ReturnType<typeof capabilities.probeExportHealth>>)
+  } as Awaited<ReturnType<typeof capabilities.preflightExport>>)
   const capture = vi.spyOn(driver, 'captureCoverPagePng').mockResolvedValue(Buffer.from('png'))
   const render = vi.spyOn(worker, 'runExportWorker').mockImplementation(async ({ filename, session }) => {
-    expect(session.snapshot.editorial).toBeUndefined()
+    expect(session.snapshot.editorial).toEqual(snapshot.editorial)
     return {
       ok: true, kind: 'published', sha256: 'hash', artifact: { filename, bytes: 1, durationSec: 12 },
-      progress: { totalFrames: 1, capturedFrames: 1, submittedFrames: 1, percentage: 100 },
+      progress: { totalFrames: 1, submittedFrames: 1, percentage: 100 },
     }
   })
   try {
@@ -1206,20 +1215,21 @@ it('uses each split scope and explicit cover overrides independently of video ca
         webRoot, stateDir: path.join(webRoot, 'state'), outDir: path.join(webRoot, 'out'),
         resolution: '1080p', fps: 30, encoder: 'libx264', scope: { kind: 'full' },
         locale: 'en', presetId: 'concert-score', log: vi.fn(), coverOverride,
-        editorialFlags: { titleCard: false, outroCard: false, recordingCredit: 'Custom' },
+        editorialFlags: { titleCard: false, outroCard: false, recordingCredit: credit },
         items: [{ bundleDir }, { bundleDir, scope: { kind: 'preview', startSec: 0 } }],
       })
       expect(state.items.map((item) => item.generateCover)).toEqual([coverOverride ?? true, coverOverride ?? false])
       for (const item of state.items) {
         expect(Boolean(item.artifact?.cover)).toBe(item.generateCover)
-        if (item.generateCover) expect(item.coverCard).toMatchObject({
-          scope: 'movement', movementTitle: 'I. Allegro', recordingCredit: 'Custom',
-        })
+        if (item.generateCover) {
+          expect(item.coverCard).toMatchObject({ scope: 'movement', movementTitle: 'I. Allegro' })
+          expect(item.coverCard?.recordingCredit).toBe(credit)
+        }
       }
     }
     expect(capture).toHaveBeenCalledTimes(3)
   } finally {
-    health.mockRestore()
+    preflight.mockRestore()
     capture.mockRestore()
     render.mockRestore()
   }

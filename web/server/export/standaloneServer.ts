@@ -178,7 +178,7 @@ export async function startStandaloneRenderServer(params: {
         sendJson(res, 403, { error: cap.reason })
         return
       }
-      const rec = params.sessions.get(sessionId) ?? params.sessions.loadSealed(sessionId)
+      const rec = params.sessions.loadSealed(sessionId)
       if (!rec) {
         sendJson(res, 404, { error: 'Render session not found' })
         return

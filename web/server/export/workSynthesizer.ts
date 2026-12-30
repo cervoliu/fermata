@@ -73,7 +73,6 @@ interface ExecuteChapteredWorkParams {
   onMemberStatus?: (memberIndex: number, status: 'rendering' | 'ready' | 'failed') => void
   onStage: (status: 'preparing' | 'rendering' | 'finalizing', progress: ExportProgress) => void
   onProgress: (progress: ExportProgress) => void
-  onCheckpointUpdated?: (totalCheckpointBytes: number) => void
   onBeforePublish?: (pending: PendingChapteredWorkArtifact, artifact: ExportArtifact) => void
   log?: (msg: string) => void
 }
@@ -160,14 +159,6 @@ export async function executeChapteredWorkRender(
   const partPath = getStagingPartPath(exportsDir, jobId)
   const finalPath = path.join(exportsDir, filename)
 
-  const computeTotalCheckpointBytes = (): number => {
-    let total = 0
-    for (const m of members) {
-      total += checkpointStore.computeCheckpointBytes(m.checkpointId)
-    }
-    return total
-  }
-
   const checkCancelled = () => {
     if (signal.aborted) {
       throw new DOMException('Aborted', 'AbortError')
@@ -188,36 +179,16 @@ export async function executeChapteredWorkRender(
       params.onMemberStatus?.(i, 'rendering')
 
       const toAggregateProgress = (sub: ExportProgress): ExportProgress => {
-        const captured = Math.min(totalFrames, mvtOffset + sub.capturedFrames)
         const submitted = Math.min(totalFrames, mvtOffset + sub.submittedFrames)
-        const encoded =
-          sub.encodedFrames !== undefined
-            ? Math.min(totalFrames, mvtOffset + sub.encodedFrames)
-            : undefined
         const pct = totalFrames > 0 ? Math.min(98, Math.round((submitted / totalFrames) * 98)) : 0
-        const remainingFrames = Math.max(0, totalFrames - submitted)
-        const etaSec =
-          sub.renderedFps && sub.renderedFps > 0
-            ? Math.max(0, Math.round(remainingFrames / sub.renderedFps))
-            : sub.etaSec
         return {
           totalFrames,
-          capturedFrames: captured,
           submittedFrames: submitted,
-          ...(encoded !== undefined ? { encodedFrames: encoded } : {}),
-          currentMeasure: sub.currentMeasure,
-          currentMediaTimeSec: sub.currentMediaTimeSec,
-          currentMovementIndex: i + 1,
-          totalMovements,
-          currentMovementTitle: member.chapterTitle,
-          renderedFps: sub.renderedFps,
-          etaSec,
           percentage: pct,
           stageLabel:
             totalMovements > 1
               ? `[${i + 1}/${totalMovements}] ${member.chapterTitle} — ${sub.stageLabel ?? 'Rendering…'}`
               : sub.stageLabel,
-          ...(sub.chunks ? { chunks: { ...sub.chunks } } : {}),
         }
       }
 
@@ -237,7 +208,6 @@ export async function executeChapteredWorkRender(
         rendererBuildId,
         skipFinalPublish: true,
         onFingerprint: (fp) => params.onMemberFingerprint?.(i, fp),
-        onCheckpointUpdated: () => params.onCheckpointUpdated?.(computeTotalCheckpointBytes()),
         onStage: (status, prog) => {
           onStage(status === 'finalizing' ? 'rendering' : status, toAggregateProgress(prog))
         },
@@ -283,11 +253,7 @@ export async function executeChapteredWorkRender(
     checkCancelled()
     const finalizingProgress: ExportProgress = {
       totalFrames,
-      capturedFrames: totalFrames,
       submittedFrames: totalFrames,
-      encodedFrames: totalFrames,
-      currentMovementIndex: totalMovements,
-      totalMovements,
       percentage: 99,
       stageLabel:
         totalMovements > 1
@@ -413,13 +379,8 @@ export async function executeChapteredWorkRender(
 
     const completedProgress: ExportProgress = {
       totalFrames,
-      capturedFrames: totalFrames,
       submittedFrames: totalFrames,
-      encodedFrames: totalFrames,
-      currentMovementIndex: totalMovements,
-      totalMovements,
       percentage: 100,
-      etaSec: 0,
       stageLabel: 'Completed',
     }
 

@@ -186,7 +186,16 @@ function makeWorkMovementSnapshot(
 }
 
 describe('chaptered full-work default export architecture', () => {
-  it('applies work-level editorial policy, slices cards across movements, and suppresses mixed credits', () => {
+  it('requires every movement to share a non-empty credit unless explicitly overridden', () => {
+    expect(resolveSharedWorkRecordingCredit(['A', ''])).toBe('')
+    expect(resolveSharedWorkRecordingCredit(['A', '  '])).toBe('')
+    expect(resolveSharedWorkRecordingCredit(['A', 'B'])).toBe('')
+    expect(resolveSharedWorkRecordingCredit(['A', 'A'])).toBe('A')
+    expect(resolveSharedWorkRecordingCredit(['A', ''], ' Various ')).toBe('Various')
+    expect(resolveSharedWorkRecordingCredit(['A', 'A'], '')).toBe('')
+  })
+
+  it('applies work-level editorial policy and slices cards across movements', () => {
     // Shared editorial default policy
     expect(resolveDefaultEditorialPolicy({ targetKind: 'work', scopeKind: 'full' })).toEqual({
       titleCard: true,
@@ -208,11 +217,6 @@ describe('chaptered full-work default export architecture', () => {
       outroCard: false,
       cardScope: 'movement',
     })
-
-    // Work credit resolution: shared credit preserved, mixed credits suppressed unless explicitly overridden
-    expect(resolveSharedWorkRecordingCredit(['Abbado / BPO', 'Abbado / BPO'])).toBe('Abbado / BPO')
-    expect(resolveSharedWorkRecordingCredit(['Abbado / BPO', 'Karajan / BPO'])).toBe('')
-    expect(resolveSharedWorkRecordingCredit(['Abbado / BPO', 'Karajan / BPO'], 'Various')).toBe('Various')
 
     // 4-movement slicing: only M0 gets titleCard, only M3 gets outroCard, interior gets neither
     const workEditorial = buildEditorialSettingsForExport({
@@ -464,7 +468,7 @@ describe('chaptered full-work default export architecture', () => {
         const plan = plansRes.plans[i]
         const jobId = `exp_attacca_m${i + 1}_001`
         const chunks = partitionFramePlan(plan, { singleChunkMaxSec: 10 })
-        cpStore.prepareOrLoad({ jobId, renderFingerprint: `fp-${jobId}`, plan, encoder: 'libx264', chunks })
+        await cpStore.prepareOrLoadAsync({ jobId, renderFingerprint: `fp-${jobId}`, plan, encoder: 'libx264', chunks })
         const png = makeSolidPng(...colors[i])
         for (const chunk of chunks) {
           const tmpPath = cpStore.chunkTempPath(jobId, chunk.index)

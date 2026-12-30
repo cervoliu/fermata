@@ -81,7 +81,7 @@ export function resolveWorkCoverCard(webRoot: string, source: CoverSource): Cove
       const label = optionalJson<{ label?: string }>(`${relative}/${files[0].name}`)?.label
       return typeof label === 'string' ? label.trim() : ''
     })
-    credit = labels.every(Boolean) ? resolveSharedWorkRecordingCredit(labels) : ''
+    credit = resolveSharedWorkRecordingCredit(labels)
   }
   return buildCoverCardSpec({
     work: {

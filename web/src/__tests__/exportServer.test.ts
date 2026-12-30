@@ -16,7 +16,7 @@ import {
   buildEncoderProbeArgs,
   computeWorkerBudget,
   probeEncoderRuntime,
-  probeExportHealth,
+  preflightExport,
   probeFfmpegCapabilities,
   resetEncoderProbeCacheForTests,
 } from '../../server/export/capabilities'
@@ -35,7 +35,6 @@ import {
   buildExportFilename,
   publishMp4Atomically,
   resolveExportPaths,
-  resolveExportPathsAsync,
   sanitizeSlugSegment,
 } from '../../server/export/outputStore'
 import { SessionStore } from '../../server/export/sessionStore'
@@ -200,14 +199,9 @@ function createSealedSession(
   const store = new SessionStore(sessionsDir)
   const audioSha = audioBuf ? crypto.createHash('sha256').update(audioBuf).digest('hex') : undefined
   const snapshot = makeMinimalSnapshot(xml, audioBuf ? 'uploaded' : 'silence', audioSha)
-  const session = store.create(snapshot)
-  fs.writeFileSync(session.scorePath, xml)
-  session.hasScore = true
-  if (audioBuf) {
-    fs.writeFileSync(session.audioPath, audioBuf)
-    session.hasAudio = true
-  }
-  expect(store.seal(session.sessionId).ok).toBe(true)
+  const audioSourcePath = path.join(sessionsDir, 'source.wav')
+  if (audioBuf) fs.writeFileSync(audioSourcePath, audioBuf)
+  const session = store.sealFromLocalFiles({ snapshot, displayXml: xml, audioSourcePath })
   return { store, session, snapshot }
 }
 
@@ -433,7 +427,7 @@ describe('server/export/outputStore', () => {
 
   })
 
-  it('rejects FERMATA_EXPORTS_DIR overlapping web/public, web/dist, or symlinked web/src', async () => {
+  it('rejects FERMATA_EXPORTS_DIR overlapping web/public, web/dist, or symlinked web/src', () => {
     const repo = makeTempDir('fermata-repo-')
     const webRoot = path.join(repo, 'web')
     fs.mkdirSync(path.join(webRoot, 'public'), { recursive: true })
@@ -449,7 +443,7 @@ describe('server/export/outputStore', () => {
       process.env.FERMATA_EXPORTS_DIR = path.join(webRoot, 'dist', 'exports')
       expect(() => resolveExportPaths(webRoot)).toThrow(/web\/dist/)
       process.env.FERMATA_EXPORTS_DIR = symToSrc
-      await expect(resolveExportPathsAsync(webRoot)).rejects.toThrow(/must not overlap web\/src/i)
+      expect(() => resolveExportPaths(webRoot)).toThrow(/must not overlap web\/src/i)
     } finally {
       if (prev === undefined) delete process.env.FERMATA_EXPORTS_DIR
       else process.env.FERMATA_EXPORTS_DIR = prev
@@ -534,6 +528,7 @@ describe('server/export validation & ffmpeg args', () => {
   it('persists sealed sessions across instances and catches SHA-256 disk tampering', () => {
     const root = makeTempDir('fermata-ses-durable-')
     const { store: store1, session: rec } = createSealedSession(root, '<score-partwise version="3.1"/>')
+    expect(store1.loadSealed(rec.sessionId)).toBe(rec)
     expect(fs.existsSync(rec.snapshotPath)).toBe(true)
 
     const store2 = new SessionStore(root)
@@ -545,18 +540,36 @@ describe('server/export validation & ffmpeg args', () => {
     expect(store2.loadSealed(rec.sessionId, { verifyDisk: true })).toBeNull()
     expect(store2.loadSealed(rec.sessionId)).toBeNull()
     expect(new SessionStore(root).loadSealed(rec.sessionId)).toBeNull()
-    expect(store1.deleteInternal(rec.sessionId)).toBe(true)
+    expect(store1.deleteSession(rec.sessionId)).toBe(true)
+  })
+
+  it('keeps a session private until snapshot rename and cleans up a failed seal', () => {
+    const root = makeTempDir('fermata-ses-atomic-')
+    const store = new SessionStore(root)
+    const displayXml = '<score-partwise version="3.1"/>'
+    const snapshot = makeMinimalSnapshot(displayXml)
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce((_, dest) => {
+      const sessionId = path.basename(path.dirname(String(dest)))
+      expect(store.loadSealed(sessionId)).toBeNull()
+      throw new Error('snapshot rename failed')
+    })
+    try {
+      expect(() => store.sealFromLocalFiles({ snapshot, displayXml })).toThrow('snapshot rename failed')
+      expect(fs.readdirSync(root)).toEqual([])
+    } finally {
+      rename.mockRestore()
+    }
   })
 
   it('reports unavailable with load diagnostic when optional playwright-core fails to import', async () => {
-    const webRoot = path.join(makeTempDir('fermata-exp-test-'), 'web')
-    fs.mkdirSync(webRoot, { recursive: true })
-    const { health } = await probeExportHealth(webRoot, {
-      checkPlaywright: async () => ({ ok: false, reason: 'Cannot find package playwright-core' }),
-    })
-    expect(health.available).toBe(false)
-    expect(health.browser.available).toBe(false)
-    expect(health.problems.some((p) => p.message.includes('playwright-core'))).toBe(true)
+    const exportsDir = path.join(makeTempDir('fermata-exp-test-'), 'exports')
+    const result = await preflightExport(exportsDir, async () => ({
+      ok: false, reason: 'Cannot find package playwright-core',
+    }))
+    expect(result.available).toBe(false)
+    expect(result.output.writable).toBe(true)
+    expect(fs.existsSync(exportsDir)).toBe(true)
+    expect(result.problems.some((p) => p.message.includes('playwright-core'))).toBe(true)
   })
 
   it('enforces exclusive export store ownership under multi-process fresh, stale, and unreadable-lock contention', async () => {
@@ -735,14 +748,14 @@ describe('M2.2 partitionFramePlan & computeCanonicalAudioBounds', () => {
 })
 
 describe('M2.2 server/export/checkpointStore', () => {
-  it('prepares fresh checkpoints, commits chunks atomically, reloads state, cleans stray .tmp files, and writes concat list', () => {
+  it('prepares fresh checkpoints, commits chunks atomically, reloads state, cleans stray .tmp files, and writes concat list', async () => {
     const cpRoot = makeTempDir('fermata-cp-test-')
     const jobId = 'exp_cp_valid_001'
     const plan = makePlan({ startSec: 1.0, durationSec: 20, fps: 30 })
     const chunks = partitionFramePlan(plan)
 
     const store1 = new CheckpointStore(cpRoot)
-    const fresh = store1.prepareOrLoad({ jobId, renderFingerprint: 'fp-aaa', plan, encoder: 'libx264', chunks })
+    const fresh = await store1.prepareOrLoadAsync({ jobId, renderFingerprint: 'fp-aaa', plan, encoder: 'libx264', chunks })
     expect(fresh.invalidatedReason).toBeUndefined()
     expect(fresh.completedChunks.size).toBe(0)
 
@@ -764,7 +777,7 @@ describe('M2.2 server/export/checkpointStore', () => {
     fs.writeFileSync(strayTmp, 'partial-crash-garbage')
 
     const store2 = new CheckpointStore(cpRoot)
-    const reloaded = store2.prepareOrLoad({ jobId, renderFingerprint: 'fp-aaa', plan, encoder: 'libx264', chunks })
+    const reloaded = await store2.prepareOrLoadAsync({ jobId, renderFingerprint: 'fp-aaa', plan, encoder: 'libx264', chunks })
     expect(reloaded.completedChunks.size).toBe(1)
     expect(reloaded.completedChunks.get(0)?.sha256).toBe(rec0.sha256)
     expect(fs.existsSync(strayTmp)).toBe(false)
@@ -784,17 +797,15 @@ describe('M2.2 server/export/checkpointStore', () => {
         '',
       ].join('\n')
     )
-    expect(store2.computeCheckpointBytes(jobId)).toBeGreaterThan(payload0.length)
-    expect(store2.computeCheckpointBytes('exp_nonexistent_999')).toBe(0)
   })
 
-  it('rejects SHA-256 tampered chunks while preserving untouched chunks', () => {
+  it('rejects SHA-256 tampered chunks while preserving untouched chunks', async () => {
     const cpRoot = makeTempDir('fermata-cp-tamper-')
     const jobId = 'exp_cp_tamper_001'
     const plan = makePlan({ durationSec: 20, fps: 30 })
     const chunks = partitionFramePlan(plan)
     const store = new CheckpointStore(cpRoot)
-    store.prepareOrLoad({ jobId, renderFingerprint: 'fp-tamper', plan, encoder: 'libx264', chunks })
+    await store.prepareOrLoadAsync({ jobId, renderFingerprint: 'fp-tamper', plan, encoder: 'libx264', chunks })
 
     const tmp0 = store.chunkTempPath(jobId, 0)
     const tmp1 = store.chunkTempPath(jobId, 1)
@@ -804,7 +815,7 @@ describe('M2.2 server/export/checkpointStore', () => {
     store.commitChunk({ jobId, chunk: chunks[1], tmpFilePath: tmp1 })
 
     fs.writeFileSync(store.chunkPath(jobId, 0), Buffer.from('XXXX-chunk-zero-bytes'))
-    const reloaded = new CheckpointStore(cpRoot).prepareOrLoad({
+    const reloaded = await new CheckpointStore(cpRoot).prepareOrLoadAsync({
       jobId,
       renderFingerprint: 'fp-tamper',
       plan,
@@ -815,7 +826,7 @@ describe('M2.2 server/export/checkpointStore', () => {
     expect(reloaded.completedChunks.has(1)).toBe(true)
   })
 
-  it('wipes and rebuilds checkpoint on renderFingerprint mismatch and prunes orphaned checkpoints', () => {
+  it('wipes and rebuilds checkpoint on renderFingerprint mismatch and prunes orphaned checkpoints', async () => {
     const cpRoot = makeTempDir('fermata-cp-prune-')
     const plan = makePlan({ durationSec: 20, fps: 30 })
     const chunks = partitionFramePlan(plan)
@@ -823,17 +834,17 @@ describe('M2.2 server/export/checkpointStore', () => {
 
     const jobA = 'exp_cp_keep_001'
     const jobB = 'exp_cp_orphan_002'
-    store.prepareOrLoad({ jobId: jobA, renderFingerprint: 'fp-v1', plan, encoder: 'libx264', chunks })
+    await store.prepareOrLoadAsync({ jobId: jobA, renderFingerprint: 'fp-v1', plan, encoder: 'libx264', chunks })
     const tmpA = store.chunkTempPath(jobA, 0)
     fs.writeFileSync(tmpA, Buffer.from('chunk-a-v1'))
     store.commitChunk({ jobId: jobA, chunk: chunks[0], tmpFilePath: tmpA })
 
-    const rebuilt = store.prepareOrLoad({ jobId: jobA, renderFingerprint: 'fp-v2', plan, encoder: 'libx264', chunks })
+    const rebuilt = await store.prepareOrLoadAsync({ jobId: jobA, renderFingerprint: 'fp-v2', plan, encoder: 'libx264', chunks })
     expect(rebuilt.invalidatedReason).toMatch(/fingerprint/i)
     expect(rebuilt.completedChunks.size).toBe(0)
     expect(fs.existsSync(store.chunkPath(jobA, 0))).toBe(false)
 
-    store.prepareOrLoad({ jobId: jobB, renderFingerprint: 'fp-b', plan, encoder: 'libx264', chunks })
+    await store.prepareOrLoadAsync({ jobId: jobB, renderFingerprint: 'fp-b', plan, encoder: 'libx264', chunks })
     const unrelatedDir = path.join(cpRoot, 'not-a-job-dir')
     fs.mkdirSync(unrelatedDir, { recursive: true })
     store.pruneOrphanedCheckpoints(new Set([jobA]))
@@ -852,7 +863,7 @@ describe.runIf(FFMPEG_PROBE.available)('M2.2 real FFmpeg chunk concat & 44.1 kHz
     const chunks = partitionFramePlan(plan, { singleChunkMaxSec: 1, targetChunkSec: 1.5, minFramesPerChunk: 20 })
     expect(chunks.map((c) => c.frameCount)).toEqual([45, 45])
 
-    cpStore.prepareOrLoad({ jobId, renderFingerprint: 'fp-sync-test', plan, encoder: 'libx264', chunks })
+    await cpStore.prepareOrLoadAsync({ jobId, renderFingerprint: 'fp-sync-test', plan, encoder: 'libx264', chunks })
     const ac = new AbortController()
     const sig0 = await encodeAndCommitRealChunk(cpStore, jobId, plan, chunks[0], makeSolidPng(1920, 1080, 240, 236, 228), ac.signal)
     const sig1 = await encodeAndCommitRealChunk(cpStore, jobId, plan, chunks[1], makeSolidPng(1920, 1080, 224, 232, 240), ac.signal)
@@ -1013,7 +1024,7 @@ describe.runIf(FFMPEG_PROBE.available)('M2.2 real FFmpeg chunk concat & 44.1 kHz
     })
 
     const cpStore = new CheckpointStore(path.join(tmp, 'checkpoints'))
-    cpStore.prepareOrLoad({ jobId, renderFingerprint: fingerprint, plan, encoder: 'libx264', chunks })
+    await cpStore.prepareOrLoadAsync({ jobId, renderFingerprint: fingerprint, plan, encoder: 'libx264', chunks })
     const png = makeSolidPng(1920, 1080, 245, 240, 230)
     const ac = new AbortController()
     for (const chunk of chunks) await encodeAndCommitRealChunk(cpStore, jobId, plan, chunk, png, ac.signal)
@@ -1043,7 +1054,12 @@ describe.runIf(FFMPEG_PROBE.available)('M2.2 real FFmpeg chunk concat & 44.1 kHz
     expect(result.ok).toBe(true)
     if (result.ok && result.kind === 'published') {
       expect(result.artifact.filename).toBe('fastpath.mp4')
-      expect(result.progress.chunks).toEqual({ total: 2, completed: 2, activeWorkers: 0 })
+      expect(result.progress).toEqual({
+        totalFrames: 60,
+        submittedFrames: 60,
+        percentage: 100,
+        stageLabel: 'Completed',
+      })
     }
     expect(stages).toEqual(['preparing', 'finalizing'])
     expect(capturedFrames).toHaveLength(0)
@@ -1218,7 +1234,7 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
         browser: { available: true, executablePath: '/mock/chrome', version: 'Mock 1.0' },
         security: createLocalSecurityContext(() => 1),
         signal: new AbortController().signal,
-        checkpointStore: new CheckpointStore(path.join(tmp, 'checkpoints'), tmp),
+        checkpointStore: new CheckpointStore(path.join(tmp, 'checkpoints')),
         requestedWorkers: 1,
         onStage: () => {},
         onProgress: (p) => opts.onProgress?.(p.submittedFrames),
@@ -1279,7 +1295,7 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     expect(maxConcurrent).toBe(1)
     expect(overlapCount).toBeGreaterThanOrEqual(frameCount - 1)
     expect(finishAfterAllWrites).toBe(true)
-    expect(submittedSnapshots[submittedSnapshots.length - 1]).toBe(frameCount)
+    expect(submittedSnapshots).toEqual([1, 2, 3, 4, 5, 6])
   })
 
   it('reports overlapped EPIPE/ENOSPC/final-frame failures with zero unhandled rejections and aborts hanging renderFrame immediately on ENOSPC', async () => {
@@ -1403,7 +1419,7 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
     }
     const chunks = partitionFramePlan(plan, { targetChunkSec: 6, minFramesPerChunk: 60, singleChunkMaxSec: 1 })
     const jobId = 'exp_async_hash_1'
-    cpStore.prepareOrLoad({ jobId, renderFingerprint: 'fp-async', plan, encoder: 'libx264', chunks })
+    await cpStore.prepareOrLoadAsync({ jobId, renderFingerprint: 'fp-async', plan, encoder: 'libx264', chunks })
     const tmp0 = cpStore.chunkTempPath(jobId, 0)
     fs.writeFileSync(tmp0, Buffer.from('chunk-0-async-bytes'))
     cpStore.commitChunk({ jobId, chunk: chunks[0], tmpFilePath: tmp0 })
@@ -1480,7 +1496,7 @@ describe('M2.4 encoder runtime probe & pipe-write overlap', () => {
       // 1.0s title card + 2.0s score starting at 1.0s + 0.5s outro = 3.5s @ 30fps (105 frames)
       const plan = makePlan({ startSec: 1.0, durationSec: 2.0, fps: 30, introFrames: 30, outroFrames: 15 })
       const chunks = partitionFramePlan(plan, { singleChunkMaxSec: 10 })
-      cpStore.prepareOrLoad({ jobId, renderFingerprint: 'fp-title-sync', plan, encoder: 'libx264', chunks })
+      await cpStore.prepareOrLoadAsync({ jobId, renderFingerprint: 'fp-title-sync', plan, encoder: 'libx264', chunks })
       const ac = new AbortController()
       await encodeAndCommitRealChunk(cpStore, jobId, plan, chunks[0], makeSolidPng(1920, 1080, 247, 245, 240), ac.signal)
 

@@ -7,29 +7,18 @@ import { promisify } from 'node:util'
 import type {
   ExportEncoder,
   ExportFps,
-  ExportHealth,
   ExportResolution,
 } from '../../src/export/contracts'
 import {
   getEncoderSpec,
   listCandidateEncodersForPlatform,
 } from './encoders'
-import { resolveExportPathsAsync } from './outputStore'
 
 const execFileAsync = promisify(execFile)
-
-const EXPORT_LIMITS = {
-  maxAudioBytes: 512 * 1024 * 1024, // 512 MiB
-  maxScoreBytes: 32 * 1024 * 1024, // 32 MiB
-  maxSnapshotBytes: 32 * 1024 * 1024, // 32 MiB
-  maxQueuedJobs: 8,
-} as const
 
 export interface DiscoveredBrowser {
   available: boolean
   executablePath?: string
-  name?: 'chrome' | 'msedge' | 'chromium'
-  source?: 'installed' | 'cache' | 'configured'
   version?: string
 }
 
@@ -154,53 +143,43 @@ export async function discoverBrowser(): Promise<DiscoveredBrowser> {
   // 1. Explicit env override
   const envPath = process.env.FERMATA_BROWSER_PATH?.trim()
   if (envPath && (await isExecutableFile(envPath))) {
-    const lower = envPath.toLowerCase()
-    const name: 'chrome' | 'msedge' | 'chromium' = lower.includes('edge')
-      ? 'msedge'
-      : lower.includes('chromium')
-        ? 'chromium'
-        : 'chrome'
     return {
       available: true,
       executablePath: envPath,
-      name,
-      source: 'configured',
       version: await readBrowserVersion(envPath),
     }
   }
 
   // 2. Installed Chrome -> Edge -> Chromium
-  const installedCandidates: Array<{ path: string | null; name: 'chrome' | 'msedge' | 'chromium' }> =
+  const installedCandidates =
     process.platform === 'darwin'
       ? [
-          { path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', name: 'chrome' },
-          { path: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', name: 'msedge' },
-          { path: '/Applications/Chromium.app/Contents/MacOS/Chromium', name: 'chromium' },
+          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+          '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+          '/Applications/Chromium.app/Contents/MacOS/Chromium',
         ]
       : process.platform === 'win32'
         ? [
-            { path: path.join(process.env.PROGRAMFILES ?? 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'), name: 'chrome' },
-            { path: path.join(process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'), name: 'chrome' },
-            { path: path.join(process.env.LOCALAPPDATA ?? '', 'Google', 'Chrome', 'Application', 'chrome.exe'), name: 'chrome' },
-            { path: path.join(process.env.PROGRAMFILES ?? 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'), name: 'msedge' },
-            { path: path.join(process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'), name: 'msedge' },
+            path.join(process.env.PROGRAMFILES ?? 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            path.join(process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            path.join(process.env.LOCALAPPDATA ?? '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            path.join(process.env.PROGRAMFILES ?? 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+            path.join(process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
           ]
         : [
-            { path: await resolveInPath('google-chrome'), name: 'chrome' },
-            { path: await resolveInPath('google-chrome-stable'), name: 'chrome' },
-            { path: await resolveInPath('microsoft-edge'), name: 'msedge' },
-            { path: await resolveInPath('chromium'), name: 'chromium' },
-            { path: await resolveInPath('chromium-browser'), name: 'chromium' },
+            await resolveInPath('google-chrome'),
+            await resolveInPath('google-chrome-stable'),
+            await resolveInPath('microsoft-edge'),
+            await resolveInPath('chromium'),
+            await resolveInPath('chromium-browser'),
           ]
 
-  for (const cand of installedCandidates) {
-    if (cand.path && (await isExecutableFile(cand.path))) {
+  for (const executablePath of installedCandidates) {
+    if (executablePath && (await isExecutableFile(executablePath))) {
       return {
         available: true,
-        executablePath: cand.path,
-        name: cand.name,
-        source: 'installed',
-        version: await readBrowserVersion(cand.path),
+        executablePath,
+        version: await readBrowserVersion(executablePath),
       }
     }
   }
@@ -211,8 +190,6 @@ export async function discoverBrowser(): Promise<DiscoveredBrowser> {
     return {
       available: true,
       executablePath: cached,
-      name: 'chromium',
-      source: 'cache',
       version: await readBrowserVersion(cached),
     }
   }
@@ -412,18 +389,10 @@ export function computeWorkerBudget(
   return { defaultWorkers, maxWorkers }
 }
 
-interface ProbeExportHealthResult {
-  health: ExportHealth
-  browser: DiscoveredBrowser
-}
-
-const inflightHealthProbes = new Map<string, Promise<ProbeExportHealthResult>>()
-
-async function runExportHealthProbe(
-  webRoot: string,
-  checkPlaywright: () => Promise<{ ok: true } | { ok: false; reason: string }>,
-  exportsDirOverride?: string
-): Promise<ProbeExportHealthResult> {
+export async function preflightExport(
+  exportsDir: string,
+  checkPlaywright = checkPlaywrightCoreLoadable
+) {
   const node = isNodeSupportedForExport()
   const [playwrightCheck, browser, ffmpeg] = await Promise.all([
     checkPlaywright(),
@@ -468,104 +437,22 @@ async function runExportHealthProbe(
   }
 
   let writable = false
-  let displayDirectory = 'recordings/exports'
-  let freeBytes: number | undefined
-
   try {
-    let targetDir: string
-    if (exportsDirOverride) {
-      targetDir = path.resolve(exportsDirOverride)
-      displayDirectory = targetDir
-    } else {
-      const paths = await resolveExportPathsAsync(webRoot)
-      targetDir = paths.exportsDir
-      displayDirectory = paths.displayDirectory
-    }
-    await fsp.mkdir(targetDir, { recursive: true })
-    await fsp.access(targetDir, fs.constants.W_OK)
+    await fsp.mkdir(exportsDir, { recursive: true })
+    await fsp.access(exportsDir, fs.constants.W_OK)
     writable = true
-    freeBytes = await getFreeDiskBytes(targetDir)
   } catch (err) {
-    writable = false
     problems.push({
       code: 'OUTPUT_NOT_WRITABLE',
       message: err instanceof Error ? err.message : 'Export output directory is not writable.',
     })
   }
 
-  const browserReady = playwrightCheck.ok && browser.available
-  const available =
-    node.supported &&
-    browserReady &&
-    ffmpeg.available &&
-    ffmpeg.ffprobeAvailable &&
-    ffmpeg.encoders.length > 0 &&
-    writable
-
-  const workers = computeWorkerBudget('1080p')
-
-  const health: ExportHealth = {
-    available,
-    node,
-    browser: {
-      available: browserReady,
-      name: browser.name,
-      source: browser.source,
-      version: browser.version,
-    },
-    ffmpeg,
-    output: {
-      writable,
-      displayDirectory,
-      freeBytes,
-    },
-    workers,
-    limits: { ...EXPORT_LIMITS },
+  return {
+    available: problems.length === 0,
     problems,
+    browser,
+    ffmpeg,
+    output: { writable },
   }
-
-  return { health, browser }
-}
-
-/**
- * Probe host export capabilities asynchronously off the Node event loop.
- * Concurrent calls for the same `webRoot` share a single in-flight probe.
- */
-export function probeExportHealth(
-  webRoot: string,
-  opts?: {
-    checkPlaywright?: () => Promise<{ ok: true } | { ok: false; reason: string }>
-    exportsDirOverride?: string
-  }
-): Promise<ProbeExportHealthResult> {
-  if (opts?.checkPlaywright || opts?.exportsDirOverride) {
-    return runExportHealthProbe(
-      webRoot,
-      opts.checkPlaywright ?? checkPlaywrightCoreLoadable,
-      opts.exportsDirOverride
-    )
-  }
-  const key = path.resolve(webRoot)
-  let shared = inflightHealthProbes.get(key)
-  if (!shared) {
-    shared = runExportHealthProbe(webRoot, checkPlaywrightCoreLoadable).finally(() => {
-      if (inflightHealthProbes.get(key) === shared) {
-        inflightHealthProbes.delete(key)
-      }
-    })
-    inflightHealthProbes.set(key, shared)
-  }
-  return shared.then((res) => ({
-    browser: { ...res.browser },
-    health: {
-      ...res.health,
-      node: { ...res.health.node },
-      browser: { ...res.health.browser },
-      ffmpeg: { ...res.health.ffmpeg, encoders: [...res.health.ffmpeg.encoders] },
-      output: { ...res.health.output },
-      ...(res.health.workers ? { workers: { ...res.health.workers } } : {}),
-      limits: { ...res.health.limits },
-      problems: res.health.problems.map((p) => ({ ...p })),
-    },
-  }))
 }

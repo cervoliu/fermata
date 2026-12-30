@@ -168,62 +168,11 @@ function manifestMismatchReason(m: CheckpointManifest, p: PrepareCheckpointParam
   return null
 }
 
-function validateChunkOnDisk(
-  dir: string,
-  key: string,
-  raw: unknown,
-  expectedByIndex: Map<number, FrameChunk>
-): { record: CompletedChunkRecord; normalized: boolean } | null {
-  if (!isRecordObj(raw)) return null
-  const idx = raw.index
-  if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx > MAX_CHUNK_INDEX || key !== String(idx)) {
-    return null
-  }
-  const expected = expectedByIndex.get(idx)
-  if (!expected) return null
-  const expectedFilename = chunkFilename(idx)
-  const expectedSha = typeof raw.sha256 === 'string' ? raw.sha256.toLowerCase() : ''
-  if (
-    raw.startFrame !== expected.startFrame ||
-    raw.endFrame !== expected.endFrame ||
-    raw.frameCount !== expected.frameCount ||
-    !isValidChunkFilename(raw.filename) ||
-    raw.filename !== expectedFilename ||
-    !isPositiveInt(raw.bytes) ||
-    !SHA256_HEX_RE.test(expectedSha) ||
-    typeof raw.completedAt !== 'string' || !raw.completedAt ||
-    (raw.codecSignature !== undefined && typeof raw.codecSignature !== 'string')
-  ) {
-    return null
-  }
-  const filePath = path.join(dir, expectedFilename)
-  try {
-    const stat = fs.statSync(filePath)
-    if (!stat.isFile() || stat.size !== raw.bytes || sha256FileSync(filePath) !== expectedSha) return null
-  } catch {
-    return null
-  }
-  return {
-    normalized: raw.sha256 !== expectedSha,
-    record: {
-      index: idx,
-      filename: expectedFilename,
-      startFrame: expected.startFrame,
-      endFrame: expected.endFrame,
-      frameCount: expected.frameCount,
-      bytes: raw.bytes,
-      sha256: expectedSha,
-      ...(raw.codecSignature !== undefined ? { codecSignature: raw.codecSignature } : {}),
-      completedAt: raw.completedAt,
-    },
-  }
-}
-
 export class CheckpointStore {
   private readonly checkpointsDir: string
   private readonly manifests = new Map<string, CheckpointManifest>()
 
-  constructor(checkpointsDir: string, _trustedParentDir?: string) {
+  constructor(checkpointsDir: string) {
     this.checkpointsDir = path.resolve(checkpointsDir)
     fs.mkdirSync(this.checkpointsDir, { recursive: true })
   }
@@ -320,58 +269,6 @@ export class CheckpointStore {
     return path.resolve(this.jobDirPath(jobId), chunkFilename(index))
   }
 
-  public prepareOrLoad(params: PrepareCheckpointParams): ValidatedCheckpointState {
-    const { jobId, chunks } = params
-    const dir = this.jobDirPath(jobId)
-    if (!fs.existsSync(dir)) return this.resetJobCheckpoint(params)
-
-    let parsedRaw: unknown
-    try {
-      parsedRaw = JSON.parse(fs.readFileSync(path.join(dir, MANIFEST_FILENAME), 'utf-8'))
-    } catch (err) {
-      const reason =
-        (err as NodeJS.ErrnoException).code === 'ENOENT'
-          ? 'Missing checkpoint manifest'
-          : 'Corrupt checkpoint manifest JSON'
-      return this.resetJobCheckpoint(params, reason)
-    }
-
-    const parsedManifest = parseManifestHeader(parsedRaw, jobId)
-    if (!parsedManifest) return this.resetJobCheckpoint(params, 'Invalid checkpoint manifest schema')
-    const mismatch = manifestMismatchReason(parsedManifest, params)
-    if (mismatch) return this.resetJobCheckpoint(params, mismatch)
-
-    this.removeStrayTempFiles(dir)
-    const expectedByIndex = new Map<number, FrameChunk>(chunks.map((c) => [c.index, c]))
-    const completedChunks = new Map<number, CompletedChunkRecord>()
-    const validChunks: Record<string, CompletedChunkRecord> = {}
-    let dirty = false
-
-    for (const [key, entryRaw] of Object.entries(parsedManifest.chunks as Record<string, unknown>)) {
-      const validated = validateChunkOnDisk(dir, key, entryRaw, expectedByIndex)
-      if (!validated) {
-        dirty = true
-        continue
-      }
-      if (validated.normalized) dirty = true
-      completedChunks.set(validated.record.index, validated.record)
-      validChunks[String(validated.record.index)] = validated.record
-    }
-
-    const cleanedManifest: CheckpointManifest = {
-      ...parsedManifest,
-      chunks: validChunks,
-      updatedAt: dirty ? new Date().toISOString() : parsedManifest.updatedAt,
-    }
-    if (dirty) this.writeManifestAtomic(dir, cleanedManifest)
-    this.manifests.set(jobId, cleanedManifest)
-    return { manifest: structuredClone(cleanedManifest), completedChunks }
-  }
-
-  /**
-   * Asynchronous counterpart to `prepareOrLoad` that streams chunk SHA-256 validation off the
-   * event loop and checks `signal` between chunks so Vite stays responsive to polling and Cancel.
-   */
   public async prepareOrLoadAsync(
     params: PrepareCheckpointParams,
     signal?: AbortSignal
@@ -606,20 +503,6 @@ export class CheckpointStore {
         codecSignature: rec.codecSignature,
       }
     })
-  }
-
-  public computeCheckpointBytes(jobId: string): number {
-    const dir = this.jobDirPath(jobId)
-    try {
-      let total = 0
-      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!ent.isFile()) continue
-        try { total += fs.statSync(path.join(dir, ent.name)).size } catch { /* ignore */ }
-      }
-      return total
-    } catch {
-      return 0
-    }
   }
 
   public deleteCheckpoint(jobId: string): void {

@@ -32,7 +32,7 @@ import {
 } from '../workAlignment'
 import { captureCoverPagePng } from './browserDriver'
 import { deriveCoverFilename, writeCoverPngAtomically } from './cover'
-import { computeWorkerBudget, probeExportHealth } from './capabilities'
+import { computeWorkerBudget, preflightExport } from './capabilities'
 import { CheckpointStore, sha256FileAsync } from './checkpointStore'
 import { prepareMovementSessionViaBrowser } from './cliPrep'
 import {
@@ -685,11 +685,9 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         ? path.resolve(params.outDir)
         : resolveExportPaths(params.webRoot).exportsDir
 
-    const { health, browser } = await probeExportHealth(params.webRoot, {
-      exportsDirOverride: effectiveOutDir,
-    })
-    if (!health.available) {
-      throw new Error(health.problems.map((p) => p.message).join('; ') || 'Export host unavailable.')
+    const { available, problems, browser, ffmpeg } = await preflightExport(effectiveOutDir)
+    if (!available) {
+      throw new Error(problems.map((p) => p.message).join('; '))
     }
 
     const sessions = new SessionStore(runPaths.sessionsDir)
@@ -704,7 +702,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
     let state: CliRunState
     if (loadedResumeState) {
       state = loadedResumeState
-      if (!health.ffmpeg.encoders.includes(state.encoder)) {
+      if (!ffmpeg.encoders.includes(state.encoder)) {
         throw new Error(
           `Resumed run "${state.runId}" requires encoder "${state.encoder}", which is unavailable on this host.`
         )
@@ -712,7 +710,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
       await reconcilePendingPublications({ state, runPaths })
       log(`[fermata-export] Resuming run ${state.runId} (${state.outputMode}, ${state.items.length} item(s))`)
     } else {
-      const concreteEncoder = resolveConcreteEncoder(params.encoder, health.ffmpeg.encoders)
+      const concreteEncoder = resolveConcreteEncoder(params.encoder, ffmpeg.encoders)
       const specs = params.items ?? []
       if (specs.length === 0) {
         throw new Error('At least one export item is required.')
@@ -890,6 +888,77 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
     params.signal?.addEventListener('abort', onExternalAbort, { once: true })
     if (params.signal?.aborted) ac.abort()
 
+    async function loadOrPrepareSession(i: number): Promise<SessionRecord> {
+      const item = state.items[i]
+      if (item.sessionId) {
+        const existing = sessions.loadSealed(item.sessionId, { verifyDisk: true })
+        if (existing) return existing
+      }
+
+      const { prepSpec } = item
+      let session: SessionRecord
+      item.status = 'preparing'
+      saveCliRunState(runPaths, state)
+
+      if (item.bundleDir) {
+        log(`[fermata-export] [${i + 1}/${state.items.length}] Importing bundle ${item.bundleDir}…`)
+        session = sessions.importSessionBundle(item.bundleDir)
+      } else {
+        if (!item.workId || !item.movementId) {
+          throw new Error(
+            `Item "${item.itemId}" requires either bundleDir or workId + movementId.`
+          )
+        }
+        log(
+          `[fermata-export] [${i + 1}/${state.items.length}] Preparing ${item.workId}/${item.movementId}…`
+        )
+        const prepared = await prepareMovementSessionViaBrowser({
+          webRoot: params.webRoot,
+          serverOrigin: origin,
+          browser,
+          workId: item.workId,
+          movementId: item.movementId,
+          locale: prepSpec.locale,
+          presetId: prepSpec.presetId,
+          editionOverride: prepSpec.editionOverride,
+          modeOverride: prepSpec.modeOverride,
+          scrollFramingOverride: prepSpec.scrollFramingOverride,
+          editorial: prepSpec.editorial,
+          audioPath: item.audioPath,
+          alignmentPath: item.alignmentPath,
+          recordingLabel: prepSpec.recordingLabel,
+          signal: ac.signal,
+        })
+        session = sessions.sealFromLocalFiles({
+          snapshot: prepared.snapshot,
+          displayXml: prepared.displayXml,
+          audioSourcePath: prepared.audioPath,
+        })
+      }
+
+      if (state.outputMode === 'split' && prepSpec.saveBundleDir) {
+        sessions.exportSessionBundle(session.sessionId, prepSpec.saveBundleDir, {
+          recipeVersion: 1,
+          resolution: state.resolution,
+          fps: state.fps,
+          scope: prepSpec.scope,
+          encoder: state.encoder,
+          filenameLabel: prepSpec.filenameLabel,
+        })
+        log(`[fermata-export] Saved portable session bundle: ${prepSpec.saveBundleDir}`)
+      }
+
+      item.sessionId = session.sessionId
+      const workTitle = `${session.snapshot.movement.work.title} · ${session.snapshot.movement.title}`
+      item.label = prepSpec.recordingLabel
+        ? `${workTitle} (${prepSpec.recordingLabel})`
+        : workTitle
+      item.chapterTitle = prepSpec.chapterTitleOverride || session.snapshot.movement.title
+      if (state.outputMode === 'chaptered') saveCliRunState(runPaths, state)
+      else item.plan = undefined
+      return session
+    }
+
     try {
       // ── Chaptered single full-work MP4 path (default) ──
       if (state.outputMode === 'chaptered') {
@@ -904,49 +973,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
         const preparedSessions: SessionRecord[] = []
         for (let i = 0; i < state.items.length; i++) {
           if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError')
-          const item = state.items[i]
-          let session = item.sessionId
-            ? sessions.loadSealed(item.sessionId, { verifyDisk: true })
-            : null
-
-          if (!session) {
-            item.status = 'preparing'
-            saveCliRunState(runPaths, state)
-            log(
-              `[fermata-export] [${i + 1}/${state.items.length}] Preparing ${item.workId}/${item.movementId}…`
-            )
-            const prepared = await prepareMovementSessionViaBrowser({
-              webRoot: params.webRoot,
-              serverOrigin: server.origin,
-              browser,
-              workId: item.workId!,
-              movementId: item.movementId!,
-              locale: item.prepSpec.locale,
-              presetId: item.prepSpec.presetId,
-              editionOverride: item.prepSpec.editionOverride,
-              modeOverride: item.prepSpec.modeOverride,
-              scrollFramingOverride: item.prepSpec.scrollFramingOverride,
-              editorial: item.prepSpec.editorial,
-              audioPath: item.audioPath,
-              alignmentPath: item.alignmentPath,
-              recordingLabel: item.prepSpec.recordingLabel,
-              signal: ac.signal,
-            })
-            session = sessions.sealFromLocalFiles({
-              snapshot: prepared.snapshot,
-              displayXml: prepared.displayXml,
-              audioSourcePath: prepared.audioPath,
-            })
-            item.sessionId = session.sessionId
-            const workTitle = `${session.snapshot.movement.work.title} · ${session.snapshot.movement.title}`
-            item.label = item.prepSpec.recordingLabel
-              ? `${workTitle} (${item.prepSpec.recordingLabel})`
-              : workTitle
-            item.chapterTitle =
-              item.prepSpec.chapterTitleOverride || session.snapshot.movement.title
-            saveCliRunState(runPaths, state)
-          }
-          preparedSessions.push(session)
+          preparedSessions.push(await loadOrPrepareSession(i))
         }
 
         // 2. Compute cumulative 48 kHz attacca FramePlans across all movements
@@ -1117,7 +1144,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             () => {
               for (const it of state.items) {
                 checkpoints.deleteCheckpoint(it.jobId)
-                if (it.sessionId) sessions.deleteInternal(it.sessionId)
+                if (it.sessionId) sessions.deleteSession(it.sessionId)
               }
               fs.rmSync(runPaths.assemblyDir, { recursive: true, force: true })
             },
@@ -1170,77 +1197,14 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
 
         let itemPublishedOnDisk = false
         try {
-          let session = item.sessionId
-            ? sessions.loadSealed(item.sessionId, { verifyDisk: true })
-            : null
-
-          if (!session) {
-            item.status = 'preparing'
-            saveCliRunState(runPaths, state)
-
-            if (item.bundleDir) {
-              log(`[fermata-export] [${i + 1}/${state.items.length}] Importing bundle ${item.bundleDir}…`)
-              const imported = sessions.importBundle(item.bundleDir)
-              session = imported.record
-            } else {
-              if (!item.workId || !item.movementId) {
-                throw new Error(
-                  `Item "${item.itemId}" requires either bundleDir or workId + movementId.`
-                )
-              }
-              log(
-                `[fermata-export] [${i + 1}/${state.items.length}] Preparing ${item.workId}/${item.movementId}…`
-              )
-              const prepared = await prepareMovementSessionViaBrowser({
-                webRoot: params.webRoot,
-                serverOrigin: server.origin,
-                browser,
-                workId: item.workId,
-                movementId: item.movementId,
-                locale: prepSpec.locale,
-                presetId: prepSpec.presetId,
-                editionOverride: prepSpec.editionOverride,
-                modeOverride: prepSpec.modeOverride,
-                scrollFramingOverride: prepSpec.scrollFramingOverride,
-                editorial: prepSpec.editorial,
-                audioPath: item.audioPath,
-                alignmentPath: item.alignmentPath,
-                recordingLabel: prepSpec.recordingLabel,
-                  signal: ac.signal,
-              })
-              session = sessions.sealFromLocalFiles({
-                snapshot: prepared.snapshot,
-                displayXml: prepared.displayXml,
-                audioSourcePath: prepared.audioPath,
-              })
-            }
-
-            if (prepSpec.saveBundleDir) {
-              sessions.exportBundle(session.sessionId, prepSpec.saveBundleDir, {
-                recipeVersion: 1,
-                resolution: state.resolution,
-                fps: state.fps,
-                scope: prepSpec.scope,
-                encoder: state.encoder,
-                filenameLabel: prepSpec.filenameLabel,
-              })
-              log(`[fermata-export] Saved portable session bundle: ${prepSpec.saveBundleDir}`)
-            }
-
-            item.sessionId = session.sessionId
-            item.plan = undefined
-            const workTitle = `${session.snapshot.movement.work.title} · ${session.snapshot.movement.title}`
-            item.label = prepSpec.recordingLabel
-              ? `${workTitle} (${prepSpec.recordingLabel})`
-              : workTitle
-            item.chapterTitle = prepSpec.chapterTitleOverride || session.snapshot.movement.title
-          }
+          const session = await loadOrPrepareSession(i)
 
           if (item.generateCover) {
             const { movement, recording, editorial } = session.snapshot
             item.coverCard ??= buildCoverCardSpec(movement, 'movement', recording.label, {
               ...editorial?.titleCard,
-              recordingCredit: item.recordingCredit ?? editorial?.titleCard?.recordingCredit,
+              recordingCredit: item.recordingCredit ??
+                (editorial?.titleCard ? editorial.titleCard.recordingCredit ?? '' : recording.label),
             })
           }
 
@@ -1356,7 +1320,7 @@ export async function runCliBatchOrSingle(params: RunBatchParams): Promise<CliRu
             bestEffortPostCommit(
               () => {
                 checkpoints.deleteCheckpoint(item.jobId)
-                sessions.deleteInternal(session.sessionId)
+                sessions.deleteSession(session.sessionId)
               },
               item.jobId,
               log

@@ -1,21 +1,11 @@
 import fs from 'node:fs'
-import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { ExportFps, ExportResolution, ExportScope } from '../../src/export/contracts'
-import { expandHome, readEnvLocalValue, readEnvLocalValueAsync } from '../envLocal'
+import { expandHome, readEnvLocalValue } from '../envLocal'
 import { resolveExternalWorksDir } from '../worksPlugin'
 
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
 const FERMATA_STAGING_PREFIX = '.fermata-tmp-'
-
-interface ExportPaths {
-  exportsDir: string
-  displayDirectory: string
-  stateDir: string
-  jobsDir: string
-  sessionsDir: string
-  checkpointsDir: string
-}
 
 /**
  * Resolve symlinks on the deepest existing ancestor so overlap checks cannot be bypassed via symlinks.
@@ -38,48 +28,23 @@ function canonicalizePath(targetPath: string): string {
   }
 }
 
-async function canonicalizePathAsync(targetPath: string): Promise<string> {
-  const resolved = path.resolve(targetPath)
-  const suffixParts: string[] = []
-  let cur = resolved
-  while (true) {
-    try {
-      const realBase = await fsp.realpath(cur)
-      return suffixParts.length > 0 ? path.join(realBase, ...suffixParts) : realBase
-    } catch {
-      const parent = path.dirname(cur)
-      if (parent === cur) return resolved
-      suffixParts.unshift(path.basename(cur))
-      cur = parent
-    }
-  }
-}
-
 function isSameOrInside(child: string, parent: string): boolean {
   const rel = path.relative(parent, child)
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
-function validateAndBuildExportPaths(params: {
-  rawOverride: string | null
-  exportsDir: string
-  publicDir: string
-  webSrcDir: string
-  webDistDir: string
-  realExternalWorks: string | null
-  stateDir: string
-  realRepoRoot: string
-}): ExportPaths {
-  const {
-    rawOverride,
-    exportsDir,
-    publicDir,
-    webSrcDir,
-    webDistDir,
-    realExternalWorks,
-    stateDir,
-    realRepoRoot,
-  } = params
+export function resolveExportPaths(webRoot: string) {
+  const repoRoot = path.resolve(webRoot, '..')
+  const rawOverride = process.env.FERMATA_EXPORTS_DIR ?? readEnvLocalValue(webRoot, 'FERMATA_EXPORTS_DIR')
+  const exportsDir = canonicalizePath(
+    rawOverride ? expandHome(rawOverride) : path.resolve(repoRoot, 'recordings', 'exports')
+  )
+  const externalWorks = resolveExternalWorksDir(webRoot)
+
+  const publicDir = canonicalizePath(path.resolve(webRoot, 'public'))
+  const webSrcDir = canonicalizePath(path.resolve(webRoot, 'src'))
+  const webDistDir = canonicalizePath(path.resolve(webRoot, 'dist'))
+  const realExternalWorks = externalWorks ? canonicalizePath(externalWorks) : null
 
   if (isSameOrInside(exportsDir, publicDir) || isSameOrInside(publicDir, exportsDir)) {
     throw new Error('FERMATA_EXPORTS_DIR must not overlap web/public.')
@@ -97,86 +62,10 @@ function validateAndBuildExportPaths(params: {
     throw new Error('FERMATA_EXPORTS_DIR must not overlap FERMATA_WORKS_DIR.')
   }
 
-  const displayDirectory = rawOverride
-    ? exportsDir
-    : path.relative(realRepoRoot, exportsDir) || 'recordings/exports'
-
   return {
     exportsDir,
-    displayDirectory,
-    stateDir,
-    jobsDir: path.join(stateDir, 'jobs'),
-    sessionsDir: path.join(stateDir, 'sessions'),
-    checkpointsDir: path.join(stateDir, 'checkpoints'),
-  }
-}
-
-export function resolveExportPaths(webRoot: string): ExportPaths {
-  const repoRoot = path.resolve(webRoot, '..')
-  const rawOverride = process.env.FERMATA_EXPORTS_DIR ?? readEnvLocalValue(webRoot, 'FERMATA_EXPORTS_DIR')
-  const exportsDir = canonicalizePath(
-    rawOverride ? expandHome(rawOverride) : path.resolve(repoRoot, 'recordings', 'exports')
-  )
-  const externalWorks = resolveExternalWorksDir(webRoot)
-
-  return validateAndBuildExportPaths({
-    rawOverride,
-    exportsDir,
-    publicDir: canonicalizePath(path.resolve(webRoot, 'public')),
-    webSrcDir: canonicalizePath(path.resolve(webRoot, 'src')),
-    webDistDir: canonicalizePath(path.resolve(webRoot, 'dist')),
-    realExternalWorks: externalWorks ? canonicalizePath(externalWorks) : null,
     stateDir: canonicalizePath(path.resolve(repoRoot, '.fermata-export-state')),
-    realRepoRoot: canonicalizePath(repoRoot),
-  })
-}
-
-async function resolveExternalWorksDirAsync(webRoot: string): Promise<string | null> {
-  const raw =
-    process.env.FERMATA_WORKS_DIR ?? (await readEnvLocalValueAsync(webRoot, 'FERMATA_WORKS_DIR'))
-  if (!raw) return null
-  const resolved = path.resolve(expandHome(raw))
-  try {
-    const stat = await fsp.stat(resolved)
-    return stat.isDirectory() ? resolved : null
-  } catch {
-    return null
   }
-}
-
-/**
- * Asynchronous counterpart to `resolveExportPaths` for request-time health/admission probes,
- * keeping all `.env.local` reads, `stat`, and `realpath` calls off Vite's event loop.
- */
-export async function resolveExportPathsAsync(webRoot: string): Promise<ExportPaths> {
-  const repoRoot = path.resolve(webRoot, '..')
-  const rawOverride =
-    process.env.FERMATA_EXPORTS_DIR ?? (await readEnvLocalValueAsync(webRoot, 'FERMATA_EXPORTS_DIR'))
-  const externalWorks = await resolveExternalWorksDirAsync(webRoot)
-
-  const [exportsDir, publicDir, webSrcDir, webDistDir, realExternalWorks, stateDir, realRepoRoot] =
-    await Promise.all([
-      canonicalizePathAsync(
-        rawOverride ? expandHome(rawOverride) : path.resolve(repoRoot, 'recordings', 'exports')
-      ),
-      canonicalizePathAsync(path.resolve(webRoot, 'public')),
-      canonicalizePathAsync(path.resolve(webRoot, 'src')),
-      canonicalizePathAsync(path.resolve(webRoot, 'dist')),
-      externalWorks ? canonicalizePathAsync(externalWorks) : Promise.resolve(null),
-      canonicalizePathAsync(path.resolve(repoRoot, '.fermata-export-state')),
-      canonicalizePathAsync(repoRoot),
-    ])
-
-  return validateAndBuildExportPaths({
-    rawOverride,
-    exportsDir,
-    publicDir,
-    webSrcDir,
-    webDistDir,
-    realExternalWorks,
-    stateDir,
-    realRepoRoot,
-  })
 }
 
 export function sanitizeSlugSegment(raw: string, fallback: string, maxLen = 48): string {

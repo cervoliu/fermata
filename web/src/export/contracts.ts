@@ -195,23 +195,9 @@ export interface FramePlan {
 
 export interface ExportProgress {
   totalFrames: number
-  capturedFrames: number
   submittedFrames: number
-  encodedFrames?: number
-  currentMeasure?: number
-  currentMediaTimeSec?: number
-  currentMovementIndex?: number
-  totalMovements?: number
-  currentMovementTitle?: string
-  renderedFps?: number
-  etaSec?: number
   percentage: number
   stageLabel?: string
-  chunks?: {
-    total: number
-    completed: number
-    activeWorkers: number
-  }
 }
 
 export type ExportFailureCode =
@@ -259,44 +245,6 @@ export interface ExportArtifact {
   chaptersText?: string
   chaptersFilename?: string
   chapterWarnings?: string[]
-}
-
-export interface ExportHealth {
-  available: boolean
-  node: {
-    version: string
-    supported: boolean
-  }
-  browser: {
-    available: boolean
-    name?: 'chrome' | 'msedge' | 'chromium'
-    source?: 'installed' | 'cache' | 'configured'
-    version?: string
-  }
-  ffmpeg: {
-    available: boolean
-    ffprobeAvailable: boolean
-    encoders: ExportEncoder[]
-  }
-  output: {
-    writable: boolean
-    displayDirectory: string
-    freeBytes?: number
-  }
-  workers?: {
-    defaultWorkers: number
-    maxWorkers: number
-  }
-  limits: {
-    maxAudioBytes: number
-    maxScoreBytes: number
-    maxSnapshotBytes: number
-    maxQueuedJobs: number
-  }
-  problems: Array<{
-    code: string
-    message: string
-  }>
 }
 
 export interface CaptureRequest {

@@ -1,5 +1,4 @@
 import fs from 'node:fs'
-import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -30,16 +29,6 @@ export function readEnvLocalValue(webRoot: string, key: string): string | null {
   if (!fs.existsSync(envPath)) return null
   try {
     return parseEnvLocalValue(fs.readFileSync(envPath, 'utf-8'), key)
-  } catch {
-    return null
-  }
-}
-
-export async function readEnvLocalValueAsync(webRoot: string, key: string): Promise<string | null> {
-  const envPath = path.join(webRoot, '.env.local')
-  try {
-    const content = await fsp.readFile(envPath, 'utf-8')
-    return parseEnvLocalValue(content, key)
   } catch {
     return null
   }
