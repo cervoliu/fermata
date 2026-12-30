@@ -265,6 +265,7 @@ interface WorldScene {
 }
 
 const PLAYHEAD_BADGE_TOP_PX = 2
+const PLAYHEAD_BADGE_HEIGHT_PX = 20
 /** The bar-number badge's row overlays the top of the score; only percussion rows may push the score into it. */
 const PLAYHEAD_BADGE_ROW_PX = 24
 const PLAYHEAD_TOP_PAD_PX = PLAYHEAD_BADGE_ROW_PX + 8
@@ -275,7 +276,7 @@ const PLAYHEAD_BOTTOM_PAD_PX = 12
  * sounds, used by pitched staves everywhere else.
  */
 const PERCUSSION_RESERVE_PX = 18
-const PLAYHEAD_LINE_TOP_PX = 0
+const PLAYHEAD_LINE_TOP_PX = PLAYHEAD_BADGE_TOP_PX + PLAYHEAD_BADGE_HEIGHT_PX
 const PLAYHEAD_BOTTOM_INSET_PX = 0
 const DIRECTOR_RESIZE_DEBOUNCE_MS = 180
 let nextDirectorSessionSeq = 1

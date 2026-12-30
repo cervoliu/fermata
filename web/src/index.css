@@ -177,19 +177,6 @@ body,
   z-index: 4;
 }
 
-.fm-playhead-badge::after {
-  content: '';
-  position: absolute;
-  top: 100%;
-  left: 50%;
-  width: 2px;
-  height: 4px;
-  transform: translateX(-50%);
-  background: var(--fm-accent);
-  opacity: 0.88;
-  pointer-events: none;
-}
-
 .fm-gutter-svg {
   position: absolute;
   top: 0;
