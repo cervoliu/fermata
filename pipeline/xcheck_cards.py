@@ -211,6 +211,28 @@ def check_unique(id_val: str, seen: set[str], ctx: str, issues: list[str]) -> No
         seen.add(id_val)
 
 
+def warn_advanced_commentary(ctx: str, adv: dict[str, Any], warnings: list[str]) -> None:
+    def weighted_length(text: str, word_weight: float) -> float:
+        cjk = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", text))
+        words = len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", text))
+        return cjk + word_weight * words
+
+    title = adv.get("title")
+    if isinstance(title, str):
+        if re.search(r"\bm\.\s*\d+\s*[-–—]\s*\d+", title, re.IGNORECASE):
+            warnings.append(f"{ctx}: title duplicates bar range")
+        if weighted_length(title, 1.8) > 20:
+            warnings.append(f"{ctx}: title too long (weighted length exceeds 20)")
+
+    body = adv.get("body")
+    if isinstance(body, str):
+        lines = [line.strip() for line in body.split("\n") if line.strip()]
+        if len(lines) > 3:
+            warnings.append(f"{ctx}: body has {len(lines)} non-empty lines (maximum 3)")
+        if weighted_length(body, 1.625) > 65:
+            warnings.append(f"{ctx}: body too long (weighted length exceeds 65)")
+
+
 def validate_mvt_overlay(
     ov_path: Path,
     part_ids: set[str],
@@ -220,6 +242,7 @@ def validate_mvt_overlay(
     commentary_ids: set[str],
     lyric_ids: set[str],
     issues: list[str],
+    warnings: list[str],
 ) -> None:
     ctx = str(ov_path.name)
     data = json.loads(ov_path.read_text(encoding="utf-8"))
@@ -309,7 +332,10 @@ def validate_mvt_overlay(
                     if ck == "beginner":
                         check_str_dict(cv, COMMENTARY_LEVEL_KEYS, f"overlay {ctx}.commentary.{cid}.beginner", issues)
                     elif ck == "advanced":
-                        check_str_dict(cv, COMMENTARY_ADV_KEYS, f"overlay {ctx}.commentary.{cid}.advanced", issues)
+                        adv_ctx = f"overlay {ctx}.commentary.{cid}.advanced"
+                        check_str_dict(cv, COMMENTARY_ADV_KEYS, adv_ctx, issues)
+                        if isinstance(cv, dict):
+                            warn_advanced_commentary(adv_ctx, cv, warnings)
                     else:
                         issues.append(f"overlay {ctx}.commentary.{cid}: forbidden key '{ck}'")
 
@@ -427,6 +453,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
     min_m = min_measure(score_meter)
     max_m = int(score_meter["totalMeasures"])
     issues: list[str] = []
+    warnings: list[str] = []
 
     # Validate canonical JSON files against shared cross-language JSON Schemas in schemas/
     form_doc = json.loads(form_path.read_text(encoding="utf-8"))
@@ -776,7 +803,11 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            check_unique(entry.get("id", ""), commentary_ids, "commentary", issues)
+            entry_id = entry.get("id", "")
+            check_unique(entry_id, commentary_ids, "commentary", issues)
+            adv = entry.get("advanced")
+            if isinstance(adv, dict):
+                warn_advanced_commentary(f"commentary {entry_id}.advanced", adv, warnings)
             em_s = entry.get("mStart")
             em_e = entry.get("mEnd")
             if isinstance(em_s, int) and isinstance(em_e, int):
@@ -833,6 +864,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
                 commentary_ids,
                 lyric_ids,
                 issues,
+                warnings,
             )
             overlays_checked += 1
 
@@ -853,7 +885,6 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
             )
 
     # Optional curated / agent-authored score direction (`guide/direction.json`, schemaVersion 2)
-    direction_warnings: list[str] = []
     direction_path = mvt_dir / "guide/direction.json"
     if direction_path.exists():
         try:
@@ -878,7 +909,7 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
                     align_segments=align_segs if isinstance(align_segs, list) else None,
                 )
                 issues.extend(dir_issues)
-                direction_warnings.extend(dir_warns)
+                warnings.extend(dir_warns)
 
     harmony_counts: dict[str, int] = {}
     harmony_rel = movement_entry["paths"].get("harmony")
@@ -903,15 +934,15 @@ def check_movement(mvt_dir: Path, *, json_output: bool = False) -> int:
             "commentaryCount": len(entries),
             "harmony": harmony_counts,
             "overlaysChecked": overlays_checked,
-            "warnings": direction_warnings,
+            "warnings": warnings,
             "issues": issues,
         }
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1 if issues else 0
 
-    if direction_warnings:
-        print(f"[xcheck] {len(direction_warnings)} direction warning(s):")
-        for msg in direction_warnings:
+    if warnings:
+        print(f"[xcheck] {len(warnings)} warning(s):")
+        for msg in warnings:
             print(f"  ! {msg}")
 
     if issues:

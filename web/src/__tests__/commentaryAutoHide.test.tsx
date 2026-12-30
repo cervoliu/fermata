@@ -1,4 +1,5 @@
 import { act } from 'react'
+import { CommentaryPlugin } from '../plugins/multi-level-commentary/CommentaryPlugin'
 import { getCommentary } from '../plugins/multi-level-commentary/commentaryData'
 import { createRoot } from 'react-dom/client'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
@@ -297,6 +298,36 @@ describe('Commentary timed auto-hide UI integration', () => {
     return () => {
       context.mockRestore()
       load.mockRestore()
+    }
+  })
+
+  it('renders one paragraph per non-empty advanced note and keeps single-line cards intact', () => {
+    const bundle = makeTestBundle()
+    const [first, second] = getCommentary(bundle)
+    first.advanced.body = '  • Tonic statement  \n  \n • Syncopated strings\n'
+    const ui = makeTestUi({ commentaryLevel: 'advanced' })
+    const controller = new PlaybackController(bundle.meter, ui.recordings[0])
+    const actions = makeNoopActions(ui)
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const paragraphs = () => Array.from(host.querySelectorAll('p'), (p) => p.textContent)
+
+    try {
+      act(() => {
+        root.render(
+          <LocaleProvider>
+            <FermataContext.Provider value={{ bundle, catalog: [], controller, ui, scoreBridge: null, actions }}>
+              <CommentaryPlugin bundle={bundle} ui={ui} />
+            </FermataContext.Provider>
+          </LocaleProvider>
+        )
+      })
+      expect(paragraphs()).toEqual(['• Tonic statement', '• Syncopated strings'])
+      act(() => controller.renderAtDeterministic(41))
+      expect(paragraphs()).toEqual([second.advanced.body])
+    } finally {
+      act(() => root.unmount())
+      controller.dispose()
     }
   })
 

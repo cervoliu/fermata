@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from invariants import SCHEMAS_DIR, validate_against_schema
 from condense_score import FAMILY_SPECS
 from meter import compile_measure_grid, extract_meter_spec_from_musicxml
@@ -252,6 +254,50 @@ def test_xcheck_passes_on_synthetic_movement(tmp_path: Path) -> None:
     assert check_movement(mvt_dir) == 0
 
 
+def test_concise_advanced_notes_have_no_warnings(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mvt_dir = _build_synthetic_movement(tmp_path)
+    path = mvt_dir / "guide/commentary.json"
+    doc = json.loads(path.read_text())
+    doc["entries"][0]["advanced"]["body"] = "• Pickup\n  \n• Tonic arrival\n• Strings sustain"
+    path.write_text(json.dumps(doc))
+
+    assert check_movement(mvt_dir, json_output=True) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    assert report["warnings"] == []
+
+
+def test_advanced_warnings_are_nonblocking(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mvt_dir = _build_synthetic_movement(tmp_path)
+    path = mvt_dir / "guide/commentary.json"
+    doc = json.loads(path.read_text())
+    doc["entries"][0]["advanced"] = {
+        "title": "M. 0–2 " + "theme " * 9,
+        "body": "phrase " * 38 + "\nsecond\nthird\nfourth",
+    }
+    path.write_text(json.dumps(doc))
+    overlay = mvt_dir / "i18n/zh-CN.json"
+    zh = json.loads(overlay.read_text())
+    zh["commentary"]["c-a1-open"]["advanced"] = {
+        "title": "m.0—2 " + "主题" * 8,
+        "body": "弦" * 63 + "\n风\n铜\n鼓",
+    }
+    overlay.write_text(json.dumps(zh))
+
+    assert check_movement(mvt_dir, json_output=True) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    assert report["issues"] == []
+    warnings = report["warnings"]
+    assert len(warnings) == 8
+    for ctx in ("commentary c-a1-open.advanced", "overlay zh-CN.json.commentary.c-a1-open.advanced"):
+        for reason in ("title duplicates bar range", "title too long", "body has 4 non-empty lines", "body too long"):
+            assert any(msg.startswith(f"{ctx}: {reason}") for msg in warnings)
+
+    assert check_movement(mvt_dir) == 0
+    assert "[xcheck] 8 warning(s):" in capsys.readouterr().out
+
+
 def test_overlay_allowlist_rejects_structural_keys_orphans_and_bad_types(tmp_path: Path) -> None:
     bad_overlay = tmp_path / "bad.json"
     bad_overlay.write_text(
@@ -281,6 +327,7 @@ def test_overlay_allowlist_rejects_structural_keys_orphans_and_bad_types(tmp_pat
         commentary_ids={"c-a1-open"},
         lyric_ids=set(),
         issues=issues,
+        warnings=[],
     )
     joined = "\n".join(issues)
     assert "expected object" in joined

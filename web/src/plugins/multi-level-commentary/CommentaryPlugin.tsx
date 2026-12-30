@@ -165,6 +165,7 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
 
   const content =
     ui.commentaryLevel === 'beginner' ? activeEntry.beginner : activeEntry.advanced
+  const bodyLines = content.body.split('\n').map((line) => line.trim()).filter(Boolean)
   // Unified typography across Workbench & Broadcast so line wrapping matches 1:1
   const scale = ui.commentaryFontScale || 1.0
   const headingPx = Number((21 * scale).toFixed(1))
@@ -241,12 +242,26 @@ export const CommentaryPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui 
             {content.title}
           </h2>
 
-          <p
-            className="font-normal leading-[1.92] tracking-[0.02em] text-pretty text-[var(--fm-ink-secondary)]"
-            style={{ fontSize: `${bodyPx}px` }}
-          >
-            {content.body}
-          </p>
+          {bodyLines.length <= 1 ? (
+            <p
+              className="font-normal leading-[1.92] tracking-[0.02em] text-pretty text-[var(--fm-ink-secondary)]"
+              style={{ fontSize: `${bodyPx}px` }}
+            >
+              {bodyLines[0]}
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {bodyLines.map((line, index) => (
+                <p
+                  key={index}
+                  className="font-normal leading-[1.68] tracking-[0.02em] text-pretty text-[var(--fm-ink-secondary)]"
+                  style={{ fontSize: `${bodyPx}px` }}
+                >
+                  {line}
+                </p>
+              ))}
+            </div>
+          )}
 
           {ui.commentaryLevel === 'advanced' &&
             activeEntry.advanced.refs &&
