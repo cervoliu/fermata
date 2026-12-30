@@ -6,6 +6,7 @@ import {
   type RenderSessionSnapshot,
 } from '../../src/export/contracts'
 import { validateMeterSpec } from '../../src/core/invariants'
+import { isScoreEdition } from '../../src/core/types'
 import { isValidMeasureSegments } from '../../src/core/performanceTimeline'
 import type { MeterSpec } from '../../src/core/types'
 import { isExportPresetId } from '../../src/export/presets'
@@ -51,7 +52,7 @@ export function validateRenderSessionSnapshot(
   if (!isRecord(raw.score)) {
     return { ok: false, message: 'Missing score metadata in snapshot.' }
   }
-  if (raw.score.edition !== 'condensed' && raw.score.edition !== 'full') {
+  if (!isScoreEdition(raw.score.edition)) {
     return { ok: false, message: 'Invalid score edition.' }
   }
   if (raw.score.mode !== 'scroll' && raw.score.mode !== 'paged') {

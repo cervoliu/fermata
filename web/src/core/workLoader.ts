@@ -250,11 +250,15 @@ export async function loadMovementBundle(
 
   const mvtBase = `${workBaseUrl}/movements/${mvt.id}`
   const dataPlugins = plugins.filter((p) => p.data && mvt.enabledPlugins.includes(p.id))
-  const [musicXml, formRaw, alignmentRaw, pluginRaws] = await Promise.all([
-    fetch(`${mvtBase}/${mvt.paths.condensedScore}`).then((r) => {
-      if (!r.ok) throw new Error(`Failed to load condensed score ${mvt.paths.condensedScore}`)
+  const fetchText = (rel: string, what: string) =>
+    fetch(`${mvtBase}/${rel}`).then((r) => {
+      if (!r.ok) throw new Error(`Failed to load ${what} ${rel}`)
       return r.text()
-    }),
+    })
+  const fullScorePath = mvt.paths.fullScore
+  const [musicXml, fullScoreXml, formRaw, alignmentRaw, pluginRaws] = await Promise.all([
+    fetchText(mvt.paths.condensedScore, 'condensed score'),
+    fullScorePath ? fetchText(fullScorePath, 'full score') : Promise.resolve(undefined),
     fetchJson<{ sections: RawFormSection[] }>(`${mvtBase}/${mvt.paths.form}`),
     fetchJson<AlignmentFile>(`${mvtBase}/${mvt.paths.alignment}`),
     Promise.all(
@@ -315,7 +319,8 @@ export async function loadMovementBundle(
     meter: mvt.meter,
     enabledPlugins: mvt.enabledPlugins,
     musicXml,
-    fullScoreUrl: `${mvtBase}/${mvt.paths.score}`,
+    ...(fullScoreXml ? { fullScoreXml } : {}),
+    scoreUrl: `${mvtBase}/${mvt.paths.score}`,
     partLabels: extractPartLabelsFromXml(musicXml),
     form: compileForm(formRaw.sections, mvt.meter),
     plugins: Object.fromEntries(dataPlugins.map((p, i) => [p.id, p.data!.load(pluginRaws[i], mvt.meter)])),
@@ -327,17 +332,17 @@ export async function loadMovementBundle(
   }
 }
 
-/** Lazily fetch the canonical full score (`paths.score`), decompressing `.mxl`. */
-export async function loadFullScoreMusicXml(url: string, signal?: AbortSignal): Promise<string> {
+/** Lazily fetch the canonical score (`paths.score`), decompressing `.mxl`. */
+export async function loadScoreMusicXml(url: string, signal?: AbortSignal): Promise<string> {
   const res = await fetch(url, { signal })
   if (!res.ok) {
-    throw new Error(`Failed to load full score (${res.status})`)
+    throw new Error(`Failed to load score (${res.status})`)
   }
   const xml = url.toLowerCase().split('?')[0].endsWith('.mxl')
     ? extractMusicXmlFromMxlBuffer(new Uint8Array(await res.arrayBuffer()))
     : await res.text()
   if (!xml.trim()) {
-    throw new Error('Full score response is empty.')
+    throw new Error('Score response is empty.')
   }
   return xml
 }

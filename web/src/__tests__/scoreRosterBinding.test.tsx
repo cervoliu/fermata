@@ -42,7 +42,7 @@ it('keeps semantic addressing when the roster cannot be verified', async () => {
   expect(roster.staves.map(s => s.ref)).toEqual(['P8#1', 'P8#2'])
 })
 
-it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the exact staff and voice only for full XML', async (scrollMode) => {
+it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the exact staff and voice only for the expanded (canonical) XML', async (scrollMode) => {
   vi.stubGlobal('crypto', webcrypto)
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -63,7 +63,7 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
   } as unknown as ReturnType<typeof useFermata>)
   const host = document.createElement('div')
   const root = createRoot(host)
-  const render = async (edition: 'condensed' | 'full', hash = expectedHash) => {
+  const render = async (edition: 'condensed' | 'expanded', hash = expectedHash) => {
     const bundle = {
       work: { workId: 'test' }, movementId: 'm1', musicXml, meter,
       plugins: { motifs: { staffRosterHash: hash, motifs: [{ id: 'M1', code: 'M1', name: 'Horn', color: '#4f7356', occurrences: [{
@@ -97,7 +97,7 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
     return plan.mock.calls.at(-1)?.[0].model
   }
   try {
-    const full = await render('full')
+    const full = await render('expanded')
     if (scrollMode === 'scroll') {
       expect(full?.rosterHash).toBe(expectedHash)
       expect(full?.cues[0].requirementBlockSets).toEqual([[0]])
@@ -112,7 +112,7 @@ it.each(['scroll', 'paged'] as const)('binds a direction-free %s capture to the 
     }
     expect(host.querySelectorAll('g.note.fm-note-motif')).toHaveLength(3)
 
-    const stale = await render('full', 'aaaaaaaaaaaaaaaa')
+    const stale = await render('expanded', 'aaaaaaaaaaaaaaaa')
     if (scrollMode === 'scroll') {
       expect(stale?.rosterHash).toBe(expectedHash)
       expect(stale?.cues[0].requirementBlockSets).toEqual([[0, 1]])

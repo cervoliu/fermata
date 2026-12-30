@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import type { ScoreEdition, ScoreScrollMode } from '../../src/core/types'
+import { isScoreEdition, SCORE_EDITIONS, type ScoreEdition, type ScoreScrollMode } from '../../src/core/types'
 import {
   isKnownExportEncoder,
   type ExportEncoderChoice,
@@ -155,7 +155,7 @@ function formatHelp(): string {
     '  --recording-credit <t> Title, outro and cover credit override (empty string suppresses credit)',
     '  --locale <code>        Locale code (default: en)',
     '  --preset <id>          concert-score | condensed-commentary | clean-paged (default: concert-score)',
-    '  --edition <ed>         condensed | full',
+    '  --edition <ed>         condensed | full | expanded (full = one staff per instrument, expanded = one per player)',
     '  --mode <mode>          scroll | paged',
     '  --framing <mode>       overview | directed',
     '  --scope <spec>         full | preview[:startSec] | m1-m16 (default: full)',
@@ -353,8 +353,8 @@ export async function runCliMain(argv: string[]): Promise<number> {
   const presetId: ExportPresetId =
     presetRaw === 'condensed-commentary' || presetRaw === 'clean-paged' ? presetRaw : 'concert-score'
 
-  if (values.edition !== undefined && values.edition !== 'condensed' && values.edition !== 'full') {
-    throw new Error(`Invalid --edition "${values.edition}" (expected condensed | full).`)
+  if (values.edition !== undefined && !isScoreEdition(values.edition)) {
+    throw new Error(`Invalid --edition "${values.edition}" (expected ${SCORE_EDITIONS.join(' | ')}).`)
   }
   const editionOverride: ScoreEdition | undefined = values.edition
   if (values.mode !== undefined && values.mode !== 'scroll' && values.mode !== 'paged') {

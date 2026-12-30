@@ -487,7 +487,7 @@ export const App: React.FC = () => {
           scrollMode: readStoredScrollMode(),
           scrollFraming: readStoredScrollFraming(),
           overviewStaffPx: readStoredOverviewStaffPx(),
-          scoreEditionByMode: { scroll: 'full', paged: 'full' },
+          scoreEditionByMode: { scroll: 'expanded', paged: 'expanded' },
           commentaryLevel: 'beginner',
           commentaryAutoHide: readStoredCommentaryAutoHide(),
           commentaryAutoHideSec: readStoredCommentaryAutoHideSec(),
@@ -692,19 +692,6 @@ export const App: React.FC = () => {
                 scoreEditionByMode: {
                   ...p.scoreEditionByMode,
                   [p.scrollMode]: edition,
-                },
-              }
-            : p
-        ),
-      toggleScoreEdition: () =>
-        setUi((p) =>
-          p
-            ? {
-                ...p,
-                scoreEditionByMode: {
-                  ...p.scoreEditionByMode,
-                  [p.scrollMode]:
-                    p.scoreEditionByMode[p.scrollMode] === 'condensed' ? 'full' : 'condensed',
                 },
               }
             : p

@@ -93,7 +93,8 @@ export type ExportVisualSettings = Pick<
 export type FrozenMovement = Omit<
   MovementBundle,
   | 'musicXml'
-  | 'fullScoreUrl'
+  | 'fullScoreXml'
+  | 'scoreUrl'
   | 'defaultAlignment'
   | 'work'
 > & {
@@ -315,7 +316,8 @@ export interface CliPrepInspectResult {
   movementTitle: string
   defaultDurationSec: number
   defaultLabel: string
-  hasFullScore: boolean
+  /** Score editions this movement can render. */
+  editions: ScoreEdition[]
 }
 
 export interface CliPrepBuildInput {

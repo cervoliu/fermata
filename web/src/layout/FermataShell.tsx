@@ -545,13 +545,13 @@ export const FermataShell: React.FC = () => {
               </span>
             ) : null}
 
-            {scoreBridge?.fullLoadFailed && !settingsOpen && (
+            {scoreBridge?.expandedLoadFailed && !settingsOpen && (
               <button
                 type="button"
                 onClick={() => setSettingsOpen(true)}
                 className="cursor-pointer rounded border border-[#c77b68]/70 bg-[var(--fm-paper)] px-2 py-0.5 text-[11px] text-[#9e432e] hover:border-[#9e432e]"
               >
-                {t('score.fullUnavailable')}
+                {t('score.expandedUnavailable')}
               </button>
             )}
           </div>

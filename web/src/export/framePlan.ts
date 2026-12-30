@@ -4,7 +4,7 @@ import {
   clipMeasureSpanToSegment,
   type PerformanceTimeline,
 } from '../core/performanceTimeline'
-import type { AlignmentPoint, MeasureSegment, MeterSpec } from '../core/types'
+import type { AlignmentPoint, MeasureSegment, MeterSpec, ScoreEdition } from '../core/types'
 import {
   EXPORT_AUDIO_SAMPLE_RATE,
   EXPORT_MAX_DURATION_SEC,
@@ -676,7 +676,7 @@ export interface EstimateExportRenderInput {
   >
   encoder: ExportEncoder
   workers: number
-  edition?: 'condensed' | 'full'
+  edition?: ScoreEdition
   mode?: 'scroll' | 'paged'
 }
 
@@ -722,7 +722,7 @@ function encoderSpeedMultiplier(encoder: ExportEncoder): number {
 export function estimateExportRenderTime(
   input: EstimateExportRenderInput
 ): ExportRenderEtaEstimate {
-  const { plan, encoder, edition = 'full', mode = 'scroll' } = input
+  const { plan, encoder, edition = 'expanded', mode = 'scroll' } = input
   const chunkCount = Math.max(
     1,
     partitionFramePlan({
@@ -759,7 +759,8 @@ export function estimateExportRenderTime(
   const parallelScale = Math.pow(effectiveWorkers, 0.92)
   const aggregateFps = Math.max(1, baseFpsPerWorker * modeMult * encMult * parallelScale)
 
-  const warmupSec = (edition === 'full' ? 14 : 9) + effectiveWorkers * 1.5
+  // The expanded edition fetches and engraves the canonical score.
+  const warmupSec = (edition === 'expanded' ? 14 : 9) + effectiveWorkers * 1.5
   const muxSec = Math.max(2, plan.frameCount / 15_000)
   const baseSec = warmupSec + muxSec + renderedFrames / aggregateFps
 

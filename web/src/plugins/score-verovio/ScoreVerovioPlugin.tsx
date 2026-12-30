@@ -1,147 +1,125 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { PluginProps, ScoreEdition } from '../../core/types'
+import { PluginProps, SCORE_EDITIONS, ScoreEdition, ScoreScrollMode } from '../../core/types'
 import { useFermata } from '../../core/context'
 import {
-  acquireFullScoreXml,
-  buildFullScoreCacheKey,
-  evictFullScoreCacheKey,
-  getCachedFullScoreXml,
+  acquireScoreXml,
+  availableEditions,
+  buildScoreCacheKey,
+  evictScoreCacheKey,
+  getCachedScoreXml,
 } from '../../core/scoreResources'
 import { useLocale } from '../../i18n/context'
 import { ContinuousScoreView } from './ContinuousScoreView'
 import { PagedScoreView } from './PagedScoreView'
 
-interface FullScoreResource {
+/** The canonical score behind the Expanded edition, fetched lazily (the other editions load with the movement). */
+interface ExpandedScoreResource {
   status: 'idle' | 'loading' | 'ready' | 'error'
   cacheKey: string | null
   xml: string | null
   error: string | null
 }
 
+type SlotKey = `${ScoreScrollMode}:${ScoreEdition}`
+const SCROLL_MODES: readonly ScoreScrollMode[] = ['scroll', 'paged']
+
+const perEdition = <T,>(value: T): Record<ScoreEdition, T> => ({ condensed: value, full: value, expanded: value })
+
 export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, ui }) => {
   const { controller, actions, surface } = useFermata()
   const { t } = useLocale()
-  const [pageCountByEdition, setPageCountByEdition] = useState<Record<ScoreEdition, number>>({
-    condensed: 1,
-    full: 1,
-  })
-  const [currentPageByEdition, setCurrentPageByEdition] = useState<Record<ScoreEdition, number>>({
-    condensed: 1,
-    full: 1,
-  })
+  const [pageCountByEdition, setPageCountByEdition] = useState(() => perEdition(1))
+  const [currentPageByEdition, setCurrentPageByEdition] = useState(() => perEdition(1))
+  const [paginationReadyByEdition, setPaginationReadyByEdition] = useState(() => perEdition(false))
   const [retryNonce, setRetryNonce] = useState(0)
 
   const isScrollMode = ui.scrollMode === 'scroll'
-  const hasFullScore = Boolean(bundle.fullScoreUrl)
-
-  const requestedScrollEdition: ScoreEdition = hasFullScore ? ui.scoreEditionByMode.scroll : 'condensed'
-  const requestedPagedEdition: ScoreEdition = hasFullScore ? ui.scoreEditionByMode.paged : 'condensed'
-  const activeRequestedEdition: ScoreEdition = isScrollMode
-    ? requestedScrollEdition
-    : requestedPagedEdition
+  const editions = useMemo(() => availableEditions(bundle), [bundle])
+  const requestedEdition: ScoreEdition = editions.includes(ui.scoreEditionByMode[ui.scrollMode])
+    ? ui.scoreEditionByMode[ui.scrollMode]
+    : 'condensed'
 
   const movementSlotKey = `${bundle.work.workId}|${bundle.movementId}`
 
-  const fullScoreCacheKey = useMemo(() => buildFullScoreCacheKey(bundle), [bundle])
+  const scoreCacheKey = useMemo(() => buildScoreCacheKey(bundle), [bundle])
   const bundleRef = useRef(bundle)
   bundleRef.current = bundle
 
-  const [fullResource, setFullResource] = useState<FullScoreResource>({
+  const [expandedResource, setExpandedResource] = useState<ExpandedScoreResource>({
     status: 'idle',
     cacheKey: null,
     xml: null,
     error: null,
   })
 
-  // Track which (mode, edition) slots have been visited for the current movement (zero-ms repeat toggle!)
-  const [mountedSlots, setMountedSlots] = useState<{
-    movementKey: string
-    scrollCondensed: boolean
-    scrollFull: boolean
-    pagedCondensed: boolean
-    pagedFull: boolean
-  }>(() => ({
+  // (mode, edition) slots visited for the current movement, kept alive for instant repeat toggles.
+  const [mountedSlots, setMountedSlots] = useState<{ movementKey: string; keys: readonly SlotKey[] }>(() => ({
     movementKey: movementSlotKey,
-    scrollCondensed: isScrollMode && requestedScrollEdition === 'condensed',
-    scrollFull: false,
-    pagedCondensed: !isScrollMode && requestedPagedEdition === 'condensed',
-    pagedFull: false,
+    keys: requestedEdition === 'expanded' ? [] : [`${ui.scrollMode}:${requestedEdition}`],
   }))
 
-  const [paginationReadyByEdition, setPaginationReadyByEdition] = useState<{
-    condensed: boolean
-    full: boolean
-  }>({ condensed: false, full: false })
+  const resetPagination = useCallback((edition: ScoreEdition) => {
+    setPaginationReadyByEdition((p) => (p[edition] ? { ...p, [edition]: false } : p))
+    setPageCountByEdition((p) => (p[edition] === 1 ? p : { ...p, [edition]: 1 }))
+    setCurrentPageByEdition((p) => (p[edition] === 1 ? p : { ...p, [edition]: 1 }))
+  }, [])
 
   // Reset per-movement keep-alive slots when switching works/movements or importing a local score
   useEffect(() => {
-    setMountedSlots((prev) =>
-      prev.movementKey === movementSlotKey
-        ? prev
-        : {
-            movementKey: movementSlotKey,
-            scrollCondensed: false,
-            scrollFull: false,
-            pagedCondensed: false,
-            pagedFull: false,
-          }
-    )
-    setPageCountByEdition({ condensed: 1, full: 1 })
-    setCurrentPageByEdition({ condensed: 1, full: 1 })
-    setPaginationReadyByEdition({ condensed: false, full: false })
+    setMountedSlots((prev) => (prev.movementKey === movementSlotKey ? prev : { movementKey: movementSlotKey, keys: [] }))
+    setPageCountByEdition(perEdition(1))
+    setCurrentPageByEdition(perEdition(1))
+    setPaginationReadyByEdition(perEdition(false))
   }, [movementSlotKey])
 
-  // Invalidate condensed-score pagination immediately whenever study MusicXML changes (e.g. same-structure .mxl replacement)
-  useEffect(() => {
-    setPaginationReadyByEdition((prev) => (prev.condensed ? { ...prev, condensed: false } : prev))
-    setPageCountByEdition((prev) => (prev.condensed === 1 ? prev : { ...prev, condensed: 1 }))
-    setCurrentPageByEdition((prev) => (prev.condensed === 1 ? prev : { ...prev, condensed: 1 }))
-  }, [bundle.musicXml])
+  // Invalidate an edition's pagination whenever its MusicXML changes (e.g. same-structure .mxl replacement)
+  useEffect(() => resetPagination('condensed'), [bundle.musicXml, resetPagination])
+  useEffect(() => resetPagination('full'), [bundle.fullScoreXml, resetPagination])
 
-  // Reset full-score resource state when movement / URL changes (or hit shared cache immediately)
+  // Reset the canonical-score resource when movement / URL changes (or hit shared cache immediately)
   useEffect(() => {
-    if (!fullScoreCacheKey) {
-      setFullResource({ status: 'idle', cacheKey: null, xml: null, error: null })
+    if (!scoreCacheKey) {
+      setExpandedResource({ status: 'idle', cacheKey: null, xml: null, error: null })
       return
     }
-    const cached = getCachedFullScoreXml(fullScoreCacheKey)
+    const cached = getCachedScoreXml(scoreCacheKey)
     if (cached) {
-      setFullResource({ status: 'ready', cacheKey: fullScoreCacheKey, xml: cached, error: null })
+      setExpandedResource({ status: 'ready', cacheKey: scoreCacheKey, xml: cached, error: null })
     } else {
-      setFullResource({ status: 'idle', cacheKey: fullScoreCacheKey, xml: null, error: null })
+      setExpandedResource({ status: 'idle', cacheKey: scoreCacheKey, xml: null, error: null })
     }
-  }, [fullScoreCacheKey])
+  }, [scoreCacheKey])
 
-  // Fetch + normalize full orchestral score via shared single-flight resource cache
+  // Fetch + normalize the canonical score via shared single-flight resource cache
   useEffect(() => {
-    if (activeRequestedEdition !== 'full' || !fullScoreCacheKey) return
+    if (requestedEdition !== 'expanded' || !scoreCacheKey) return
 
-    const cached = getCachedFullScoreXml(fullScoreCacheKey)
+    const cached = getCachedScoreXml(scoreCacheKey)
     if (cached) {
-      setFullResource((prev) =>
-        prev.status === 'ready' && prev.cacheKey === fullScoreCacheKey
+      setExpandedResource((prev) =>
+        prev.status === 'ready' && prev.cacheKey === scoreCacheKey
           ? prev
-          : { status: 'ready', cacheKey: fullScoreCacheKey, xml: cached, error: null }
+          : { status: 'ready', cacheKey: scoreCacheKey, xml: cached, error: null }
       )
       return
     }
 
     const ac = new AbortController()
     let cancelled = false
-    setFullResource({ status: 'loading', cacheKey: fullScoreCacheKey, xml: null, error: null })
+    setExpandedResource({ status: 'loading', cacheKey: scoreCacheKey, xml: null, error: null })
 
-    void acquireFullScoreXml(bundleRef.current, ac.signal)
+    void acquireScoreXml(bundleRef.current, ac.signal)
       .then((xml) => {
         if (cancelled) return
-        setFullResource({ status: 'ready', cacheKey: fullScoreCacheKey, xml, error: null })
+        setExpandedResource({ status: 'ready', cacheKey: scoreCacheKey, xml, error: null })
       })
       .catch((err) => {
         if (cancelled) return
-        setFullResource({
+        setExpandedResource({
           status: 'error',
-          cacheKey: fullScoreCacheKey,
+          cacheKey: scoreCacheKey,
           xml: null,
-          error: err instanceof Error ? err.message : 'Failed to load full score',
+          error: err instanceof Error ? err.message : 'Failed to load score',
         })
       })
 
@@ -149,17 +127,17 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       cancelled = true
       ac.abort()
     }
-  }, [activeRequestedEdition, fullScoreCacheKey, retryNonce])
+  }, [requestedEdition, scoreCacheKey, retryNonce])
 
-  const activeRequestedEditionRef = useRef(activeRequestedEdition)
-  activeRequestedEditionRef.current = activeRequestedEdition
+  const requestedEditionRef = useRef(requestedEdition)
+  requestedEditionRef.current = requestedEdition
 
-  // Quiet idle background prefetch of full.mxl while user starts on condensed score
+  // Quiet idle background prefetch of the canonical score while another edition is on screen
   useEffect(() => {
     if (
-      activeRequestedEditionRef.current === 'full' ||
-      !fullScoreCacheKey ||
-      getCachedFullScoreXml(fullScoreCacheKey) !== null
+      requestedEditionRef.current === 'expanded' ||
+      !scoreCacheKey ||
+      getCachedScoreXml(scoreCacheKey) !== null
     ) {
       return
     }
@@ -169,17 +147,17 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     const runPrefetch = () => {
       if (
         cancelled ||
-        activeRequestedEditionRef.current === 'full' ||
-        getCachedFullScoreXml(fullScoreCacheKey) !== null
+        requestedEditionRef.current === 'expanded' ||
+        getCachedScoreXml(scoreCacheKey) !== null
       ) {
         return
       }
-      void acquireFullScoreXml(bundleRef.current, ac.signal)
+      void acquireScoreXml(bundleRef.current, ac.signal)
         .then((xml) => {
           if (cancelled) return
-          setFullResource((prev) =>
-            prev.cacheKey === fullScoreCacheKey && prev.status === 'idle'
-              ? { status: 'ready', cacheKey: fullScoreCacheKey, xml, error: null }
+          setExpandedResource((prev) =>
+            prev.cacheKey === scoreCacheKey && prev.status === 'idle'
+              ? { status: 'ready', cacheKey: scoreCacheKey, xml, error: null }
               : prev
           )
         })
@@ -209,123 +187,83 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       ac.abort()
       window.clearTimeout(timer)
     }
-  }, [fullScoreCacheKey])
+  }, [scoreCacheKey])
 
-  const readyFullXml =
-    fullResource.status === 'ready' && fullResource.cacheKey === fullScoreCacheKey
-      ? fullResource.xml
+  const readyExpandedXml =
+    expandedResource.status === 'ready' && expandedResource.cacheKey === scoreCacheKey
+      ? expandedResource.xml
       : null
-  const fullLoadFailed =
-    fullResource.status === 'error' && fullResource.cacheKey === fullScoreCacheKey
-  const fullLoadPending =
-    activeRequestedEdition === 'full' && hasFullScore && !readyFullXml && !fullLoadFailed
+  const expandedLoadFailed =
+    expandedResource.status === 'error' && expandedResource.cacheKey === scoreCacheKey
+  const expandedLoadPending = requestedEdition === 'expanded' && !readyExpandedXml && !expandedLoadFailed
 
-  const activeDisplayedEdition: ScoreEdition =
-    activeRequestedEdition === 'full' && readyFullXml ? 'full' : 'condensed'
+  // A failed Expanded load falls back to the condensed score until Retry.
+  const displayedEdition: ScoreEdition =
+    requestedEdition === 'expanded' && !readyExpandedXml ? 'condensed' : requestedEdition
+
+  const xmlByEdition: Record<ScoreEdition, string | null> = {
+    condensed: bundle.musicXml,
+    full: bundle.fullScoreXml ?? null,
+    expanded: readyExpandedXml,
+  }
 
   useEffect(() => {
-    if (fullLoadPending) window.__fermataScoreReady = false
-  }, [fullLoadPending])
+    if (expandedLoadPending) window.__fermataScoreReady = false
+  }, [expandedLoadPending])
 
-  // Invalidate Full pagination whenever the resolved Full XML changes
-  useEffect(() => {
-    setPaginationReadyByEdition((prev) => (prev.full ? { ...prev, full: false } : prev))
-    setPageCountByEdition((prev) => (prev.full === 1 ? prev : { ...prev, full: 1 }))
-    setCurrentPageByEdition((prev) => (prev.full === 1 ? prev : { ...prev, full: 1 }))
-  }, [readyFullXml])
+  useEffect(() => resetPagination('expanded'), [readyExpandedXml, resetPagination])
 
   // Lazily mark the active (mode, edition) slot as mounted (kept alive for instant repeat toggles!)
   useEffect(() => {
-    if (fullLoadPending) return
+    if (expandedLoadPending) return
+    const key: SlotKey = `${ui.scrollMode}:${displayedEdition}`
     setMountedSlots((prev) => {
-      const base =
-        prev.movementKey === movementSlotKey
-          ? prev
-          : {
-              movementKey: movementSlotKey,
-              scrollCondensed: false,
-              scrollFull: false,
-              pagedCondensed: false,
-              pagedFull: false,
-            }
-      if (isScrollMode && activeDisplayedEdition === 'condensed' && !base.scrollCondensed) {
-        return { ...base, scrollCondensed: true }
-      }
-      if (isScrollMode && activeDisplayedEdition === 'full' && readyFullXml && !base.scrollFull) {
-        return { ...base, scrollFull: true }
-      }
-      if (!isScrollMode && activeDisplayedEdition === 'condensed' && !base.pagedCondensed) {
-        return { ...base, pagedCondensed: true }
-      }
-      if (!isScrollMode && activeDisplayedEdition === 'full' && readyFullXml && !base.pagedFull) {
-        return { ...base, pagedFull: true }
-      }
-      return prev
+      const base = prev.movementKey === movementSlotKey ? prev : { movementKey: movementSlotKey, keys: [] }
+      return base.keys.includes(key) ? base : { ...base, keys: [...base.keys, key] }
     })
-  }, [isScrollMode, activeDisplayedEdition, fullLoadPending, readyFullXml, movementSlotKey])
+  }, [ui.scrollMode, displayedEdition, expandedLoadPending, movementSlotKey])
 
-  // H-02: Only evict the shared Full resource when the CURRENTLY ACTIVE slot reports an initial
-  // engraving failure — a hidden keep-alive slot must never evict an active healthy Full slot!
-  const handleScrollEngraveError = useCallback(
-    (failedMusicXml: string, message: string) => {
-      if (!isScrollMode || !fullScoreCacheKey || !readyFullXml || failedMusicXml !== readyFullXml) {
+  // H-02: Only evict the shared canonical resource when the CURRENTLY ACTIVE slot reports an initial
+  // engraving failure — a hidden keep-alive slot must never evict an active healthy Expanded slot!
+  const engraveErrorHandlers = useMemo(() => {
+    const forMode = (mode: ScoreScrollMode) => (failedMusicXml: string, message: string) => {
+      if (ui.scrollMode !== mode || !scoreCacheKey || !readyExpandedXml || failedMusicXml !== readyExpandedXml) {
         return
       }
-      evictFullScoreCacheKey(fullScoreCacheKey)
-      setFullResource({
-        status: 'error',
-        cacheKey: fullScoreCacheKey,
-        xml: null,
-        error: message,
-      })
-    },
-    [isScrollMode, fullScoreCacheKey, readyFullXml]
-  )
+      evictScoreCacheKey(scoreCacheKey)
+      setExpandedResource({ status: 'error', cacheKey: scoreCacheKey, xml: null, error: message })
+    }
+    return { scroll: forMode('scroll'), paged: forMode('paged') }
+  }, [ui.scrollMode, scoreCacheKey, readyExpandedXml])
 
-  const handlePagedEngraveError = useCallback(
-    (failedMusicXml: string, message: string) => {
-      if (isScrollMode || !fullScoreCacheKey || !readyFullXml || failedMusicXml !== readyFullXml) {
-        return
-      }
-      evictFullScoreCacheKey(fullScoreCacheKey)
-      setFullResource({
-        status: 'error',
-        cacheKey: fullScoreCacheKey,
-        xml: null,
-        error: message,
-      })
-    },
-    [isScrollMode, fullScoreCacheKey, readyFullXml]
-  )
-
-  const handleRetryFullScore = useCallback(() => {
+  const handleRetryExpanded = useCallback(() => {
     setRetryNonce((n) => n + 1)
   }, [])
 
-  const setCondensedPageCount = useCallback((count: number) => {
-    setPageCountByEdition((p) => (p.condensed === count ? p : { ...p, condensed: count }))
-    setPaginationReadyByEdition((p) => (p.condensed ? p : { ...p, condensed: true }))
-  }, [])
-  const setFullPageCount = useCallback((count: number) => {
-    setPageCountByEdition((p) => (p.full === count ? p : { ...p, full: count }))
-    setPaginationReadyByEdition((p) => (p.full ? p : { ...p, full: true }))
-  }, [])
-  const setCondensedCurrentPage = useCallback(
-    (page: number) =>
-      setCurrentPageByEdition((p) => (p.condensed === page ? p : { ...p, condensed: page })),
-    []
-  )
-  const setFullCurrentPage = useCallback(
-    (page: number) => setCurrentPageByEdition((p) => (p.full === page ? p : { ...p, full: page })),
+  const pageCallbacks = useMemo(
+    () =>
+      Object.fromEntries(
+        SCORE_EDITIONS.map((edition) => [
+          edition,
+          {
+            onPageCountChange: (count: number) => {
+              setPageCountByEdition((p) => (p[edition] === count ? p : { ...p, [edition]: count }))
+              setPaginationReadyByEdition((p) => (p[edition] ? p : { ...p, [edition]: true }))
+            },
+            onCurrentPageChange: (page: number) =>
+              setCurrentPageByEdition((p) => (p[edition] === page ? p : { ...p, [edition]: page })),
+          },
+        ])
+      ) as Record<ScoreEdition, { onPageCountChange: (count: number) => void; onCurrentPageChange: (page: number) => void }>,
     []
   )
 
-  const activePageCount = pageCountByEdition[activeDisplayedEdition]
-  const activeCurrentPage = currentPageByEdition[activeDisplayedEdition]
+  const activePageCount = pageCountByEdition[displayedEdition]
+  const activeCurrentPage = currentPageByEdition[displayedEdition]
   const activePaginationReady =
     !isScrollMode &&
-    !fullLoadPending &&
-    paginationReadyByEdition[activeDisplayedEdition] &&
+    !expandedLoadPending &&
+    paginationReadyByEdition[displayedEdition] &&
     activePageCount > 0
   const handleManualPageTurn = useCallback(
     (delta: -1 | 1) => {
@@ -334,27 +272,24 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
       }
       setCurrentPageByEdition((prev) => ({
         ...prev,
-        [activeDisplayedEdition]: Math.max(
-          1,
-          Math.min(activePageCount, prev[activeDisplayedEdition] + delta)
-        ),
+        [displayedEdition]: Math.max(1, Math.min(activePageCount, prev[displayedEdition] + delta)),
       }))
     },
-    [activeDisplayedEdition, activePageCount, controller]
+    [displayedEdition, activePageCount, controller]
   )
 
-  // Publish score pagination & full-score recovery controls to Shell (Studio Bar + Settings Panel)
+  // Publish score pagination & edition controls to Shell (Studio Bar + Settings Panel)
   useEffect(() => {
     actions.reportScoreShellBridge({
       currentPage: activeCurrentPage,
       pageCount: activePageCount,
       paginationReady: activePaginationReady,
       onPageTurn: handleManualPageTurn,
-      hasFullScore,
-      fullLoadPending,
-      fullLoadFailed: fullLoadFailed && activeRequestedEdition === 'full',
-      displayedEdition: activeDisplayedEdition,
-      onRetryFullScore: handleRetryFullScore,
+      editions,
+      expandedLoadPending,
+      expandedLoadFailed: expandedLoadFailed && requestedEdition === 'expanded',
+      displayedEdition,
+      onRetryExpanded: handleRetryExpanded,
     })
   }, [
     actions,
@@ -362,105 +297,67 @@ export const ScoreVerovioPlugin: React.FC<PluginProps> = React.memo(({ bundle, u
     activePageCount,
     activePaginationReady,
     handleManualPageTurn,
-    hasFullScore,
-    fullLoadPending,
-    fullLoadFailed,
-    activeRequestedEdition,
-    activeDisplayedEdition,
-    handleRetryFullScore,
+    editions,
+    expandedLoadPending,
+    expandedLoadFailed,
+    requestedEdition,
+    displayedEdition,
+    handleRetryExpanded,
   ])
 
   useEffect(() => {
     return () => actions.reportScoreShellBridge(null)
   }, [actions])
 
-  // Capture puts the frozen display XML (possibly full) in the base slot.
-  // Interactive fallback always displays the condensed score (study XML), even after a failed full load.
-  const baseEdition = surface === 'capture' ? ui.scoreEditionByMode[ui.scrollMode] : 'condensed'
-  const showScrollCondensed = isScrollMode && !fullLoadPending && activeDisplayedEdition === 'condensed'
-  const showScrollFull =
-    isScrollMode && !fullLoadPending && activeDisplayedEdition === 'full' && Boolean(readyFullXml)
-  const showPagedCondensed = !isScrollMode && !fullLoadPending && activeDisplayedEdition === 'condensed'
-  const showPagedFull =
-    !isScrollMode && !fullLoadPending && activeDisplayedEdition === 'full' && Boolean(readyFullXml)
+  // Capture puts the frozen display XML (of any edition) in the condensed slot.
+  const condensedSlotEdition = surface === 'capture' ? ui.scoreEditionByMode[ui.scrollMode] : 'condensed'
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {fullLoadPending && (
+      {expandedLoadPending && (
         <div className="flex min-h-0 flex-1 items-center justify-center text-sm text-[var(--fm-ink-muted)]">
-          <span className="font-serif-editorial tracking-wide">{t('score.loadingFull')}</span>
+          <span className="font-serif-editorial tracking-wide">{t('score.loadingExpanded')}</span>
         </div>
       )}
 
-      {mountedSlots.movementKey === movementSlotKey && mountedSlots.scrollCondensed && (
-        <div
-          key={`${movementSlotKey}:scroll:condensed`}
-          className={showScrollCondensed ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
-        >
-          <ContinuousScoreView
-            bundle={bundle}
-            ui={ui}
-            edition={baseEdition}
-            musicXml={bundle.musicXml}
-            active={showScrollCondensed}
-            onEngraveError={handleScrollEngraveError}
-          />
-        </div>
-      )}
-
-      {mountedSlots.movementKey === movementSlotKey && mountedSlots.scrollFull && readyFullXml && (
-        <div
-          key={`${movementSlotKey}:scroll:full`}
-          className={showScrollFull ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
-        >
-          <ContinuousScoreView
-            bundle={bundle}
-            ui={ui}
-            edition="full"
-            musicXml={readyFullXml}
-            active={showScrollFull}
-            onEngraveError={handleScrollEngraveError}
-          />
-        </div>
-      )}
-
-      {mountedSlots.movementKey === movementSlotKey && mountedSlots.pagedCondensed && (
-        <div
-          key={`${movementSlotKey}:paged:condensed`}
-          className={showPagedCondensed ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
-        >
-          <PagedScoreView
-            bundle={bundle}
-            ui={ui}
-            edition={baseEdition}
-            musicXml={bundle.musicXml}
-            active={showPagedCondensed}
-            currentPage={currentPageByEdition.condensed}
-            onPageCountChange={setCondensedPageCount}
-            onCurrentPageChange={setCondensedCurrentPage}
-            onEngraveError={handlePagedEngraveError}
-          />
-        </div>
-      )}
-
-      {mountedSlots.movementKey === movementSlotKey && mountedSlots.pagedFull && readyFullXml && (
-        <div
-          key={`${movementSlotKey}:paged:full`}
-          className={showPagedFull ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
-        >
-          <PagedScoreView
-            bundle={bundle}
-            ui={ui}
-            edition="full"
-            musicXml={readyFullXml}
-            active={showPagedFull}
-            currentPage={currentPageByEdition.full}
-            onPageCountChange={setFullPageCount}
-            onCurrentPageChange={setFullCurrentPage}
-            onEngraveError={handlePagedEngraveError}
-          />
-        </div>
-      )}
+      {mountedSlots.movementKey === movementSlotKey &&
+        SCROLL_MODES.flatMap((mode) =>
+          SCORE_EDITIONS.map((edition) => {
+            const xml = xmlByEdition[edition]
+            if (!xml || !mountedSlots.keys.includes(`${mode}:${edition}`)) return null
+            const shown = !expandedLoadPending && ui.scrollMode === mode && displayedEdition === edition
+            const viewEdition = edition === 'condensed' ? condensedSlotEdition : edition
+            return (
+              <div
+                key={`${movementSlotKey}:${mode}:${edition}`}
+                className={shown ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
+              >
+                {mode === 'scroll' ? (
+                  <ContinuousScoreView
+                    bundle={bundle}
+                    ui={ui}
+                    edition={viewEdition}
+                    musicXml={xml}
+                    active={shown}
+                    onEngraveError={engraveErrorHandlers.scroll}
+                  />
+                ) : (
+                  <PagedScoreView
+                    bundle={bundle}
+                    ui={ui}
+                    edition={viewEdition}
+                    musicXml={xml}
+                    active={shown}
+                    currentPage={currentPageByEdition[edition]}
+                    onPageCountChange={pageCallbacks[edition].onPageCountChange}
+                    onCurrentPageChange={pageCallbacks[edition].onCurrentPageChange}
+                    onEngraveError={engraveErrorHandlers.paged}
+                  />
+                )}
+              </div>
+            )
+          })
+        )}
     </div>
   )
 })

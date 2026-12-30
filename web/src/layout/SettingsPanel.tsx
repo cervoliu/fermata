@@ -5,6 +5,14 @@ import { useLocale } from '../i18n/context'
 import { resolveSlotViews } from '../plugins/registry'
 import type { LocaleCode } from '../i18n/types'
 import { SegmentedRadio } from './SegmentedRadio'
+import type { ScoreEdition } from '../core/types'
+import type { UIKey } from '../i18n/en'
+
+const EDITION_LABEL: Record<ScoreEdition, UIKey> = {
+  condensed: 'settings.editionCondensed',
+  full: 'settings.editionFull',
+  expanded: 'settings.editionExpanded',
+}
 
 interface SettingsPanelProps {
   open: boolean
@@ -138,32 +146,32 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             />
           </div>
 
-          {scoreBridge?.hasFullScore && (
+          {scoreBridge && scoreBridge.editions.length > 1 && (
             <div className="mt-2">
               <div className="flex min-h-[30px] items-center justify-between gap-3">
                 <span className="text-[var(--fm-ink-secondary)]">{t('settings.scoreEdition')}</span>
                 <SegmentedRadio
                   name={t('settings.scoreEdition')}
                   value={activeRequestedEdition}
-                  disabled={scoreBridge.fullLoadPending}
-                  options={[
-                    { value: 'condensed', label: t('settings.editionCondensed') },
-                    { value: 'full', label: t('settings.editionFull') },
-                  ]}
+                  disabled={scoreBridge.expandedLoadPending}
+                  options={scoreBridge.editions.map((edition) => ({
+                    value: edition,
+                    label: t(EDITION_LABEL[edition]),
+                  }))}
                   onChange={(next) => actions.setScoreEdition(next)}
                 />
               </div>
 
-              {scoreBridge.fullLoadFailed && (
+              {scoreBridge.expandedLoadFailed && (
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-[#c77b68]/60 bg-[var(--fm-paper)] px-2.5 py-1.5 text-[11px] text-[#9e432e]">
-                  <span>{t('score.fullUnavailable')}</span>
+                  <span>{t('score.expandedUnavailable')}</span>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={scoreBridge.onRetryFullScore}
+                      onClick={scoreBridge.onRetryExpanded}
                       className="cursor-pointer underline hover:opacity-80"
                     >
-                      {t('score.retryFull')}
+                      {t('score.retryExpanded')}
                     </button>
                     <button
                       type="button"

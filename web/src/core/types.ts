@@ -8,18 +8,27 @@ export type PresentationSurface = 'interactive' | 'capture'
 export type CommentaryLevel = 'beginner' | 'advanced'
 export type ScoreScrollMode = 'scroll' | 'paged'
 export type ScrollFramingMode = 'overview' | 'directed'
-export type ScoreEdition = 'condensed' | 'full'
+/**
+ * Display editions, named as in publishing: the condensed score (one staff per instrument family), the
+ * full score (one staff per instrument, Flute 1+2 sharing a staff) and the expanded full score (one staff
+ * per player: the canonical score itself).
+ */
+export type ScoreEdition = 'condensed' | 'full' | 'expanded'
+export const SCORE_EDITIONS: readonly ScoreEdition[] = ['condensed', 'full', 'expanded']
+export const isScoreEdition = (value: unknown): value is ScoreEdition =>
+  SCORE_EDITIONS.includes(value as ScoreEdition)
 
 export interface ScoreShellBridge {
   currentPage: number
   pageCount: number
   paginationReady: boolean
   onPageTurn: (delta: -1 | 1) => void
-  hasFullScore: boolean
-  fullLoadPending: boolean
-  fullLoadFailed: boolean
+  /** Editions this movement can show, in `SCORE_EDITIONS` order. */
+  editions: readonly ScoreEdition[]
+  expandedLoadPending: boolean
+  expandedLoadFailed: boolean
   displayedEdition: ScoreEdition
-  onRetryFullScore: () => void
+  onRetryExpanded: () => void
 }
 
 export interface ScoreEditionByMode {
@@ -189,7 +198,7 @@ export interface MotifOccurrence {
   id: string
   start: ScoreAnchor
   end: ScoreAnchor
-  /** Authoritative physical full-score MusicXML StaffRefs (`P11`, `P14#1`). */
+  /** Authoritative canonical-score MusicXML StaffRefs (`P11`, `P14#1`). */
   staves?: StaffRef[]
   /** Optional MusicXML `<voice>` filter per StaffRef (`{ "P14#1": ["1"] }`). */
   voices?: Record<StaffRef, string[]>
@@ -276,14 +285,16 @@ export interface WorkManifest {
     historicalNote?: string
     enabledPlugins: string[]
     paths: {
-      /** Canonical full score from prepare_score.py: the bar grid alignments pin, and the Full view. */
+      /** Canonical score from prepare_score.py (one staff per player): the bar grid alignments pin, and the Expanded view. */
       score: string
-      /** Display-only condensed score from condense_score.py (Condensed view). */
+      /** Display-only condensed score from `condense_score.py --by family` (Condensed view). */
       condensedScore: string
+      /** Optional display-only full score from `condense_score.py --by instrument` (Full view). */
+      fullScore?: string
       form: string
       alignment: string
       /** Plugin data files, keyed by each plugin's `PluginDataSpec.key` (`motifs`, `commentary`, `lyrics`). */
-      [pluginDataKey: string]: string
+      [pluginDataKey: string]: string | undefined
     }
   }>
 }
@@ -390,10 +401,12 @@ export interface MovementBundle {
   historicalNote?: string
   meter: MeterSpec
   enabledPlugins: string[]
-  /** Condensed score XML, loaded eagerly (Condensed view and part labels). */
+  /** Condensed score XML, loaded eagerly (Condensed view and part labels). Capture: the frozen display XML. */
   musicXml: string
-  /** URL of the canonical full score (`paths.score`), fetched lazily for the Full view. */
-  fullScoreUrl?: string
+  /** Full score XML (`paths.fullScore`), loaded eagerly when the movement has one (Full view). */
+  fullScoreXml?: string
+  /** URL of the canonical score (`paths.score`), fetched lazily for the Expanded view and score-derived data. */
+  scoreUrl?: string
   partLabels: Record<string, string>
   form: FormSection[]
   /** Compiled movement data of each enabled plugin that declares `data`, keyed by plugin id. */
@@ -523,10 +536,10 @@ export interface FermataPlugin {
   name: string
   data?: PluginDataSpec
   /**
-   * Data derived from the canonical full score (`paths.score`), computed once when the movement loads.
+   * Data derived from the canonical score (`paths.score`), computed once when the movement loads.
    * Receives the plugin's loaded `data` (if any) and replaces it in `bundle.plugins`.
    */
-  scoreData?: (fullScoreXml: string, meter: MeterSpec, data: unknown) => unknown
+  scoreData?: (scoreXml: string, meter: MeterSpec, data: unknown) => unknown
   /** False hides every view of the plugin for this movement (e.g. no content); default true. */
   active?: (bundle: MovementBundle) => boolean
   /** Views this plugin contributes, keyed by the shell slot that renders them. */

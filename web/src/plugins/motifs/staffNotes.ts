@@ -26,9 +26,9 @@ function num(el: Element | undefined, name: string): number | null {
 
 const STEP: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }
 
-/** Every staff's notes at concert pitch from the canonical full score (grace notes skipped). */
-export function buildStaffNotes(fullScoreXml: string, meter: MeterSpec): StaffNotes[] {
-  const doc = new DOMParser().parseFromString(fullScoreXml, 'application/xml')
+/** Every staff's notes at concert pitch from the canonical score (grace notes skipped). */
+export function buildStaffNotes(scoreXml: string, meter: MeterSpec): StaffNotes[] {
+  const doc = new DOMParser().parseFromString(scoreXml, 'application/xml')
   const names = new Map<string, string>()
   for (const sp of Array.from(doc.getElementsByTagName('score-part'))) {
     names.set(sp.getAttribute('id') ?? '', kid(sp, 'part-name')?.textContent?.trim() ?? '')

@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { PlaybackController } from '../core/playbackController'
-import { acquireFullScoreXml, buildFullScoreCacheKey, evictFullScoreCacheKey } from '../core/scoreResources'
+import { acquireScoreXml, buildScoreCacheKey, evictScoreCacheKey } from '../core/scoreResources'
 import type { AppUIState, MovementBundle, RecordingSlot } from '../core/types'
 import { resolveEditorialSettings } from '../export/presets'
 import {
@@ -59,7 +59,7 @@ function makeUi(slot: RecordingSlot): AppUIState {
     scrollMode: 'scroll',
     scrollFraming: 'directed',
     overviewStaffPx: null,
-    scoreEditionByMode: { scroll: 'condensed', paged: 'full' },
+    scoreEditionByMode: { scroll: 'condensed', paged: 'expanded' },
     commentaryLevel: 'beginner',
     activeMotifId: null,
     showMotifOverlay: true,
@@ -83,7 +83,29 @@ describe('export/snapshot & CaptureCoordinator', () => {
     return () => load.mockRestore()
   })
 
-  it('freezes allowlisted visual settings and display XML without leaking blob URLs or fullScoreUrl', async () => {
+  it('freezes the requested edition XML exactly and refuses an edition the movement lacks', async () => {
+    const fullXml = SAMPLE_XML.replace('<part-name>Violin</part-name>', '<part-name>Violin I</part-name>')
+    const prepare = (bundle: MovementBundle) =>
+      buildRenderSessionSnapshotFromPrepared({
+        bundle,
+        locale: 'en',
+        mode: 'scroll',
+        requestedEdition: 'full',
+        visualSettings: makeUi({
+          id: 'demo', label: 'Demo', durationSec: 16, alignment: [], globalDelayMs: 0, isDemoClock: true,
+        }),
+        recording: { id: 'demo', label: 'Demo', durationSec: 16, alignment: [], globalDelayMs: 0, audio: { kind: 'silence' } },
+      })
+
+    const built = await prepare(makeBundle({ fullScoreXml: fullXml }))
+    expect(built.snapshot.score.edition).toBe('full')
+    expect(built.displayXml).toBe(fullXml)
+    expect(JSON.stringify(built.snapshot)).not.toContain('Violin I')
+
+    await expect(prepare(makeBundle())).rejects.toThrow('has no full score edition')
+  })
+
+  it('freezes allowlisted visual settings and display XML without leaking blob URLs or scoreUrl', async () => {
     const demoSlot: RecordingSlot = {
       id: 'demo',
       label: 'Demo Clock',
@@ -98,7 +120,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
       syncState: 'bundled',
     }
 
-    const bundle = makeBundle({ fullScoreUrl: '/works/test-work/movements/m1/score/full.mxl' })
+    const bundle = makeBundle({ scoreUrl: '/works/test-work/movements/m1/score/full.mxl' })
     const built = await buildRenderSessionSnapshotFromPrepared({
       bundle,
       locale: 'zh-CN',
@@ -125,7 +147,7 @@ describe('export/snapshot & CaptureCoordinator', () => {
     expect(built.snapshot.recording.audio).toEqual({ kind: 'silence' })
     expect(built.snapshot.recording.globalDelayMs).toBe(120)
     expect(JSON.stringify(built.snapshot)).not.toContain('blob:')
-    expect(JSON.stringify(built.snapshot)).not.toContain('fullScoreUrl')
+    expect(JSON.stringify(built.snapshot)).not.toContain('scoreUrl')
 
     // Uploaded audio metadata is preserved without a browser File handle
     const cliAudioSha = 'a'.repeat(64)
@@ -393,13 +415,13 @@ describe('export/snapshot & CaptureCoordinator', () => {
     }
   })
 
-  it('acquireFullScoreXml aborts stalled fetches when last subscriber leaves and expires timed-out entries', async () => {
+  it('acquireScoreXml aborts stalled fetches when last subscriber leaves and expires timed-out entries', async () => {
     const bundle = makeBundle({
       movementId: 'm_abort_test',
-      fullScoreUrl: '/works/test-work/movements/m1/score/full.xml',
+      scoreUrl: '/works/test-work/movements/m1/score/full.xml',
     })
-    const cacheKey = buildFullScoreCacheKey(bundle)!
-    evictFullScoreCacheKey(cacheKey)
+    const cacheKey = buildScoreCacheKey(bundle)!
+    evictScoreCacheKey(cacheKey)
 
     const signals: AbortSignal[] = []
     let fetchCount = 0
@@ -430,22 +452,22 @@ describe('export/snapshot & CaptureCoordinator', () => {
     try {
       // 1. Last subscriber aborts -> underlying fetch is aborted and removed from inflight cache
       const ac1 = new AbortController()
-      const p1 = acquireFullScoreXml(bundle, ac1.signal)
+      const p1 = acquireScoreXml(bundle, ac1.signal)
       ac1.abort()
       await expect(p1).rejects.toThrow(/Aborted/)
       expect(signals[0].aborted).toBe(true)
 
       // 2. Timeout aborts and evicts stalled entry so subsequent retry fetches cleanly
-      const p2 = acquireFullScoreXml(bundle, undefined, 25)
+      const p2 = acquireScoreXml(bundle, undefined, 25)
       await expect(p2).rejects.toThrow(/timed out/i)
       expect(signals[1].aborted).toBe(true)
 
       // 3. Retry succeeds with a fresh fetch
-      const xml = await acquireFullScoreXml(bundle)
+      const xml = await acquireScoreXml(bundle)
       expect(xml).toContain('<score-partwise')
       expect(fetchCount).toBe(3)
     } finally {
-      evictFullScoreCacheKey(cacheKey)
+      evictScoreCacheKey(cacheKey)
       globalThis.fetch = origFetch
     }
   })

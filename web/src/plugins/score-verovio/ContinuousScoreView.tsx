@@ -416,7 +416,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   bundle,
   ui,
   musicXml,
-  edition = 'full',
+  edition = 'expanded',
   active,
   onEngraveError,
 }) => {
@@ -431,7 +431,7 @@ export const ContinuousScoreView: React.FC<ContinuousScoreViewProps> = React.mem
   const sourceMeterKey = meterSpecKey(bundle.meter)
   const cacheSlot = `${bundle.work.workId}/${bundle.movementId}/${edition}`
   const verifyRoster =
-    edition === 'full' && Boolean(directorCueSets.some((c) => c.rosterHash) || bundle.direction)
+    edition === 'expanded' && Boolean(directorCueSets.some((c) => c.rosterHash) || bundle.direction)
   const projectionState = useMemo(() => {
     try {
       const projection = buildContinuousScoreProjection({

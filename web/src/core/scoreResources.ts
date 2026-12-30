@@ -1,10 +1,10 @@
-import { loadFullScoreMusicXml } from './workLoader'
-import type { FermataPlugin, MovementBundle, ScoreEdition } from './types'
+import { loadScoreMusicXml } from './workLoader'
+import { SCORE_EDITIONS, type FermataPlugin, type MovementBundle, type ScoreEdition } from './types'
 
-const MAX_FULL_SCORE_CACHE = 4
-const DEFAULT_FULL_SCORE_LOAD_TIMEOUT_MS = 45_000
+const MAX_SCORE_CACHE = 4
+const DEFAULT_SCORE_LOAD_TIMEOUT_MS = 45_000
 
-interface InflightFullLoad {
+interface InflightScoreLoad {
   promise: Promise<string>
   controller: AbortController
   subscribers: number
@@ -12,86 +12,86 @@ interface InflightFullLoad {
   timedOut: boolean
 }
 
-const fullScoreCache = new Map<string, string>()
-const inflightFullLoads = new Map<string, InflightFullLoad>()
+const scoreCache = new Map<string, string>()
+const inflightScoreLoads = new Map<string, InflightScoreLoad>()
 
-export function buildFullScoreCacheKey(bundle: MovementBundle): string | null {
-  if (!bundle.fullScoreUrl) return null
-  return [bundle.work.workId, bundle.movementId, bundle.fullScoreUrl].join('|')
+export function buildScoreCacheKey(bundle: MovementBundle): string | null {
+  if (!bundle.scoreUrl) return null
+  return [bundle.work.workId, bundle.movementId, bundle.scoreUrl].join('|')
 }
 
-export function getCachedFullScoreXml(cacheKey: string | null): string | null {
+export function getCachedScoreXml(cacheKey: string | null): string | null {
   if (!cacheKey) return null
-  return fullScoreCache.get(cacheKey) ?? null
+  return scoreCache.get(cacheKey) ?? null
 }
 
 /**
- * Shared single-flight full-score fetch cache, used by both ScoreVerovioPlugin and the export
- * snapshot builder so the canonical full score is fetched at most once.
+ * Shared single-flight canonical-score fetch cache, used by both ScoreVerovioPlugin and the export
+ * snapshot builder so the canonical score is fetched at most once.
  */
-export function acquireFullScoreXml(
+export function acquireScoreXml(
   bundle: MovementBundle,
   signal?: AbortSignal,
-  timeoutMs = DEFAULT_FULL_SCORE_LOAD_TIMEOUT_MS
+  timeoutMs = DEFAULT_SCORE_LOAD_TIMEOUT_MS
 ): Promise<string> {
-  const key = buildFullScoreCacheKey(bundle)
-  if (!key || !bundle.fullScoreUrl) {
-    return Promise.reject(new Error('Movement has no full orchestral score URL'))
+  const key = buildScoreCacheKey(bundle)
+  if (!key || !bundle.scoreUrl) {
+    return Promise.reject(new Error('Movement has no canonical score URL'))
   }
   if (signal?.aborted) {
     return Promise.reject(new DOMException('Aborted', 'AbortError'))
   }
 
-  const cached = fullScoreCache.get(key)
+  const cached = scoreCache.get(key)
   if (cached !== undefined) {
     return Promise.resolve(cached)
   }
 
-  let entry = inflightFullLoads.get(key)
+  let entry = inflightScoreLoads.get(key)
   if (!entry) {
-    const url = bundle.fullScoreUrl
+    const url = bundle.scoreUrl
     const controller = new AbortController()
-    const created: InflightFullLoad = {
+    const created: InflightScoreLoad = {
       promise: Promise.resolve(''),
       controller,
       subscribers: 0,
       timedOut: false,
       timer: setTimeout(() => {
         created.timedOut = true
-        if (inflightFullLoads.get(key) === created) {
-          inflightFullLoads.delete(key)
+        if (inflightScoreLoads.get(key) === created) {
+          inflightScoreLoads.delete(key)
         }
         controller.abort()
       }, timeoutMs),
     }
 
-    created.promise = loadFullScoreMusicXml(url, controller.signal)
+    created.promise = loadScoreMusicXml(url, controller.signal)
       .then((xml) => {
-        fullScoreCache.delete(key)
-        fullScoreCache.set(key, xml)
-        while (fullScoreCache.size > MAX_FULL_SCORE_CACHE) {
-          const oldest = fullScoreCache.keys().next().value
-          if (oldest !== undefined) fullScoreCache.delete(oldest)
+        scoreCache.delete(key)
+        scoreCache.set(key, xml)
+        while (scoreCache.size > MAX_SCORE_CACHE) {
+          const oldest = scoreCache.keys().next().value
+          if (oldest !== undefined) scoreCache.delete(oldest)
         }
         return xml
       })
       .catch((err) => {
         if (created.timedOut) {
-          throw new Error(`Full score load timed out after ${timeoutMs}ms`)
+          throw new Error(`Score load timed out after ${timeoutMs}ms`)
         }
         throw err
       })
       .finally(() => {
         clearTimeout(created.timer)
-        if (inflightFullLoads.get(key) === created) {
-          inflightFullLoads.delete(key)
+        if (inflightScoreLoads.get(key) === created) {
+          inflightScoreLoads.delete(key)
         }
       })
 
     // Prevent unhandled rejection if the last subscriber cancels before the underlying promise settles
     created.promise.catch(() => {})
 
-    inflightFullLoads.set(key, created)
+    inflightScoreLoads.set(key, created)
     entry = created
   }
 
@@ -112,8 +112,8 @@ export function acquireFullScoreXml(
       finish(() => {
         if (entry!.subscribers === 0) {
           clearTimeout(entry!.timer)
-          if (inflightFullLoads.get(key) === entry) {
-            inflightFullLoads.delete(key)
+          if (inflightScoreLoads.get(key) === entry) {
+            inflightScoreLoads.delete(key)
           }
           entry!.controller.abort()
         }
@@ -130,24 +130,32 @@ export function acquireFullScoreXml(
   })
 }
 
-export async function resolveDisplayMusicXml(
-  bundle: MovementBundle,
-  requestedEdition: ScoreEdition,
-  signal?: AbortSignal
-): Promise<{ edition: ScoreEdition; xml: string }> {
-  if (requestedEdition === 'full' && bundle.fullScoreUrl) {
-    const xml = await acquireFullScoreXml(bundle, signal)
-    return { edition: 'full', xml }
-  }
-  return { edition: 'condensed', xml: bundle.musicXml }
+/** Editions this movement can display, in `SCORE_EDITIONS` order. */
+export function availableEditions(bundle: MovementBundle): ScoreEdition[] {
+  return SCORE_EDITIONS.filter(
+    (e) => e === 'condensed' || (e === 'full' ? Boolean(bundle.fullScoreXml) : Boolean(bundle.scoreUrl))
+  )
 }
 
-export function evictFullScoreCacheKey(cacheKey: string): void {
-  fullScoreCache.delete(cacheKey)
+/** The exact display XML of `edition`; fails when this movement has no such edition (never downgrades). */
+export async function resolveDisplayMusicXml(
+  bundle: MovementBundle,
+  edition: ScoreEdition,
+  signal?: AbortSignal
+): Promise<{ edition: ScoreEdition; xml: string }> {
+  if (!availableEditions(bundle).includes(edition)) {
+    throw new Error(`Movement "${bundle.movementId}" has no ${edition} score edition`)
+  }
+  if (edition === 'expanded') return { edition, xml: await acquireScoreXml(bundle, signal) }
+  return { edition, xml: edition === 'full' ? bundle.fullScoreXml! : bundle.musicXml }
+}
+
+export function evictScoreCacheKey(cacheKey: string): void {
+  scoreCache.delete(cacheKey)
 }
 
 /**
- * Fill `bundle.plugins` for enabled plugins that derive their data from the full score, so preview and
+ * Fill `bundle.plugins` for enabled plugins that derive their data from the canonical score, so preview and
  * export (which freezes `bundle.plugins`) read the same data whatever score edition is on screen.
  */
 export async function withScoreDerivedData(
@@ -155,8 +163,8 @@ export async function withScoreDerivedData(
   plugins: readonly FermataPlugin[]
 ): Promise<MovementBundle> {
   const derivers = plugins.filter((p) => p.scoreData && bundle.enabledPlugins.includes(p.id))
-  if (derivers.length === 0 || !bundle.fullScoreUrl) return bundle
-  const xml = await acquireFullScoreXml(bundle)
+  if (derivers.length === 0 || !bundle.scoreUrl) return bundle
+  const xml = await acquireScoreXml(bundle)
   return {
     ...bundle,
     plugins: {

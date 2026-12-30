@@ -75,9 +75,10 @@ description: End-to-end production workflow for turning a complete symphony (or 
     mvt1/
       score/
         source.mxl                 # Stage 1 选定的源版本（如有校正，见 sources/corrections.json）
-        full.mxl                   # Stage 1 prepare_score.py 产出的规范总谱：小节网格、对齐钉住的哈希、完整总谱视图
+        full.mxl                   # Stage 1 prepare_score.py 产出的规范总谱（一人一行）：小节网格、对齐钉住的哈希、展开总谱视图
         full.prepare.json          # prepare_score.py 回执：源哈希、参数、产物哈希
-        condensed.musicxml         # Stage 4 生成的 4–6 行缩编谱（仅供显示）
+        condensed.musicxml         # Stage 4 生成的 4–6 行缩编谱（一个乐器族一行，仅供显示）
+        full.musicxml              # Stage 4 生成的总谱（一种乐器一行，仅供显示）
       guide/
         form.json                  # Stage 6 曲式分段
         motifs.json                # Stage 6 音符级动机标注（Schema v3，绑定 staffRosterHash）
@@ -94,27 +95,32 @@ description: End-to-end production workflow for turning a complete symphony (or 
     mvt2/ ...
 ```
 
-在 `work.json` 中为每个乐章填齐 `id`、`index`、`title`、`tempoMarking`、`keySignature`、`timeSignature`、`meter`（拍号、`totalMeasures`、按需填写的 `changes` 和 `irregularBars`，弱起用 `m = 0` 的实际 tick 数）、`enabledPlugins`（常用顺序：`score-verovio`、`motifs`、`multi-level-commentary`、`form-timeline`，声乐乐章加 `vocal-lyrics`）以及 `paths`（`score` = `score/full.mxl`、`condensedScore` = `score/condensed.musicxml`、`form`、`motifs`、`commentary`、`alignment`，可选 `lyrics`）。
+在 `work.json` 中为每个乐章填齐 `id`、`index`、`title`、`tempoMarking`、`keySignature`、`timeSignature`、`meter`（拍号、`totalMeasures`、按需填写的 `changes` 和 `irregularBars`，弱起用 `m = 0` 的实际 tick 数）、`enabledPlugins`（常用顺序：`score-verovio`、`motifs`、`multi-level-commentary`、`form-timeline`，声乐乐章加 `vocal-lyrics`）以及 `paths`（`score` = `score/full.mxl`、`condensedScore` = `score/condensed.musicxml`、`fullScore` = `score/full.musicxml`、`form`、`motifs`、`commentary`、`alignment`，可选 `lyrics`）。
 
 ---
 
-## Stage 4：生成缩编谱（逐乐章）
+## Stage 4：生成缩编谱和总谱（逐乐章）
 
-对每个乐章的规范总谱 `score/full.mxl` 运行缩编脚本，生成 4–6 行实音缩编谱（只用于缩编谱视图，不影响对齐）：
+对每个乐章的规范总谱 `score/full.mxl` 运行两次缩编脚本：`--by family` 生成 4–6 行实音缩编谱（一个乐器族一行），`--by instrument` 生成总谱（一种乐器一行，同种乐器的几个声部共用一行；短笛、低音大管、低音提琴写在记谱八度）。两者都只用于显示，不影响对齐：
 
 ```bash
-uv --directory pipeline run --frozen python condense_score.py \
+uv --directory pipeline run --frozen python condense_score.py --by family \
   -i <mvt_dir>/score/full.mxl \
   -o <mvt_dir>/score/condensed.musicxml
+uv --directory pipeline run --frozen python condense_score.py --by instrument \
+  -i <mvt_dir>/score/full.mxl \
+  -o <mvt_dir>/score/full.musicxml
 ```
 
-按需配合常用参数：
-- `--max-staves 5`：控制缩编谱行数（默认 5 行）；
+按需配合常用参数（两次运行要用同一组调号参数）：
+- `--max-staves 5`：控制缩编谱行数（仅 `--by family`，默认 5 行）；
 - `--key-fifths` / `--key-timeline 'm:fifths,...'`：MIDI/社区谱调号丢失时注入权威实音调号时间线。
+
+`--by instrument` 遇到认不出乐器的有音高声部会直接报错并列出声部名；只有无音高打击乐的声部会被跳过。
 
 前奏空小节、弱起裁切都已在 Stage 1 的 `prepare_score.py` 完成，这里不再处理。
 
-**核验点**：`condensed.musicxml` 的总小节数和弱起 `m = 0` 与 `work.json` 的 `meter` 完全一致。
+**核验点**：`condensed.musicxml` 和 `full.musicxml` 的总小节数和弱起 `m = 0` 与 `work.json` 的 `meter` 完全一致，两者的调号时间线一致。
 
 ---
 
@@ -173,10 +179,10 @@ cd web && npm run dev
 ```
 
 1. **锁定录音和成片版式**。导出只走 CLI，版式由 `--preset` 决定，工作台只用来按同样的设置预览：
-   - `concert-score`（默认）：完整总谱 + 连续卷轴 + 导播取景，导赏侧栏关闭；
+   - `concert-score`（默认）：展开总谱 + 连续卷轴 + 导播取景，导赏侧栏关闭；
    - `condensed-commentary`：缩编谱 + 连续卷轴 + 导播取景 + 导赏侧栏；
    - `clean-paged`：缩编谱 + 翻页 + 全景，无动机着色；
-   - 需要时用 `--edition condensed|full`、`--mode scroll|paged`、`--framing overview|directed` 覆盖预设，用 `--locale` 选界面语言。
+   - 需要时用 `--edition condensed|full|expanded`（缩编谱 / 总谱 / 展开总谱）、`--mode scroll|paged`、`--framing overview|directed` 覆盖预设，用 `--locale` 选界面语言。
 2. **选定滚动取景方式（`--framing`，仅连续卷轴模式生效，翻页模式固定全景）**：
 
    | 曲目 / 谱面特征 | 推荐模式 | 核心说明 |

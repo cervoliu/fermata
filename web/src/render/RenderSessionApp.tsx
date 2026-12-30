@@ -61,7 +61,7 @@ function reconstructBundle(
     },
     musicXml,
     // Display XML is frozen in the snapshot; never re-fetch.
-    fullScoreUrl: undefined,
+    scoreUrl: undefined,
     defaultAlignment: {
       recordingId: recording.id,
       label: recording.label,
@@ -195,7 +195,6 @@ export const RenderSessionApp: React.FC<{ sessionId: string }> = ({ sessionId })
       setScrollFraming: NOOP,
       setOverviewStaffPx: NOOP,
       setScoreEdition: NOOP,
-      toggleScoreEdition: NOOP,
       toggleCommentaryLevel: NOOP,
       setCommentaryLevel: NOOP,
       toggleCommentaryAutoHide: NOOP,

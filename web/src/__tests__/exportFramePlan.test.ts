@@ -300,21 +300,21 @@ describe('export/framePlan', () => {
       plan: basePlan,
       encoder: 'libx264',
       workers: 4,
-      edition: 'full',
+      edition: 'expanded',
       mode: 'scroll',
     })
     const eta2x = estimateExportRenderTime({
       plan: { ...basePlan, deviceScaleFactor: 2 },
       encoder: 'libx264',
       workers: 4,
-      edition: 'full',
+      edition: 'expanded',
       mode: 'scroll',
     })
     const etaX265 = estimateExportRenderTime({
       plan: basePlan,
       encoder: 'libx265',
       workers: 4,
-      edition: 'full',
+      edition: 'expanded',
       mode: 'scroll',
     })
 

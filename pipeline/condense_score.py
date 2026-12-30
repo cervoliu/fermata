@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Condense a canonical full score into a 4-6 staff condensed score for the workbench's Condensed view.
+"""Reduce the canonical score into a display score with fewer staves.
 
-Input is `score/full.mxl` from prepare_score.py, which already matches work.json bar for bar,
-so there is no lead-in or pickup trimming here. Uses music21's chordify() per instrument family,
-keeping melody + bass outer voices, ties, key/meter changes and re-entry cue labels.
-The condensed score is display-only; nothing pins it.
+Input is `score/full.mxl` from prepare_score.py (one staff per player), which already matches work.json
+bar for bar, so there is no lead-in or pickup trimming here. `--by` picks the staff grouping:
+
+- `family`: one staff per instrument family (4-6 staves, re-entry cue labels) -> `score/condensed.musicxml`,
+  the Condensed Score.
+- `instrument`: one staff per instrument (Flute 1+2 share a staff, as in a printed full score; octave-
+  transposing instruments at their written octave) -> `score/full.musicxml`, the Full Score.
+
+Each staff is music21's chordify() of its parts, keeping melody + bass outer voices, ties and key/meter
+changes. Both outputs are display-only; nothing pins them.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ from invariants import assert_bar_duration_conservation
 from log_utils import log_stage, setup_logging
 from meter import TICKS_PER_QUARTER, _round_half_up, total_movement_ticks, validate_meter_spec
 from repeat_structure import extract_repeat_structure, load_musicxml_root
+from xcheck_cards import classify_part as classify_instrument_label
 
 FAMILY_SPECS: "OrderedDict[str, dict]" = OrderedDict(
     [
@@ -38,6 +45,41 @@ FAMILY_SPECS: "OrderedDict[str, dict]" = OrderedDict(
         ("strings_low", {"name": "Strings (Low)", "abbr": "Low Str.", "clef": clef.BassClef, "priority": 1}),
         ("harp_keys", {"name": "Harp / Keys", "abbr": "Hp.", "clef": clef.TrebleClef, "priority": 3}),
         ("percussion", {"name": "Timpani / Perc.", "abbr": "Timp.", "clef": clef.BassClef, "priority": 4}),
+    ]
+)
+
+# Score order. `octave` shifts the staff to the instrument's written octave (sounding = written + octave).
+INSTRUMENT_SPECS: "OrderedDict[str, dict]" = OrderedDict(
+    (key, {"name": name, "abbr": abbr, "clef": clf, "octave": octave})
+    for key, name, abbr, clf, octave in [
+        ("piccolo", "Piccolo", "Picc.", clef.TrebleClef, 1),
+        ("flute", "Flute", "Fl.", clef.TrebleClef, 0),
+        ("oboe", "Oboe", "Ob.", clef.TrebleClef, 0),
+        ("english_horn", "English Horn", "E.H.", clef.TrebleClef, 0),
+        ("clarinet", "Clarinet", "Cl.", clef.TrebleClef, 0),
+        ("bass_clarinet", "Bass Clarinet", "B.Cl.", clef.BassClef, 0),
+        ("bassoon", "Bassoon", "Bsn.", clef.BassClef, 0),
+        ("contrabassoon", "Contrabassoon", "Cbsn.", clef.BassClef, -1),
+        ("horn", "Horn", "Hn.", clef.TrebleClef, 0),
+        ("trumpet", "Trumpet", "Tpt.", clef.TrebleClef, 0),
+        ("trombone", "Trombone", "Tbn.", clef.BassClef, 0),
+        ("tuba", "Tuba", "Tba.", clef.BassClef, 0),
+        ("timpani", "Timpani", "Timp.", clef.BassClef, 0),
+        ("percussion", "Percussion", "Perc.", clef.TrebleClef, 0),
+        ("harp", "Harp", "Hp.", clef.TrebleClef, 0),
+        ("celesta", "Celesta", "Cel.", clef.TrebleClef, 0),
+        ("piano", "Piano", "Pno.", clef.TrebleClef, 0),
+        ("organ", "Organ", "Org.", clef.TrebleClef, 0),
+        ("soprano", "Soprano", "S.", clef.TrebleClef, 0),
+        ("alto", "Alto", "A.", clef.TrebleClef, 0),
+        ("tenor", "Tenor", "T.", clef.Treble8vbClef, 0),
+        ("bass_voice", "Bass", "B.", clef.BassClef, 0),
+        ("choir", "Choir", "Ch.", clef.TrebleClef, 0),
+        ("violin_1", "Violin I", "Vln. I", clef.TrebleClef, 0),
+        ("violin_2", "Violin II", "Vln. II", clef.TrebleClef, 0),
+        ("viola", "Viola", "Vla.", clef.AltoClef, 0),
+        ("cello", "Violoncello", "Vc.", clef.BassClef, 0),
+        ("contrabass", "Contrabass", "Cb.", clef.BassClef, -1),
     ]
 )
 
@@ -121,6 +163,11 @@ def classify_part(part: stream.Part) -> str:
         if pat.search(label):
             return family
     return "strings_high"
+
+
+def classify_instrument(part: stream.Part) -> Optional[str]:
+    inst, _ = classify_instrument_label(f"{part.partName or ''} {part.partAbbreviation or ''}")
+    return inst if inst in INSTRUMENT_SPECS else None
 
 
 def short_cue(part: stream.Part) -> str:
@@ -325,6 +372,7 @@ def build_condensed_measure(
     emit_ks: Optional[music21.key.KeySignature],
     emit_ts: Optional[TimeSignature],
     staff_clef: clef.Clef,
+    cue_labels: bool = True,
 ) -> Tuple[stream.Measure, str, int]:
     out_m = stream.Measure(number=measure_num)
     if pickup_pad_left_ql > 1e-4:
@@ -385,7 +433,7 @@ def build_condensed_measure(
     # Require >= 2 bars spacing between cue labels (unless re-entering after silence) to prevent text collisions
     emitted_cue = prev_cue
     next_gap = bars_since_cue + 1
-    if cue_str != prev_cue and (prev_cue == "" or bars_since_cue >= 2):
+    if cue_labels and cue_str != prev_cue and (prev_cue == "" or bars_since_cue >= 2):
         te = expressions.TextExpression(cue_str)
         te.placement = "above"  # type: ignore[assignment]
         out_m.insert(0.0, te)
@@ -596,8 +644,9 @@ def _postprocess_exported_score(
 def reduce_score(
     input_path: Path,
     output_path: Path,
-    max_staves: int = 5,
-    max_chord_notes: int = 3,
+    by: str = "family",
+    max_staves: Optional[int] = None,
+    max_chord_notes: Optional[int] = None,
     key_fifths: Optional[int] = None,
     key_timeline: Optional[List[Tuple[int, int]]] = None,
     title: Optional[str] = None,
@@ -605,6 +654,17 @@ def reduce_score(
     logger=None,
 ) -> dict:
     log = logger or setup_logging("fermata.reduce")
+    if by == "family":
+        specs, classify, cue_labels = FAMILY_SPECS, classify_part, True
+        max_staves = 5 if max_staves is None else max_staves
+        max_chord_notes = max_chord_notes or 3
+    elif by == "instrument":
+        if max_staves is not None:
+            raise ValueError("--max-staves applies to --by family only; --by instrument keeps every sounding instrument")
+        specs, classify, cue_labels = INSTRUMENT_SPECS, classify_instrument, False
+        max_chord_notes = max_chord_notes or 4
+    else:
+        raise ValueError(f"Unknown grouping {by!r} (expected family | instrument)")
 
     with log_stage(log, f"parse {input_path.name}"):
         src = music21.converter.parse(str(input_path))
@@ -660,15 +720,29 @@ def reduce_score(
             else:
                 bar_target_ql[src_idx] = nominal_ql
 
-    grouped: Dict[str, List[Tuple[str, List[stream.Measure]]]] = {k: [] for k in FAMILY_SPECS}
+    grouped: Dict[str, List[Tuple[str, List[stream.Measure]]]] = {k: [] for k in specs}
     source_part_mapping: List[dict] = []
+    unmapped: List[str] = []
     for p, ms in zip(parts, parts_measures, strict=True):
-        fam = classify_part(p)
-        grouped[fam].append((short_cue(p), ms))
-        source_part_mapping.append({"sourceId": p.id, "sourceName": p.partName or "", "family": fam})
+        key = classify(p)
+        if key is None:
+            # Unpitched-only parts never reach a staff, so only pitched parts need a known instrument.
+            if any(measure_has_pitched_notes(m) for m in ms):
+                unmapped.append(str(p.partName or p.id))
+            continue
+        octave = specs[key].get("octave", 0)
+        if octave:
+            p.transpose("-P8" if octave > 0 else "P8", inPlace=True)
+        grouped[key].append((short_cue(p), ms))
+        source_part_mapping.append({"sourceId": p.id, "sourceName": p.partName or "", "group": key})
+    if unmapped:
+        raise ValueError(
+            f"--by instrument cannot place pitched parts {unmapped}: name them like a known instrument "
+            f"({', '.join(INSTRUMENT_SPECS)}) or use --by family"
+        )
 
-    active_families = []
-    for fam, items in grouped.items():
+    active_groups = []
+    for key, items in grouped.items():
         if not items:
             continue
         sounding_bars = sum(
@@ -677,39 +751,39 @@ def reduce_score(
             if any(idx < len(ms) and measure_has_pitched_notes(ms[idx]) for _, ms in items)
         )
         if sounding_bars > 0:
-            active_families.append((fam, sounding_bars, FAMILY_SPECS[fam]["priority"]))
+            active_groups.append((key, sounding_bars, specs[key].get("priority", 0)))
 
-    if len(active_families) > max_staves:
-        active_families.sort(key=lambda x: (x[2], -x[1]))
-        chosen_set = {f for f, _, _ in active_families[:max_staves]}
-        omitted_families = [f for f, _, _ in active_families[max_staves:]]
+    if max_staves is not None and len(active_groups) > max_staves:
+        active_groups.sort(key=lambda x: (x[2], -x[1]))
+        chosen_set = {k for k, _, _ in active_groups[:max_staves]}
+        omitted_groups = [k for k, _, _ in active_groups[max_staves:]]
     else:
-        chosen_set = {f for f, _, _ in active_families}
-        omitted_families = []
-    ordered_families = [f for f in FAMILY_SPECS if f in chosen_set]
-    log.info("Selected families (%d/%d): %s (omitted: %s)", len(ordered_families), len(active_families), ordered_families, omitted_families)
+        chosen_set = {k for k, _, _ in active_groups}
+        omitted_groups = []
+    ordered_groups = [k for k in specs if k in chosen_set]
+    log.info("Selected staves by %s (%d/%d): %s (omitted: %s)", by, len(ordered_groups), len(active_groups), ordered_groups, omitted_groups)
 
     out_score = stream.Score()
     out_score.metadata = music21.metadata.Metadata()
     out_score.metadata.title = title or (src.metadata.title if src.metadata and src.metadata.title else input_path.stem)
     out_score.metadata.composer = composer or (src.metadata.composer if src.metadata and src.metadata.composer else "")
 
-    with log_stage(log, "condense families"):
-        for fam in ordered_families:
-            spec = FAMILY_SPECS[fam]
-            out_part = stream.Part(id=f"P_{fam}")
+    with log_stage(log, f"reduce staves by {by}"):
+        for key in ordered_groups:
+            spec = specs[key]
+            out_part = stream.Part(id=f"P_{key}")
             out_part.partName = spec["name"]
             out_part.partAbbreviation = spec["abbr"]
             prev_cue = ""
             bars_since_cue = 99
             last_ks_sharps: Optional[int] = None
             last_ts_ratio: Optional[str] = None
-            fam_parts = grouped[fam]
+            staff_parts = grouped[key]
 
             for rel_i, src_idx in enumerate(kept_indices):
                 m_num = rel_i if has_pickup else (rel_i + 1)
                 this_pad = pickup_pad_left_ql if (rel_i == 0 and has_pickup) else 0.0
-                src_ms = [(cue_label, ms[src_idx]) for cue_label, ms in fam_parts if src_idx < len(ms)]
+                src_ms = [(cue_label, ms[src_idx]) for cue_label, ms in staff_parts if src_idx < len(ms)]
 
                 ks_cur = ks_by_idx.get(src_idx)
                 ts_cur = ts_by_idx.get(src_idx)
@@ -732,6 +806,7 @@ def reduce_score(
                     emit_ks=emit_ks,
                     emit_ts=emit_ts,
                     staff_clef=spec["clef"](),
+                    cue_labels=cue_labels,
                 )
                 out_part.append(condensed_m)
 
@@ -804,9 +879,10 @@ def reduce_score(
             ordered_sigs.append(s_str)
     return {
         "input_parts": len(parts),
-        "output_staves": len(ordered_families),
-        "families": ordered_families,
-        "omitted_families": omitted_families,
+        "by": by,
+        "output_staves": len(ordered_groups),
+        "groups": ordered_groups,
+        "omitted_groups": omitted_groups,
         "key_source": key_source,
         "has_pickup": has_pickup,
         "pickup_pad_left_ql": pickup_pad_left_ql,
@@ -814,17 +890,28 @@ def reduce_score(
         "time_signature": " · ".join(ordered_sigs),
         "meter": meter_spec,
         "output": str(output_path),
-        "exportedStaves": [{**exp, "family": fam} for exp, fam in zip(exported_parts, ordered_families, strict=True)],
+        "exportedStaves": [{**exp, "group": key} for exp, key in zip(exported_parts, ordered_groups, strict=True)],
         "sourceParts": source_part_mapping,
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Condense a canonical full score (score/full.mxl) into a 4-6 staff condensed score for display.")
+    parser = argparse.ArgumentParser(
+        description="Reduce the canonical score (score/full.mxl) into a display score: --by family -> "
+        "score/condensed.musicxml (Condensed Score), --by instrument -> score/full.musicxml (Full Score)."
+    )
     parser.add_argument("--input", "-i", required=True, type=Path, help="Canonical full score from prepare_score.py (score/full.mxl)")
-    parser.add_argument("--output", "-o", required=True, type=Path, help="Output condensed score (score/condensed.musicxml)")
-    parser.add_argument("--max-staves", type=int, default=5, help="Maximum staves in the condensed score (default: 5)")
-    parser.add_argument("--max-chord-notes", type=int, default=3, help="Max simultaneous notes per chord per staff (default: 3)")
+    parser.add_argument("--output", "-o", required=True, type=Path, help="Output display score (score/condensed.musicxml or score/full.musicxml)")
+    parser.add_argument(
+        "--by",
+        choices=("family", "instrument"),
+        default="family",
+        help="Staff grouping: one staff per instrument family (Condensed Score) or per instrument (Full Score). Default: family",
+    )
+    parser.add_argument("--max-staves", type=int, default=None, help="--by family only: maximum staves (default: 5)")
+    parser.add_argument(
+        "--max-chord-notes", type=int, default=None, help="Max simultaneous notes per staff (default: 3 by family, 4 by instrument)"
+    )
     parser.add_argument("--key-fifths", type=int, default=None, help="Authoritative concert key fifths override (e.g. -4 for Ab major)")
     parser.add_argument(
         "--key-timeline",
@@ -841,6 +928,7 @@ def main() -> None:
     stats = reduce_score(
         input_path=args.input,
         output_path=args.output,
+        by=args.by,
         max_staves=args.max_staves,
         max_chord_notes=args.max_chord_notes,
         key_fifths=args.key_fifths,

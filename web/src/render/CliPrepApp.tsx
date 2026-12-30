@@ -7,7 +7,7 @@ import {
   normalizeAlignmentPoints,
 } from '../core/workLoader'
 import { PLUGINS } from '../plugins/registry'
-import { withScoreDerivedData } from '../core/scoreResources'
+import { availableEditions, withScoreDerivedData } from '../core/scoreResources'
 import type {
   ExportEditorialSettings,
   FermataCliPrepBridge,
@@ -48,7 +48,7 @@ export const CliPrepApp: React.FC = () => {
           movementTitle: localized.title,
           defaultDurationSec: localized.defaultAlignment.durationSec,
           defaultLabel: localized.defaultAlignment.label,
-          hasFullScore: Boolean(localized.fullScoreUrl),
+          editions: availableEditions(localized),
         }
       },
 

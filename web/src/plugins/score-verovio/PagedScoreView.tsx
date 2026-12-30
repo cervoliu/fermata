@@ -70,7 +70,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   bundle,
   ui,
   musicXml,
-  edition = 'full',
+  edition = 'expanded',
   active,
   currentPage,
   onPageCountChange,
@@ -151,7 +151,7 @@ export const PagedScoreView: React.FC<PagedScoreViewProps> = React.memo(({
   const pageMeasureGeomRef = useRef<Map<number, CachedMeasureGeom>>(new Map())
   const pageReadyRef = useRef<boolean>(false)
 
-  const verifyRoster = edition === 'full' && directorCueSets.some((c) => c.rosterHash)
+  const verifyRoster = edition === 'expanded' && directorCueSets.some((c) => c.rosterHash)
   const partStaffMap = useMemo(() => buildPartStaffMap(musicXml), [musicXml])
   const applyFrameToDom = useCallback(
     (frame: RenderFrame, forceHighlightRefresh = false) => {
